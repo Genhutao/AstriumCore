@@ -1,0 +1,10 @@
+package org.bukkit.event.world;
+
+public class ChunkLoadEvent extends org.bukkit.event.world.ChunkEvent {
+    private static final org.bukkit.event.HandlerList HANDLER_LIST = null;
+    private final boolean newChunk = false;
+    public ChunkLoadEvent() throws java.lang.Throwable { throw new UnsupportedOperationException("stub"); }
+    public boolean isNewChunk() { throw new UnsupportedOperationException("stub"); }
+    public org.bukkit.event.HandlerList getHandlers() { throw new UnsupportedOperationException("stub"); }
+    public static org.bukkit.event.HandlerList getHandlerList() { throw new UnsupportedOperationException("stub"); }
+}

@@ -1,0 +1,12 @@
+# identical method, same compile-time id in both TSRG namespaces
+method id = M_394BD796
+J:/MC-chajian/build/tmp/out-intermediary/net/minecraft/server/MinecraftServer.java:839:        return (java.lang.String) gen_nms.shadow.ShadowMemory.readRef(this, gen_nms.shadow.ShadowIds9.M_394BD796);
+J:/MC-chajian/build/tmp/out-srg/net/minecraft/server/MinecraftServer.java:839:        return (java.lang.String) gen_nms.shadow.ShadowMemory.readRef(this, gen_nms.shadow.ShadowIds9.M_394BD796);
+
+
+# nested-class member id (field accessor) is identical in both namespaces
+nested field id = F_4E05DD3E   (source: class_1011.java)
+J:/MC-chajian/build/tmp/out-intermediary/net/minecraft/class_1011.java:10:        return (net.minecraft.class_5225) gen_nms.shadow.ShadowMemory.readRef(gen_nms.shadow.ShadowIds3.F_4E05DD3E);
+J:/MC-chajian/build/tmp/out-intermediary/net/minecraft/class_1011.java:14:        gen_nms.shadow.ShadowMemory.writeRef(gen_nms.shadow.ShadowIds3.F_4E05DD3E, value);
+J:/MC-chajian/build/tmp/out-srg/net/minecraft/src/C_1011_.java:10:        return (net.minecraft.src.C_5225_) gen_nms.shadow.ShadowMemory.readRef(gen_nms.shadow.ShadowIds3.F_4E05DD3E);
+J:/MC-chajian/build/tmp/out-srg/net/minecraft/src/C_1011_.java:14:        gen_nms.shadow.ShadowMemory.writeRef(gen_nms.shadow.ShadowIds3.F_4E05DD3E, value);

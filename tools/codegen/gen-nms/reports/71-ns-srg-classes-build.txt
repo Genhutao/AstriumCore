@@ -1,0 +1,10 @@
+# namespace shadow tree -> classes (P2-03 lazy namespace layer)
+# generated: 2026-12-10 22:50:08
+namespace:   srg
+source-dir:  J:\MC-chajian\tools\codegen\gen-nms\out\real\srg
+out-dir:     J:\MC-chajian\tools\codegen\gen-nms\classes-real-srg
+javac:       F:\JDK21\jdk-21.0.3+9\bin\javac.exe
+sources:     4376
+classpath:   116 entry(ies) (classes-real-named runtime + local Paper libs)
+javac exit:  0  errors=0 warnings=0
+classes:     6880

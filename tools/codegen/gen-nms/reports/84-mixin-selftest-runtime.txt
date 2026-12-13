@@ -1,0 +1,109 @@
+=== Mixin converter self test against the generated shadow tree ===
+repo: /j/MC-chajian
+date: 2026-12-10 10:49:41
+
+=== compile out/real/named-flat -> build/tmp/compile-real ===
+compiled classes: 401
+
+=== run MixinSelfTest (ShadowMemory binds the production bridge DLL) ===
+=== MixinSelfTest: hand-rolled minimal Mixin converter (ASM) ===
+[java ] OpenJDK 64-Bit Server VM 21.0.3+9-LTS
+[asm  ] ClassReader from file:/J:/MC-chajian/_testserver/libraries/org/ow2/asm/asm/9.9.1/asm-9.9.1.jar version=9.9.1
+[work ] J:\MC-chajian\tools\codegen\gen-nms\build\tmp\mixtest
+[shadow-tree] J:\MC-chajian\tools\codegen\gen-nms\build\tmp\compile-real
+[shadow] synthetic shadow class net.minecraft.world.level.Level compiled by javac -> J:\MC-chajian\tools\codegen\gen-nms\build\tmp\mixtest\shadow-classes
+[mixin ] synthetic mixin classes compiled by javac against J:\MC-chajian\java\rt\build\classes
+[mod  ] synthetic mod jars: testmod.jar, realmod.jar, 9 negative jars (in J:\MC-chajian\tools\codegen\gen-nms\build\tmp\mixtest\jars)
+
+--- Case 1: mixin config parsing (Fabric format) ---
+[config] MixinConfig[example.mixins.json, package=com.example.mixin, mixins=[MixinFoo], client=[MixinClient], server=[MixinServer], defaultRequire=2]
+PASS config package parsed
+PASS config defaultRequire=2
+PASS config SERVER classes
+PASS config CLIENT classes
+PASS unknown keys noted
+[error] com.mcchajian.rt.mixin.MixinException: mixin config broken.mixins.json: missing required string key 'package'
+PASS missing 'package' rejected
+
+--- Case 2: synthetic mod jar -> shadow class load -> injections ---
+[registry] config testmod.mixins.json from testmod.jar: 1 mixin class(es) for SERVER, defaultRequire=1
+[registry] mixin test.mixin.MixinLevel -> [net/minecraft/world/level/Level] (5 @Inject, 1 @ModifyVariable, 2 @Shadow)
+[registry] targets present in shadow tree: [net/minecraft/world/level/Level]
+[loader] preloaded: [net.minecraft.world.level.Level]
+[loader] transform net/minecraft/world/level/Level <- test.mixin.MixinLevel(inject=5, modifyVariable=1)
+PASS shadow bytes changed by transform
+[verify] verified net.minecraft.world.level.Level: 6 method(s) checked, 0 skipped
+PASS transformed class verified by ASM dataflow checker
+[mixin] HEAD tick handler called (target=net.minecraft.world.level.Level, method=tick)
+[shadow] Level.tick body (kept running: HEAD not cancellable)
+[out  ] [mixin] HEAD tick handler called (target=net.minecraft.world.level.Level, method=tick)
+[out  ] [shadow] Level.tick body (kept running: HEAD not cancellable)
+PASS HEAD handler invoked
+PASS HEAD handler ran before shadow body
+PASS HEAD non-cancellable keeps body running
+[shadow] Level.getScore body
+[mixin] RETURN-1 getScore handler called, cancelling remaining RETURN hooks
+[out  ] [shadow] Level.getScore body
+[out  ] [mixin] RETURN-1 getScore handler called, cancelling remaining RETURN hooks
+PASS RETURN hook invoked
+PASS RETURN cancellation skipped the next RETURN hook
+PASS RETURN hook ran after body
+PASS RETURN method value unchanged (7)
+[mixin] cancellable explode handler: cancelling (body must not run)
+[out  ] [mixin] cancellable explode handler: cancelling (body must not run)
+PASS cancellable handler invoked
+PASS cancellable HEAD skipped the whole body
+[mixin] cancellable static handler: target=null, returning default null
+[out  ] [mixin] cancellable static handler: target=null, returning default null
+PASS cancellable static handler got null target
+PASS cancellable HEAD non-void returned default value (null)
+PASS cancellable HEAD non-void skipped body
+[mixin] ModifyVariable damage amount 5 -> 10
+[shadow] Level.damage body amount=10
+[out  ] [mixin] ModifyVariable damage amount 5 -> 10
+[out  ] [shadow] Level.damage body amount=10
+PASS ModifyVariable handler invoked
+PASS ModifyVariable rewrote the local (target saw amount=10)
+PASS ModifyVariable result propagated (-3)
+
+--- Case 3: real generated shadow class (named namespace, 397 compiled classes) ---
+[registry] config realmod.mixins.json from realmod.jar: 1 mixin class(es) for SERVER, defaultRequire=1
+[registry] mixin test.mixin.MixinAdvancementProgress -> [net/minecraft/advancements/AdvancementProgress] (1 @Inject, 0 @ModifyVariable, 0 @Shadow)
+PASS real shadow class transformed
+[verify] verified net.minecraft.advancements.AdvancementProgress: 34 method(s) checked, 0 skipped
+PASS real shadow class bytecode verified
+[mixin] real shadow HEAD handler called (method=countCompletedRequirements()I)
+[out  ] [mixin] real shadow HEAD handler called (method=countCompletedRequirements()I)
+[jvm   ] target method threw after the handler: java.lang.UnsupportedOperationException: shadow: C++ dispatch is not available -- missing: dispatch table fingerprint mismatch: java=0x17e68a9513b00688 native=0xd8da03586edac212 (Java shadow tree and C++ dispatch table were generated from different mappings/options)
+PASS real shadow HEAD handler invoked
+PASS real shadow body executed after handler
+[jvm   ] defineClass+link+execute accepted the transformed real shadow class
+
+--- Case 4: unsupported mixins / missing injection points must fail loudly ---
+[error] com.mcchajian.rt.mixin.UnsupportedMixinFeatureException: unsupported mixin feature '@Redirect' at method test.mixin.MixinRedirect#onTickRedirect()V: not implemented in v1 (supported injectors: @Inject, @ModifyVariable)
+PASS @Redirect rejected at scan time
+[error] com.mcchajian.rt.mixin.UnsupportedMixinFeatureException: unsupported mixin feature '@Overwrite' at method test.mixin.MixinOverwrite#tick()V: not implemented in v1 (supported injectors: @Inject, @ModifyVariable)
+PASS @Overwrite rejected at scan time
+[error] com.mcchajian.rt.mixin.UnsupportedMixinFeatureException: unsupported mixin feature '@At("INVOKE")' at method test.mixin.MixinBadAt#onTick(Lcom/mcchajian/rt/mixin/CallbackInfo;)V: only @At("HEAD") and @At("RETURN") are implemented in v1
+PASS @At("INVOKE") rejected at scan time
+[error] com.mcchajian.rt.mixin.UnsupportedMixinFeatureException: unsupported mixin feature '@ModifyVariable @At("RETURN")' at method test.mixin.MixinBadModifyAt#onDamage(I)I: only @At("HEAD") is implemented for @ModifyVariable in v1
+PASS @ModifyVariable at RETURN rejected at scan time
+[error] com.mcchajian.rt.mixin.UnsupportedMixinFeatureException: unsupported mixin feature '@Inject handler signature' at method test.mixin.MixinBadHandlerSig#onTick(I)V: v1 supports ()V or (Lcom/mcchajian/rt/mixin/CallbackInfo;)V, got (I)V
+PASS @Inject handler signature rejected at scan time
+[error] com.mcchajian.rt.mixin.UnsupportedMixinFeatureException: unsupported mixin feature '@Inject.method' at method test.mixin.MixinBadMultiMethod#onTick(Lcom/mcchajian/rt/mixin/CallbackInfo;)V: v1 supports exactly one target method name (got 2)
+PASS multi-target @Inject.method rejected at scan time
+[error] com.mcchajian.rt.mixin.MixinException: @Shadow field not found: test.mixin.MixinBadShadow declares @Shadow field doesNotExistOnTarget I but target net/minecraft/world/level/Level has no such field
+PASS @Shadow missing on target rejected at load time
+[error] com.mcchajian.rt.mixin.MixinException: @Inject injection point not found: @Inject(handler=onMissing(Lcom/mcchajian/rt/mixin/CallbackInfo;)V, method=doesNotExist, at=HEAD, require=1) from test.mixin.MixinBadMethod matched 0 point(s) at HEAD in net/minecraft/world/level/Level, require=1 (set require=0 to allow absence)
+PASS missing injection point rejected (defaultRequire=1)
+[error] com.mcchajian.rt.mixin.MixinException: mixin target class(es) not present in directory J:\MC-chajian\tools\codegen\gen-nms\build\tmp\mixtest\shadow-classes: [net.minecraft.world.level.NoSuchShadowClass] (mixin config namespace does not match the generated shadow tree; targets registered: [net/minecraft/world/level/NoSuchShadowClass])
+PASS mixin target not in shadow tree rejected by validateTargets
+[error] com.mcchajian.rt.mixin.MixinException: mixin target class net.minecraft.world.level.NoSuchShadowClass is not present in the shadow tree directory J:\MC-chajian\tools\codegen\gen-nms\build\tmp\mixtest\shadow-classes (registered targets: [net/minecraft/world/level/NoSuchShadowClass]); check the mixin config namespace against the generated shadow tree
+PASS mixin target not in shadow tree rejected by preloadAllTargets
+
+[summary] 37 passed, 0 failed
+
+RESULT: PASS (37 checks)
+
+MIXIN-SELFTEST: PASS
+report: /j/MC-chajian/tools/codegen/gen-nms/reports/84-mixin-selftest-runtime.txt

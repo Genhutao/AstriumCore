@@ -1,0 +1,19 @@
+# reference/mappings/joined-1.21.11.tiny (TSRG2 -> Tiny v2)
+header: tiny	2	0	obf	intermediary	srg
+classes: 10291
+fields:  45679
+methods: 89557
+field lines with empty descriptor (TSRG2 carries no field types): 45679
+
+namespace roles: obf=OFFICIAL, intermediary=INTERMEDIARY, srg=SRG
+sample class: c	a	net/minecraft/class_252363	net/minecraft/src/C_252363_
+
+# converter non-src-name fix (2026-12-10): unobfuscated classes keep their original name
+double-prefix entries ('net/minecraft/net/minecraft'): 0
+unobfuscated class samples (intermediary == srg):
+  net/minecraft/client/ClientBrandRetriever -> net/minecraft/client/ClientBrandRetriever  (srg net/minecraft/client/ClientBrandRetriever)
+  net/minecraft/client/data/Main -> net/minecraft/client/data/Main  (srg net/minecraft/client/data/Main)
+  net/minecraft/client/main/Main -> net/minecraft/client/main/Main  (srg net/minecraft/client/main/Main)
+  net/minecraft/client/main/Main$1 -> net/minecraft/client/main/Main$C_4971_  (srg net/minecraft/client/main/Main$C_4971_)
+  com/mojang/blaze3d/buffers/GpuBuffer -> com/mojang/blaze3d/buffers/GpuBuffer  (srg com/mojang/blaze3d/buffers/GpuBuffer)
+  com/mojang/blaze3d/buffers/GpuBuffer$MappedView -> com/mojang/blaze3d/buffers/GpuBuffer$MappedView  (srg com/mojang/blaze3d/buffers/GpuBuffer$MappedView)

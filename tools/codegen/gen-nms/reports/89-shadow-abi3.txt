@@ -1,0 +1,156 @@
+# shadow dispatch ABI v3 — coverage / evidence report (gen-nms, 2026-12-10)
+
+Inputs: real Paper 1.21.11 named mapping + class-file index; usage matrix = real server jar
+(build/tmp/shadow-expand/paper-usage.tsv: 207,564 NMS invokes over 9,983 classes).
+
+## Dispatch table
+
+| metric | before (ABI v2) | after (ABI v3) |
+|---|---:|---:|
+| dispatch table entries (generated classes) | 2,442 | **2,573** |
+| implemented curated handlers | 97 | **212** |
+| carried shapes (Java call site can reach native) | 780 | **989** |
+| refused at generation (cannotDispatch) | 1,662 | **1,584** |
+| whole-table implementation ratio | 3.97% | **8.24%** |
+| implementation ratio of the carryable subset | 12.44% | **21.44%** |
+
+The table grew by 131 entries because Direction + BlockState + Block were added to the
+shadow tree (--include); of the 212 handlers, **16 are Direction enum-bridge methods**,
+so the 2,442-entry baseline table gained **99** implemented methods (97 -> 196).
+
+## New in ABI v3 (append-only; no abi_version change)
+
+* **arity 0..6** — `ShadowDispatch.<kind>_<arity>` entry points; 3..6 params cross the
+  generic `nCall`/`nCallE` native; 0..2 keep the original typed entry points (no regression).
+* **enum constant bridge** — a real Java `enum` shell is generated for `--enum-bridge`
+  classes, its constants keep the server ordinal order, a parameter crosses as its ordinal
+  (`ShadowDispatch.enumArg`), an enum return crosses as an ordinal and is restored by
+  `Type.shadowFromOrdinal` (ret kind `E`), and an enum receiver passes `this.ordinal()`
+  (`nCallE`). C++ never materialises a Java enum instance.
+* **state carriers** — `--carrier-slot <class>:<member>` adds an int shadow slot +
+  `shadow<Member>()` accessors; `Level.getBlockState(BlockPos)` allocates a BlockState shadow
+  object, writes the store state id into `stateId`, and returns it.
+
+## How many carryable methods are implemented now, per ABI reason
+
+* ref param not in tree: 1018
+* carryable but no handler: 829
+* ref return not in tree: 467
+* arity>6: 23
+* array param: 20
+* array return: 4
+
+## Remaining high-frequency UOE (top 40 by real call count)
+
+| # | calls | method | why it is still UOE |
+|---:|---:|---|---|
+| 1 | 1819 | `net/minecraft/world/level/block/Block#defaultBlockState()Lnet/minecraft/world/level/block/state/BlockState;` | carryable, no C++ data source / no curated handler yet |
+| 2 | 507 | `net/minecraft/commands/Commands#literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;` | ref param not in tree |
+| 3 | 453 | `net/minecraft/commands/Commands#argument(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;` | ref param not in tree |
+| 4 | 338 | `net/minecraft/commands/CommandSourceStack#sendSuccess(Ljava/util/function/Supplier;Z)V` | ref param not in tree |
+| 5 | 182 | `net/minecraft/world/entity/Entity#level()Lnet/minecraft/world/level/Level;` | carryable, no C++ data source / no curated handler yet |
+| 6 | 158 | `net/minecraft/core/Direction#getAxis()Lnet/minecraft/core/Direction$Axis;` | carryable, no C++ data source / no curated handler yet |
+| 7 | 157 | `net/minecraft/world/level/Level#addParticle(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V` | arity>6 |
+| 8 | 154 | `net/minecraft/advancements/Advancement$Builder#addCriterion(Ljava/lang/String;Lnet/minecraft/advancements/Criterion;)Lnet/minecraft/advancements/Advancement$Builder;` | ref param not in tree |
+| 9 | 148 | `net/minecraft/world/level/block/Block#column(DDD)Lnet/minecraft/world/phys/shapes/VoxelShape;` | ref return not in tree |
+| 10 | 142 | `net/minecraft/world/level/Level#setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z` | carryable, no C++ data source / no curated handler yet |
+| 11 | 126 | `net/minecraft/advancements/Advancement$Builder#advancement()Lnet/minecraft/advancements/Advancement$Builder;` | carryable, no C++ data source / no curated handler yet |
+| 12 | 125 | `net/minecraft/advancements/Advancement$Builder#save(Ljava/util/function/Consumer;Ljava/lang/String;)Lnet/minecraft/advancements/AdvancementHolder;` | ref param not in tree |
+| 13 | 120 | `net/minecraft/advancements/Advancement$Builder#display(Lnet/minecraft/world/level/ItemLike;Lnet/minecraft/network/chat/Component;Lnet/minecraft/network/chat/Component;Lnet/minecraft/resources/Identifier;Lnet/minecraft/advancements/AdvancementType;ZZZ)Lnet/minecraft/advancements/Advancement$Builder;` | arity>6 |
+| 14 | 120 | `net/minecraft/advancements/Advancement$Builder#parent(Lnet/minecraft/advancements/AdvancementHolder;)Lnet/minecraft/advancements/Advancement$Builder;` | carryable, no C++ data source / no curated handler yet |
+| 15 | 106 | `net/minecraft/advancements/criterion/EntityPredicate$Builder#entity()Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;` | carryable, no C++ data source / no curated handler yet |
+| 16 | 105 | `net/minecraft/world/level/Level#getBlockEntity(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;` | ref return not in tree |
+| 17 | 96 | `net/minecraft/util/Mth#sin(D)F` | carryable, no C++ data source / no curated handler yet |
+| 18 | 94 | `net/minecraft/core/BlockPos#containing(Lnet/minecraft/core/Position;)Lnet/minecraft/core/BlockPos;` | ref param not in tree |
+| 19 | 93 | `net/minecraft/util/Mth#cos(D)F` | carryable, no C++ data source / no curated handler yet |
+| 20 | 92 | `net/minecraft/commands/Commands#hasPermission(Lnet/minecraft/server/permissions/PermissionCheck;)Lnet/minecraft/server/permissions/PermissionProviderCheck;` | ref param not in tree |
+| 21 | 82 | `net/minecraft/world/level/Level#getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;` | ref return not in tree |
+| 22 | 73 | `net/minecraft/SharedConstants#debugFlag(Ljava/lang/String;)Z` | ref param not in tree |
+| 23 | 70 | `net/minecraft/world/level/Level#playSound(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/core/BlockPos;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V` | ref param not in tree |
+| 24 | 61 | `net/minecraft/CrashReportCategory#setDetail(Ljava/lang/String;Lnet/minecraft/CrashReportDetail;)Lnet/minecraft/CrashReportCategory;` | ref param not in tree |
+| 25 | 59 | `net/minecraft/world/level/Level#playSound(Lnet/minecraft/world/entity/Entity;DDDLnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V` | arity>6 |
+| 26 | 58 | `net/minecraft/advancements/CriteriaTriggers#register(Ljava/lang/String;Lnet/minecraft/advancements/CriterionTrigger;)Lnet/minecraft/advancements/CriterionTrigger;` | ref param not in tree |
+| 27 | 58 | `net/minecraft/commands/arguments/coordinates/BlockPosArgument#getLoadedBlockPos(Lcom/mojang/brigadier/context/CommandContext;Ljava/lang/String;)Lnet/minecraft/core/BlockPos;` | ref param not in tree |
+| 28 | 58 | `net/minecraft/util/Mth#atan2(DD)D` | carryable, no C++ data source / no curated handler yet |
+| 29 | 58 | `net/minecraft/util/Mth#nextInt(Lnet/minecraft/util/RandomSource;II)I` | ref param not in tree |
+| 30 | 57 | `net/minecraft/advancements/criterion/ItemPredicate$Builder#item()Lnet/minecraft/advancements/criterion/ItemPredicate$Builder;` | carryable, no C++ data source / no curated handler yet |
+| 31 | 56 | `net/minecraft/commands/arguments/EntityArgument#getPlayers(Lcom/mojang/brigadier/context/CommandContext;Ljava/lang/String;)Ljava/util/Collection;` | ref param not in tree |
+| 32 | 51 | `net/minecraft/advancements/criterion/MobEffectsPredicate$Builder#and(Lnet/minecraft/core/Holder;)Lnet/minecraft/advancements/criterion/MobEffectsPredicate$Builder;` | ref param not in tree |
+| 33 | 50 | `net/minecraft/world/level/Level#broadcastEntityEvent(Lnet/minecraft/world/entity/Entity;B)V` | carryable, no C++ data source / no curated handler yet |
+| 34 | 47 | `net/minecraft/world/level/block/Block#asItem()Lnet/minecraft/world/item/Item;` | ref return not in tree |
+| 35 | 43 | `net/minecraft/advancements/criterion/EntityPredicate$Builder#of(Lnet/minecraft/core/HolderGetter;Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;` | ref param not in tree |
+| 36 | 43 | `net/minecraft/commands/arguments/EntityArgument#getEntity(Lcom/mojang/brigadier/context/CommandContext;Ljava/lang/String;)Lnet/minecraft/world/entity/Entity;` | ref param not in tree |
+| 37 | 42 | `net/minecraft/commands/arguments/IdentifierArgument#getId(Lcom/mojang/brigadier/context/CommandContext;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;` | ref param not in tree |
+| 38 | 41 | `net/minecraft/advancements/criterion/StatePropertiesPredicate$Builder#properties()Lnet/minecraft/advancements/criterion/StatePropertiesPredicate$Builder;` | carryable, no C++ data source / no curated handler yet |
+| 39 | 41 | `net/minecraft/world/level/Level#playLocalSound(DDDLnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FFZ)V` | arity>6 |
+| 40 | 36 | `net/minecraft/CrashReportCategory#setDetail(Ljava/lang/String;Ljava/lang/Object;)Lnet/minecraft/CrashReportCategory;` | ref param not in tree |
+
+## Explicit UOE that name what is missing (never a fake value)
+
+* `BlockState.getBlock()` is not even in the mapped member set, and C++ has no
+  stateId -> Block registry: `asState()` and `getBlock()` stay loud UOE.
+* `Level.getFluidState` / `getBlockEntity`: FluidState/BlockEntity are not in the shadow
+  tree and have no shadow storage; the Java call site refuses them naming the type.
+* `Entity` orientation / velocity / bounding box / level link are not in the C++ entity
+  pool (id/x/y/z only) -> those methods stay UOE instead of fabricating values.
+* `Direction.getAxis()` / `getAxisDirection()`: the nested Axis/AxisDirection enums are
+  not bridged (Axis is abstract with anonymous subclasses); UOE names the missing bridge.
+* `Direction.getClockWise()` on UP/DOWN reproduces the server IllegalStateException
+  ("Unable to get Y-rotated facing") instead of inventing a direction.
+
+## Ground truth for the Mth replicas
+
+`test/dispatch/java/mth-expected.tsv` (378 rows) was produced by calling the REAL
+`net.minecraft.util.Mth` with the same inputs (build/tmp/gen_mth_probe.py, reflection by
+exact descriptor). The e2e driver invokes the generated shadow Mth the same way and requires
+every value to match, including signed zero, NaN and exception types. 378/378 match.
+
+## Documented semantic differences (not hidden)
+
+* BlockState is a singleton per state in the real server; this carrier allocates a fresh
+  shadow object per `getBlockState` call.  Verified by e2e (`second != first`) and documented.
+* `Entity.setPosRaw(DDD)` writes the authoritative entity-pool x/y/z slots; the bounding box
+  a real setPosRaw also refreshes is not part of the frozen C++ entity pool.
+* The Mth handlers are replications of the real 1.21.11 bytecode, not calls into Java;
+  `Math.sin/cos/atan2` remain UOE because Java Math and MSVC libm are not bit-identical.
+
+## Build / verification evidence (this workspace, 2026-12-10)
+
+| check | command | result |
+|---|---|---|
+| generator compile | javac -Xlint:all -Werror src/** | 0 error / 0 warning |
+| generated Java tree | javac on 210 classes / 223 files | 0 error / 0 warning |
+| native bridge | scripts/build-native.ps1 | 0 error / 0 warning (DLL rebuilt) |
+| real shadow tree | build-real-classes.ps1 | 401 class files, RESULT: PASS |
+| generator gate | verify.sh | **13/13 PASS** |
+| dispatch e2e | run-dispatch-e2e.sh | **PASS (host=0 load=0)** |
+| e2e Java assertions | host + load modes | 27 harness checks + **230 driver checks, 0 failed** each |
+| Mth ground-truth parity | real server Mth vs C++ replicas | **378/378 match** (incl. signed zero / NaN / exception types) |
+| determinism | same inputs twice | table .h/.cpp + layout + whole Java tree byte-identical |
+| cpp-lookup-bench | 20M lookups, no JNI | **2.22 - 2.28 ns** (<= 2.5) |
+| getGameTime | 3M dispatches | **52.9 / 56.1 ns** in quiet load-mode run (<= 85); one concurrent-load host run measured 94-95 ns while other agents were building — contention, not a code-path change (0..2-arg call sites still use the original typed JNI entries) |
+
+## ABI surface changes (append-only, abi_version unchanged)
+
+* `mc_shadow_call` appended `a2..a5`, `self_ordinal` (existing handlers never read them).
+* new JNI entries `nCall` / `nCallE` (generic arity + enum receiver), registered ++2.
+* generated Java keeps the legacy typed entries (`i64(id,sig,self,a0,a1)` ...) unchanged and adds
+  `<kind>_{0..6}` plus `<kind>_e{0..6}`; 0..2-argument bodies delegate to the legacy typed
+  natives, so the pre-existing 2,442 call sites keep their exact JNI cost.
+* generated dispatch table validates `sigHash` and the return kind (now including `E` = enum
+  ordinal) on every call, exactly as before.
+
+## Gate results (scripts/verify-*.ps1 -SkipBuild, 2026-12-10 13:39-13:44)
+
+| gate | result |
+|---|---|
+| p5b | **PASS (8/8, 350.4 s)** |
+| p6c | **PASS (7/7, 29.1 s)** |
+| p6d | **PASS (7/7, 34.4 s)** |
+| p8b2 | **PASS (7/7, 135.5 s)** |
+| p8b3 | **PASS (7/7, 70.9 s)** |
+
+(`-SkipBuild` because the same three builds are already evidenced above and were failing only on
+the environmental DLL lock while other agents held the bridge DLL; the source build itself is
+0 error / 0 warning.  An earlier full p5b run failed only on the 420 s total-time budget under
+concurrent-agent load and passed on rerun.)

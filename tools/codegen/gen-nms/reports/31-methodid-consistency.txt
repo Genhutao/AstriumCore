@@ -1,0 +1,12 @@
+# identical cell (Level.level / class_1.method_4 / a.a()) carries the SAME compile-time slot constant
+slot constant = S_386D37FC
+out/sample-tiny3/a.java:24:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/a.java:61:        return (a) gen_nms.shadow.ShadowMemory.readRef(this, gen_nms.shadow.ShadowSlots0.S_386D37FC);
+out/sample-tiny3/d.java:24:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/gen_nms/shadow/ShadowSlots0.java:12:    public static final int S_386D37FC = 8;
+out/sample-tiny3/net/minecraft/class_1.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/net/minecraft/class_1.java:63:        return (net.minecraft.class_1) gen_nms.shadow.ShadowMemory.readRef(this, gen_nms.shadow.ShadowSlots0.S_386D37FC);
+out/sample-tiny3/net/minecraft/class_4.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/net/minecraft/server/level/ServerLevel.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/net/minecraft/world/level/Level.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/net/minecraft/world/level/Level.java:54:        return (net.minecraft.world.level.Level) gen_nms.shadow.ShadowMemory.readRef(this, gen_nms.shadow.ShadowSlots0.S_386D37FC);

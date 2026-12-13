@@ -1,0 +1,22 @@
+name: DemoPlugin
+version: '${project.version}'
+main: com.demo.demo.DemoPlugin
+api-version: '${plugin.api-version}'
+folia-supported: ${folia.supported}
+description: DemoPlugin - Minecraft plugin
+author: PC
+website: 
+
+commands:
+  demo-plugin:
+    description: DemoPlugin 主命令
+    usage: /demo-plugin help
+    permission: demo-plugin.use
+
+permissions:
+  demo-plugin.use:
+    description: 允许使用 /demo-plugin
+    default: true
+  demo-plugin.admin:
+    description: 管理权限
+    default: op

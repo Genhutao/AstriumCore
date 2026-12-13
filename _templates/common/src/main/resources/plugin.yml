@@ -1,0 +1,22 @@
+name: {{PLUGIN_NAME}}
+version: '${project.version}'
+main: {{PACKAGE}}.{{PLUGIN_CLASS}}
+api-version: '${plugin.api-version}'
+folia-supported: ${folia.supported}
+description: {{DESC}}
+author: {{AUTHOR}}
+website: {{WEBSITE}}
+
+commands:
+  {{CMD}}:
+    description: {{PLUGIN_NAME}} 主命令
+    usage: /{{CMD}} help
+    permission: {{CMD}}.use
+
+permissions:
+  {{CMD}}.use:
+    description: 允许使用 /{{CMD}}
+    default: true
+  {{CMD}}.admin:
+    description: 管理权限
+    default: op

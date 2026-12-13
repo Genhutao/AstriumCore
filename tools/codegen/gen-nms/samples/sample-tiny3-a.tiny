@@ -1,0 +1,24 @@
+tiny	2	0	official	intermediary
+c	a	net/minecraft/class_1
+	f	J	a	field_1
+	f	Ljava/lang/String;	b	field_2
+	f	Z	c	field_5
+	m	()J	b	method_1
+	m	()Ljava/lang/String;	c	method_2
+	m	()Z	d	method_3
+	m	()La;	a	method_4
+	m	()V	e	method_8
+c	b	net/minecraft/class_2
+	m	()La;	a	method_4
+c	c	net/minecraft/class_3
+	m	()La;	a	method_4
+	m	(La;)V	b	method_6
+c	d	net/minecraft/class_4
+	f	I	a	field_3
+	m	()I	f	method_7
+	m	()V	e	method_8
+c	e	net/minecraft/class_5
+	f	La;	a	field_4
+	m	()La;	a	method_9
+	m	(La;)V	b	method_10
+	m	()Z	c	method_11

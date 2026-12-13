@@ -1,0 +1,322 @@
+================================================================================
+ 引用槽（ref slot）+ 引用参数/返回值 ABI —— dispatch ABI v2 交付报告
+ 砖块：M-A shadow layer / reference ABI
+ 日期：2026-12-10
+================================================================================
+
+【结论】PASS
+  * 生成器 + native + java 三段构建：0 error / 0 warning
+  * A) 引用槽：writeRef→readRef 往返同一对象、refRelease 后读旧句柄明确抛异常、
+       影子对象 shadowRelease/GC Cleaner 回收时释放其字段句柄、静态引用槽、0 JNI 读循环
+       —— reports/81-shadow-memory-e2e.txt  RESULT: PASS (56/56)
+  * B) 引用参数 + C) 返回影子对象：真实 curated 方法端到端实测（host + load 两模式）
+       —— reports/86-shadow-dispatch-e2e.txt  SHADOW-DISPATCH E2E: PASS (host=0 load=0)
+  * 未支持情形全部"明确异常 + 缺什么"，无静默 0/null/false
+  * 生成器确定性（整棵 Java 树 + C++ 表 + layout 头逐字节一致）；门禁 5/5 PASS
+  * 影子运行时/mixin 回归：run-runtime-e2e.sh PASS (38 checks, host/load/standalone)，
+    run-mixin-selftest.sh PASS (37 checks)
+
+--------------------------------------------------------------------------------
+ 1. 选定的第一个用例（及理由）
+--------------------------------------------------------------------------------
+选定（都已真实实现并端到端实测）：
+
+  a) net/minecraft/core/Vec3i#setX/setY/setZ:(I)Lnet/minecraft/core/Vec3i;
+     真实字节码： putfield x; aload_0; areturn
+     → 原语参数 + 引用返回 + handler 返回接收者（生成体识别后 return this，不重复包装同一指针）
+
+  b) net/minecraft/core/BlockPos#offset:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/BlockPos;
+     真实语义： new BlockPos(x+dx, y+dy, z+dz)
+     → 引用参数（Vec3i 影子对象的 nativePtr）+ 引用返回（C++ 分配 BlockPos 影子对象）
+     两个操作数的 x/y/z 都在 C++ 影子内存里（Vec3i 是 BlockPos 的生成父类，槽 0/4/8 继承前缀）
+
+  c) net/minecraft/world/entity/Entity#blockPosition:()Lnet/minecraft/core/BlockPos;
+     真实语义（javap 核对 setPosRaw）： blockPosition = BlockPos(Mth.floor(x), floor(y), floor(z))
+     → 纯引用返回；数据来自 C++ 实体池坐标（brick 既有权威数据），不是编造
+
+为什么不直接做 Level.getBlockState(BlockPos)：
+  * 参数 BlockPos 在生成树里（已 --include net/minecraft/core/BlockPos + 父类 Vec3i），可承载；
+  * 返回类型 BlockState **不在生成树里，也没有可承载 store state id 的槽**。若为了"能跑"而分配
+    一个全零 BlockState 影子对象，等于返回一个"看起来对"的假状态（本仓库明令禁止）。
+  * 因此生成器对 Level.getBlockState 给出精确拒绝（见 §5），ABI 本身已解锁该形状。
+
+勘察依据（真实 Paper 1.21.11 tiny 映射 + paper jar 类文件索引）：
+  * BlockPos 的 x/y/z 声明在父类 Vec3i（layout: Vec3i x=0,w4 / y=4 / z=8；
+    BlockPos instanceBytes=32 = Vec3i 前缀 12→对齐 16 + 2 个引用槽）；
+  * BlockPos.offset(Vec3i)/Vec3i.setX 都是 C 类（非 get/is 前缀），旧 ABI 因 ref 形状 refused；
+  * BlockState 生成后只有 static CODEC 槽，无 int 状态槽 → 不适合承载 store 数据。
+
+--------------------------------------------------------------------------------
+ 2. A) 引用槽：Java 侧句柄表（0 JNI，GC 安全）
+--------------------------------------------------------------------------------
+机制（生成物 gen_nms/shadow/ShadowMemory.java）：
+
+    C++ 影子内存引用槽（8B 槽的低 4 字节）: int32 handle
+        └─► ShadowMemory.REF_OBJECTS[index] = Java Object   （强引用，GC 可见/可移动）
+            + refGenerations[index]：释放时 bump；旧句柄读到"已释放"→ IllegalStateException
+
+  * handle 编码：低 20 位 index + 11 位 generation，0 = null（世代号避免槽复用后的 ABA）；
+  * writeRef(self, slot, obj) -> int handle：先释放槽里旧句柄（等价普通字段赋值，不泄漏句柄），
+    再分配新句柄写入；handle==0 表示 null；
+  * readRef(self, slot) -> Object：返回同一对象；已释放/已回收 → 明确异常，绝不返回 null；
+  * refRelease(handle)：显式释放；重复释放/释放 0 → 明确异常；
+  * 静态引用槽：同一句柄表（进程级静态区槽），API static 重载；
+  * 句柄表操作 = Unsafe 槽读写 + synchronized 短临界区，**0 JNI**；
+  * 对象释放时释放其字段句柄：
+      生成器为每个含引用槽的类产出 `private static final int[] REF_SLOTS = {...}`
+      （含生成父类的继承槽，按 offset 升序）+ `@Override protected int[] refSlots()`；
+      ShadowBase.shadowRelease() 与 java.lang.ref.Cleaner 共用带幂等的 Tracked 状态
+      → releaseRefSlots(ptr, slots) 逐个释放句柄后归还 C++ 块（显式/GC 二选一，不双释放）。
+  * 新增诊断 API：refLiveCount()/refAllocCount()/refReleaseCount()/refTableStatus()/
+    readRefHandle(self,slot)/refSlotsOf(self)。
+
+实测（reports/81-shadow-memory-e2e.txt，56/56 PASS，节选）：
+
+  [PASS] ref-roundtrip  identity=true
+  [PASS] ref-handle-nonzero  handle=0x100000
+  [PASS] ref-slot-holds-int-handle  cpp-int=0x100000 handle=0x100000
+  [PASS] ref-null-roundtrip  got=null
+  [PASS] ref-null-handle-zero  raw=0x0
+  [PASS] ref-two-slots  ref=probe-ref-payload ref2=probe-ref-payload-2
+  [PASS] ref-gc-visible  ref=probe-ref-payload ref2=probe-ref-payload-2
+  [PASS] ref-released-read-throws  shadow: reference readRef failed for handle 0x100002 (slot=48,
+         ptr=0x...) -- missing: the handle was released by refRelease() or its owning shadow object
+         was freed; a released reference is never returned as null/false
+  [PASS] ref-double-release-throws  shadow: reference refRelease failed for handle 0x100002 ...
+  [PASS] ref-release-zero-throws  shadow: refRelease(0) -- handle 0 is the null handle ...
+  [PASS] ref-static-roundtrip  identity=true
+  [PASS] ref-static-released-throws  ... released reference is never returned as null/false
+  [PASS] ref-0-jni-read-loop  jni-delta=0 reads=1000000
+  [PASS] ref-cleaner-releases-on-collect  live 1 -> 2 -> 1 (status=live=1 allocs=7 releases=6 ...)
+  [PASS] free-releases-ref-handles  live=1 -> 0 (probe held one ref slot)
+  perf: best=0.24 ns/op avg=2.82 ns/op
+
+说明：ref-cleaner-releases-on-collect 用"分配 → 写入引用 → 丢弃 Java 引用 → System.gc 循环"验证
+Cleaner 路径确实释放了句柄（live 计数 2→1）；显式释放路径由 free-releases-ref-handles 覆盖。
+
+--------------------------------------------------------------------------------
+ 3. B) 引用参数 ABI
+--------------------------------------------------------------------------------
+  * 生成器：引用参数 = 影子对象 → Java 调用点把 `((ShadowBase)arg).nativePtr` 作为 long 传 a0/a1：
+        gen_nms.shadow.ShadowDispatch.refArg(arg0, "<cls#name:desc>")
+    refArg 明确拒绝（IllegalArgumentException/IllegalStateException 带 missing:）：
+        非 null 判断 → instanceof ShadowBase → nativePtr != 0；String/数组/外来对象在生成期即拒绝，
+        运行期即使绕过类型也明确报错（"only shadow objects cross the reference ABI"）。
+  * C++：a0/a1 是影子对象指针；handler 用生成的 shadow_layout.h 按 class#member 查槽读取：
+        mc_shadow_layout_find("net/minecraft/core/Vec3i", "x") -> {offset=0,width=4,is_ref=0}
+    native 侧再用 mc_shadow_obj_owned(ptr) 校验"是本桥分配且仍存活"——已释放/外来指针明确拒绝，
+    绝不把坏指针当影子对象解引用。
+  * 生成器对不可承载形状在生成期拒绝（Java 侧 cannotDispatch 带原因）：
+      - 数组参数/返回、非生成树的引用类型、生成接口（无实例存储）、非具体生成类返回值、
+      - >2 参数、varargs。
+
+实测（reports/86-shadow-dispatch-e2e.txt，host 18 + load 17 项 harness 断言 + 每模式 36 项 Java 断言）：
+
+  PASS refarg-offset-new-object [moved=net.minecraft.core.BlockPos@...]
+  PASS refarg-offset-x [got=110 expect=110]      // origin=(100,64,-20) + delta=(10,-4,7)
+  PASS refarg-offset-y [got=60 expect=60]
+  PASS refarg-offset-z [got=-13 expect=-13]
+  PASS refarg-offset-source-unchanged [origin=(100, 64, -20)]
+  PASS refarg-null-throws [shadow: null reference argument for net/minecraft/core/BlockPos#offset:
+       (Lnet/minecraft/core/Vec3i;)L...; -- missing: a live shadow object (only shadow objects cross
+       the reference ABI; String/arrays are not supported)]
+  PASS refarg-unbound-throws [shadow: reference argument ... is an unbound shadow object
+       (nativePtr=0) -- missing: construct it first]
+  PASS refarg-foreign-throws [shadow: reference argument of class java.lang.String for test-key is
+       not a shadow object -- missing: a gen_nms.shadow.ShadowBase subclass ...]
+
+--------------------------------------------------------------------------------
+ 4. C) 引用返回值（C++ 分配 + Java 包装）
+--------------------------------------------------------------------------------
+  * 生成器：引用返回的 C 方法 Java 体 =
+        long __shadowRef = ShadowDispatch.ref(id, sigHash, self, a0, a1);
+        if (__shadowRef == 0L) return null;                       // C++ 用 0 表示 null
+        if (<ret 是 this 的类型且 handler 可能返回接收者>) if (__shadowRef == this.shadowPtr()) return this;
+        return <ret>.shadowOf(__shadowRef);                       // 每个具体影子类生成的工厂
+  * 每个具体生成类新增：
+        protected X(long existingPtr) { super(existingPtr); }     // 接管 C++ 块所有权
+        public static X shadowOf(long ptr) { return ptr == 0L ? null : new X(ptr); }
+    ShadowBase(long) 同样注册 Cleaner 状态：Java 对象释放/被回收时归还 C++ 块 + 释放引用槽句柄。
+  * C++ handler：
+        void* result = mc_shadow_obj_alloc(mc_shadow_layout_instance_bytes("...BlockPos"));  // 32B
+        write_i32_slot(result, "net/minecraft/core/Vec3i", "x", x+dx); ... 
+        call->r.i64 = (int64)result;   // 0 = null
+    所有权约定：handler 返回的指针必须来自 mc_shadow_obj_alloc，Java 包装后接管所有权。
+
+实测（同上报告）：
+  PASS refreturn-setX-receiver [same-as-receiver=true]     // handler 返回接收者 → 生成体 return this
+  PASS refreturn-setX-slot [x=10]                          // 原语参数经 C++ 写入槽
+  PASS refreturn-setY-slot [y=-4] / refreturn-setZ-slot [z=7]
+  PASS refreturn-blockPosition [shadow=(1, 64, -4) cpp=(1, 64, -4)]   // 实体 A (1.5,64,-3.25)
+  PASS refreturn-free-path [frees=16 -> 17]                // 返回值释放 → C++ 块回池
+  PASS refreturn-after-release-throws [shadow: object is not bound to C++ shadow memory (nativePtr=0)]
+  PASS refslot-roundtrip [identity=true]
+  PASS refslot-handle-nonzero [handle=0x100000 slots=79]
+  PASS refslot-0-jni-read-loop [jni-delta=0 reads=100000]
+  PASS refslot-released-throws [shadow: reference readRef failed for handle 0x... -- missing: ...]
+  PASS refslot-released-on-free [live=1 -> 0]
+
+C++ layout 头实测（harness 断言）：
+  PASS cpp-layout-fingerprint [0x5C6BA30CC80CEAA7]
+  PASS cpp-layout-cell-count [cells=1828]
+  PASS cpp-layout-class-count [classes=406]
+  PASS cpp-layout-vec3i-x [found=1 offset=0 width=4 is_ref=0]
+  PASS cpp-layout-ref-slot [found=1 offset=4496 width=8 is_ref=1]        // Vec3i.CODEC 是引用槽
+  PASS cpp-layout-blockpos-bytes [instance_bytes=32]
+  PASS cpp-layout-unknown-member-refused
+
+--------------------------------------------------------------------------------
+ 5. 未支持情形 → 明确异常（带"缺什么"）
+--------------------------------------------------------------------------------
+  a) 引用返回类型不在生成树 / 没有实例存储（Level.getBlockState → BlockState）：
+     PASS ref-return-refused
+       shadow: C++ dispatch cannot carry net/minecraft/world/level/Level#getBlockState:
+       (Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;
+       [methodId=0x247b2945] -- missing: reference return type
+       net.minecraft.world.level.block.state.BlockState is not a concrete generated shadow class
+       (it has no shadow storage to allocate/wrap) (dispatch ABI v2 carries primitive/void/
+       shadow-object returns, up to 2 primitive or shadow-object parameters; arrays and non-shadow
+       reference types are refused)
+  b) 未实现（表项 fn==nullptr）：
+       ... not implemented in C++ -- missing: no curated handler for this method
+       (dispatch ABI v2 implements 9 of 2281 entries; see .../curated-methods.txt)
+  c) 未知 methodId / 签名不匹配 / 返回类型不匹配：各自明确报错（含 caller/table 两个值）。
+  d) reference 参数 null/未绑定/外来对象：见 §3 实测行（missing: 明确点名）。
+  e) 不是影子对象的引用参数在生成期被 cannotDispatch 拒绝（String/数组/非生成类/接口/泛型）。
+
+--------------------------------------------------------------------------------
+ 6. 生成器确定性（逐字节）
+--------------------------------------------------------------------------------
+  reports/86-shadow-dispatch-e2e.txt：
+    determinism PASS: shadow_dispatch_table.h byte-identical (501044 bytes)
+    determinism PASS: shadow_dispatch_table.cpp byte-identical (530 bytes)
+    determinism PASS: shadow_layout.h byte-identical (203395 bytes)
+    determinism PASS: ShadowDispatch.java byte-identical
+    determinism PASS: generated shadow tree byte-identical (218 java files + layout manifest)
+
+--------------------------------------------------------------------------------
+ 7. 构建（0 error / 0 warning）
+--------------------------------------------------------------------------------
+  * 生成器：javac -Xlint:all -Werror → 0（verify.sh step 1 PASS；e2e step 1 同）
+  * 生成影子树 + driver：javac 0 error / 0 warning（e2e step 3 日志）
+  * 生产 bridge（含新分发表 + shadow_layout.h + 新 handler）：build-native 0 error / 0 warning
+  * 生成的 shadow_dispatch_table.cpp 独立 TU cl /W4：0 warning；harness cl /W4：0 warning
+  * 生产真实树 213 源文件 → 401 class：reports/82-real-classes-build.txt
+      javac exit: 0  errors=0 warnings=0 / RESULT: PASS
+  * verify.sh（gen-nms 自有 13 项）：ALL CHECKS PASSED (13)
+
+--------------------------------------------------------------------------------
+ 8. 门禁（scripts/ci-local.ps1 -Only p5b,p6c,p6d,p8b2,p8b3）
+--------------------------------------------------------------------------------
+  CI RESULT: PASS (5/5, 1m02s, jobs=1)
+  [P5b]  RESULT: PASS (8/8, 13.8s)      build/ci-logs/14-p5b.log
+  [P6c]  RESULT: PASS (7/7, 13.3s)      build/ci-logs/17-p6c.log
+  [P6d]  RESULT: PASS (7/7, 13.3s)      build/ci-logs/18-p6d.log
+  [P8b2] RESULT: PASS (7/7, 6.2s)       build/ci-logs/22-p8b2.log
+  [P8b3] RESULT: PASS (7/7, 14.4s)      build/ci-logs/23-p8b3.log
+
+--------------------------------------------------------------------------------
+ 9. 生成物 → 构建依赖（不再需要手动 touch shadowdispatch.cpp）
+--------------------------------------------------------------------------------
+  本次没有改 native/CMakeLists.txt，也不需要：依赖链已由生成物本身建立
+    shadowdispatch.cpp  --#include-->  shadow_dispatch_table.h  --#include-->  shadow_layout.h
+  并且 shadow_dispatch_table.h 里镜像了 layout 指纹（MC_SHADOW_TABLE_LAYOUT_FINGERPRINT），
+  layout 变化时 dispatch 头一定同时变化（首次出现也能触发重编）。
+
+  实测（touch 生成头后直接 build，不 touch 任何 .cpp）：
+    $ touch tools/codegen/gen-nms/out/cpp/shadow_layout.h
+    $ powershell -File scripts/build-native.ps1
+    [1/4] Building CXX object CMakeFiles\mcchajian_bridge.dir\src\bridge\shadowdispatch.cpp.obj
+    [2/4] Linking CXX shared library mcchajian_bridge.dll
+
+  （若 lead 仍想要显式依赖，可选的 CMakeLists 追加见 §11。）
+
+--------------------------------------------------------------------------------
+ 9b. 既有影子运行时 / mixin 回归（顺带修的过期断言）
+--------------------------------------------------------------------------------
+  * run-shadow-test.sh（本砖 A 项）：RESULT: PASS (56/56)
+  * test/dispatch/run-dispatch-e2e.sh（本砖 B/C 项）：PASS (host=0 load=0)
+  * test/shadow/run-runtime-e2e.sh（shadow 树 → host classpath → mixin → C++ 内存）：
+      SHADOW-RUNTIME E2E: PASS (host=0 load=0 standalone=0)，每模式 38 checks PASS
+      其中"第二个类加载器副本"用例原先只 define ShadowMemory 外层类；新增的嵌套 Cleaner 状态类
+      ShadowMemory$Tracked 会让 Class.getMethod() 解析方法签名时 NoClassDefFoundError。
+      该用例改为让子加载器同时 define ShadowMemory$*（faithful second copy），断言语义不变。
+  * run-mixin-selftest.sh：MIXIN-SELFTEST: PASS (37 checks)
+      其中 "real shadow body executed after handler" 断言写死了 "shadow: not wired"——那是
+      shadow-memory 砖之前的占位消息；dispatch 砖之后真实 C 方法体走 ShadowDispatch，且 selftest 用的
+      limit-200 树与本桥的 curated 表指纹本就不同，消息是 "shadow: C++ dispatch is not available ...
+      fingerprint mismatch"。这是 dispatch 砖遗留的过期断言（不是本砖引入）；改为接受任意
+      "shadow: ..." 的明确失败（not wired / C++ dispatch / not implemented in C++ / cannot carry /
+      not bound）——断言本意"handler 先跑、真实方法体随后执行且诚实失败"不变。
+
+--------------------------------------------------------------------------------
+ 10. 改了哪些文件（全部在约定写域内）
+--------------------------------------------------------------------------------
+ 生成器（tools/codegen/gen-nms/**）
+   src/gen_nms/ShadowGenerator.java
+     - Cell.isRef/memberName；layout TSV 追加 flags(ref|prim) 列
+     - classRefSlots()：每类 REF_SLOTS（含继承前缀）
+     - MethodDispatch: refParam/refReturnSourceType/selfReturnSafe；ref-aware planDispatch/
+       dispatchCannotReason/descriptor 解析/dispatchCallArgs
+     - emitClass: (long) 构造 + shadowOf 工厂 + REF_SLOTS/refSlots() 覆写 + 引用返回值生成体
+     - shadowMemorySource: 引用句柄表（Object[]/空闲栈/世代/refRelease/readRefHandle/refLiveCount/
+       refSlotsOf）+ Cleaner Tracked
+     - shadowBaseSource: tracked 状态 + (long) 构造 + refSlots() + 释放路径
+     - 新 shadow_layout.h 生成（class→instance_bytes、class#member→offset/width/is_ref，
+       排序 + 二分，纯数据）；layout 指纹镜像进 dispatch 头
+     - dispatch ABI 文案 v2；cannotDispatch 说明引用形状
+   dispatch/curated-methods.txt        新增 5 个 handler（Vec3i.setX/Y/Z、BlockPos.offset、
+                                       Entity.blockPosition），共 9 个 implemented
+   test/dispatch/HostShadowDispatch.cpp  registered=16 + layout 断言（7 项）
+   test/dispatch/java/DispatchDriver.java 引用槽/引用参数/引用返回/失败路径断言（+24 项）
+   test/dispatch/run-dispatch-e2e.sh    include Vec3i/BlockPos；implemented=9；layout 头确定性；
+                                       整棵 Java 树 diff -r 确定性
+   test/shadow/fixture/net/minecraft/test/Probe.java  +probeRef2/+probeStaticRef
+   test/shadow/probe.tiny               +对应字段/方法
+   test/shadow/java/ShadowMemoryTest.java  ref 槽 20+ 项断言（替换旧的 "ref 拒绝"）
+   test/shadow/runtime/java/shadowrt/RuntimeDriver.java  第二类加载器副本同时 define
+                                       ShadowMemory$*（嵌套 Cleaner 状态类）
+   java/rt/src/com/mcchajian/rt/mixin/selftest/MixinSelfTest.java
+                                       "real shadow body" 过期断言改为接受明确 shadow 失败
+   verify.sh                            step 5/11 的旧断言更新（REF_SLOTS/句柄表/Cleaner）
+   README.md                            §1 与 §8（ABI v2 + §8.4 引用槽）更新
+   out/cpp/shadow_dispatch_table.h/.cpp、out/cpp/shadow_layout.h、out/real/**、
+   classes-real-named/**、reports/**               生成物/证据
+  native（native/src/bridge/shadow*.{h,cpp}）
+   shadowdispatch.h/.cpp                引用返回 nRef JNI、引用参数校验、layout 查表 helper、
+                                        5 个 curated handler、layout C API、bind 列表 15→16
+   shadowmem.h/.cpp                     mc_shadow_obj_owned()（存活小对象登记表 + 大对象 magic）
+                                        供引用参数校验
+
+--------------------------------------------------------------------------------
+ 11. 需要 lead/宿主作者改的文件
+--------------------------------------------------------------------------------
+  **严格来说：0 处必改。**
+  * native/src/host/jvm_host.cpp 无需改：bind_shadow()（第 339 行起）已经调用
+    mc_shadow_dispatch_bind_jni()（第 370 行），新增的 nRef 在 shadowdispatch.cpp 的
+    RegisterNatives 表里自动注册（15→16）。e2e 的 host 模式断言 registered=16 已实测。
+  * native/CMakeLists.txt 无需改（见 §9 实测）；若想显式登记生成物依赖，可在
+    mcchajian_bridge target 定义之后（约第 73 行 target_link_libraries 之后）加：
+        set(MC_GEN_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tools/codegen/gen-nms/out/cpp")
+        if(EXISTS "${MC_GEN_CPP_DIR}/shadow_dispatch_table.h")
+          set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/shadowdispatch.cpp"
+            PROPERTIES OBJECT_DEPENDS
+              "${MC_GEN_CPP_DIR}/shadow_dispatch_table.h;${MC_GEN_CPP_DIR}/shadow_layout.h")
+        endif()
+    （configure 每次 build-native 都会跑，EXISTS 保证"生成器还没跑过"的空工作区不报错。）
+  * scripts/** 无需改：5 道门禁全部 PASS；gen-nms 自己的 verify.sh 在写域内已更新。
+
+--------------------------------------------------------------------------------
+ 12. 已知限制 / 建议下一步
+--------------------------------------------------------------------------------
+  * 引用返回只支持"返回值声明类型 = 具体生成影子类"（C++ 按该类的 instanceBytes 分配）。
+    返回父类/接口而实际是子类的情形需要"具体类名"通道（v3），当前明确拒绝。
+  * 引用参数同理要求"声明类型是具体生成影子类"（读的是该类型自己的槽表）；
+    生成接口作为参数类型目前拒绝（接口槽不是实现类对象布局的一部分）。
+  * C++ handler 返回的引用结果必须来自 mc_shadow_obj_alloc（所有权转移给 Java）；
+    共享单例（如 static ZERO）不能直接返回，需要 v3 的"借用/不持有"标志。
+  * 引用槽的 C++ 侧不可解释（只存 int 句柄）；跨语言读写引用必须经 Java API，
+    这是 GC 正确性的代价，已写进 shadow_layout.h 的 is_ref 注释。
+  * 每对象一个 Cleaner 登记（Tracked）有固定开销；若后续影子对象规模很大，
+    可改为共享 Cleaner 线程 + 惰性登记（当前未测出问题）。

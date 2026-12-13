@@ -1,0 +1,23 @@
+package org.bukkit.block;
+
+public interface Skull extends org.bukkit.block.TileState {
+    io.papermc.paper.datacomponent.item.ResolvableProfile getProfile();
+    void setProfile(io.papermc.paper.datacomponent.item.ResolvableProfile p0);
+    boolean hasOwner();
+    java.lang.String getOwner();
+    boolean setOwner(java.lang.String p0);
+    org.bukkit.OfflinePlayer getOwningPlayer();
+    void setOwningPlayer(org.bukkit.OfflinePlayer p0);
+    void setPlayerProfile(com.destroystokyo.paper.profile.PlayerProfile p0);
+    com.destroystokyo.paper.profile.PlayerProfile getPlayerProfile();
+    org.bukkit.profile.PlayerProfile getOwnerProfile();
+    void setOwnerProfile(org.bukkit.profile.PlayerProfile p0);
+    org.bukkit.NamespacedKey getNoteBlockSound();
+    void setNoteBlockSound(org.bukkit.NamespacedKey p0);
+    org.bukkit.block.BlockFace getRotation();
+    void setRotation(org.bukkit.block.BlockFace p0);
+    org.bukkit.SkullType getSkullType();
+    void setSkullType(org.bukkit.SkullType p0);
+    net.kyori.adventure.text.Component customName();
+    void customName(net.kyori.adventure.text.Component p0);
+}

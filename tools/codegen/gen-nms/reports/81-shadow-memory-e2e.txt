@@ -1,0 +1,66 @@
+=== shadow memory end-to-end test ===
+dll        = J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-test\shadowmem_test.dll
+layout     = J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-test\out\gen_nms\shadow\shadow-layout.tsv
+static-bytes = 16
+static-base = 0x208ac70cf40
+pool-baseline = 256 bytes
+[PASS] object-allocated  ptr=0x208ac70ce40
+[PASS] pool-used-grew  used=512 allocs=2
+[PASS] zero-init-i8  got=0
+[PASS] zero-init-i16  got=0
+[PASS] zero-init-i32  got=0
+[PASS] zero-init-i64  got=0
+[PASS] zero-init-f32  got=0.0
+[PASS] zero-init-f64  got=0.0
+[PASS] zero-init-z  got=false
+[PASS] zero-init-c  got=0
+[PASS] zero-init-static  got=0
+[PASS] cpp->java-i8  cpp=-123 java=-123
+[PASS] cpp->java-i16  cpp=-16657 java=-16657
+[PASS] cpp->java-i32  cpp=0x12345678 java=0x12345678
+[PASS] cpp->java-i64  cpp=0x1122334455667788 java=0x1122334455667788
+[PASS] cpp->java-f32  cpp=3.5 java=3.5
+[PASS] cpp->java-f64  cpp=2.25 java=2.25
+[PASS] cpp->java-z  cpp=true java=true
+[PASS] cpp->java-c  cpp=0x3a9 java=0x3a9
+[PASS] java->cpp-i8  java=-5 cpp=-5
+[PASS] java->cpp-i16  java=4660 cpp=4660
+[PASS] java->cpp-i32  java=0xbadf00d cpp=0xbadf00d
+[PASS] java->cpp-i64  java=0xfedcba987654321 cpp=0xfedcba987654321
+[PASS] java->cpp-f32  java=-1.5 cpp=-1.5
+[PASS] java->cpp-f64  java=0.3333333333333333 cpp=0.3333333333333333
+[PASS] java->cpp-z  java=false cpp=0
+[PASS] java->cpp-c  java=0x4e2d cpp=0x4e2d
+[PASS] inherited-slot  cpp=0xbadc0de
+[PASS] cpp->java-static  cpp=0x0BADF00D java=0xbadf00d
+[PASS] java->cpp-static  java=0x5EEDBEEF cpp=0x5eedbeef
+[PASS] ref-roundtrip  identity=true
+[PASS] ref-handle-nonzero  handle=0x100000
+[PASS] ref-slot-holds-int-handle  cpp-int=0x100000 handle=0x100000
+[PASS] ref-null-roundtrip  got=null
+[PASS] ref-null-handle-zero  raw=0x0
+[PASS] ref-two-slots  ref=probe-ref-payload ref2=probe-ref-payload-2
+[PASS] ref-gc-visible  ref=probe-ref-payload ref2=probe-ref-payload-2
+[PASS] ref-write-returns-handle  handle=0x100002
+[PASS] ref-released-read-throws  shadow: reference readRef failed for handle 0x100002 (slot=48, ptr=0x208ac70ce40) -- missing: the handle was released by refRelease() or its owning shadow object was freed; a released reference is never returned as null/false
+[PASS] ref-double-release-throws  shadow: reference refRelease failed for handle 0x100002 (slot=-1, ptr=0x0) -- missing: the handle was released by refRelease() or its owning shadow object was freed; a released reference is never returned as null/false
+[PASS] ref-release-zero-throws  shadow: refRelease(0) -- handle 0 is the null handle, nothing to release
+[PASS] ref-static-roundtrip  identity=true
+[PASS] ref-static-handle-nonzero  handle=0x200002
+[PASS] ref-static-released-throws  shadow: reference readRef failed for handle 0x200002 (slot=8, ptr=0x208ac70cf40) -- missing: the handle was released by refRelease() or its owning shadow object was freed; a released reference is never returned as null/false
+[PASS] ref-0-jni-read-loop  jni-delta=0 reads=1000000
+[PASS] ref-cleaner-releases-on-collect  live 1 -> 2 -> 1 (status=live=1 allocs=7 releases=6 capacity=256 high=3)
+[PASS] c-method-throws  shadow: C++ dispatch is not available -- missing: native dispatch unavailable: java.lang.UnsatisfiedLinkError: 'long gen_nms.shadow.ShadowDispatch.nTableFingerprint()'
+[PASS] 0-jni-read-loop  jni-delta=0 reads=1000000 sink=-735945408
+perf: best=0.24 ns/op avg=2.86 ns/op (1000000 reads/round, sink=1966425920)
+[PASS] perf<=5ns  best=0.24 ns/op avg=2.86 ns/op
+[PASS] free-releases-ref-handles  live=1 -> 0 (probe held one ref slot)
+[PASS] free-path  used=512 -> 256 frees=2
+[PASS] free-returns-to-baseline  baseline=256 now=256
+[PASS] large-alloc  ptr=0x208f26db6b0
+[PASS] large-alloc-rw  read=0x1122334455667788
+[PASS] large-free  used=256 (was 1280)
+[PASS] allocate-zero  0 bytes -> null pointer
+pool: allocs=4 frees=3 used=256 peak=1280
+jni calls total=62
+RESULT: PASS (56/56)

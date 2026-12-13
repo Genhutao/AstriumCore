@@ -1,0 +1,277 @@
+# ============================================================================
+#  CI —— 双平台门禁（Windows 全量 / Linux 构建 + G2）
+#
+#  ⚠ 状态：配置就绪、待推仓库
+#     本机（J:\MC-chajian）不是 git 仓库，因此本文件从未在 GitHub runner 上
+#     实际运行过。推仓库后第一次运行请重点核对两处：
+#       1) Windows 作业的「兼容垫片」步骤
+#          —— 既有脚本（scripts/env.ps1、scripts/env-cpp.ps1）硬编码了本机路径
+#             F:\JDK21\jdk-21.0.3+9 与 F:\AI-All\OLY\.tools\vsbt。runner 上不存在，
+#             该步骤用 subst + junction 造出同名路径，从而不必修改既有脚本。
+#       2) Linux 作业的 Maven 依赖解析
+#          —— tools/codegen/deps-cp.txt 是 Windows 路径（C:\Users\...\.m2\...），
+#             Linux 上必须用 pom.xml 重新解析一次。
+#
+#  本地等价命令（与 Windows 作业同一条流水）：
+#     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci-local.ps1
+#
+#  说明文档：docs/CI说明.md
+# ============================================================================
+name: CI
+
+on:
+  push:
+    branches: [ main, master, develop ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ==========================================================================
+  # Windows：全量门禁（bom → env → native → g1 → api → g2）
+  # ==========================================================================
+  windows:
+    name: Windows / JDK 21 / 全量门禁
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          # setup-java 会设置 JAVA_HOME；ci-local.ps1 的 g1/api/g2 依赖它。
+
+      - name: 缓存 Maven / Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2
+            ~/.gradle
+          key: ${{ runner.os }}-m2-gradle-${{ hashFiles('**/pom.xml', '**/*.gradle*') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-gradle-
+
+      - name: "兼容垫片（硬编码 F: 路径 → runner 真实工具链）"
+        shell: pwsh
+        run: |
+          # 既有脚本里的本机路径（本 workflow 不修改它们）：
+          #   scripts/env.ps1     -> F:\JDK21\jdk-21.0.3+9
+          #   scripts/env-cpp.ps1 -> F:\AI-All\OLY\.tools\vsbt
+          # runner 上没有 F: 盘，也没有这两个目录；这里用 subst 造虚拟 F: 盘，
+          # 再用 junction 指向 setup-java 给的 JDK 与 vswhere 找到的 VS Build Tools。
+          # 本机执行时真实路径已存在，本步骤会直接短路退出。
+          $ErrorActionPreference = 'Stop'
+
+          $jdkLegacy = 'F:\JDK21\jdk-21.0.3+9'
+          $vsLegacy  = 'F:\AI-All\OLY\.tools\vsbt'
+          $vcvars    = Join-Path $vsLegacy 'VC\Auxiliary\Build\vcvarsall.bat'
+
+          if ((Test-Path "$jdkLegacy\bin\javac.exe") -and (Test-Path $vcvars)) {
+            Write-Host '[shim] 真实 F: 路径已就绪，无需垫片'
+            exit 0
+          }
+
+          if (-not $env:JAVA_HOME) { throw '[shim] JAVA_HOME 未设置（setup-java 步骤应在前面）' }
+          if (-not (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) {
+            throw "[shim] JAVA_HOME 不是 JDK（javac 缺失）：$env:JAVA_HOME"
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "[shim] 找不到 vswhere：$vswhere" }
+          $vsRoot = & $vswhere -latest -products * `
+                      -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                      -property installationPath
+          $vsRoot = ($vsRoot | Where-Object { $_ -and $_.Trim() } | Select-Object -First 1)
+          if (-not $vsRoot) { throw '[shim] vswhere 未找到带 MSVC x64 工具链的 Visual Studio' }
+          $vsRoot = $vsRoot.Trim()
+
+          if (-not (Test-Path 'F:\')) {
+            $stage = Join-Path $env:RUNNER_TEMP 'ci-shim'
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            cmd /c "subst F: `"$stage`""
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not (Test-Path 'F:\')) { throw '[shim] subst F: 失败（runner 上 F: 盘不可用）' }
+
+          New-Item -ItemType Directory -Force -Path 'F:\JDK21' | Out-Null
+          if (-not (Test-Path "$jdkLegacy\bin\javac.exe")) {
+            New-Item -ItemType Junction -Path $jdkLegacy -Target $env:JAVA_HOME | Out-Null
+          }
+          New-Item -ItemType Directory -Force -Path 'F:\AI-All\OLY\.tools' | Out-Null
+          if (-not (Test-Path $vcvars)) {
+            New-Item -ItemType Junction -Path $vsLegacy -Target $vsRoot | Out-Null
+          }
+
+          Write-Host "[shim] JDK  : $jdkLegacy -> $env:JAVA_HOME"
+          Write-Host "[shim] VS   : $vsLegacy -> $vsRoot"
+          Write-Host "[shim] vcvarsall 存在 = $(Test-Path $vcvars)"
+
+      - name: 运行 ci-local.ps1（bom → env → native → g1 → api → g2）
+        shell: pwsh
+        run: |
+          # 单步超时 25 分钟；脚本末行输出 CI RESULT: PASS/FAIL，退出码即门禁结果。
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/ci-local.ps1 -TimeoutSec 1500
+          if ($LASTEXITCODE -ne 0) { throw "ci-local.ps1 失败（exit $LASTEXITCODE）" }
+
+      - name: 上传日志与构建产物（仅失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ci-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/
+            tools/codegen/reports/
+            tools/codegen/javac-err.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ==========================================================================
+  # Linux：native 构建（GCC/CMake/Ninja）+ 生成器编译 + G2（Linux 上 G1 跳过）
+  # ==========================================================================
+  linux:
+    name: Linux / JDK 21 / native 构建 + G2
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 安装 C++ 工具链（g++ / cmake / ninja）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ cmake ninja-build
+
+      - name: 缓存 Maven / Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2
+            ~/.gradle
+          key: ${{ runner.os }}-m2-gradle-${{ hashFiles('**/pom.xml', '**/*.gradle*') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-gradle-
+
+      - name: 编译 native（CMake + GCC；不改 native/CMakeLists.txt，用命令行变量选编译器）
+        run: |
+          set -euo pipefail
+          echo "cmake: $(cmake --version | head -1)"
+          echo "g++  : $(g++ --version | head -1)"
+          echo "JAVA_HOME=$JAVA_HOME"
+          # 注意：不用 CMakePresets 里的 msvc-* 预设（名字/生成器偏 Windows），
+          # 直接 -S/-B + -G Ninja，并用 -DCMAKE_CXX_COMPILER=g++ 走 GCC 分支。
+          # find_package(JNI) 由 JAVA_HOME 提供的 jni.h / libjvm.so 满足。
+          cmake -S native -B build/native/linux-debug \
+                -G Ninja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DCMAKE_CXX_COMPILER=g++ \
+                -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build build/native/linux-debug
+          echo '--- 产物 ---'
+          ls -l build/native/linux-debug/mcchajian_host build/native/linux-debug/*.so
+
+      - name: 解析依赖 classpath（Windows 版 deps-cp.txt 在 Linux 不可用，用 pom 重新解析）
+        run: |
+          set -euo pipefail
+          cd tools/codegen
+          mvn -B -q dependency:build-classpath -Dmdep.outputFile=deps-cp.txt
+          echo "deps-cp.txt 前 200 字符："
+          cut -c1-200 deps-cp.txt
+          # 确认分项都可读（Linux 用 : 分隔）
+          CP="$(cat deps-cp.txt | tr -d '"')"
+          IFS=':' read -ra ENTRIES <<< "$CP"
+          missing=0
+          for e in "${ENTRIES[@]}"; do
+            if [ ! -e "$e" ]; then echo "缺失依赖: $e"; missing=$((missing+1)); fi
+          done
+          echo "依赖项 ${#ENTRIES[@]} 个，缺失 $missing 个"
+          if [ "$missing" -gt 0 ]; then exit 1; fi
+
+      - name: 编译生成器 ApiGen（javac，等价 scripts/build-codegen.ps1）
+        run: |
+          set -euo pipefail
+          cd tools/codegen
+          mkdir -p out
+          javac --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED \
+                -encoding UTF-8 -d out src/mcchajian/codegen/ApiGen.java
+          ls out/mcchajian/codegen/ApiGen.class
+
+      - name: G2（生成 API 壳 → javac 0 error → 两次生成可重复）
+        run: |
+          set -euo pipefail
+          cd tools/codegen
+          JAR="$(ls ../../reference/api/paper-api-*.jar | head -1)"
+          echo "输入 jar: $JAR"
+
+          gen_once() {
+            local dir="$1" idx="$2"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            java --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED \
+                 -cp out mcchajian.codegen.ApiGen "$JAR" "$dir" --index "api-index-$idx.json"
+          }
+
+          echo '--- 第一次生成（gen-a）---'
+          gen_once gen-a a
+          echo '--- 第二次生成（gen-b）---'
+          gen_once gen-b b
+
+          # 断言 2：可重复（逐文件 SHA-256 比对）
+          echo '--- 可重复性：逐文件 SHA-256 比对 ---'
+          ( cd gen-a && find . -name '*.java' -type f -print0 | sort -z | xargs -0 sha256sum ) > /tmp/hash-a.txt
+          ( cd gen-b && find . -name '*.java' -type f -print0 | sort -z | xargs -0 sha256sum ) > /tmp/hash-b.txt
+          if ! diff -q /tmp/hash-a.txt /tmp/hash-b.txt; then
+            echo '::error::生成不可重复（gen-a 与 gen-b 的 SHA-256 不一致）'
+            diff /tmp/hash-a.txt /tmp/hash-b.txt | head -40
+            exit 1
+          fi
+          echo "可重复：$(wc -l < /tmp/hash-a.txt) 个文件哈希一致"
+
+          # 断言 1：可编译（javac 0 error）
+          echo '--- 可编译性：javac 全部生成源码 ---'
+          find gen-a -name '*.java' -type f -print > sources.txt
+          echo "生成文件数: $(wc -l < sources.txt)"
+          CP="$(cat deps-cp.txt | tr -d '"')"
+          javac -J-Duser.language=en -J-Duser.country=US -nowarn -encoding UTF-8 \
+                -cp "$CP" -d gen-api-classes @sources.txt 2>&1 | tee javac-err.txt
+          errors=$(grep -c 'error:' javac-err.txt || true)
+          echo "javac error 计数: $errors"
+          if [ "$errors" -ne 0 ]; then
+            echo '::error::生成的 API 壳有编译错误'
+            exit 1
+          fi
+
+          # 断言 4：规模统计（简单计数，等价 G2 报告里的口径）
+          echo "接口文件数: $(find gen-a -name '*.java' -type f | wc -l)"
+          echo "生成代码行数: $(find gen-a -name '*.java' -type f -print0 | xargs -0 cat | wc -l)"
+
+      - name: G1 说明（Linux 跳过）
+        run: |
+          echo '::notice title=Linux 跳过 G1::G1 需要「宿主进程嵌入 JVM 并跑插件 tick」，本仓库的 G1 门禁脚本（scripts/verify-g1.ps1）硬编码了 Windows 产物路径 build/native/msvc-x64-debug/mcchajian_host.exe 与 <JDK>\bin\server\jvm.dll，Linux 上是 libjvm.so + 不同 classpath 分隔符，且 PowerShell 5.1 依赖在 runner 上不可用；因此 Linux 作业只跑「native 构建 + 生成器编译 + G2」。需要 Linux 下的 G1 等价验证时，见 docs/CI说明.md 的手动命令。'
+
+      - name: 上传日志与构建产物（仅失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/
+            tools/codegen/gen-a/
+            tools/codegen/javac-err.txt
+            tools/codegen/deps-cp.txt
+          if-no-files-found: warn
+          retention-days: 14

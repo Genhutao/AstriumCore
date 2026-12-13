@@ -1,0 +1,87 @@
+plugins {
+    id 'java'
+    // Shadow：把第三方依赖打进同一个 jar。
+    // 版本必须与 Gradle 匹配：
+    //   Gradle 8.x  -> 8.3.6（本机默认）
+    //   Gradle 9.x  -> 9.6.1
+    // 用错版本会报 AdhocComponentWithVariants 之类的内部错误。
+    id 'com.gradleup.shadow' version '8.3.6'
+}
+
+group = 'com.demo.gradle'
+version = '1.0.0'
+
+// ------------------------------------------------------------------
+// 目标平台：paper121（默认）/ paper120 / folia121 / spigot120
+//   gradle build                     -> Paper 1.21.x
+//   gradle build -Ptarget=paper120   -> Paper 1.20.x（Java 17）
+//   gradle build -Ptarget=folia121   -> Folia 1.21.x
+//   gradle build -Ptarget=spigot120  -> Spigot 1.20.x
+// 说明：参数名与取值刻意不含小数点，避免 PowerShell 5.1 拆参数的问题。
+// ------------------------------------------------------------------
+def target = (findProperty('target') ?: 'paper121').toString()
+
+def targets = [
+    paper121 : [mc: '1.21.11-R0.1-SNAPSHOT', java: 21, api: 'paper',  apiVer: '1.21', folia: 'false'],
+    paper120 : [mc: '1.20.4-R0.1-SNAPSHOT',  java: 17, api: 'paper',  apiVer: '1.20', folia: 'false'],
+    folia121 : [mc: '1.21.11-R0.1-SNAPSHOT', java: 21, api: 'folia',  apiVer: '1.21', folia: 'true'],
+    spigot120: [mc: '1.20.4-R0.1-SNAPSHOT',  java: 17, api: 'spigot', apiVer: '1.20', folia: 'false']
+]
+
+if (!targets.containsKey(target)) {
+    throw new GradleException("未知目标 '${target}'，可选值：" + targets.keySet().join(', '))
+}
+def t = targets[target]
+
+java {
+    sourceCompatibility = JavaVersion.toVersion(t.java)
+    targetCompatibility = JavaVersion.toVersion(t.java)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = t.java
+}
+
+repositories {
+    maven { url = 'https://maven.aliyun.com/repository/central' }
+    maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+    maven { url = 'https://hub.spigotmc.org/nexus/content/repositories/snapshots/' }
+    mavenCentral()
+}
+
+dependencies {
+    switch (t.api) {
+        case 'folia':
+            compileOnly "dev.folia:folia-api:${t.mc}"
+            break
+        case 'spigot':
+            compileOnly "org.spigotmc:spigot-api:${t.mc}"
+            break
+        default:
+            compileOnly "io.papermc.paper:paper-api:${t.mc}"
+    }
+}
+
+processResources {
+    // 注意：不能用 expand()，因为 plugin.yml 里的占位符形如 ${project.version}，
+    // 含小数点不是合法变量名。这里用逐行替换，保证与 Maven 模板共用同一份 plugin.yml。
+    def ver = version.toString()
+    def apiVer = t.apiVer
+    def foliaFlag = t.folia
+    filesMatching('plugin.yml') {
+        filter { line ->
+            line.replace('${project.version}', ver)
+                .replace('${plugin.api-version}', apiVer)
+                .replace('${folia.supported}', foliaFlag)
+        }
+    }
+}
+
+shadowJar {
+    archiveClassifier.set('')
+    // 需要重定位依赖时取消注释
+    // relocate 'com.example.lib', 'com.demo.gradle.lib'
+}
+
+build.dependsOn shadowJar

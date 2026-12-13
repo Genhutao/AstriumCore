@@ -1,0 +1,13 @@
+package org.bukkit.event.block;
+
+public class SpongeAbsorbEvent extends org.bukkit.event.block.BlockEvent implements org.bukkit.event.Cancellable {
+    private static final org.bukkit.event.HandlerList HANDLER_LIST = null;
+    private final java.util.List<org.bukkit.block.BlockState> blocks = null;
+    private boolean cancelled = false;
+    public SpongeAbsorbEvent() throws java.lang.Throwable { super((org.bukkit.block.Block) null); throw new UnsupportedOperationException("stub"); }
+    public java.util.List<org.bukkit.block.BlockState> getBlocks() { throw new UnsupportedOperationException("stub"); }
+    public boolean isCancelled() { throw new UnsupportedOperationException("stub"); }
+    public void setCancelled(boolean p0) { throw new UnsupportedOperationException("stub"); }
+    public org.bukkit.event.HandlerList getHandlers() { throw new UnsupportedOperationException("stub"); }
+    public static org.bukkit.event.HandlerList getHandlerList() { throw new UnsupportedOperationException("stub"); }
+}

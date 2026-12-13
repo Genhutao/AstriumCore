@@ -1,0 +1,14 @@
+[gen] mapping loaded: J:\MC-chajian\_testserver\plugins\.paper-remapped\mappings\reversed\5028247881868F33795961B8387BB1B13C018B83E4523A77C8A8D8EFCD8F6FEE.tiny  format=tiny-v2  namespaces=[0=left/CUSTOM,1=right/CUSTOM]  classes=7732
+[gen] namespace role override: left = SPIGOT
+[gen] namespace role override: right = NAMED
+[gen] primary namespace = right (roles: 0=left/SPIGOT,1=right/NAMED)
+[gen] classfile index: J:\MC-chajian\_testserver\versions\1.21.11\paper-1.21.11.jar  match-namespace=right (NAMED)  parsed=9983 failed=0  mapped-classes-enriched=7732  static-methods=7324 static-fields=20640  hierarchy-entries=4616
+[gen] type recovery: fields-from-classfile=0  fields-object-fallback=0  (fields seen in enriched classes: 31938)
+[gen] mapping classes=7732  selected top level=200  classes incl. nested=387  filter='net/minecraft/'
+[gen] output root: J:\MC-chajian\tools\codegen\gen-nms\out\real\named
+[gen] namespace right (NAMED): files=200 classes=387 methods(A=144,B=26,C=1718) dispatch(routed=1718,carried=420,java_native=0,refused=1298) fields=1319 accessors=2457 hierarchy=159  root=out\real\named
+[gen] shadow memory: cells=1408 (instance=753, static=655)  slot constants=1408  static-region=4368B  max-object=216B
+[gen] warning: shadow cell width conflict: net/minecraft/ChatFormatting i:color has 8 and 1 byte uses; using 8
+[gen] warning: shadow cell width conflict: net/minecraft/commands/CommandSourceStack i:player has 8 and 1 byte uses; using 8
+[gen] runtime support: gen_nms.shadow.ShadowBase, ShadowMemory, ShadowDispatch, ShadowIds0..8, ShadowSlots0..0  id constants=71312  slot constants=1408
+[gen] done in 2153 ms

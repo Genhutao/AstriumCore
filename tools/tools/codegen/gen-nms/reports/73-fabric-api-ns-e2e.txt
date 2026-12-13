@@ -1,0 +1,3 @@
+=== P2-02 Fabric API minimal surface + P2-03 three-namespace shadow trees ===
+date: 2026-12-10 22:13:39
+host: build/native/msvc-x64-debug/mcchajian_host.exe

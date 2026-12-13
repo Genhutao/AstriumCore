@@ -1,0 +1,1 @@
+javac: OK (6 source files -> build/tmp/nmsg)

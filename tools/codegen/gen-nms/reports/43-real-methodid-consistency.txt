@@ -1,0 +1,8 @@
+# same storage cell -> same slot constant across real named + spigot trees
+sample slot constant = S_3504BA7F (taken from the generated named tree)
+out/real/named/net/minecraft/ChatFormatting.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_3504BA7F, gen_nms.shadow.ShadowSlots0.S_62E7DAF9, gen_nms.shadow.ShadowSlots0.S_30F1F475, gen_nms.shadow.ShadowSlots0.S_28278B24 };
+out/real/named/net/minecraft/ChatFormatting.java:126:        gen_nms.shadow.ShadowMemory.writeRef(this, gen_nms.shadow.ShadowSlots0.S_3504BA7F, value);
+out/real/named/net/minecraft/ChatFormatting.java:182:        return (java.lang.Integer) gen_nms.shadow.ShadowMemory.readRef(this, gen_nms.shadow.ShadowSlots0.S_3504BA7F);
+out/real/named/net/minecraft/ChatFormatting.java:199:        return gen_nms.shadow.ShadowMemory.readZ(this, gen_nms.shadow.ShadowSlots0.S_3504BA7F);
+out/real/spigot/net/minecraft/EnumChatFormat.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_3504BA7F, gen_nms.shadow.ShadowSlots0.S_62E7DAF9, gen_nms.shadow.ShadowSlots0.S_30F1F475, gen_nms.shadow.ShadowSlots0.S_28278B24 };
+out/real/spigot/net/minecraft/EnumChatFormat.java:136:        return (java.lang.Integer) gen_nms.shadow.ShadowMemory.readRef(this, gen_nms.shadow.ShadowSlots0.S_3504BA7F);

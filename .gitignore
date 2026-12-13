@@ -1,0 +1,25 @@
+# 工具链与测试服不纳入版本库
+_env/
+_testserver/
+dist/
+
+# 构建产物
+target/
+build/
+out/
+.gradle/
+
+# IDE / 系统
+.idea/
+*.iml
+.vscode/
+*.class
+*.log
+Thumbs.db
+.DS_Store
+
+# 参考资料（第三方数据，不纳入版本库）
+reference/
+
+# 世界 fixture（大文件，按需再生成）
+fixtures/*/region/

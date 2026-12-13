@@ -1,0 +1,52 @@
+package com.mcchajian.rt.mod;
+
+import java.net.URL;
+import java.net.URLClassLoader;
+
+/**
+ * 单个模组 jar 的 {@link URLClassLoader}。
+ *
+ * <p>父加载器指向<b>唯一的</b> {@code ShadowClassLoader}（若已创建），因此：</p>
+ * <ul>
+ *   <li>模组类（{@code com.example.MyMod}）由本 loader 从 jar 定义，彼此隔离；</li>
+ *   <li>模组引用的影子类 {@code net.minecraft.*} 由父 loader 定义并被 mixin 变换过 —— 全进程
+ *       只有一份影子类，不会出现两份类型身份；</li>
+ *   <li>影子树的运行时类 {@code gen_nms.shadow.*} 继续委托给宿主 classpath（影子 loader 已把
+ *       它们排除在 shadow source 之外），<b>不会</b>产生第二份 {@code ShadowMemory}
+ *       （那会导致 {@code UnsatisfiedLinkError}，见 RuntimeDriver#shadowSourceWithoutRuntime）。</li>
+ * </ul>
+ *
+ * <p>找不到 {@code net.fabricmc.api.ModInitializer} 等入口点接口时（真实模组不打包它们），
+ * {@link #findClass} 用 {@link FabricApiStubs} 合成最小接口，否则 JVM 解析 {@code implements}
+ * 就直接 {@code NoClassDefFoundError}，模组永远跑不起来。</p>
+ */
+final class ModClassLoader extends URLClassLoader {
+
+    static {
+        ClassLoader.registerAsParallelCapable();
+    }
+
+    private final String modId;
+
+    ModClassLoader(final URL[] urls, final ClassLoader parent, final String modId) {
+        super(urls, parent);
+        this.modId = modId;
+    }
+
+    String modId() {
+        return modId;
+    }
+
+    @Override
+    protected Class<?> findClass(final String name) throws ClassNotFoundException {
+        try {
+            return super.findClass(name);
+        } catch (ClassNotFoundException e) {
+            byte[] stub = FabricApiStubs.stubFor(name);
+            if (stub != null) {
+                return defineClass(name, stub, 0, stub.length);
+            }
+            throw e;
+        }
+    }
+}

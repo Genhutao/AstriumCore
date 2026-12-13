@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>{{GROUP_ID}}</groupId>
+  <artifactId>{{ARTIFACT_ID}}</artifactId>
+  <version>{{PLUGIN_VERSION}}</version>
+  <packaging>jar</packaging>
+
+  <name>{{PLUGIN_NAME}}</name>
+  <description>{{DESC}}</description>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+
+    <!-- 默认目标：Paper 1.21.x -->
+    <mc.version>1.21.11-R0.1-SNAPSHOT</mc.version>
+    <api.groupId>io.papermc.paper</api.groupId>
+    <api.artifactId>paper-api</api.artifactId>
+    <maven.compiler.release>21</maven.compiler.release>
+    <folia.supported>false</folia.supported>
+    <plugin.api-version>1.21</plugin.api-version>
+  </properties>
+
+  <repositories>
+    <repository>
+      <id>papermc</id>
+      <url>https://repo.papermc.io/repository/maven-public/</url>
+      <releases><enabled>true</enabled></releases>
+      <snapshots><enabled>true</enabled></snapshots>
+    </repository>
+    <repository>
+      <id>spigotmc-repo</id>
+      <url>https://hub.spigotmc.org/nexus/content/repositories/snapshots/</url>
+      <releases><enabled>true</enabled></releases>
+      <snapshots><enabled>true</enabled></snapshots>
+    </repository>
+  </repositories>
+
+  <dependencies>
+    <!-- 服务端 API 由服务端提供，故为 provided -->
+    <dependency>
+      <groupId>${api.groupId}</groupId>
+      <artifactId>${api.artifactId}</artifactId>
+      <version>${mc.version}</version>
+      <scope>provided</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <finalName>${project.artifactId}-${project.version}</finalName>
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+        <filtering>true</filtering>
+      </resource>
+    </resources>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+      </plugin>
+
+      <!-- 打包时把第三方依赖一并塞进 jar；如需重定位请取消 relocate 注释 -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.6.0</version>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals><goal>shade</goal></goals>
+            <configuration>
+              <createDependencyReducedPom>false</createDependencyReducedPom>
+              <relocations>
+                <!--
+                <relocation>
+                  <pattern>com.example.lib</pattern>
+                  <shadedPattern>{{GROUP_ID}}.lib</shadedPattern>
+                </relocation>
+                -->
+              </relocations>
+              <filters>
+                <filter>
+                  <artifact>*:*</artifact>
+                  <excludes>
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
+                  </excludes>
+                </filter>
+              </filters>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+
+  <profiles>
+    <!-- ===== Paper 1.21.x（默认，Java 21）===== -->
+    <profile>
+      <id>paper121</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties>
+        <mc.version>1.21.11-R0.1-SNAPSHOT</mc.version>
+        <api.groupId>io.papermc.paper</api.groupId>
+        <api.artifactId>paper-api</api.artifactId>
+        <maven.compiler.release>21</maven.compiler.release>
+        <folia.supported>false</folia.supported>
+        <plugin.api-version>1.21</plugin.api-version>
+      </properties>
+    </profile>
+
+    <!-- ===== Paper 1.20.x（Java 17，兼容老服）===== -->
+    <profile>
+      <id>paper120</id>
+      <properties>
+        <mc.version>1.20.4-R0.1-SNAPSHOT</mc.version>
+        <api.groupId>io.papermc.paper</api.groupId>
+        <api.artifactId>paper-api</api.artifactId>
+        <maven.compiler.release>17</maven.compiler.release>
+        <folia.supported>false</folia.supported>
+        <plugin.api-version>1.20</plugin.api-version>
+      </properties>
+    </profile>
+
+    <!-- ===== Folia 1.21.x（多线程区域调度）===== -->
+    <profile>
+      <id>folia121</id>
+      <properties>
+        <mc.version>1.21.11-R0.1-SNAPSHOT</mc.version>
+        <api.groupId>dev.folia</api.groupId>
+        <api.artifactId>folia-api</api.artifactId>
+        <maven.compiler.release>21</maven.compiler.release>
+        <folia.supported>true</folia.supported>
+        <plugin.api-version>1.21</plugin.api-version>
+      </properties>
+    </profile>
+
+    <!-- ===== Spigot 1.20.x（只依赖纯 Spigot API 时用）===== -->
+    <profile>
+      <id>spigot120</id>
+      <properties>
+        <mc.version>1.20.4-R0.1-SNAPSHOT</mc.version>
+        <api.groupId>org.spigotmc</api.groupId>
+        <api.artifactId>spigot-api</api.artifactId>
+        <maven.compiler.release>17</maven.compiler.release>
+        <folia.supported>false</folia.supported>
+        <plugin.api-version>1.20</plugin.api-version>
+      </properties>
+    </profile>
+  </profiles>
+</project>

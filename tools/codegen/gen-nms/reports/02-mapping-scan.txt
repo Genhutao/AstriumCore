@@ -1,0 +1,48 @@
+# local mapping scan, repo=/j/MC-chajian
+
+## Mojang ProGuard style files (server.txt / client.txt / *.srg) under _testserver
+(none = not found)
+
+## files whose name contains 'mappings'
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$1.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$2.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$3.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$4.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$ClassMapping.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$FieldMapping.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$MethodMapping.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$NamespaceInfo.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet$Role.class
+J:/MC-chajian/build/tmp/nmsg2/gen_nms/MappingSet.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$1.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$2.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$3.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$4.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$ClassMapping.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$FieldMapping.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$MethodMapping.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$NamespaceInfo.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet$Role.class
+J:/MC-chajian/build/tmp/nmsg3/gen_nms/MappingSet.class
+
+## Tiny v2 mapping assets (real, parsed by TinyV2Parser)
+-rwxrwxrwx 1 PC None  6748079 Dec  2 21:30 J:\MC-chajian\_testserver\plugins\.paper-remapped\mappings\reversed\5028247881868F33795961B8387BB1B13C018B83E4523A77C8A8D8EFCD8F6FEE.tiny
+header: tiny	2	0	left	right
+namespace labels: left right
+parsed classes: 7732
+parsed fields:  31938
+parsed methods: 48886
+left namespace  = Spigot runtime names (e.g. net/minecraft/world/level/World)
+right namespace = Mojang named names   (e.g. net/minecraft/world/level/Level)
+neither side is obfuscated single letters; it is a two-readable-namespace pair.
+
+## class-file sources usable for hierarchy/flags (Mojang-named jar needed)
+-rwxrwxrwx 1 PC None 29560892 Dec  2 21:22 J:\MC-chajian\_testserver\versions\1.21.11\paper-1.21.11.jar
+extracted vanilla server jar (build/tmp/server-1.21.11.jar): OBFUSCATED
+  sample entries: g.class h.class c.class 
+  single letter top level classes: 698
+  => usable as Mixin target bytecode source, NOT as a named --classfile-index
+net/minecraft classes in paper (named) jar: 7213
+
+## intermediary / SRG mappings present?
+(none = missing; generator keeps multi-namespace input slots, see reports/40-*)

@@ -1,0 +1,11 @@
+[gen] mapping loaded: J:\MC-chajian\reference\mappings\joined-1.21.11.tiny  format=tiny-v2  namespaces=[0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG]  classes=10291
+[gen] primary namespace = srg (roles: 0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG)
+[gen] classfile index: J:\MC-chajian\build\tmp\server-1.21.11.jar  match-namespace=obf (OFFICIAL)  parsed=7163 failed=0  mapped-classes-enriched=7163  static-methods=17321 static-fields=20670  hierarchy-entries=4084
+[gen] type recovery: fields-from-classfile=32405  fields-object-fallback=0  (fields seen in enriched classes: 32405)
+[gen] field type report -> reports\50-field-types.tsv
+[gen] mapping classes=10291  selected top level=200  classes incl. nested=343  filter='net/minecraft'
+[gen] output root: J:\MC-chajian\build\tmp\out-intermediary
+[gen] namespace intermediary (INTERMEDIARY): files=200 classes=343 methods(A=1,B=0,C=3331) fields=5275 accessors=10250 hierarchy=142  root=J:\MC-chajian\build\tmp\out-intermediary
+[gen] runtime support: gen_nms.shadow.ShadowMemory, ShadowIds0..15  id constants=120880
+[gen] done in 1966 ms
+intermediary files: 200

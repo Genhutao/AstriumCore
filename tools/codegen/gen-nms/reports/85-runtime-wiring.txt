@@ -1,0 +1,176 @@
+================================================================================
+ 影子树接入运行时 —— 宿主侧改动清单（由 lead/宿主作者落地）
+ 生成物: tools/codegen/gen-nms/classes-real-named  (由 build-real-classes.ps1 产出)
+ 生成器: tools/codegen/gen-nms/src/gen_nms/ShadowGenerator.java（本轮已改）
+ 实测证据: reports/82-real-classes-build.txt / 83-shadow-runtime-e2e.txt /
+           84-mixin-selftest-runtime.txt
+================================================================================
+
+【不需要改】
+  * native/CMakeLists.txt      —— shadowmem.cpp 已被 src/bridge/*.cpp 的 GLOB_RECURSE 收进
+                                  mcchajian_bridge；JNIEXPORT / WINDOWS_EXPORT_ALL_SYMBOLS
+                                  已导出 mc_shadow_* 与 Java_gen_1nms_shadow_*（dumpbin 实测）。
+  * tools/codegen/deps-cp.txt  —— 影子树是 classes 目录，不是 jar；直接追加到 classpath 即可。
+  * java/rt/**                 —— 未改。唯一注意：ShadowClassLoader 的 shadow source 必须
+                                  排除 gen_nms/**（运行时类留给父加载器），见文末"陷阱"。
+
+--------------------------------------------------------------------------------
+ 1) native/src/host/main.cpp —— build_classpath() 追加影子树
+--------------------------------------------------------------------------------
+在 `std::string build_classpath(const std::string& base) {` 的 `std::string cp = base;`
+之后插入：
+
+    // M-A：生成的影子类树（tools/codegen/gen-nms）。存在才追加；MCCHAJIAN_SHADOW_CLASSES 可覆盖。
+    // 缺目录不报错——没构建影子树时宿主行为与之前完全一致（既有门禁不受影响）。
+    const char* shadow_env = std::getenv("MCCHAJIAN_SHADOW_CLASSES");
+    const std::string shadow_dir = (shadow_env != nullptr && shadow_env[0] != '\0')
+                                       ? std::string(shadow_env)
+                                       : std::string("tools/codegen/gen-nms/classes-real-named");
+    {
+        const std::string probe = shadow_dir + "/gen_nms/shadow/ShadowMemory.class";
+        FILE* shadow_probe = std::fopen(probe.c_str(), "rb");
+        if (shadow_probe != nullptr) {
+            std::fclose(shadow_probe);
+            cp.push_back(';');
+            cp.append(shadow_dir);
+            std::fprintf(stderr, "[host] classpath += shadow tree %s\n", shadow_dir.c_str());
+        } else if (shadow_env != nullptr) {
+            std::fprintf(stderr, "[host] MCCHAJIAN_SHADOW_CLASSES set but missing: %s\n",
+                         shadow_dir.c_str());
+        }
+    }
+
+（`Options::classpath` 默认值保持不变；`--classes` 仍按旧语义覆盖默认值，之后再追加 deps 与影子树。）
+
+--------------------------------------------------------------------------------
+ 2) native/src/host/jvm_host.h —— 声明
+--------------------------------------------------------------------------------
+public: 区域新增：
+
+    // 影子内存 native 绑定：把 gen_nms.shadow.ShadowMemory 的 7 个 native 方法
+    // RegisterNatives 到本进程的 mc_shadow_* C API（宿主权威，Java 侧不需要 System.load）。
+    // 影子类不在 classpath 上时返回 true 并打印一条日志（不阻断宿主启动）。
+    bool bind_shadow(std::string& error);
+
+--------------------------------------------------------------------------------
+ 3) native/src/host/jvm_host.cpp —— 实现
+--------------------------------------------------------------------------------
+(3a) 顶部 include 增加（与 natives.h 同处）：
+
+    #include <cstdint>
+    #include "shadowmem.h"
+
+(3b) 现有匿名 namespace 里（to_jni_fn 之后）加 7 个 JNI 包装：
+
+    jlong JNICALL mc_jni_shadowAlloc(JNIEnv*, jclass, jint bytes) {
+        mc_shadow_note_jni_call();
+        if (bytes <= 0) {
+            return 0;
+        }
+        return static_cast<jlong>(reinterpret_cast<std::uintptr_t>(
+            mc_shadow_obj_alloc(static_cast<std::size_t>(bytes))));
+    }
+    void JNICALL mc_jni_shadowFree(JNIEnv*, jclass, jlong ptr) {
+        mc_shadow_note_jni_call();
+        if (ptr != 0) {
+            mc_shadow_obj_free(reinterpret_cast<void*>(static_cast<std::uintptr_t>(ptr)));
+        }
+    }
+    jlong JNICALL mc_jni_shadowPoolUsed(JNIEnv*, jclass) {
+        mc_shadow_note_jni_call();
+        return static_cast<jlong>(mc_shadow_pool_used());
+    }
+    jlong JNICALL mc_jni_shadowPoolPeak(JNIEnv*, jclass) {
+        mc_shadow_note_jni_call();
+        return static_cast<jlong>(mc_shadow_pool_peak());
+    }
+    jlong JNICALL mc_jni_shadowPoolAllocs(JNIEnv*, jclass) {
+        mc_shadow_note_jni_call();
+        return static_cast<jlong>(mc_shadow_pool_allocs());
+    }
+    jlong JNICALL mc_jni_shadowPoolFrees(JNIEnv*, jclass) {
+        mc_shadow_note_jni_call();
+        return static_cast<jlong>(mc_shadow_pool_frees());
+    }
+    jlong JNICALL mc_jni_shadowJniCalls(JNIEnv*, jclass) {
+        // 采样探针本身不计数（与 shadowmem.cpp 语义一致）
+        return static_cast<jlong>(mc_shadow_jni_calls());
+    }
+
+(3c) create() 的 option_strings（紧跟 -Dmcchajian.plugin.class 那行即可）加：
+
+    // 宿主权威：ShadowMemory 只做 RegisterNatives 探针，不在 Java 侧加载库。
+    option_strings.push_back("-Dmcchajian.shadow.native.bound=true");
+
+(3d) 在 bind_bridge() 之后新增方法：
+
+    bool JvmHost::bind_shadow(std::string& error) {
+        if (env_ == nullptr) {
+            error = "JVM not created";
+            return false;
+        }
+        jclass local = env_->FindClass("gen_nms/shadow/ShadowMemory");
+        if (local == nullptr) {
+            // 影子树没进 classpath：不算错误（未构建影子树的机器照样跑既有门禁）。
+            env_->ExceptionClear();
+            std::fprintf(stderr,
+                         "[host] shadow classes absent, ShadowMemory natives not bound\n");
+            return true;
+        }
+        JNINativeMethod methods[7] = {
+            {const_cast<char*>("nAlloc"), const_cast<char*>("(I)J"), to_jni_fn(&mc_jni_shadowAlloc)},
+            {const_cast<char*>("nFree"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_shadowFree)},
+            {const_cast<char*>("nPoolUsed"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolUsed)},
+            {const_cast<char*>("nPoolPeak"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolPeak)},
+            {const_cast<char*>("nPoolAllocs"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolAllocs)},
+            {const_cast<char*>("nPoolFrees"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolFrees)},
+            {const_cast<char*>("nJniCalls"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowJniCalls)},
+        };
+        const jint rc = env_->RegisterNatives(local, methods, 7);
+        env_->DeleteLocalRef(local);
+        if (rc != JNI_OK) {
+            error = "RegisterNatives(ShadowMemory) returned "
+                    + std::to_string(static_cast<int>(rc));
+            return false;
+        }
+        std::fprintf(stderr, "[host] ShadowMemory natives bound (7 methods)\n");
+        return true;
+    }
+
+--------------------------------------------------------------------------------
+ 4) native/src/host/main.cpp —— 调用 bind_shadow
+--------------------------------------------------------------------------------
+在 `if (!jvm.bind_bridge(error)) { ... }` 块之后、`jvm.start(...)` 之前插入：
+
+    // ---- 3b. 影子内存 native 绑定（宿主权威；Java 侧零 System.load）----
+    if (!jvm.bind_shadow(error)) {
+        jvm.describe_and_clear_exception();
+        std::fprintf(stderr, "[host] register shadow natives failed: %s\n", error.c_str());
+        jvm.destroy();
+        mc_bridge_destroy(bridge);
+        return 3;
+    }
+
+--------------------------------------------------------------------------------
+ 5) 构建/验证命令（宿主改完后）
+--------------------------------------------------------------------------------
+  # 影子树 -> classes（javac 0 error / 0 warning；缺目录则跳过的宿主行为不变）
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/codegen/gen-nms/build-real-classes.ps1 -Clean
+
+  # 端到端：host / load / standalone 三模式（本轮均已 PASS，各 38 项断言）
+  bash tools/codegen/gen-nms/test/shadow/run-runtime-e2e.sh
+
+  # 可选：把上面这条加进 scripts/ci-local.ps1 的检查表（Java=true），
+  #       名字建议 'shadow-runtime'，超时 300s。
+
+--------------------------------------------------------------------------------
+ 陷阱（本轮实测，接线时必须遵守）
+--------------------------------------------------------------------------------
+ShadowClassLoader 的 shadow source（目录/jar）若同时包含 gen_nms/shadow/** 运行时类，
+它会连 ShadowBase/ShadowMemory 一起定义到子加载器 —— 等于第二份 ShadowMemory：
+JVM 拒绝把同一个 native 库映射进两个类加载器，于是 UVE / 未绑定。
+真实接线（java/rt 的 ShadowSource/ShadowClassLoader 调用方）必须让 shadow source
+只暴露 net.minecraft.**；运行时类留给父加载器。
+本仓库测试 driver（test/shadow/runtime/java/shadowrt/RuntimeDriver.java 的
+shadowSourceWithoutRuntime）已实现这层过滤，可直接作为接线参考。
+================================================================================

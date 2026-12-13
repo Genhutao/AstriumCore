@@ -1,0 +1,8 @@
+name: WorldHashProbe
+version: '${project.version}'
+main: com.mcchajian.whash.WorldHashProbe
+api-version: '${plugin.api-version}'
+folia-supported: ${folia.supported}
+description: P3c Paper-side block-string FNV-1a64 probe
+author: PC
+website: ''

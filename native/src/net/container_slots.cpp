@@ -1,0 +1,449 @@
+#include "container_slots.h"
+
+#include <algorithm>
+
+namespace mc::net::container_slots {
+namespace {
+
+constexpr SlotAddress player(int index) noexcept { return {Owner::player, index}; }
+constexpr SlotAddress top(int index) noexcept { return {Owner::top, index}; }
+constexpr SlotAddress kCursor{Owner::cursor, 0};
+constexpr SlotAddress kDrop{Owner::drop, 0};
+constexpr Equipment kArmor[] = {Equipment::feet, Equipment::legs, Equipment::chest,
+                                Equipment::head};
+
+bool valid_top_count(const Snapshot& snapshot) noexcept {
+    switch (snapshot.menu) {
+        case MenuKind::inventory: return snapshot.top_count == 5;
+        case MenuKind::chest:
+            return snapshot.top_count >= 9 && snapshot.top_count <= kMaxTopSlots &&
+                   snapshot.top_count % 9 == 0;
+        case MenuKind::crafting: return snapshot.top_count == 10;
+        case MenuKind::furnace: return snapshot.top_count == 3;
+    }
+    return false;
+}
+
+bool valid_stack(const Stack& stack) noexcept {
+    if (stack.empty()) return stack == Stack{};
+    if (stack.count < 0 || stack.item_id <= 0 || stack.max_count <= 0 ||
+        stack.equipment < Equipment::none || stack.equipment > Equipment::offhand) {
+        return false;
+    }
+    switch (stack.components) {
+        case Components::prototype: return stack.component_identity == 0;
+        case Components::known: return stack.component_identity != 0;
+        case Components::unknown: return stack.component_identity == 0;
+    }
+    return false;
+}
+
+bool valid_snapshot(const Snapshot& snapshot, const Rules& rules) noexcept {
+    return valid_top_count(snapshot) && snapshot.selected_hotbar >= 0 &&
+           snapshot.selected_hotbar < 9 && rules.player_limit > 0 && rules.top_limit > 0 &&
+           valid_stack(snapshot.cursor) &&
+           std::all_of(snapshot.player.begin(), snapshot.player.end(), valid_stack) &&
+           std::all_of(snapshot.top.begin(), snapshot.top.begin() + snapshot.top_count,
+                       valid_stack);
+}
+
+int menu_size(const Snapshot& snapshot) noexcept {
+    return snapshot.menu == MenuKind::inventory ? 46 : snapshot.top_count + 36;
+}
+
+SlotAddress menu_address(const Snapshot& snapshot, int slot) noexcept {
+    if (slot < snapshot.top_count) return top(slot);
+    if (snapshot.menu == MenuKind::inventory) {
+        if (slot < 9) return player(44 - slot);  // Menu heads-to-feet, storage feet-to-head.
+        if (slot < 36) return player(slot);
+        return player(slot == 45 ? 40 : slot - 36);
+    }
+    const int column_slot = slot - snapshot.top_count;
+    return player(column_slot < 27 ? column_slot + 9 : column_slot - 27);
+}
+
+struct Value {
+    Stack stack{};
+    SlotAddress source{};
+};
+
+Value original(SlotAddress address, const Stack& stack) noexcept {
+    return {stack, stack.empty() ? SlotAddress{} : address};
+}
+
+// The destination owns the payload of an existing stack. The caller reconstructs split
+// stacks from their original authoritative source with the amount from this plan.
+void transfer(Value& from, Value& to, int count) noexcept {
+    if (count <= 0) return;
+    if (to.stack.empty()) {
+        to = from;
+        to.stack.count = count;
+    } else {
+        to.stack.count += count;
+    }
+    from.stack.count -= count;
+    if (from.stack.empty()) from = {};
+}
+
+class Planner {
+public:
+    Planner(const Snapshot& snapshot, const Rules& rules) noexcept
+        : snapshot_(snapshot), rules_(rules), cursor_(original(kCursor, snapshot.cursor)) {
+        for (int i = 0; i < kPlayerSlots; ++i) player_[i] = original(player(i), snapshot.player[i]);
+        for (int i = 0; i < snapshot.top_count; ++i) top_[i] = original(top(i), snapshot.top[i]);
+    }
+
+    void click(Click click) noexcept;
+    Transaction result() const noexcept;
+
+private:
+    Value& at(SlotAddress address) noexcept {
+        return address.owner == Owner::player ? player_[address.index] : top_[address.index];
+    }
+    bool may_take(SlotAddress address, const Stack& stack) const noexcept;
+    bool may_place(SlotAddress address, const Stack& stack) const noexcept;
+    int limit(SlotAddress address, const Stack& stack) const noexcept;
+    bool can_write(const Change& change) const noexcept;
+    bool known(const Stack& stack) noexcept;
+    bool same_stack(const Stack& a, const Stack& b) noexcept;
+    void move_range(Value& from, int first, int last, bool reverse) noexcept;
+    void pickup(SlotAddress address, int button) noexcept;
+    void quick_move(int slot, SlotAddress address) noexcept;
+    void swap(SlotAddress address, int hotbar) noexcept;
+    void return_to_inventory(Value& displaced) noexcept;
+    bool crafting_result(SlotAddress address) const noexcept;
+
+    const Snapshot& snapshot_;
+    const Rules& rules_;
+    std::array<Value, kPlayerSlots> player_{};
+    std::array<Value, kMaxTopSlots> top_{};
+    Value cursor_{};
+    Value drop_{};
+    Rejection rejection_ = Rejection::none;
+};
+
+bool Planner::crafting_result(SlotAddress address) const noexcept {
+    return address == top(0) &&
+           (snapshot_.menu == MenuKind::inventory || snapshot_.menu == MenuKind::crafting);
+}
+
+bool Planner::may_take(SlotAddress address, const Stack& stack) const noexcept {
+    return rules_.may_take == nullptr || rules_.may_take(rules_.context, address, stack);
+}
+
+bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept {
+    if (crafting_result(address)) return false;
+    if (address.owner == Owner::top && snapshot_.menu == MenuKind::furnace) {
+        if (address.index == 2) return false;
+        if (address.index == 1 && !stack.fuel && !stack.empty_bucket) return false;
+    }
+    if (address.owner == Owner::player && address.index >= 36 && address.index < 40 &&
+        stack.equipment != kArmor[address.index - 36]) {
+        return false;
+    }
+    return rules_.may_place == nullptr || rules_.may_place(rules_.context, address, stack);
+}
+
+int Planner::limit(SlotAddress address, const Stack& stack) const noexcept {
+    int cap = address.owner == Owner::player ? rules_.player_limit : rules_.top_limit;
+    if ((address.owner == Owner::player && address.index >= 36 && address.index < 40) ||
+        (address == top(1) && snapshot_.menu == MenuKind::furnace && stack.empty_bucket)) {
+        cap = 1;
+    }
+    if (rules_.slot_limit != nullptr) {
+        cap = std::min(cap, rules_.slot_limit(rules_.context, address, stack));
+    }
+    return std::max(0, std::min(cap, static_cast<int>(stack.max_count)));
+}
+
+bool Planner::can_write(const Change& change) const noexcept {
+    if (rules_.can_write != nullptr) {
+        return rules_.can_write(rules_.context, change.address, change.before, change.after,
+                                change.after_source);
+    }
+    return change.before.components == Components::prototype &&
+           change.after.components == Components::prototype;
+}
+
+bool Planner::known(const Stack& stack) noexcept {
+    if (stack.components != Components::unknown) return true;
+    rejection_ = Rejection::unknown_components;
+    return false;
+}
+
+bool Planner::same_stack(const Stack& a, const Stack& b) noexcept {
+    return a.item_id == b.item_id && known(a) && known(b) &&
+           a.components == b.components && a.component_identity == b.component_identity;
+}
+
+void Planner::pickup(SlotAddress address, int button) noexcept {
+    Value& slot = at(address);
+    const bool right = button == 1;
+    if (slot.stack.custom_pickup || cursor_.stack.custom_pickup) {
+        rejection_ = Rejection::custom_pickup;
+        return;
+    }
+    if (slot.stack.empty()) {
+        if (!cursor_.stack.empty() && known(cursor_.stack) && may_place(address, cursor_.stack)) {
+            transfer(cursor_, slot, std::min(right ? 1 : cursor_.stack.count,
+                                             limit(address, cursor_.stack)));
+        }
+        return;
+    }
+    if (!may_take(address, slot.stack) || !known(slot.stack)) return;
+    if (cursor_.stack.empty()) {
+        const int count = slot.stack.count;
+        transfer(slot, cursor_, right ? count / 2 + count % 2 : count);
+        return;
+    }
+    if (!known(cursor_.stack)) return;
+
+    const bool same = same_stack(slot.stack, cursor_.stack);
+    if (may_place(address, cursor_.stack)) {
+        const int capacity = limit(address, cursor_.stack);
+        if (same) {
+            transfer(cursor_, slot, std::min(right ? 1 : cursor_.stack.count,
+                                             capacity - slot.stack.count));
+        } else if (cursor_.stack.count <= capacity) {
+            std::swap(slot, cursor_);
+        }
+    } else if (same) {
+        const int room = cursor_.stack.max_count - cursor_.stack.count;
+        // Slot.tryRemove only accepts a capped removal from an unmodifiable slot if
+        // the whole stack fits (notably FurnaceResultSlot).
+        if (room >= slot.stack.count || may_place(address, slot.stack)) {
+            transfer(slot, cursor_, std::min(slot.stack.count, room));
+        }
+    }
+}
+
+// AbstractContainerMenu scans existing matching stacks before trying the first empty
+// permitted slot. Its QUICK_MOVE loop repeats while there is progress on the same source.
+// With a fixed source and stable policies this is one merge pass followed by the empty pass.
+void Planner::move_range(Value& from, int first, int last, bool reverse) noexcept {
+    const int step = reverse ? -1 : 1;
+    const int begin = reverse ? last - 1 : first;
+    const int end = reverse ? first - 1 : last;
+    if (from.stack.stackable && from.stack.max_count > 1) {
+        for (int i = begin; i != end && !from.stack.empty(); i += step) {
+            const SlotAddress address = menu_address(snapshot_, i);
+            Value& to = at(address);
+            if (&to == &from || to.stack.empty() || to.stack.item_id != from.stack.item_id) continue;
+            const int room = limit(address, to.stack) - to.stack.count;
+            if (room <= 0 || (rules_.may_place != nullptr &&
+                              !rules_.may_place(rules_.context, address, from.stack))) {
+                continue;
+            }
+            if (same_stack(from.stack, to.stack)) {
+                transfer(from, to, std::min(room, from.stack.count));
+            }
+            if (rejection_ != Rejection::none) return;
+        }
+    }
+    for (int i = begin; i != end && !from.stack.empty(); i += step) {
+        const SlotAddress address = menu_address(snapshot_, i);
+        Value& to = at(address);
+        if (to.stack.empty() && may_place(address, from.stack)) {
+            transfer(from, to, std::min(from.stack.count, limit(address, from.stack)));
+        }
+    }
+}
+
+void Planner::quick_move(int slot, SlotAddress address) noexcept {
+    Value& from = at(address);
+    if (from.stack.empty() || !may_take(address, from.stack) || !known(from.stack)) return;
+
+    const int main_begin = snapshot_.menu == MenuKind::inventory ? 9 : snapshot_.top_count;
+    const int hotbar_begin = main_begin + 27;
+    const int end = hotbar_begin + 9;
+    const auto between_player_rows = [&] {
+        if (slot < hotbar_begin) move_range(from, hotbar_begin, end, false);
+        else move_range(from, main_begin, hotbar_begin, false);
+    };
+
+    switch (snapshot_.menu) {
+        case MenuKind::inventory:
+            if (slot < main_begin) {
+                move_range(from, main_begin, end, false);
+                return;
+            }
+            for (int armor_slot = 5; armor_slot < 9; ++armor_slot) {
+                const SlotAddress target = menu_address(snapshot_, armor_slot);
+                if (from.stack.equipment == kArmor[target.index - 36] && at(target).stack.empty()) {
+                    move_range(from, armor_slot, armor_slot + 1, false);
+                    // Vanilla also retries the routing after placing the first piece of armor.
+                    if (from.stack.empty() || at(target).stack.empty()) return;
+                    break;
+                }
+            }
+            if (from.stack.equipment == Equipment::offhand && player_[40].stack.empty()) {
+                move_range(from, 45, 46, false);
+                if (from.stack.empty() || player_[40].stack.empty()) return;
+            }
+            if (slot == 45) move_range(from, main_begin, end, false);
+            else between_player_rows();
+            return;
+        case MenuKind::chest:
+            if (slot < main_begin) move_range(from, main_begin, end, true);
+            else move_range(from, 0, main_begin, false);
+            return;
+        case MenuKind::crafting:
+            if (slot < main_begin) {
+                move_range(from, main_begin, end, false);
+            } else {
+                move_range(from, 1, main_begin, false);
+                // Any remainder falls back between the main inventory and hotbar on retry.
+                if (!from.stack.empty() && rejection_ == Rejection::none) between_player_rows();
+            }
+            return;
+        case MenuKind::furnace:
+            if (slot < main_begin) move_range(from, main_begin, end, slot == 2);
+            else if (from.stack.smeltable) move_range(from, 0, 1, false);
+            else if (from.stack.fuel) move_range(from, 1, 2, false);
+            else between_player_rows();
+            return;
+    }
+}
+
+void Planner::return_to_inventory(Value& displaced) noexcept {
+    const auto merge = [&](int index) {
+        Value& to = player_[index];
+        if (displaced.stack.empty() || to.stack.empty() ||
+            to.stack.item_id != displaced.stack.item_id ||
+            !may_place(player(index), displaced.stack)) {
+            return;
+        }
+        const int room = limit(player(index), displaced.stack) - to.stack.count;
+        if (room > 0 && same_stack(to.stack, displaced.stack)) {
+            transfer(displaced, to, std::min(displaced.stack.count, room));
+        }
+    };
+    if (displaced.stack.stackable && displaced.stack.max_count > 1) {
+        merge(snapshot_.selected_hotbar);
+        if (rejection_ != Rejection::none) return;
+        merge(40);
+        for (int i = 0; i < 36 && rejection_ == Rejection::none && !displaced.stack.empty(); ++i) {
+            if (i != snapshot_.selected_hotbar) merge(i);
+        }
+        if (rejection_ != Rejection::none) return;
+    }
+    for (int i = 0; i < 36 && !displaced.stack.empty(); ++i) {
+        if (player_[i].stack.empty() && may_place(player(i), displaced.stack)) {
+            transfer(displaced, player_[i],
+                     std::min(displaced.stack.count, limit(player(i), displaced.stack)));
+        }
+    }
+    transfer(displaced, drop_, displaced.stack.count);
+}
+
+void Planner::swap(SlotAddress address, int hotbar) noexcept {
+    const SlotAddress button = player(hotbar);
+    if (address == button) return;
+    Value& slot = at(address);
+    Value& hand = at(button);
+    if ((!slot.stack.empty() && (!may_take(address, slot.stack) || !known(slot.stack))) ||
+        (!hand.stack.empty() && (!may_take(button, hand.stack) || !known(hand.stack) ||
+                                 !may_place(address, hand.stack)))) {
+        return;
+    }
+    if (hand.stack.empty() && slot.stack.empty()) return;
+    const int capacity = hand.stack.empty() ? 0 : limit(address, hand.stack);
+    if (hand.stack.count <= capacity) {
+        if (slot.stack.empty() || (may_place(button, slot.stack) &&
+                                   slot.stack.count <= limit(button, slot.stack))) {
+            std::swap(slot, hand);
+        }
+        return;
+    }
+    if (capacity <= 0) return;
+    Value displaced = slot;
+    slot = {};
+    transfer(hand, slot, capacity);
+    if (!displaced.stack.empty()) return_to_inventory(displaced);
+}
+
+void Planner::click(Click click) noexcept {
+    const bool pickup_or_shift = click.type == ClickType::pickup || click.type == ClickType::quick_move;
+    if ((pickup_or_shift && click.button != 0 && click.button != 1) ||
+        (click.type == ClickType::swap && (click.button < 0 || (click.button >= 9 && click.button != 40))) ||
+        (!pickup_or_shift && click.type != ClickType::swap)) {
+        rejection_ = Rejection::invalid_click;
+        return;
+    }
+    if (click.slot == kOutsideSlot && pickup_or_shift) {
+        if (known(cursor_.stack)) {
+            transfer(cursor_, drop_, click.button == 0 ? cursor_.stack.count
+                                                       : std::min(1, cursor_.stack.count));
+        }
+        return;
+    }
+    if (click.slot == -1) return;
+    if (click.slot < 0 || click.slot >= menu_size(snapshot_)) {
+        rejection_ = Rejection::invalid_click;
+        return;
+    }
+    const SlotAddress address = menu_address(snapshot_, click.slot);
+    if (crafting_result(address)) {
+        if (!at(address).stack.empty()) rejection_ = Rejection::crafting_result;
+        return;
+    }
+    switch (click.type) {
+        case ClickType::pickup: pickup(address, click.button); return;
+        case ClickType::quick_move: quick_move(click.slot, address); return;
+        case ClickType::swap: swap(address, click.button); return;
+    }
+}
+
+Transaction rejected(const Snapshot& snapshot, Rejection reason) noexcept {
+    Transaction result{};
+    result.outcome = Outcome::rejected;
+    result.rejection = reason;
+    result.cursor = {kCursor, snapshot.cursor, snapshot.cursor,
+                     snapshot.cursor.empty() ? SlotAddress{} : kCursor};
+    return result;
+}
+
+Transaction Planner::result() const noexcept {
+    if (rejection_ != Rejection::none) return rejected(snapshot_, rejection_);
+    Transaction result{};
+    const auto report = [&](SlotAddress address, const Stack& before, const Value& after) {
+        if (before == after.stack) return true;
+        const Change change{address, before, after.stack, after.source};
+        if (!can_write(change)) return false;
+        result.changes[result.change_count++] = change;
+        return true;
+    };
+    for (int i = 0; i < kPlayerSlots; ++i) {
+        if (!report(player(i), snapshot_.player[i], player_[i])) {
+            return rejected(snapshot_, Rejection::unavailable_write);
+        }
+    }
+    for (int i = 0; i < snapshot_.top_count; ++i) {
+        if (!report(top(i), snapshot_.top[i], top_[i])) {
+            return rejected(snapshot_, Rejection::unavailable_write);
+        }
+    }
+    result.cursor = {kCursor, snapshot_.cursor, cursor_.stack, cursor_.source};
+    result.drop = {kDrop, {}, drop_.stack, drop_.source};
+    const bool cursor_changed = result.cursor.before != result.cursor.after;
+    const bool dropped = !drop_.stack.empty();
+    if ((cursor_changed && !can_write(result.cursor)) || (dropped && !can_write(result.drop))) {
+        return rejected(snapshot_, Rejection::unavailable_write);
+    }
+    if (snapshot_.menu == MenuKind::furnace) {
+        result.furnace_output_taken = snapshot_.top[2].count - top_[2].stack.count;
+    }
+    if (result.change_count != 0 || cursor_changed || dropped) result.outcome = Outcome::applied;
+    return result;
+}
+
+}  // namespace
+
+Transaction plan_click(const Snapshot& snapshot, const Rules& rules, Click click) noexcept {
+    if (!valid_snapshot(snapshot, rules)) return rejected(snapshot, Rejection::invalid_snapshot);
+    Planner planner(snapshot, rules);
+    planner.click(click);
+    return planner.result();
+}
+
+}  // namespace mc::net::container_slots

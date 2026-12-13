@@ -1,0 +1,22 @@
+name: DemoGradle
+version: '${project.version}'
+main: com.demo.gradle.DemoGradle
+api-version: '${plugin.api-version}'
+folia-supported: ${folia.supported}
+description: DemoGradle - Minecraft plugin
+author: PC
+website: 
+
+commands:
+  demo-gradle:
+    description: DemoGradle 主命令
+    usage: /demo-gradle help
+    permission: demo-gradle.use
+
+permissions:
+  demo-gradle.use:
+    description: 允许使用 /demo-gradle
+    default: true
+  demo-gradle.admin:
+    description: 管理权限
+    default: op

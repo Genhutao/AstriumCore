@@ -1,0 +1,9 @@
+# hierarchy side-car for samples/sample-mojang.txt
+# names are in the primary (named) namespace; a mapping file itself carries no inheritance.
+# "class <iface> extends <iface>" adds a super-interface when <iface> is declared as interface.
+interface net.minecraft.world.level.LevelReader
+interface net.minecraft.world.level.LevelAccessor
+class net.minecraft.world.level.LevelAccessor extends net.minecraft.world.level.LevelReader
+deprecated net.minecraft.server.MinecraftServer
+class net.minecraft.world.level.Level implements net.minecraft.world.level.LevelAccessor
+class net.minecraft.server.level.ServerLevel extends net.minecraft.world.level.Level

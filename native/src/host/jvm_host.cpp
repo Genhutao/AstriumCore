@@ -1,0 +1,2686 @@
+// ============================================================================
+//  JVM 宿主封装实现。所有失败都通过返回值/错误串上报，不向 JNI 边界抛异常。
+// ============================================================================
+#include "jvm_host.h"
+
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>   // 异常护栏：std::exception 捕获（JNI 热入口）
+#include <stdexcept>   // 异常护栏测试注入：std::runtime_error
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <thread>
+
+#include "../world/worldtime.h"
+#include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
+#include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
+#include "../net/acceptor.h"
+#include "../net/play_state.h"  // P0：World.save() 落盘期间持 store 写锁
+#include "attrs.h" // P1-12：mc_attrs_biome / mc_attrs_biome_name（群系数据）
+#include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
+#include "mcchajian/bridge/natives.h"
+#include "shadowmem.h"
+#include "shadowdispatch.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+// jvm.dll 位于 <JDK>\bin\server，通常不在 PATH 上。用动态加载避免进程启动即
+// 因找不到 jvm.dll 而失败（0xC0000135），并在 create() 里显式定位并加载。
+
+// ---------------------------------------------------------------------------
+//  伤害事件生产者（EV_ENTITY_DAMAGE，type 7）的 Java 侧配合入口
+//
+//  native 网络层在 tick 线程用 mc_combat_attack 结算"真实客户端攻击实体"后推事件；
+//  Java dispatch 后若被插件取消，需要把 C++ 结算**回滚**（血量/死亡位/无敌帧/计数）。
+//  为了从网络 entity_id 找到 Java McPlayer 的实体池槽，这里维护一张绑定表：
+//    · McPlayer 构造时（Java）经 JNI playerBindSlot(entityId, poolSlot) 登记；
+//    · McPlayer.remove() 时（Java）以 poolSlot=-1 解绑；
+//    · tick 线程（acceptor 的 combat_net_tick）经 mc_host_player_pool_slot() 读取。
+//  连接线程登记 / tick 线程读取 → 普通互斥表（低频、非热路径）。
+// ---------------------------------------------------------------------------
+static std::mutex g_player_slot_mutex;
+static std::map<int, int> g_player_slots;  // 网络 entity_id → Java 侧实体池槽
+
+// 供 acceptor（连接线程攻击排队 → tick 线程结算）与 JNI 回滚入口共用。
+// 返回 -1 = 未绑定/未知（绝不猜槽号）。
+int mc_host_player_pool_slot(int entity_id) {
+    if (entity_id <= 0) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> guard(g_player_slot_mutex);
+    const auto it = g_player_slots.find(entity_id);
+    return (it == g_player_slots.end()) ? -1 : it->second;
+}
+
+// C++ 战斗侧车的取消回滚原语（定义在 native/src/bridge/combat.cpp，C 链接）。
+extern "C" int mc_combat_restore_health(int slot, double health, int was_killed);
+
+// bridge（mcchajian_bridge.dll）的 host→bridge 注入点：把"网络 entity_id → Java
+// McPlayer 实体池槽"的查询函数交给网络层的攻击结算（acceptor.cpp 的 combat_net_tick）。
+// 方向只能 host → bridge（bridge 不能反向链接 host 符号），定义在 native/src/net/acceptor.cpp。
+extern "C" void mc_bridge_set_host_player_slot_provider(int (*fn)(int entity_id));
+
+namespace mcchajian::host {
+namespace {
+
+#if defined(_WIN32)
+bool file_exists(const std::string& path) {
+    const DWORD attrs = ::GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+// 依次用 JAVA_HOME、PATH 上的 java.exe 推导 jvm.dll 所在目录。
+bool locate_jvm_dir(std::string& dir_out) {
+    char buffer[4096] = {};
+    const DWORD len = ::GetEnvironmentVariableA("JAVA_HOME", buffer, static_cast<DWORD>(sizeof(buffer)));
+    if (len > 0 && static_cast<std::size_t>(len) < sizeof(buffer)) {
+        std::string home(buffer, static_cast<std::size_t>(len));
+        while (!home.empty() && (home.back() == '\\' || home.back() == '/')) {
+            home.pop_back();
+        }
+        const char* const rels[] = {"\\bin\\server", "\\jre\\bin\\server", "\\bin\\client"};
+        for (const char* rel : rels) {
+            const std::string candidate = home + rel;
+            if (file_exists(candidate + "\\jvm.dll")) {
+                dir_out = candidate;
+                return true;
+            }
+        }
+    }
+
+    char found[4096] = {};
+    char* file_part = nullptr;
+    const DWORD n = ::SearchPathA(nullptr, "java.exe", nullptr,
+                                  static_cast<DWORD>(sizeof(found)), found, &file_part);
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(found)) {
+        const std::string exe(found);
+        const std::size_t slash = exe.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            const std::string bin = exe.substr(0, slash);
+            const std::string server = bin + "\\server";
+            if (file_exists(server + "\\jvm.dll")) {
+                dir_out = server;
+                return true;
+            }
+            const std::string client = bin + "\\client";
+            if (file_exists(client + "\\jvm.dll")) {
+                dir_out = client;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
+// ============================================================================
+//  AppCDS（Application Class Data Sharing）：路径 / stat / 元数据 / 归档校验
+//
+//  背景（实测结论，详见 native/src/host/jvm_host.h 顶部注释）：
+//   * HotSpot 的 CDS 只归档 JAR/module 里的类；目录 classpath 里的类会被跳过，
+//     且 dynamic dump 遇到**已被使用**的非空目录会直接失败
+//     （"Cannot have non-empty directory in paths"）。
+//   * 因此构建期把 java/rt/build/classes、java/demo/build/classes 各打成一个
+//     jar（rt.jar / demo.jar），用 jar 布局生成 dynamic 归档（app.jsa）。
+//   * 运行期只有"归档存在且头部合法 + meta 与当前 cwd/classpath/依赖快照一致 +
+//     java 源码不比归档旧"全部成立时才切换到 jar 布局 + 归档；否则回退目录
+//     classpath（与无 CDS 逐字一致），并给出明确的 stderr 说明。
+// ============================================================================
+#if defined(_WIN32)
+namespace {
+
+constexpr const char* kCdsMetaHeader = "mcchajian-cds-meta 1";
+// JSA 文件头 magic 的高 3 字节（低字节随归档种类/版本变化，实测 0xA8/0xA2）。
+constexpr std::uint64_t kCdsArchiveMagicPrefix = 0xF00BAB00ull;
+// 小于该尺寸的归档必然损坏（正常归档 >= 1 MB）。
+constexpr std::uint64_t kCdsMinArchiveBytes = 4096ull;
+
+struct CdsFileStat {
+    bool exists = false;
+    std::uint64_t size = 0;
+    std::uint64_t mtime = 0;   // FILETIME（100ns since 1601 UTC）
+};
+
+struct CdsEntryStat {
+    std::string path;
+    CdsFileStat stat;
+};
+
+struct CdsMeta {
+    std::string cwd;
+    std::string cp;
+    std::string jdk;
+    std::uint64_t rt_time = 0;        // java/rt/build/classes 目录创建时间
+    std::uint64_t demo_time = 0;      // java/demo/build/classes 目录创建时间
+    std::uint64_t genapi_time = 0;    // tools/codegen/gen-api-classes 目录创建时间
+    std::uint64_t src_count = 0;      // 归档时的 .java 文件数（清单行：src=）
+    std::uint64_t genc_count = 0;     // 归档时的生成类 .class 文件数（清单行：genc=）
+    CdsFileStat archive;              // app.jsa 的 size/mtime（dump 成功时记录）
+    std::vector<CdsEntryStat> entries;
+};
+
+struct CdsPaths {
+    bool ok = false;
+    std::string exe_dir;
+    std::string repo_root;
+    std::string cds_dir;
+    std::string archive;
+    std::string meta;
+    std::string rt_jar;
+    std::string demo_jar;
+    std::string rt_classes;
+    std::string demo_classes;
+    std::string genapi_classes;
+    std::string rt_src;
+    std::string demo_src;
+};
+
+std::uint64_t filetime_ticks(const FILETIME& ft) noexcept {
+    return (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) |
+           static_cast<std::uint64_t>(ft.dwLowDateTime);
+}
+
+bool stat_file(const std::string& path, CdsFileStat& out) noexcept {
+    out = CdsFileStat{};
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (::GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data) == 0) {
+        return false;
+    }
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    out.exists = true;
+    out.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) |
+               static_cast<std::uint64_t>(data.nFileSizeLow);
+    out.mtime = filetime_ticks(data.ftLastWriteTime);
+    return true;
+}
+
+// 目录存在性 + 创建时间（build-*-rt 用"整目录 rename 换入"，因此创建时间 =
+// 该次构建时间；用它判断 java class 是否比源码新）。
+bool stat_dir_ctime(const std::string& path, std::uint64_t& ctime_out) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (::GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data) == 0) {
+        return false;
+    }
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return false;
+    }
+    ctime_out = filetime_ticks(data.ftCreationTime);
+    return true;
+}
+
+std::string module_dir() {
+    char buf[4096] = {};
+    const DWORD n = ::GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
+        return std::string();
+    }
+    std::string path(buf, static_cast<std::size_t>(n));
+    const std::size_t slash = path.find_last_of("\\/");
+    if (slash == std::string::npos) {
+        return std::string();
+    }
+    return path.substr(0, slash);
+}
+
+std::string full_path(const std::string& path) {
+    char buf[4096] = {};
+    const DWORD n = ::GetFullPathNameA(path.c_str(), static_cast<DWORD>(sizeof(buf)), buf, nullptr);
+    if (n == 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
+        return path;
+    }
+    return std::string(buf, static_cast<std::size_t>(n));
+}
+
+std::string leaf_name(const std::string& path) {
+    const std::size_t slash = path.find_last_of("\\/");
+    return (slash == std::string::npos) ? path : path.substr(slash + 1);
+}
+
+std::string current_dir() {
+    char buf[4096] = {};
+    const DWORD n = ::GetCurrentDirectoryA(static_cast<DWORD>(sizeof(buf)), buf);
+    if (n == 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
+        return std::string();
+    }
+    return std::string(buf, static_cast<std::size_t>(n));
+}
+
+bool ci_equal(const std::string& a, const std::string& b) noexcept {
+    return a.size() == b.size() && ::_stricmp(a.c_str(), b.c_str()) == 0;
+}
+
+void normalize_win_separators(std::string& path) noexcept {
+    for (char& ch : path) {
+        if (ch == '/') {
+            ch = '\\';
+        }
+    }
+}
+
+std::string env_or_empty(const char* name) {
+    const char* value = std::getenv(name);
+    return (value != nullptr) ? std::string(value) : std::string();
+}
+
+// 递归求目录下最新 .java 的 mtime（编译产物一定不比源码旧才算"归档未过期"）。
+// 注意：本仓库的 gen-registry / gen-api 会**用相同内容重写**源文件（mtime 变化、
+// 内容不变），因此内容是否变化必须用下面的 FNV 指纹判定，不能只看 mtime。
+
+// 文件条目：rel = 相对仓库根（或生成类根）的路径（'\\' 分隔），abs = 绝对路径。
+struct CdsFileEntry {
+    std::string rel;
+    std::string abs;
+    std::uint64_t size = 0;
+    std::uint64_t mtime = 0;
+};
+
+bool walk_files(const std::string& root, const std::string& rel_prefix,
+                const char* extension, std::vector<CdsFileEntry>& out) {
+    std::string pattern = root;
+    pattern += "\\*";
+    WIN32_FIND_DATAA data{};
+    HANDLE find = ::FindFirstFileA(pattern.c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool ok = true;
+    do {
+        const std::string name(data.cFileName);
+        if (name == "." || name == "..") {
+            continue;
+        }
+        const std::string abs = root + "\\" + name;
+        const std::string rel = rel_prefix.empty() ? name : (rel_prefix + "\\" + name);
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (!walk_files(abs, rel, extension, out)) {
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        if (extension != nullptr) {
+            const std::string suffix(extension);
+            if (name.size() < suffix.size() ||
+                ::_stricmp(name.c_str() + (name.size() - suffix.size()), suffix.c_str()) != 0) {
+                continue;
+            }
+        }
+        CdsFileEntry entry;
+        entry.rel = rel;
+        entry.abs = abs;
+        entry.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) |
+                     static_cast<std::uint64_t>(data.nFileSizeLow);
+        entry.mtime = filetime_ticks(data.ftLastWriteTime);
+        out.push_back(entry);
+    } while (::FindNextFileA(find, &data) != 0);
+    const DWORD err = ::GetLastError();
+    ::FindClose(find);
+    if (!ok) {
+        return false;
+    }
+    return err == ERROR_NO_MORE_FILES;
+}
+
+std::uint64_t fnv1a64_update(std::uint64_t hash, const unsigned char* data,
+                             std::size_t size) noexcept {
+    for (std::size_t i = 0; i < size; ++i) {
+        hash ^= static_cast<std::uint64_t>(data[i]);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+bool hash_file_64(const std::string& path, std::uint64_t& hash_out,
+                  std::uint64_t& size_out) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        return false;
+    }
+    std::uint64_t hash = 1469598103934665603ull;
+    std::uint64_t total = 0;
+    unsigned char buf[65536];
+    std::size_t got = 0;
+    while ((got = std::fread(buf, 1, sizeof(buf), file)) > 0) {
+        hash = fnv1a64_update(hash, buf, got);
+        total += got;
+    }
+    const bool ok = std::ferror(file) == 0;
+    std::fclose(file);
+    if (!ok) {
+        return false;
+    }
+    hash_out = hash;
+    size_out = total;
+    return true;
+}
+
+std::string hex64(std::uint64_t value) {
+    char buf[32] = {};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(buf);
+}
+
+bool parse_hex64(const char* text, std::size_t size, std::uint64_t& value) noexcept {
+    if (size != 16) {
+        return false;
+    }
+    std::uint64_t parsed = 0;
+    for (std::size_t i = 0; i < size; ++i) {
+        const char c = text[i];
+        std::uint64_t digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<std::uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = static_cast<std::uint64_t>(c - 'a' + 10);
+        } else {
+            return false;
+        }
+        parsed = (parsed << 4) | digit;
+    }
+    value = parsed;
+    return true;
+}
+
+// java/rt/src + java/demo/src 的 .java 文件清单（rel 形如 java\\rt\\src\\....java）。
+bool collect_source_files(const CdsPaths& paths, std::vector<CdsFileEntry>& out) {
+    out.clear();
+    if (!walk_files(paths.rt_src, "java\\rt\\src", ".java", out)) {
+        return false;
+    }
+    if (!walk_files(paths.demo_src, "java\\demo\\src", ".java", out)) {
+        return false;
+    }
+    return true;
+}
+
+bool collect_genapi_files(const CdsPaths& paths, std::vector<CdsFileEntry>& out) {
+    out.clear();
+    return walk_files(paths.genapi_classes, "", ".class", out);
+}
+
+bool read_all_text(const std::string& path, std::string& out) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        return false;
+    }
+    out.clear();
+    char buf[8192];
+    std::size_t got = 0;
+    while ((got = std::fread(buf, 1, sizeof(buf), file)) > 0) {
+        out.append(buf, got);
+    }
+    const bool ok = std::ferror(file) == 0;
+    std::fclose(file);
+    return ok;
+}
+
+bool write_text_atomic(const std::string& path, const std::string& content) {
+    const std::string tmp = path + ".tmp-write-" +
+                            std::to_string(static_cast<unsigned long>(::GetCurrentProcessId()));
+    std::FILE* file = std::fopen(tmp.c_str(), "wb");
+    if (file == nullptr) {
+        return false;
+    }
+    bool ok = std::fwrite(content.data(), 1, content.size(), file) == content.size();
+    ok = (std::fclose(file) == 0) && ok;
+    if (!ok) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    if (::MoveFileExA(tmp.c_str(), path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// JSA 头 4 字节为 little-endian magic；高 3 字节固定（低字节随版本变化）。
+bool archive_header_ok(const std::string& path) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        return false;
+    }
+    unsigned char bytes[4] = {};
+    const std::size_t got = std::fread(bytes, 1, sizeof(bytes), file);
+    std::fclose(file);
+    if (got != sizeof(bytes)) {
+        return false;
+    }
+    std::uint64_t magic = 0;
+    for (int i = 3; i >= 0; --i) {
+        magic = (magic << 8) | static_cast<std::uint64_t>(bytes[i]);
+    }
+    return (magic & 0xFFFFFF00ull) == kCdsArchiveMagicPrefix;
+}
+
+CdsPaths resolve_cds_paths() {
+    CdsPaths paths;
+    const std::string dir = module_dir();
+    if (dir.empty()) {
+        return paths;
+    }
+    paths.exe_dir = full_path(dir);
+    paths.repo_root = full_path(paths.exe_dir + "\\..\\..\\..");
+    const std::string dir_env = env_or_empty("MCCHAJIAN_CDS_DIR");
+    if (!dir_env.empty()) {
+        paths.cds_dir = full_path(dir_env);
+    } else {
+        paths.cds_dir = full_path(paths.exe_dir + "\\..\\cds\\" + leaf_name(paths.exe_dir));
+    }
+    paths.archive = paths.cds_dir + "\\app.jsa";
+    paths.meta = paths.cds_dir + "\\app.meta";
+    paths.rt_jar = paths.cds_dir + "\\rt.jar";
+    paths.demo_jar = paths.cds_dir + "\\demo.jar";
+    paths.rt_classes = paths.repo_root + "\\java\\rt\\build\\classes";
+    paths.demo_classes = paths.repo_root + "\\java\\demo\\build\\classes";
+    paths.genapi_classes = paths.repo_root + "\\tools\\codegen\\gen-api-classes";
+    paths.rt_src = paths.repo_root + "\\java\\rt\\src";
+    paths.demo_src = paths.repo_root + "\\java\\demo\\src";
+    paths.ok = true;
+    return paths;
+}
+
+std::vector<std::string> split_classpath(const std::string& cp) {
+    std::vector<std::string> entries;
+    std::size_t start = 0;
+    while (start <= cp.size()) {
+        const std::size_t semi = cp.find(';', start);
+        const std::string part = cp.substr(
+            start, (semi == std::string::npos) ? std::string::npos : semi - start);
+        if (!part.empty()) {
+            entries.push_back(part);
+        }
+        if (semi == std::string::npos) {
+            break;
+        }
+        start = semi + 1;
+    }
+    return entries;
+}
+
+bool parse_u64(const std::string& text, std::uint64_t& value) noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    value = static_cast<std::uint64_t>(parsed);
+    return true;
+}
+
+bool parse_meta(const std::string& text, CdsMeta& meta) {
+    meta = CdsMeta{};
+    bool header_seen = false;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        std::string line = text.substr(
+            pos, (nl == std::string::npos) ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? text.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
+        if (!header_seen) {
+            if (line != kCdsMetaHeader) {
+                return false;
+            }
+            header_seen = true;
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            return false;
+        }
+        const std::string key = line.substr(0, eq);
+        const std::string value = line.substr(eq + 1);
+        if (key == "cwd") {
+            meta.cwd = value;
+        } else if (key == "cp") {
+            meta.cp = value;
+        } else if (key == "jdk") {
+            meta.jdk = value;
+        } else if (key == "rt_time") {
+            if (!parse_u64(value, meta.rt_time)) { return false; }
+        } else if (key == "demo_time") {
+            if (!parse_u64(value, meta.demo_time)) { return false; }
+        } else if (key == "genapi_time") {
+            if (!parse_u64(value, meta.genapi_time)) { return false; }
+        } else if (key == "src_count") {
+            if (!parse_u64(value, meta.src_count)) { return false; }
+        } else if (key == "genc_count") {
+            if (!parse_u64(value, meta.genc_count)) { return false; }
+        } else if (key == "archive") {
+            const std::size_t bar = value.find('|');
+            if (bar == std::string::npos) { return false; }
+            if (!parse_u64(value.substr(0, bar), meta.archive.size)) { return false; }
+            if (!parse_u64(value.substr(bar + 1), meta.archive.mtime)) { return false; }
+            meta.archive.exists = true;
+        } else if (key == "entry") {
+            const std::size_t bar2 = value.find_last_of('|');
+            if (bar2 == std::string::npos || bar2 == 0) { return false; }
+            const std::size_t bar1 = value.find_last_of('|', bar2 - 1);
+            if (bar1 == std::string::npos) { return false; }
+            CdsEntryStat entry;
+            entry.path = value.substr(0, bar1);
+            if (!parse_u64(value.substr(bar1 + 1, bar2 - bar1 - 1), entry.stat.size)) {
+                return false;
+            }
+            if (!parse_u64(value.substr(bar2 + 1), entry.stat.mtime)) {
+                return false;
+            }
+            entry.stat.exists = true;
+            meta.entries.push_back(entry);
+        }
+        // 未知键忽略（向前兼容）
+    }
+    return header_seen && !meta.cp.empty() && !meta.cwd.empty() &&
+           meta.rt_time != 0 && meta.demo_time != 0 && meta.genapi_time != 0 &&
+           meta.src_count != 0 && meta.genc_count != 0 &&
+           meta.archive.exists && !meta.entries.empty();
+}
+
+std::string meta_entry_line(const std::string& path, const CdsFileStat& stat) {
+    std::string line = "entry=";
+    line += path;
+    line += '|';
+    line += std::to_string(stat.size);
+    line += '|';
+    line += std::to_string(stat.mtime);
+    line += '\n';
+    return line;
+}
+
+std::string build_meta_text(const CdsPaths& paths, const std::string& cwd,
+                            const std::string& cp, const std::string& jdk,
+                            std::uint64_t rt_time, std::uint64_t demo_time,
+                            std::uint64_t genapi_time,
+                            const std::vector<std::string>& entries) {
+    std::string out = kCdsMetaHeader;
+    out += '\n';
+    out += "cwd=" + cwd + '\n';
+    out += "cp=" + cp + '\n';
+    out += "jdk=" + jdk + '\n';
+    out += "rt_time=" + std::to_string(rt_time) + '\n';
+    out += "demo_time=" + std::to_string(demo_time) + '\n';
+    out += "genapi_time=" + std::to_string(genapi_time) + '\n';
+
+    // 源码内容清单（gen-registry/gen-api 会用相同内容重写文件，mtime 会变；
+    // 运行期只有"文件比 class 目录新"时才用这份指纹确认内容未变 → 归档仍有效）。
+    std::vector<CdsFileEntry> sources;
+    if (!collect_source_files(paths, sources)) {
+        return std::string();
+    }
+    out += "src_count=" + std::to_string(sources.size()) + '\n';
+    for (const CdsFileEntry& source : sources) {
+        std::uint64_t hash = 0;
+        std::uint64_t size = 0;
+        if (!hash_file_64(source.abs, hash, size)) {
+            return std::string();
+        }
+        out += "src=" + source.rel + "|" + std::to_string(size) + "|" + hex64(hash) + '\n';
+    }
+
+    std::vector<CdsFileEntry> gen_classes;
+    if (!collect_genapi_files(paths, gen_classes)) {
+        return std::string();
+    }
+    out += "genc_count=" + std::to_string(gen_classes.size()) + '\n';
+    for (const CdsFileEntry& gen : gen_classes) {
+        std::uint64_t hash = 0;
+        std::uint64_t size = 0;
+        if (!hash_file_64(gen.abs, hash, size)) {
+            return std::string();
+        }
+        out += "genc=" + gen.rel + "|" + std::to_string(size) + "|" + hex64(hash) + '\n';
+    }
+
+    for (const std::string& entry : entries) {
+        CdsFileStat stat;
+        (void)stat_file(entry, stat);
+        if (stat.exists) {
+            out += meta_entry_line(entry, stat);
+        }
+    }
+    return out;
+}
+
+// 在 meta 文本里查找 "<key><rel>|<size>|<hex64>" 并校验当前文件内容。
+bool verify_recorded_file(const std::string& meta_text, const char* key,
+                          const CdsFileEntry& file, std::string& reason) {
+    const std::string needle = std::string(key) + file.rel + "|";
+    const std::size_t pos = meta_text.find(needle);
+    if (pos == std::string::npos) {
+        reason = "file not in archive manifest: " + file.rel;
+        return false;
+    }
+    const std::size_t size_begin = pos + needle.size();
+    const std::size_t bar = meta_text.find('|', size_begin);
+    const std::size_t nl = meta_text.find('\n', size_begin);
+    if (bar == std::string::npos || nl == std::string::npos || bar > nl) {
+        reason = "archive manifest entry invalid: " + file.rel;
+        return false;
+    }
+    std::uint64_t recorded_size = 0;
+    if (!parse_u64(meta_text.substr(size_begin, bar - size_begin), recorded_size)) {
+        reason = "archive manifest size invalid: " + file.rel;
+        return false;
+    }
+    std::uint64_t recorded_hash = 0;
+    const std::size_t hash_begin = bar + 1;
+    if (nl - hash_begin != 16 ||
+        !parse_hex64(meta_text.c_str() + hash_begin, 16, recorded_hash)) {
+        reason = "archive manifest hash invalid: " + file.rel;
+        return false;
+    }
+    if (recorded_size != file.size) {
+        reason = "file size changed: " + file.rel;
+        return false;
+    }
+    std::uint64_t hash = 0;
+    std::uint64_t size = 0;
+    if (!hash_file_64(file.abs, hash, size) || size != file.size) {
+        reason = "cannot hash file: " + file.rel;
+        return false;
+    }
+    if (hash != recorded_hash) {
+        reason = "file content changed: " + file.rel;
+        return false;
+    }
+    return true;
+}
+
+// 源码是否与归档时一致：mtime 更新的文件用内容指纹确认（相同内容的重写不算变化）。
+bool sources_match_meta(const CdsPaths& paths, const CdsMeta& meta,
+                        const std::string& meta_text, std::string& reason) {
+    std::vector<CdsFileEntry> sources;
+    if (!collect_source_files(paths, sources)) {
+        reason = "cannot scan java sources (" + paths.rt_src + ")";
+        return false;
+    }
+    if (sources.size() != meta.src_count) {
+        reason = "java source file set changed since archive build";
+        return false;
+    }
+    const std::string demo_prefix = "java\\demo\\src\\";
+    for (const CdsFileEntry& source : sources) {
+        const bool is_demo = source.rel.compare(0, demo_prefix.size(), demo_prefix) == 0;
+        const std::uint64_t built_time = is_demo ? meta.demo_time : meta.rt_time;
+        if (source.mtime <= built_time) {
+            continue;
+        }
+        if (!verify_recorded_file(meta_text, "src=", source, reason)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 生成类（tools/codegen/gen-api-classes）是否与归档时一致。
+bool genapi_matches_meta(const CdsPaths& paths, const CdsMeta& meta,
+                         const std::string& meta_text, std::string& reason) {
+    std::uint64_t genapi_time = 0;
+    const bool same_generation = stat_dir_ctime(paths.genapi_classes, genapi_time) &&
+                                 genapi_time == meta.genapi_time;
+    std::vector<CdsFileEntry> gen_classes;
+    if (!collect_genapi_files(paths, gen_classes)) {
+        reason = "cannot scan generated api classes (" + paths.genapi_classes + ")";
+        return false;
+    }
+    if (gen_classes.size() != meta.genc_count) {
+        reason = "generated api class set changed since archive build";
+        return false;
+    }
+    for (const CdsFileEntry& gen : gen_classes) {
+        // An edit to a class inside the directory doesn't change its creation time.
+        if (same_generation && gen.mtime <= meta.rt_time) {
+            continue;
+        }
+        if (!verify_recorded_file(meta_text, "genc=", gen, reason)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// dump 前置检查用：当前源码/生成类是否与上一份归档清单内容一致（mtime 变动但内容相同
+// 的重写——例如 gen-registry -Verify——不应阻止重新 dump）。
+
+bool same_file_stat(const CdsFileStat& a, const CdsFileStat& b) noexcept {
+    if (a.exists != b.exists) {
+        return false;
+    }
+    if (!a.exists) {
+        return true;
+    }
+    return a.size == b.size && a.mtime == b.mtime;
+}
+
+// 正常模式完整校验：任一条件不满足都回退（reason 说明具体原因）。
+bool cds_assets_usable(const CdsPaths& paths, const std::string& base_classpath,
+                       const std::string& runtime_classpath, std::string& final_cp,
+                       std::string& reason) {
+    final_cp.clear();
+    std::uint64_t rt_time = 0;
+    std::uint64_t demo_time = 0;
+    if (!stat_dir_ctime(paths.rt_classes, rt_time)) {
+        reason = "class dir missing (" + paths.rt_classes + ")";
+        return false;
+    }
+    if (!stat_dir_ctime(paths.demo_classes, demo_time)) {
+        reason = "class dir missing (" + paths.demo_classes + ")";
+        return false;
+    }
+
+    CdsFileStat archive_stat;
+    if (!stat_file(paths.archive, archive_stat) || !archive_stat.exists) {
+        reason = "archive missing (" + paths.archive + ")";
+        return false;
+    }
+    if (archive_stat.size < kCdsMinArchiveBytes) {
+        reason = "archive too small (corrupt?)";
+        return false;
+    }
+    if (!archive_header_ok(paths.archive)) {
+        reason = "archive header invalid (corrupt)";
+        return false;
+    }
+
+    std::string meta_text;
+    if (!read_all_text(paths.meta, meta_text)) {
+        reason = "metadata missing (" + paths.meta + ")";
+        return false;
+    }
+    CdsMeta meta;
+    if (!parse_meta(meta_text, meta)) {
+        reason = "metadata invalid";
+        return false;
+    }
+    // 归档 size/mtime 必须与 dump 成功时记录的一致：能发现截断/覆盖等损坏，
+    // 无需在启动路径上重放 JVM 的完整归档校验。
+    if (!same_file_stat(archive_stat, meta.archive)) {
+        reason = "archive modified since archive build (corrupt?)";
+        return false;
+    }
+    if (!ci_equal(current_dir(), meta.cwd)) {
+        reason = "cwd changed since archive build";
+        return false;
+    }
+    if (runtime_classpath.size() <= base_classpath.size() ||
+        runtime_classpath.compare(0, base_classpath.size(), base_classpath) != 0) {
+        reason = "base classpath prefix mismatch";
+        return false;
+    }
+    std::string jar_cp = paths.rt_jar + ";" + paths.demo_jar +
+                         runtime_classpath.substr(base_classpath.size());
+    normalize_win_separators(jar_cp);
+    std::string recorded_cp = meta.cp;
+    normalize_win_separators(recorded_cp);
+    if (jar_cp != recorded_cp) {
+        reason = "classpath changed since archive build";
+        return false;
+    }
+    const std::vector<std::string> entries = split_classpath(jar_cp);
+    if (entries.size() != meta.entries.size()) {
+        reason = "classpath entry count changed since archive build";
+        return false;
+    }
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        normalize_win_separators(meta.entries[i].path);
+        if (entries[i] != meta.entries[i].path) {
+            reason = "classpath item changed: " + entries[i];
+            return false;
+        }
+        CdsFileStat stat;
+        (void)stat_file(entries[i], stat);
+        if (!same_file_stat(stat, meta.entries[i].stat)) {
+            reason = "classpath item modified: " + entries[i];
+            return false;
+        }
+    }
+
+    // 构建目录换入后，旧 JAR 与当前 Java 类可能不再一致。
+    if (rt_time != meta.rt_time || demo_time != meta.demo_time) {
+        reason = "java class directories rebuilt since archive build";
+        return false;
+    }
+    // 常规启动只查源码和生成类的文件元数据。文件被原样重写时，再比较内容指纹。
+    std::string content_reason;
+    if (!sources_match_meta(paths, meta, meta_text, content_reason)) {
+        reason = content_reason;
+        return false;
+    }
+    if (!genapi_matches_meta(paths, meta, meta_text, content_reason)) {
+        reason = content_reason;
+        return false;
+    }
+    std::string jvm_dir;
+    if (!meta.jdk.empty() && locate_jvm_dir(jvm_dir)) {
+        normalize_win_separators(jvm_dir);
+        normalize_win_separators(meta.jdk);
+        if (!ci_equal(jvm_dir, meta.jdk)) {
+            reason = "JDK changed since archive build";
+            return false;
+        }
+    }
+    // HotSpot validates the archived classpath spelling. Reuse it after validating
+    // that the current paths and the archived paths resolve to the same entries.
+    final_cp = std::move(meta.cp);
+    return true;
+}
+
+} // namespace
+#endif // _WIN32
+
+#if defined(_WIN32)
+using CreateJavaVmFn = jint(JNICALL*)(JavaVM**, void**, void*);
+#endif
+
+// 把函数指针转成 RegisterNatives 需要的 void*。
+// 用 memcpy 而非 reinterpret_cast，避免 MSVC /W4 的 C4191 不安全转换告警。
+template <typename Fn>
+void* to_jni_fn(Fn fn) noexcept {
+    static_assert(sizeof(Fn) == sizeof(void*), "function pointer must fit in void*");
+    void* raw = nullptr;
+    std::memcpy(&raw, &fn, sizeof(raw));
+    return raw;
+}
+
+// ---------------------------------------------------------------------------
+//  JNI 异常护栏（审计 §5.2 / 判据 3）
+//
+//  铁律（仓库自述，bridge/jni_exports.cpp 同款）：任何 C++ 异常都不得越过 JNI 边界
+//  （未定义行为）。jvm_host 的 mc_jni_* 热入口原先 catch 计数 = 0 ——
+//  std::vector::resize / std::string / 日志格式化等抛出的异常会穿过 JNI（UB）或撞上
+//  std::terminate。这里统一护栏：
+//    捕获 → 明确记录（入口名 + what + 累计次数，stderr）→ ThrowNew
+//    java/lang/IllegalStateException（Java 侧明确失败，不静默吞掉）；若 ThrowNew
+//    自身失败（类缺失/无堆）则返回调用方给出的 fallback，但日志已记录。
+//  性能：零成本异常模型 —— 正常路径上 try/catch 不产生任何指令（只有展开表信息）。
+// ---------------------------------------------------------------------------
+std::atomic<unsigned long long> g_jni_cpp_exceptions{0};
+
+// 测试注入：`MCCHAJIAN_TEST_INJECT_JNI_EXCEPTION=1` 时，从 worldtimeSetDayTime（冷路径，
+// /time 命令触发）抛 std::runtime_error —— 验证 JNI 护栏：宿主不崩、日志明确、异常被
+// 转成 Java IllegalStateException（不越过 JNI 边界）。默认关闭（静态缓存一次读）。
+bool jni_test_exception_injected() {
+    static const bool enabled = []() {
+        const char* value = std::getenv("MCCHAJIAN_TEST_INJECT_JNI_EXCEPTION");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+void jni_report_cpp_exception(JNIEnv* env, const char* entry, const char* what) noexcept {
+    const unsigned long long n =
+        g_jni_cpp_exceptions.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::fprintf(stderr, "[host] JNI exception guard: entry=%s what=%s count=%llu\n",
+                 (entry != nullptr) ? entry : "(unknown)",
+                 (what != nullptr) ? what : "(null)", n);
+    if (env == nullptr) {
+        return;
+    }
+    jclass cls = env->FindClass("java/lang/IllegalStateException");
+    if (cls == nullptr) {
+        return;  // FindClass 已挂起异常：保留它（调用方能看到明确失败）
+    }
+    char message[512];
+    std::snprintf(message, sizeof(message),
+                  "native %s 捕获 C++ 异常（已记录日志，不让异常越过 JNI 边界）：%s",
+                  (entry != nullptr) ? entry : "(unknown)",
+                  (what != nullptr) ? what : "(null)");
+    env->ThrowNew(cls, message);
+    env->DeleteLocalRef(cls);
+}
+
+// 不配对大括号宏（与 shadowdispatch 的 MC_SHADOW_DISPATCH_VALUE 同款写法）：
+// 每个入口 = 守卫开始宏 + 原函数体 + 守卫结束宏（结束宏带入口名与 fallback 参数）。
+#define MC_JNI_GUARD_BEGIN try {
+#define MC_JNI_GUARD_END(env, entry, fallback)                                      \
+    } catch (const std::exception& e) {                                             \
+        jni_report_cpp_exception((env), (entry), e.what());                         \
+        return (fallback);                                                          \
+    } catch (...) {                                                                 \
+        jni_report_cpp_exception((env), (entry), "non-standard C++ exception");     \
+        return (fallback);                                                          \
+    }
+#define MC_JNI_GUARD_END_VOID(env, entry)                                           \
+    } catch (const std::exception& e) {                                             \
+        jni_report_cpp_exception((env), (entry), e.what());                         \
+    } catch (...) {                                                                 \
+        jni_report_cpp_exception((env), (entry), "non-standard C++ exception");     \
+    }
+
+// ---------------------------------------------------------------------------
+//  影子内存 JNI 包装（RegisterNatives 绑定到 gen_nms.shadow.ShadowMemory）
+// ---------------------------------------------------------------------------
+jlong JNICALL mc_jni_shadowAlloc(JNIEnv* env, jclass, jint bytes) {
+    MC_JNI_GUARD_BEGIN
+    mc_shadow_note_jni_call();
+    if (bytes <= 0) {
+        return 0;
+    }
+    return static_cast<jlong>(reinterpret_cast<std::uintptr_t>(
+        mc_shadow_obj_alloc(static_cast<std::size_t>(bytes))));
+    MC_JNI_GUARD_END(env, "mc_jni_shadowAlloc", 0)
+}
+void JNICALL mc_jni_shadowFree(JNIEnv* env, jclass, jlong ptr) {
+    MC_JNI_GUARD_BEGIN
+    mc_shadow_note_jni_call();
+    if (ptr != 0) {
+        mc_shadow_obj_free(reinterpret_cast<void*>(static_cast<std::uintptr_t>(ptr)));
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_shadowFree")
+}
+jlong JNICALL mc_jni_shadowPoolUsed(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    mc_shadow_note_jni_call();
+    return static_cast<jlong>(mc_shadow_pool_used());
+    MC_JNI_GUARD_END(env, "mc_jni_shadowPoolUsed", 0)
+}
+jlong JNICALL mc_jni_shadowPoolPeak(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    mc_shadow_note_jni_call();
+    return static_cast<jlong>(mc_shadow_pool_peak());
+    MC_JNI_GUARD_END(env, "mc_jni_shadowPoolPeak", 0)
+}
+jlong JNICALL mc_jni_shadowPoolAllocs(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    mc_shadow_note_jni_call();
+    return static_cast<jlong>(mc_shadow_pool_allocs());
+    MC_JNI_GUARD_END(env, "mc_jni_shadowPoolAllocs", 0)
+}
+jlong JNICALL mc_jni_shadowPoolFrees(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    mc_shadow_note_jni_call();
+    return static_cast<jlong>(mc_shadow_pool_frees());
+    MC_JNI_GUARD_END(env, "mc_jni_shadowPoolFrees", 0)
+}
+jlong JNICALL mc_jni_shadowJniCalls(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    // 采样探针本身不计数（与 shadowmem.cpp 语义一致）
+    return static_cast<jlong>(mc_shadow_jni_calls());
+    MC_JNI_GUARD_END(env, "mc_jni_shadowJniCalls", 0)
+}
+
+// ---------------------------------------------------------------------------
+//  世界时间 / 天气 JNI 包装（RegisterNatives 绑定到 com.mcchajian.rt.NativeBridge）
+//
+//  数据源 = 宿主 tick 线程独占的 mc_worldtime 状态机（native/src/world/worldtime.h）。
+//  网络层的 Set Time(0x6F) 同步由 Acceptor::tick_world 按 change_seq/should_sync 驱动，
+//  因此 Java 侧 /time set day 只要写进同一个状态机，下一 tick 就会广播给所有 PLAY
+//  连接 —— 客户端时钟真实变化（不是 Java 侧覆盖值）。
+//
+//  线程约束（硬）：mc_worldtime 无锁、单写者（tick 线程）。每个 JNI 入口都校验调用
+//  线程 == set_host_worldtime() 记录的 tick 线程；不等则抛 IllegalStateException 且
+//  不碰状态机（绝不制造数据竞争）。未接线时同样显式抛错，绝不返回编造的时间。
+//
+//  热路径成本（getTime）：1 次 JNI + 1 次 acquire 指针加载 + 1 次 thread id 比较 +
+//  1 次字段读（直接读结构体字段，省一次跨 TU 调用）。
+// ---------------------------------------------------------------------------
+std::atomic<struct mc_worldtime*> g_host_worldtime{nullptr};
+std::atomic<std::thread::id> g_host_worldtime_thread{std::thread::id{}};
+
+/** 抛 IllegalStateException（只在失败路径调用；消息写明方法名与原因）。 */
+void worldtime_throw(JNIEnv* env, const char* method, const char* reason) noexcept {
+    if (env == nullptr) {
+        return;
+    }
+    std::string message = "worldtime native ";
+    message += method;
+    message += " 失败：";
+    message += reason;
+    jclass cls = env->FindClass("java/lang/IllegalStateException");
+    if (cls == nullptr) {
+        return;  // FindClass 已挂起异常：保留它
+    }
+    env->ThrowNew(cls, message.c_str());
+    env->DeleteLocalRef(cls);
+}
+
+/** 取状态机指针；未接线 / 非 tick 线程 -> 抛异常并返回 nullptr。 */
+struct mc_worldtime* worldtime_for_java(JNIEnv* env, const char* method) noexcept {
+    struct mc_worldtime* const wt = g_host_worldtime.load(std::memory_order_acquire);
+    if (wt == nullptr) {
+        worldtime_throw(env, method,
+                        "宿主 set_host_worldtime 未被调用（本进程没有 mc_worldtime 状态机）");
+        return nullptr;
+    }
+    if (g_host_worldtime_thread.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+        worldtime_throw(env, method,
+                        "只允许在 tick 线程调用（mc_worldtime 是单写者无锁状态机；连接线程/"
+                        "异步线程越界调用会与 tick 线程竞争）");
+        return nullptr;
+    }
+    return wt;
+}
+
+void JNICALL mc_jni_worldtimeSetDayTime(JNIEnv* env, jclass, jlong day_time) {
+    MC_JNI_GUARD_BEGIN
+    if (jni_test_exception_injected()) {
+        throw std::runtime_error(
+            "TEST INJECTION MCCHAJIAN_TEST_INJECT_JNI_EXCEPTION=1: forced C++ exception "
+            "in JNI entry mc_jni_worldtimeSetDayTime");
+    }
+    struct mc_worldtime* const wt = worldtime_for_java(env, "worldtimeSetDayTime(long)");
+    if (wt != nullptr) {
+        mc_worldtime_set_day_time(wt, static_cast<std::int64_t>(day_time));
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeSetDayTime")
+}
+
+void JNICALL mc_jni_worldtimeSetFullTime(JNIEnv* env, jclass, jlong full_time) {
+    MC_JNI_GUARD_BEGIN
+    struct mc_worldtime* const wt = worldtime_for_java(env, "worldtimeSetFullTime(long)");
+    if (wt != nullptr) {
+        mc_worldtime_set_full_time(wt, static_cast<std::int64_t>(full_time));
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeSetFullTime")
+}
+
+jlong JNICALL mc_jni_worldtimeDayTime(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    struct mc_worldtime* const wt = worldtime_for_java(env, "worldtimeDayTime()");
+    // 直接读状态机字段（单写者 tick 线程；入口已校验线程），省一次跨 TU 调用。
+    return wt == nullptr ? 0 : static_cast<jlong>(wt->day_time);
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeDayTime", 0)
+}
+
+jlong JNICALL mc_jni_worldtimeFullTime(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    struct mc_worldtime* const wt = worldtime_for_java(env, "worldtimeFullTime()");
+    return wt == nullptr ? 0 : static_cast<jlong>(wt->time);
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeFullTime", 0)
+}
+
+// P17 补口：原版 gameTime（level.dat `Time`，每 tick +1、不受 doDaylightCycle 影响）。
+// **不是** total dayTime（= worldtimeFullTime / Bukkit getFullTime）；两者是独立字段。
+// 低危 #1 修复：McWorld.getGameTime() 之前与 getFullTime() 同源，现在直读状态机的
+// game_time 字段（与 getFullTime 同一数据源、不同字段，0 编造）。
+jlong JNICALL mc_jni_worldtimeGameTime(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    struct mc_worldtime* const wt = worldtime_for_java(env, "worldtimeGameTime()");
+    return wt == nullptr ? 0 : static_cast<jlong>(wt->game_time);
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeGameTime", 0)
+}
+
+jboolean JNICALL mc_jni_worldtimeAdvanceTime(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    const auto* wt = worldtime_for_java(env, "worldtimeAdvanceTime()");
+    return wt != nullptr && wt->daylight_cycle != 0 ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeAdvanceTime", JNI_FALSE)
+}
+
+void JNICALL mc_jni_worldtimeSetAdvanceTime(JNIEnv* env, jclass, jboolean advance) {
+    MC_JNI_GUARD_BEGIN
+    if (auto* wt = worldtime_for_java(env, "worldtimeSetAdvanceTime(...)")) {
+        mc_worldtime_set_daylight_cycle(wt, advance == JNI_TRUE ? 1 : 0);
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeSetAdvanceTime")
+}
+
+void JNICALL mc_jni_worldtimeCommandWeather(JNIEnv* env, jclass, jint mode, jint duration) {
+    MC_JNI_GUARD_BEGIN
+    if (auto* wt = worldtime_for_java(env, "worldtimeCommandWeather(...)")) {
+        mc_worldtime_command_weather(wt, mode, duration);
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeCommandWeather")
+}
+
+jint JNICALL mc_jni_worldDifficulty(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::play_difficulty_state().difficulty;
+    MC_JNI_GUARD_END(env, "mc_jni_worldDifficulty", 0)
+}
+
+void JNICALL mc_jni_worldSetDifficulty(JNIEnv* env, jclass, jint difficulty) {
+    MC_JNI_GUARD_BEGIN
+    (void)mc::net::play_change_world_difficulty(difficulty);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetDifficulty")
+}
+
+// ---------------------------------------------------------------------------
+//  伤害事件生产者（EV_ENTITY_DAMAGE，type 7）的 JNI 入口
+//  （绑定表 / 回滚原语定义见文件顶部；此处只做 JNI 参数搬运与异常护栏）
+// ---------------------------------------------------------------------------
+void JNICALL mc_jni_playerBindSlot(JNIEnv* env, jclass, jint entity_id, jint pool_slot) {
+    MC_JNI_GUARD_BEGIN
+    if (entity_id > 0) {
+        std::lock_guard<std::mutex> guard(g_player_slot_mutex);
+        if (pool_slot < 0) {
+            g_player_slots.erase(static_cast<int>(entity_id));
+        } else {
+            g_player_slots[static_cast<int>(entity_id)] = static_cast<int>(pool_slot);
+        }
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_playerBindSlot")
+}
+
+void JNICALL mc_jni_combatRestoreHealth(JNIEnv* env, jclass, jint entity_id, jdouble health,
+                                        jboolean was_killed) {
+    MC_JNI_GUARD_BEGIN
+    const int slot = mc_host_player_pool_slot(static_cast<int>(entity_id));
+    if (slot >= 0) {
+        (void)mc_combat_restore_health(slot, static_cast<double>(health),
+                                       was_killed == JNI_TRUE ? 1 : 0);
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_combatRestoreHealth")
+}
+
+void JNICALL mc_jni_worldtimeSetWeather(JNIEnv* env, jclass, jboolean raining,
+                                        jboolean thundering, jlong rain_time,
+                                        jlong thunder_time) {
+    MC_JNI_GUARD_BEGIN
+    struct mc_worldtime* const wt = worldtime_for_java(env, "worldtimeSetWeather(...)");
+    if (wt != nullptr) {
+        mc_worldtime_set_weather(wt, raining != JNI_FALSE ? 1 : 0,
+                                 thundering != JNI_FALSE ? 1 : 0,
+                                 static_cast<std::int64_t>(rain_time),
+                                 static_cast<std::int64_t>(thunder_time));
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeSetWeather")
+}
+
+void JNICALL mc_jni_worldtimeClearWeather(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    struct mc_worldtime* const wt = worldtime_for_java(env, "worldtimeClearWeather()");
+    if (wt != nullptr) {
+        mc_worldtime_clear_weather(wt);
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeClearWeather")
+}
+
+// ---------------------------------------------------------------------------
+//  P0 持久化：Java World.save() JNI 入口（NativeBridge.worldSave）
+//
+//  语义：把当前权威 store 的**脏区块**落盘（worldsave 事务写回：只写脏区块、
+//  其余槽位逐字节保留、.tmp + fsync + rename 原子替换）。与停服清理链调用的是
+//  同一条路径（world/worldsave.cpp 的 mc_world_dirty_flush），数据源/落盘位置
+//  完全一致。
+//
+//  · 脏区块集合由写路径登记（放块/破块/红石/方块刻引擎，O(1) 不写盘）；
+//  · 本入口在 tick 线程被 Java 调用时，持网络层 store 写锁，避免连接线程写者
+//    与本线程并发读写 store 段（Java 侧从异步线程调用 World.save() 属越界用法，
+//    仍与 tick 线程写者有竞争风险 —— 这是运行时既有的 store 并发模型限制）。
+//  · 返回值：>=0 = 本次写回的区块数（0 = 无脏区块/无 store，均为"无需写盘"）；
+//    负值 = MC_WS_ERR_*（Java 侧抛 IllegalStateException，绝不静默当成功）。
+// ---------------------------------------------------------------------------
+jint JNICALL mc_jni_worldSave(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    struct mc_chunk_store* const store = mc_store_current();
+    if (store == nullptr) {
+        return 0;  // 本进程没有权威 store（无 --store-attach）：没有可落盘的世界
+    }
+    const char* const src_dir = mc_store_source_dir(store);
+    if (src_dir == nullptr || src_dir[0] == '\0') {
+        return 0;  // 未从存档装载（无源 region 目录）：不伪造写回目标
+    }
+    // 先把通知环里尚未 drain 的 Java 直写登记为脏（Bukkit 直写不经过 C++ store
+    // 写函数，环是唯一痕迹；save 语义要求"刚写的方块此刻就落盘"）。
+    (void)mc_world_dirty_mark_from_ring();
+    std::lock_guard<std::mutex> guard(mc::net::play_store_write_mutex());
+    mc_ws_stats stats{};
+    const int rc = mc_world_dirty_flush(store, src_dir, MC_WS_COMPRESS_ZLIB, &stats);
+    if (rc != MC_WS_OK) {
+        std::fprintf(stderr, "[worldsave] World.save() 写回失败 rc=%d: %s\n", rc,
+                     stats.error);
+        return static_cast<jint>(rc);
+    }
+    if (stats.chunks_written > 0) {
+        std::printf("[worldsave] World.save()：写回 %llu 个脏区块（%llu 段, %llu bytes）"
+                    " -> %s\n",
+                    static_cast<unsigned long long>(stats.chunks_written),
+                    static_cast<unsigned long long>(stats.sections_replaced),
+                    static_cast<unsigned long long>(stats.bytes_out), src_dir);
+        std::fflush(stdout);
+    }
+    return static_cast<jint>(stats.chunks_written);
+    MC_JNI_GUARD_END(env, "mc_jni_worldSave", -1)
+}
+
+// ---------------------------------------------------------------------------
+//  P0 持久化：Java 直写 store 时的脏区块登记（World.save()/停服写回只写脏区块）
+//
+//  Java 的 Bukkit 方块直写有两条路径：
+//    1) StoreView.setState（0 JNI 直写段内存 + 通知环发布）—— 唯一留下痕迹的是
+//       通知环；消费记录时登记脏区块，显式保存时也检查待消费的通知。
+//    2) storeSet 慢路径同步写入后登记脏区块。
+// ---------------------------------------------------------------------------
+
+int ensure_store_chunk(mc_chunk_store* store, jint x, jint z) {
+    char error[256]{};
+    const int status = mc_store_load_chunk(store, x >> 4, z >> 4, error, sizeof(error));
+    if (status == MC_STORE_CHUNK_ERROR) {
+        throw std::runtime_error(error[0] ? error : "Could not load the saved chunk");
+    }
+    return status;
+}
+
+jint JNICALL mc_jni_storeGet_host(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    auto* store = mc_store_current();
+    if (!store || y < -64 || y >= 320 ||
+        ensure_store_chunk(store, x, z) != MC_STORE_CHUNK_LOADED) {
+        return 0;
+    }
+    return static_cast<jint>(mc_store_get(store, x, y, z));
+    MC_JNI_GUARD_END(env, "mc_jni_storeGet_host", 0)
+}
+
+jint JNICALL mc_jni_storeSet_host(JNIEnv* env, jclass cls, jint x, jint y, jint z,
+                                  jint state) {
+    MC_JNI_GUARD_BEGIN
+    if (auto* store = mc_store_current(); store && y >= -64 && y < 320 &&
+        state >= 0 && state <= 0xFFFF &&
+        ensure_store_chunk(store, x, z) != MC_STORE_CHUNK_LOADED) {
+        return 0;
+    }
+    const jint rc = mc_jni_storeSet(env, cls, x, y, z, state);
+    if (rc != 0) {
+        (void)mc_world_dirty_mark_block(static_cast<int>(x), static_cast<int>(y),
+                                        static_cast<int>(z));
+    }
+    return rc;
+    MC_JNI_GUARD_END(env, "mc_jni_storeSet_host", -1)
+}
+
+// ---------------------------------------------------------------------------
+//  P1-12：世界群系 / 光照 JNI 接线（NativeBridge.worldBiome* / world*LightAt）
+//
+//  数据源（都是 native 已有子系统，Java 侧原本读不到的那一段在这里打通）：
+//    · 群系：bridge/attrs.cpp 的 mc_attrs_biome()/mc_attrs_biome_name()
+//      （mc_attrs_load 解析区块 sections[].biomes 的 4×4×4 单元）。
+//      id 0 = 未知/未装载；id→key 反查同一份装载表。
+//    · 光照：world/light.cpp 的 mc_light_compute()（读 store 已提交方块的 BFS）。
+//      单区块结果 ≈107 KB，按区块**懒计算 + 固定直接映射槽位缓存**：首次查询
+//      0.267 ms，之后每次查询只做「槽位比较 + nibble 解包」。绝不每格重算。
+//      数据源选择与 chunk_packet 的 play_state 完全一致：存档 26+26 段光照全有
+//      才直接用，否则用 store 的真实方块 BFS 重算（不伪造）。
+//
+//  线程约束（硬，与 worldtime 同款）：attrs 单实例 side 表 / store 覆盖层 / 光照
+//  缓存都是 tick 线程独占（连接线程同时在读 store 段内存）。每个入口校验
+//  调用线程 == set_host_world_data() 记录的 tick 线程；不等抛
+//  IllegalStateException 且不碰任何数据（绝不制造数据竞争）。未接线（默认无
+//  store 运行）同样抛 IllegalStateException，绝不返回编造值。
+//
+//  热路径（mc_jni_worldLightAt）：1 次 JNI + 1 次 acquire 指针加载 + 1 次
+//  thread::id 比较 + 1 次槽位比较 + 1 次 light.cpp 的 nibble 读（跨 TU /O2）。
+//  理论下限 ≈ 1 次 JNI（≈12 ns）+ 段指针/nibble 解包 ≈ 20~30 ns（实测见 P1-12 报告）。
+// ---------------------------------------------------------------------------
+// 宿主 Debug 目标是 /Od（逐语句落栈）。世界数据 JNI 包装是"每格/每查询一次"的热路径，
+// 这里对这一段显式开优化（Release 下无影响；Debug 下把包装层压到接近裸调用）。
+// 取舍声明：本段函数因此不参与 /RTC1 运行时检查（性能优先，语义不依赖 RTC）。
+#if defined(_MSC_VER)
+#pragma optimize("", on)
+#endif
+constexpr int kWorldLightSlots = 256; // 直接映射槽位数（2 的幂）
+
+struct HostLightSlot {
+    int cx = 0;
+    int cz = 0;
+    int used = 0;
+    // 数据来源：0 = mc_light_compute（BFS），1 = 存档完整光照（load_region）。
+    int source = 0;
+    struct mc_light_chunk* lc = nullptr;
+};
+
+struct HostWorldData {
+    struct mc_chunk_store* store = nullptr;
+    std::string region_dir; // 光照存档数据源（"" = 只按 store 重算）
+    HostLightSlot slots[kWorldLightSlots];
+    // 诊断计数（tick 线程写、tick 线程读；只用于自检/证据输出）。
+    unsigned long long light_hits = 0;
+    unsigned long long light_computes = 0;
+    unsigned long long light_from_save = 0;
+    unsigned long long light_misses = 0;
+    unsigned long long light_failures = 0;
+    // 群系侧表装载状态：0 = 未装载（懒装载），1 = 已装载，2 = 装载失败（不再重试）。
+    // 懒装载的原因：--store-attach 启动路径不应为"没人查群系"的进程白付 NBT 解析成本；
+    // 第一次 worldBiomeAt 在 tick 线程上装载（mc_attrs_load 一次扫描 + 解析）。
+    int biome_state = 0;
+    int biome_rc = 0;
+};
+
+/** 进程内唯一的世界数据通道状态（函数内静态：首次使用时构造，避免全局构造顺序）。 */
+HostWorldData& host_world_storage() {
+    static HostWorldData data;
+    return data;
+}
+
+std::atomic<HostWorldData*> g_host_world_data{nullptr};
+std::atomic<std::thread::id> g_host_world_data_thread{std::thread::id{}};
+
+// 宿主 Debug 目标是 /Od（逐语句落栈）：JNI 热路径上的普通函数调用每次多 ~5-10 ns。
+// 因此对"每格/每次查询都会走"的小函数强制内联（Release 下等价于 inline）。
+#if defined(_MSC_VER)
+#define MC_HOST_FORCEINLINE __forceinline
+#else
+#define MC_HOST_FORCEINLINE inline
+#endif
+
+/** 抛 IllegalStateException（只在失败路径调用；消息写明方法名与原因）。 */
+void world_data_throw(JNIEnv* env, const char* method, const char* reason) noexcept {
+    if (env == nullptr) {
+        return;
+    }
+    std::string message = "worldData native ";
+    message += method;
+    message += " 失败：";
+    message += reason;
+    jclass cls = env->FindClass("java/lang/IllegalStateException");
+    if (cls == nullptr) {
+        return; // FindClass 已挂起异常：保留它
+    }
+    env->ThrowNew(cls, message.c_str());
+    env->DeleteLocalRef(cls);
+}
+
+/** 取世界数据通道；未接线 / 非 tick 线程 -> 抛异常并返回 nullptr。 */
+MC_HOST_FORCEINLINE HostWorldData* world_data_for_java(JNIEnv* env, const char* method) noexcept {
+    HostWorldData* const wd = g_host_world_data.load(std::memory_order_acquire);
+    if (wd == nullptr) {
+        world_data_throw(env, method,
+                         "宿主 set_host_world_data 未被调用（本进程没有 store 数据源；"
+                         "默认无 --store-attach 运行不提供群系/光照数据）");
+        return nullptr;
+    }
+    if (g_host_world_data_thread.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+        world_data_throw(env, method,
+                         "只允许在 tick 线程调用（attrs side 表 / store / 光照缓存"
+                         "都是 tick 线程独占；连接线程/异步线程越界调用会与 tick 线程竞争）");
+        return nullptr;
+    }
+    return wd;
+}
+
+/** (cx,cz) -> 槽位下标（Knuth 乘法散列；负数坐标按 uint32 位型散列）。 */
+MC_HOST_FORCEINLINE unsigned light_slot_index(int cx, int cz) noexcept {
+    const unsigned h = static_cast<unsigned>(cx) * 0x9E3779B1u ^
+                       static_cast<unsigned>(cz) * 0x85EBCA77u;
+    return (h ^ (h >> 16)) & (kWorldLightSlots - 1);
+}
+
+/**
+ * 光照查询热路径前半段：直接映射槽位命中检查（2 次 int 比较）。
+ * 命中则返回缓存块（*err 不变）；未命中走 host_light_resolve（含 BFS/存档装载）。
+ * 强制内联：宿主 Debug 是 /Od，普通函数调用在逐语句落栈下会有 ~10 ns 级开销。
+ */
+mc_light_chunk* host_light_resolve(HostWorldData& wd, int cx, int cz, int* err) noexcept;
+
+MC_HOST_FORCEINLINE mc_light_chunk* host_light_fast(HostWorldData& wd, int cx, int cz,
+                                                    int* err) noexcept {
+    HostLightSlot& slot = wd.slots[light_slot_index(cx, cz)];
+    if (slot.used != 0 && slot.cx == cx && slot.cz == cz) {
+        ++wd.light_hits;
+        return slot.lc;
+    }
+    return host_light_resolve(wd, cx, cz, err);
+}
+
+/**
+ * 取 (cx,cz) 区块的逐区块光照缓存；未命中时按需装载/重算并写入槽位。
+ * 返回 nullptr 时 *err 为负错误码（-2 = 区块未装载/无数据，-3 = 内部失败）。
+ */
+mc_light_chunk* host_light_resolve(HostWorldData& wd, int cx, int cz, int* err) noexcept {
+    HostLightSlot& slot = wd.slots[light_slot_index(cx, cz)];
+    if (slot.used != 0 && slot.cx == cx && slot.cz == cz) {
+        ++wd.light_hits;
+        return slot.lc;
+    }
+    ++wd.light_misses;
+    if (wd.store == nullptr || mc_store_has_chunk(wd.store, cx, cz) == 0) {
+        *err = MC_LIGHT_AT_NO_DATA;
+        return nullptr;
+    }
+    mc_light_chunk* const lc = mc_light_create();
+    if (lc == nullptr) {
+        *err = -3;
+        ++wd.light_failures;
+        return nullptr;
+    }
+    int source = 0;
+    bool ready = false;
+    if (!wd.region_dir.empty()) {
+        const int load_rc = mc_light_load_region(lc, wd.region_dir.c_str(), cx, cz);
+        const bool complete =
+            load_rc == MC_LIGHT_OK &&
+            (mc_light_flags(lc) & (MC_LIGHT_ALL_SKY | MC_LIGHT_ALL_BLOCK)) ==
+                (MC_LIGHT_ALL_SKY | MC_LIGHT_ALL_BLOCK);
+        if (complete) {
+            source = 1;
+            ready = true;
+            ++wd.light_from_save;
+        }
+    }
+    if (!ready) {
+        // 存档光照不完整（fixture/Starlight 只写部分段）→ 用 store 真实方块 BFS 重算。
+        if (mc_light_compute(lc, wd.store, cx, cz) != MC_LIGHT_OK) {
+            mc_light_destroy(lc);
+            *err = MC_LIGHT_AT_NO_DATA;
+            ++wd.light_failures;
+            return nullptr;
+        }
+        ++wd.light_computes;
+    }
+    if (slot.lc != nullptr) {
+        mc_light_destroy(slot.lc); // 直接映射冲突：淘汰旧槽位（下次查询重算）
+    }
+    slot.cx = cx;
+    slot.cz = cz;
+    slot.used = 1;
+    slot.source = source;
+    slot.lc = lc;
+    return lc;
+}
+
+/** 群系 side 表懒装载：首次查询时 mc_attrs_load 一次（tick 线程）。 */
+MC_HOST_FORCEINLINE bool host_biomes_ensure(HostWorldData& wd) noexcept {
+    if (wd.biome_state == 1) {
+        return true;
+    }
+    if (wd.biome_state == 2) {
+        return false; // 已失败过：不每次查询都重扫 region 目录
+    }
+    if (wd.store == nullptr || wd.region_dir.empty()) {
+        wd.biome_state = 2;
+        wd.biome_rc = 1;
+        return false;
+    }
+    mc_attrs_stats stats{};
+    wd.biome_rc = mc_attrs_load(wd.store, wd.region_dir.c_str(), &stats);
+    wd.biome_state = (wd.biome_rc == 0) ? 1 : 2;
+    return wd.biome_state == 1;
+}
+
+jint JNICALL mc_jni_worldBiomeAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldBiomeAt(int,int,int)");
+    if (wd == nullptr) {
+        return 0;
+    }
+    if (!host_biomes_ensure(*wd)) {
+        return 0; // 无群系数据：Java 侧明确 UOE（0 = 未知，绝不是合法 biome id）
+    }
+    return static_cast<jint>(mc_attrs_biome(wd->store, x, y, z));
+    MC_JNI_GUARD_END(env, "mc_jni_worldBiomeAt", 0)
+}
+
+jobject JNICALL mc_jni_worldBiomeKey(JNIEnv* env, jclass, jint biome_id) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldBiomeKey(int)");
+    if (wd == nullptr) {
+        return nullptr;
+    }
+    if (!host_biomes_ensure(*wd)) {
+        return nullptr;
+    }
+    const char* const key = mc_attrs_biome_name(static_cast<std::uint32_t>(biome_id));
+    if (key == nullptr || key[0] == '\0') {
+        return nullptr; // 未知 id：Java 侧抛 UOE，绝不编一个 key 出来
+    }
+    return env->NewStringUTF(key);
+    MC_JNI_GUARD_END(env, "mc_jni_worldBiomeKey", nullptr)
+}
+
+/**
+ * 当前日光衰减（vanilla Level#calculateSkylightSubtracted 的等价式，0..11）。
+ * 用来把「天空光」换算成本地原始亮度（Block#getLightLevel 语义：
+ * max(sky - skylightSubtracted, block)）。
+ *
+ *   timeOfDay(dayTime) = ((d*2 + e)/3)，d = frac(dayTime/24000 - 0.25)，
+ *                        e = 0.5 - cos(d*π)/2
+ *   g = 1 - cos(timeOfDay*2π)*2 - 0.5（clamp 0..1）→ 1-… → 雨/雷各乘
+ *   (1 - level*5/16)；skylightSubtracted = (int)(g * 11)
+ *
+ * 简化（如实声明）：雨/雷 level 只按 worldtime 的 0/1 标志取 0 或 1，没有 vanilla
+ * 的 12000 tick 渐变（worldtime 状态机没有渐变字段）；无 worldtime 状态机时
+ * 返回 0（不编造日光衰减）。默认晴天 + 正午 => 0，即露天光 15。
+ *
+ * 热路径：结果只随 (day_time, raining, thundering) 变化（每个 tick 至多一次），
+ * 命中缓存时只做 3 次 int 比较 —— 不每格重算 cos。
+ */
+struct SkyDarkenCache {
+    std::int32_t day_time = INT32_MIN;
+    std::int32_t raining = -1;
+    std::int32_t thundering = -1;
+    int value = 0;
+};
+
+MC_HOST_FORCEINLINE int host_sky_darken() noexcept {
+    const struct mc_worldtime* const wt = g_host_worldtime.load(std::memory_order_acquire);
+    if (wt == nullptr) {
+        return 0;
+    }
+    static SkyDarkenCache cache; // tick 线程独占（JNI 入口已校验线程）
+    if (wt->day_time == cache.day_time && wt->raining == cache.raining &&
+        wt->thundering == cache.thundering) {
+        return cache.value;
+    }
+    constexpr double kPi = 3.14159265358979323846;
+    auto frac = [](double v) noexcept { return v - std::floor(v); };
+    const double d = frac(static_cast<double>(wt->day_time) / 24000.0 - 0.25);
+    const double e = 0.5 - std::cos(d * kPi) / 2.0;
+    const double f = (d * 2.0 + e) / 3.0;
+    double g = 1.0 - (std::cos(f * 2.0 * kPi) * 2.0 + 0.5);
+    g = g < 0.0 ? 0.0 : (g > 1.0 ? 1.0 : g);
+    g = 1.0 - g;
+    const double rain = (wt->raining != 0) ? 1.0 : 0.0;
+    const double thunder = (wt->thundering != 0) ? 1.0 : 0.0;
+    g *= 1.0 - rain * 5.0 / 16.0;
+    g *= 1.0 - thunder * 5.0 / 16.0;
+    g = 1.0 - g;
+    int darken = static_cast<int>(g * 11.0);
+    darken = darken < 0 ? 0 : (darken > 11 ? 11 : darken);
+    cache.day_time = wt->day_time;
+    cache.raining = wt->raining;
+    cache.thundering = wt->thundering;
+    cache.value = darken;
+    return darken;
+}
+
+jint JNICALL mc_jni_worldSkyLightAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldSkyLightAt(int,int,int)");
+    if (wd == nullptr) {
+        return MC_LIGHT_AT_Y_OUT;
+    }
+    if (y < MC_LIGHT_MIN_Y || y > MC_LIGHT_MAX_Y) {
+        return MC_LIGHT_AT_Y_OUT;
+    }
+    int err = 0;
+    mc_light_chunk* const lc = host_light_fast(*wd, x >> 4, z >> 4, &err);
+    return lc == nullptr ? err : mc_light_sky_at(lc, x, y, z);
+    MC_JNI_GUARD_END(env, "mc_jni_worldSkyLightAt", MC_LIGHT_AT_Y_OUT)
+}
+
+jint JNICALL mc_jni_worldBlockLightAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldBlockLightAt(int,int,int)");
+    if (wd == nullptr) {
+        return MC_LIGHT_AT_Y_OUT;
+    }
+    if (y < MC_LIGHT_MIN_Y || y > MC_LIGHT_MAX_Y) {
+        return MC_LIGHT_AT_Y_OUT;
+    }
+    int err = 0;
+    mc_light_chunk* const lc = host_light_fast(*wd, x >> 4, z >> 4, &err);
+    return lc == nullptr ? err : mc_light_block_at(lc, x, y, z);
+    MC_JNI_GUARD_END(env, "mc_jni_worldBlockLightAt", MC_LIGHT_AT_Y_OUT)
+}
+
+jint JNICALL mc_jni_worldLightAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldLightAt(int,int,int)");
+    if (wd == nullptr) {
+        return MC_LIGHT_AT_Y_OUT;
+    }
+    if (y < MC_LIGHT_MIN_Y || y > MC_LIGHT_MAX_Y) {
+        return MC_LIGHT_AT_Y_OUT;
+    }
+    int err = 0;
+    mc_light_chunk* const lc = host_light_fast(*wd, x >> 4, z >> 4, &err);
+    if (lc == nullptr) {
+        return err;
+    }
+    const int packed = mc_light_at(lc, x, y, z);
+    if (packed < 0) {
+        return packed;
+    }
+    // 打包 sky | block<<4 | skyDarken<<8：Block#getLightLevel 一次 JNI 拿到
+    // 「sky、block 与当前日光衰减」三要素（省掉第二次 JNI）。
+    const int sky = packed & 0x0F;
+    const int block = (packed >> 4) & 0x0F;
+    return sky | (block << 4) | (host_sky_darken() << 8);
+    MC_JNI_GUARD_END(env, "mc_jni_worldLightAt", MC_LIGHT_AT_Y_OUT)
+}
+
+/**
+ * 光照缓存统计（诊断/证据）：4 个 16 位计数打包成一个 jlong：
+ *   [0..15] hits / [16..31] misses / [32..47] computes / [48..63] from_save。
+ * 失败返回 -1（未接线/非 tick 线程抛异常）。
+ */
+jlong JNICALL mc_jni_worldLightCacheStats(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldLightCacheStats()");
+    if (wd == nullptr) {
+        return -1;
+    }
+    auto clamp16 = [](unsigned long long v) -> unsigned long long {
+        return v > 0xFFFFull ? 0xFFFFull : v;
+    };
+    const unsigned long long packed = clamp16(wd->light_hits) |
+                                      (clamp16(wd->light_misses) << 16) |
+                                      (clamp16(wd->light_computes) << 32) |
+                                      (clamp16(wd->light_from_save) << 48);
+    return static_cast<jlong>(packed);
+    MC_JNI_GUARD_END(env, "mc_jni_worldLightCacheStats", -1)
+}
+
+/**
+ * 光照缓存一致性自检：对 store 已装载的每个区块，把**缓存结果**与一次**同源重算**
+ * 逐 nibble 比对（缓存来自存档 -> 重新 load_region；缓存来自 BFS -> 重新 compute）。
+ *
+ * 用途：证明 Java 侧读到的 mc_light_* 值与 light.cpp 的 BFS 引擎逐格一致
+ * （缓存没有把坐标/段指针搞错），而不是"看起来合理"的数字。
+ *
+ * @return 成功 = (chunks << 32) | mismatched_cells；失败 -1（未接线/抛异常）
+ */
+jlong JNICALL mc_jni_worldLightVerify(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldLightVerify()");
+    if (wd == nullptr || wd->store == nullptr) {
+        return -1;
+    }
+    int cx0 = 0;
+    int cz0 = 0;
+    int cx1 = 0;
+    int cz1 = 0;
+    if (mc_store_chunk_bounds(wd->store, &cx0, &cz0, &cx1, &cz1) == 0) {
+        return -1;
+    }
+    unsigned long long chunks = 0;
+    unsigned long long mismatched = 0;
+    auto count_diff = [](const std::uint8_t* a, const std::uint8_t* b) -> unsigned long long {
+        if (a == nullptr && b == nullptr) {
+            return 0;
+        }
+        if (a == nullptr || b == nullptr) {
+            return MC_LIGHT_SECTION_BYTES * 2ull; // 一边无数据：整段都算不一致
+        }
+        unsigned long long n = 0;
+        for (int i = 0; i < MC_LIGHT_SECTION_BYTES; ++i) {
+            if (a[i] == b[i]) {
+                continue;
+            }
+            n += ((a[i] & 0x0Fu) != (b[i] & 0x0Fu)) ? 1u : 0u;
+            n += (((a[i] >> 4) & 0x0Fu) != ((b[i] >> 4) & 0x0Fu)) ? 1u : 0u;
+        }
+        return n;
+    };
+    for (int cz = cz0; cz < cz1; ++cz) {
+        for (int cx = cx0; cx < cx1; ++cx) {
+            if (mc_store_has_chunk(wd->store, cx, cz) == 0) {
+                continue;
+            }
+            int err = 0;
+            mc_light_chunk* const cached = host_light_resolve(*wd, cx, cz, &err);
+            if (cached == nullptr) {
+                ++mismatched; // 缓存缺失本身计 1（调用方据此判失败）
+                continue;
+            }
+            const HostLightSlot& slot = wd->slots[light_slot_index(cx, cz)];
+            mc_light_chunk* const fresh = mc_light_create();
+            if (fresh == nullptr) {
+                ++mismatched;
+                continue;
+            }
+            bool ok = false;
+            if (slot.source == 1) {
+                const int rc = mc_light_load_region(fresh, wd->region_dir.c_str(), cx, cz);
+                ok = rc == MC_LIGHT_OK &&
+                     (mc_light_flags(fresh) & (MC_LIGHT_ALL_SKY | MC_LIGHT_ALL_BLOCK)) ==
+                         (MC_LIGHT_ALL_SKY | MC_LIGHT_ALL_BLOCK);
+            } else {
+                ok = mc_light_compute(fresh, wd->store, cx, cz) == MC_LIGHT_OK;
+            }
+            if (!ok) {
+                mc_light_destroy(fresh);
+                ++mismatched;
+                continue;
+            }
+            for (int s = 0; s < MC_LIGHT_SECTIONS; ++s) {
+                mismatched += count_diff(mc_light_sky(cached, s), mc_light_sky(fresh, s));
+                mismatched += count_diff(mc_light_block(cached, s), mc_light_block(fresh, s));
+            }
+            mc_light_destroy(fresh);
+            ++chunks;
+        }
+    }
+    return static_cast<jlong>((chunks << 32) | (mismatched & 0xFFFFFFFFull));
+    MC_JNI_GUARD_END(env, "mc_jni_worldLightVerify", -1)
+}
+
+#if defined(_MSC_VER)
+#pragma optimize("", off) // 恢复宿主 Debug 目标的默认 /Od（后续代码保持原行为）
+#endif
+
+// ---------------------------------------------------------------------------
+//  P1-05：Java → C++ PLAY 发包
+//
+//  Java 侧（com.mcchajian.rt.chat.MessageBridge）把 Adventure Component 编码成
+//  774 网络 NBT 字节后传进来，这里只加帧并写到目标连接。target=0 表示广播。
+//  返回实际写出成功的连接数；-1 表示参数/编码错误（不静默）。
+// ---------------------------------------------------------------------------
+jint JNICALL mc_jni_sendPlayPacket(JNIEnv* env, jclass, jint target, jint packet_id,
+                                   jbyteArray payload) {
+    MC_JNI_GUARD_BEGIN
+    if (env == nullptr || payload == nullptr) {
+        return -1;
+    }
+    // P-perf4-H4：0 连接快路 —— 没有任何 PLAY 连接时直接返回 0，连 Java byte[] 都不拷贝
+    // （sendMessage 在无玩家/进服前窗口走这里；原实现仍付 GetArrayLength+Region+vector）。
+    if (mc::net::play_slots_count() == 0) {
+        return 0;
+    }
+    const jsize length = env->GetArrayLength(payload);
+    // P-perf4-H4：thread-local 复用缓冲 —— 原实现每次调用都构造 std::vector
+    // （一次堆分配）。PLAY 消息是小包高频路径，容量在这里只增不减，稳态零分配。
+    static thread_local std::vector<std::uint8_t> bytes;
+    bytes.resize(static_cast<std::size_t>(length));
+    if (length > 0) {
+        env->GetByteArrayRegion(payload, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+            return -1;
+        }
+    }
+    const std::uint64_t sent = mc::net::play_send_encoded_packet(
+            static_cast<std::int32_t>(target), static_cast<std::int32_t>(packet_id),
+            bytes.empty() ? nullptr : bytes.data(), bytes.size());
+    return static_cast<jint>(sent > 0x7FFFFFFF ? 0x7FFFFFFF : sent);
+    MC_JNI_GUARD_END(env, "mc_jni_sendPlayPacket", -1)
+}
+
+jint JNICALL mc_jni_storeRollback_host(JNIEnv* env, jclass cls, jint x, jint y, jint z,
+                                       jint expected, jint prior) {
+    const jint restored = mc_jni_storeRollback(env, cls, x, y, z, expected, prior);
+    if (restored != 0) {
+        mc::net::play_broadcast_block_update(x, y, z, static_cast<std::uint32_t>(prior));
+    }
+    return restored;
+}
+
+void JNICALL mc_jni_queueBlockUpdate(JNIEnv*, jclass, jint x, jint y, jint z, jint state) {
+    if (state >= 0 && state <= 0xFFFF) {
+        mc::net::play_broadcast_block_update(x, y, z, static_cast<std::uint32_t>(state));
+    }
+}
+
+void JNICALL mc_jni_setPlayPluginChannels(JNIEnv* env, jclass, jobjectArray channels) {
+    MC_JNI_GUARD_BEGIN
+    if (channels == nullptr) return;
+    std::unordered_set<std::string> incoming;
+    const jsize count = env->GetArrayLength(channels);
+    for (jsize i = 0; i < count; ++i) {
+        auto name = static_cast<jstring>(env->GetObjectArrayElement(channels, i));
+        if (name == nullptr) return;
+        const char* text = env->GetStringUTFChars(name, nullptr);
+        if (text != nullptr) {
+            try {
+                incoming.emplace(text);
+            } catch (...) {
+                env->ReleaseStringUTFChars(name, text);
+                env->DeleteLocalRef(name);
+                throw;
+            }
+            env->ReleaseStringUTFChars(name, text);
+        }
+        env->DeleteLocalRef(name);
+        if (text == nullptr) return;
+    }
+    mc::net::play_plugin_channels(std::move(incoming));
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_setPlayPluginChannels")
+}
+
+jobjectArray JNICALL mc_jni_getPlayPluginChannels(JNIEnv* env, jclass, jint target) {
+    MC_JNI_GUARD_BEGIN
+    const auto channels = mc::net::play_plugin_listening_channels(target);
+    if (channels.empty()) return nullptr;
+    jclass string_class = env->FindClass("java/lang/String");
+    if (string_class == nullptr) return nullptr;
+    jobjectArray result = env->NewObjectArray(static_cast<jsize>(channels.size()), string_class, nullptr);
+    env->DeleteLocalRef(string_class);
+    if (result == nullptr) return nullptr;
+    for (std::size_t i = 0; i < channels.size(); ++i) {
+        jstring name = env->NewStringUTF(channels[i].c_str());
+        if (name == nullptr) return nullptr;
+        env->SetObjectArrayElement(result, static_cast<jsize>(i), name);
+        env->DeleteLocalRef(name);
+        if (env->ExceptionCheck()) return nullptr;
+    }
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_getPlayPluginChannels", nullptr)
+}
+
+void JNICALL mc_jni_sendPlayPluginMessage(JNIEnv* env, jclass, jint target,
+                                         jstring channel, jbyteArray data) {
+    MC_JNI_GUARD_BEGIN
+    if (target <= 0 || channel == nullptr || data == nullptr || mc::net::play_slots_count() == 0) return;
+    const jsize length = env->GetArrayLength(data);
+    if (static_cast<std::size_t>(length) > mc::net::kPlayClientboundCustomPayloadMax) return;
+    const char* text = env->GetStringUTFChars(channel, nullptr);
+    if (text == nullptr) return;
+    std::string key;
+    try {
+        key = text;
+    } catch (...) {
+        env->ReleaseStringUTFChars(channel, text);
+        throw;
+    }
+    env->ReleaseStringUTFChars(channel, text);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+    if (length != 0) {
+        env->GetByteArrayRegion(data, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return;
+    }
+    (void)mc::net::play_plugin_send(target, key, bytes.data(), bytes.size());
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_sendPlayPluginMessage")
+}
+
+void drain_play_plugin_messages(JNIEnv* env) {
+    struct Dispatch {
+        JNIEnv* env;
+        jclass bridge;
+        jmethodID receive;
+    } dispatch{env, env->FindClass("com/mcchajian/rt/messaging/PlayPluginMessaging"), nullptr};
+    if (dispatch.bridge != nullptr) {
+        dispatch.receive = env->GetStaticMethodID(dispatch.bridge, "receive", "(ILjava/lang/String;[B)V");
+    }
+    if (dispatch.receive == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    mc::net::play_plugin_messages_drain([](void* ctx, std::int32_t target, const std::string& channel,
+                                          const std::uint8_t* data, std::size_t length) {
+        const auto& d = *static_cast<Dispatch*>(ctx);
+        if (d.receive == nullptr) return;
+        JNIEnv* jni = d.env;
+        if (jni->PushLocalFrame(2) == JNI_OK) {
+            const auto size = static_cast<jsize>(length);
+            jstring name = jni->NewStringUTF(channel.c_str());
+            jbyteArray bytes = name != nullptr ? jni->NewByteArray(size) : nullptr;
+            if (bytes != nullptr && size != 0) {
+                jni->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte*>(data));
+            }
+            if (bytes != nullptr && !jni->ExceptionCheck()) {
+                jni->CallStaticVoidMethod(d.bridge, d.receive, static_cast<jint>(target), name, bytes);
+            }
+            jni->PopLocalFrame(nullptr);
+        }
+        if (jni->ExceptionCheck()) {
+            jni->ExceptionDescribe();
+            jni->ExceptionClear();
+        }
+    }, &dispatch);
+    if (dispatch.bridge != nullptr) env->DeleteLocalRef(dispatch.bridge);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+//  世界时间 JNI 接线（NativeBridge.worldtime* 的实现前提，声明见 jvm_host.h）
+// ---------------------------------------------------------------------------
+void set_host_worldtime(struct mc_worldtime* world_time) noexcept {
+    // 调用线程 = 宿主 tick 线程（main.cpp 在世界时间初始化后、bind_bridge 之前调用）。
+    // 先发布线程身份再发布指针：JNI 入口先读指针，读不到即判"未接线"。
+    g_host_worldtime_thread.store(std::this_thread::get_id(), std::memory_order_release);
+    g_host_worldtime.store(world_time, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+//  P1-12：世界数据通道接线（NativeBridge.worldBiome* / world*LightAt 的实现前提）
+// ---------------------------------------------------------------------------
+void set_host_world_data(struct mc_chunk_store* store, const char* region_dir) noexcept {
+    HostWorldData& wd = host_world_storage();
+    // 清空旧状态（幂等；重复调用以最后一次为准）：逐槽位释放 107 KB 光照块。
+    for (HostLightSlot& slot : wd.slots) {
+        if (slot.lc != nullptr) {
+            mc_light_destroy(slot.lc);
+        }
+        slot = HostLightSlot{};
+    }
+    wd.light_hits = 0;
+    wd.light_computes = 0;
+    wd.light_from_save = 0;
+    wd.light_misses = 0;
+    wd.light_failures = 0;
+    wd.biome_state = 0;
+    wd.biome_rc = 0;
+    wd.store = store;
+    wd.region_dir = (region_dir == nullptr) ? std::string() : std::string(region_dir);
+    // 调用线程 = 宿主 tick 线程（main.cpp 在 store 装载后、bind_bridge 之前调用）。
+    // store == nullptr -> 不发布通道（JNI 一律抛"未接线"，绝不返回编造值）。
+    g_host_world_data_thread.store(std::this_thread::get_id(), std::memory_order_release);
+    g_host_world_data.store(store == nullptr ? nullptr : &wd, std::memory_order_release);
+}
+
+void host_world_invalidate_light() noexcept {
+    HostWorldData* const wd = g_host_world_data.load(std::memory_order_acquire);
+    if (wd == nullptr) {
+        return;
+    }
+    // 只允许 tick 线程（写入路径本来就只在 tick 线程）：其它线程直接 no-op，
+    // 绝不与 tick 线程的查询/重算并发改槽位。
+    if (g_host_world_data_thread.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+        return;
+    }
+    for (HostLightSlot& slot : wd->slots) {
+        if (slot.lc != nullptr) {
+            mc_light_destroy(slot.lc);
+        }
+        slot = HostLightSlot{};
+    }
+}
+
+void release_host_world_data() noexcept {
+    host_world_invalidate_light();
+    g_host_world_data.store(nullptr, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+//  对外：AppCDS 规划 / dump 前置检查 / dump 收尾
+// ---------------------------------------------------------------------------
+bool cds_dump_requested() noexcept {
+#if defined(_WIN32)
+    const char* value = std::getenv("MCCHAJIAN_CDS_DUMP");
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+#else
+    return false;
+#endif
+}
+
+bool cds_dump_preflight(std::string& message) {
+    message.clear();
+#if defined(_WIN32)
+    if (env_or_empty("MCCHAJIAN_CDS") == "0") {
+        message = "cds dump skipped: disabled by MCCHAJIAN_CDS=0";
+        return false;
+    }
+    const CdsPaths paths = resolve_cds_paths();
+    if (!paths.ok) {
+        message = "cds dump skipped: cannot resolve module path";
+        return false;
+    }
+    CdsFileStat rt_jar;
+    CdsFileStat demo_jar;
+    if (!stat_file(paths.rt_jar, rt_jar) || !stat_file(paths.demo_jar, demo_jar)) {
+        message = "cds dump skipped: cds jars missing (" + paths.rt_jar + ")";
+        return false;
+    }
+    std::uint64_t rt_time = 0;
+    std::uint64_t demo_time = 0;
+    std::uint64_t genapi_time = 0;
+    if (!stat_dir_ctime(paths.rt_classes, rt_time)) {
+        message = "cds dump skipped: java/rt classes missing (" + paths.rt_classes + ")";
+        return false;
+    }
+    if (!stat_dir_ctime(paths.demo_classes, demo_time)) {
+        message = "cds dump skipped: java/demo classes missing (" + paths.demo_classes + ")";
+        return false;
+    }
+    if (!stat_dir_ctime(paths.genapi_classes, genapi_time)) {
+        message = "cds dump skipped: generated api classes missing";
+        return false;
+    }
+
+    // 快速判定：没有源码比 class 目录新、gen-api 目录未重建 → 直接 dump。
+    std::vector<CdsFileEntry> sources;
+    if (!collect_source_files(paths, sources)) {
+        message = "cds dump skipped: cannot scan java sources";
+        return false;
+    }
+    const std::string demo_prefix = "java\\demo\\src\\";
+    bool source_newer = false;
+    for (const CdsFileEntry& source : sources) {
+        const bool is_demo = source.rel.compare(0, demo_prefix.size(), demo_prefix) == 0;
+        if (source.mtime > (is_demo ? demo_time : rt_time)) {
+            source_newer = true;
+            break;
+        }
+    }
+    if (source_newer || genapi_time != 0) {
+        // 源码/gen-api 被重写过：用上一份归档清单里的内容指纹确认"内容没变"。
+        // （gen-registry -Verify 会用相同内容重写 BlockRegistry.java，mtime 变化
+        //   但内容不变 —— 这种情况必须允许重新 dump，否则 CDS 永远无法更新。）
+        std::string meta_text;
+        CdsMeta previous;
+        const bool have_previous = read_all_text(paths.meta, meta_text) &&
+                                   parse_meta(meta_text, previous);
+        if (source_newer) {
+            if (!have_previous) {
+                message = "cds dump skipped: java classes older than sources "
+                          "(run scripts/build-java-rt.ps1 before build-native)";
+                return false;
+            }
+            std::string reason;
+            if (!sources_match_meta(paths, previous, meta_text, reason)) {
+                message = "cds dump skipped: java sources changed (" + reason + ")";
+                return false;
+            }
+        }
+        std::string reason;
+        if (have_previous) {
+            if (!genapi_matches_meta(paths, previous, meta_text, reason)) {
+                message = "cds dump skipped: generated api classes changed (" + reason + ")";
+                return false;
+            }
+        } else {
+            // 首份归档：要求 gen-api 生成物比 java class 目录旧（即 java 构建在其后完成）。
+            std::vector<CdsFileEntry> gen_classes;
+            if (!collect_genapi_files(paths, gen_classes)) {
+                message = "cds dump skipped: cannot scan generated api classes";
+                return false;
+            }
+            for (const CdsFileEntry& gen : gen_classes) {
+                if (gen.mtime > rt_time) {
+                    message = "cds dump skipped: generated api classes newer than "
+                              "java classes (run build-java-rt after gen-api)";
+                    return false;
+                }
+            }
+        }
+    }
+    if (::CreateDirectoryA(paths.cds_dir.c_str(), nullptr) == 0 &&
+        ::GetLastError() != ERROR_ALREADY_EXISTS) {
+        message = "cds dump skipped: cannot create " + paths.cds_dir;
+        return false;
+    }
+    return true;
+#else
+    message = "cds not supported on this platform";
+    return false;
+#endif
+}
+
+CdsPlan plan_cds(const std::string& base_classpath,
+                 const std::string& runtime_classpath,
+                 bool custom_classpath,
+                 bool classpath_extended,
+                 bool dump_mode,
+                 bool probe) {
+    CdsPlan plan;
+    plan.classpath = runtime_classpath;
+#if defined(_WIN32)
+    const CdsPaths paths = resolve_cds_paths();
+    // 状态日志默认**完全静默**：默认 `40 --fast` 的 stdout+stderr 必须逐字不变
+    // （回退无 CDS 是正常路径，不是错误）。仅 --probe / MCCHAJIAN_CDS_DEBUG=1
+    // 时把启用/回退原因写到 stderr（不影响 stdout 行数）。
+    const bool verbose = probe || env_or_empty("MCCHAJIAN_CDS_DEBUG") == "1";
+    if (env_or_empty("MCCHAJIAN_CDS") == "0") {
+        if (verbose) {
+            plan.message = "[host] cds: disabled by MCCHAJIAN_CDS=0";
+        }
+        return plan;
+    }
+    if (custom_classpath) {
+        if (verbose) {
+            plan.message = "[host] cds: skipped (explicit --classes classpath)";
+        }
+        return plan;
+    }
+    if (classpath_extended) {
+        if (verbose) {
+            plan.message = "[host] cds: skipped (capability classpath extension)";
+        }
+        return plan;
+    }
+    if (!paths.ok) {
+        if (verbose) {
+            plan.message = "[host] cds fallback: cannot resolve module path";
+        }
+        return plan;
+    }
+    if (runtime_classpath.size() <= base_classpath.size() ||
+        runtime_classpath.compare(0, base_classpath.size(), base_classpath) != 0) {
+        if (verbose) {
+            plan.message = "[host] cds fallback: base classpath prefix mismatch";
+        }
+        return plan;
+    }
+    std::string jar_cp = paths.rt_jar + ";" + paths.demo_jar +
+                         runtime_classpath.substr(base_classpath.size());
+    normalize_win_separators(jar_cp);
+    const std::string log_env = env_or_empty("MCCHAJIAN_CDS_LOG");
+
+    if (dump_mode) {
+        std::uint64_t rt_time = 0;
+        std::uint64_t demo_time = 0;
+        std::uint64_t genapi_time = 0;
+        std::string jvm_dir;
+        if (!stat_dir_ctime(paths.rt_classes, rt_time) ||
+            !stat_dir_ctime(paths.demo_classes, demo_time) ||
+            !stat_dir_ctime(paths.genapi_classes, genapi_time) ||
+            !locate_jvm_dir(jvm_dir)) {
+            plan.message = "[host] cds dump skipped: cannot stat build dirs";
+            return plan;
+        }
+        (void)::CreateDirectoryA(paths.cds_dir.c_str(), nullptr);
+        plan.classpath = jar_cp;
+        plan.options.dump_archive = true;
+        plan.options.archive_path = paths.archive + ".tmp-" +
+            std::to_string(static_cast<unsigned long>(::GetCurrentProcessId()));
+        plan.options.jvm_log = !log_env.empty();
+        if (plan.options.jvm_log) {
+            plan.options.log_path = log_env;
+        }
+        plan.archive_final = paths.archive;
+        plan.meta_path = paths.meta;
+        plan.meta_text = build_meta_text(paths, current_dir(), jar_cp, jvm_dir, rt_time,
+                                         demo_time, genapi_time,
+                                         split_classpath(jar_cp));
+        if (plan.meta_text.empty()) {
+            plan.options.dump_archive = false;
+            plan.message = "[host] cds dump skipped: cannot hash java sources/generated classes";
+            return plan;
+        }
+        if (verbose) {
+            plan.message = "[host] cds dump: archive=" + paths.archive;
+        }
+        return plan;
+    }
+
+    std::string reason;
+    std::string final_cp;
+    if (!cds_assets_usable(paths, base_classpath, runtime_classpath, final_cp, reason)) {
+        if (verbose) {
+            plan.message = "[host] cds fallback: " + reason;
+        }
+        return plan;
+    }
+    plan.classpath = final_cp;
+    plan.options.use_archive = true;
+    plan.options.archive_path = paths.archive;
+    plan.options.jvm_log = !log_env.empty();
+    if (plan.options.jvm_log) {
+        plan.options.log_path = log_env;
+    }
+    if (verbose) {
+        CdsFileStat archive_stat;
+        (void)stat_file(paths.archive, archive_stat);
+        plan.message = "[host] cds: enabled archive=" + paths.archive +
+                       " (" + std::to_string(archive_stat.size) + " bytes)";
+    }
+    return plan;
+#else
+    (void)base_classpath;
+    (void)custom_classpath;
+    (void)classpath_extended;
+    (void)dump_mode;
+    (void)probe;
+    return plan;
+#endif
+}
+
+void cds_dump_finalize(const CdsPlan& plan) noexcept {
+#if defined(_WIN32)
+    if (!plan.options.dump_archive) {
+        return;
+    }
+    CdsFileStat archive_stat;
+    if (!stat_file(plan.options.archive_path, archive_stat) ||
+        archive_stat.size < kCdsMinArchiveBytes) {
+        std::fprintf(stderr, "[host] cds dump failed: archive not created (%s)\n",
+                     plan.options.archive_path.c_str());
+        std::remove(plan.options.archive_path.c_str());
+        return;
+    }
+    if (!archive_header_ok(plan.options.archive_path)) {
+        std::fprintf(stderr, "[host] cds dump failed: archive header invalid (%s)\n",
+                     plan.options.archive_path.c_str());
+        std::remove(plan.options.archive_path.c_str());
+        return;
+    }
+    // JVM 会把生成的归档标记为只读（-r-xr-xr-x）；替换旧归档前先清掉只读属性。
+    (void)::SetFileAttributesA(plan.archive_final.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (::MoveFileExA(plan.options.archive_path.c_str(), plan.archive_final.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        std::fprintf(stderr, "[host] cds dump failed: cannot publish archive (%s, err=%lu)\n",
+                     plan.archive_final.c_str(),
+                     static_cast<unsigned long>(::GetLastError()));
+        std::remove(plan.options.archive_path.c_str());
+        return;
+    }
+    // 发布后记录归档的 size/mtime（运行期据此发现归档被截断/覆盖）。
+    CdsFileStat published;
+    std::string meta_text = plan.meta_text;
+    if (stat_file(plan.archive_final, published)) {
+        meta_text += "archive=" + std::to_string(published.size) + "|" +
+                     std::to_string(published.mtime) + "\n";
+    }
+    if (!write_text_atomic(plan.meta_path, meta_text)) {
+        std::fprintf(stderr, "[host] cds dump failed: cannot write metadata (%s)\n",
+                     plan.meta_path.c_str());
+        return;
+    }
+    std::fprintf(stderr, "[host] cds dump complete: archive=%s bytes=%llu\n",
+                 plan.archive_final.c_str(),
+                 static_cast<unsigned long long>(archive_stat.size));
+#endif
+}
+
+JvmHost::~JvmHost() { destroy(); }
+
+bool JvmHost::create(const std::string& classpath, const CdsOptions& cds, std::string& error) {
+#if defined(_WIN32)
+    std::string jvm_dir;
+    if (!locate_jvm_dir(jvm_dir)) {
+        error = "jvm.dll not found (checked JAVA_HOME and PATH)";
+        return false;
+    }
+    const std::string jvm_path = jvm_dir + "/jvm.dll";
+    HMODULE jvm_module = ::LoadLibraryExA(jvm_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (jvm_module == nullptr) {
+        error = "LoadLibrary(" + jvm_path + ") failed: " +
+                std::to_string(static_cast<long>(::GetLastError()));
+        return false;
+    }
+    const FARPROC proc = ::GetProcAddress(jvm_module, "JNI_CreateJavaVM");
+    if (proc == nullptr) {
+        error = "JNI_CreateJavaVM not exported by " + jvm_path;
+        return false;
+    }
+    CreateJavaVmFn create_vm = nullptr;
+    static_assert(sizeof(create_vm) == sizeof(proc), "function pointer size mismatch");
+    std::memcpy(&create_vm, &proc, sizeof(create_vm));
+#endif
+
+    // 选项字符串必须在 JNI_CreateJavaVM 返回前保持有效。
+    std::vector<std::string> option_strings;
+    option_strings.reserve(3);
+    option_strings.push_back("-Djava.class.path=" + classpath);
+    option_strings.push_back("-Xmx256m");
+    option_strings.push_back("-Dmcchajian.plugin.class=com.mcchajian.demo.DemoPlugin");
+    // 宿主权威：ShadowMemory 只做 RegisterNatives 探针，不在 Java 侧加载库。
+    option_strings.push_back("-Dmcchajian.shadow.native.bound=true");
+    // 统一 UTF-8：C++ 侧 stdout 是 UTF-8，Java 侧默认跟随系统代码页（Windows 常为 GBK），
+    // 不统一会让插件中文日志/异常消息在混合输出里乱码。JDK19+ 用 stdout/stderr.encoding，
+    // 同时保留 file.encoding 兼容旧行为。
+    option_strings.push_back("-Dfile.encoding=UTF-8");
+    option_strings.push_back("-Dstdout.encoding=UTF-8");
+    option_strings.push_back("-Dstderr.encoding=UTF-8");
+    // 兼容层诊断：MCCHAJIAN_CLASSLOG=<file> 时把 JVM 类加载日志写到该文件
+    // （-Xlog:class+load=info；默认不设置 → JVM 选项/输出/行为逐字不变）。
+    // 用途：证明默认运行时 mixin/ASM/影子类根本没有被类加载。
+    {
+        const char* classlog = std::getenv("MCCHAJIAN_CLASSLOG");
+        if (classlog != nullptr && classlog[0] != '\0') {
+            option_strings.push_back(std::string("-Xlog:class+load=info:file=") + classlog);
+        }
+    }
+
+    // AppCDS：归档由 build-native.ps1 在构建期用同一 classpath 生成（dump 模式），
+    // 正常模式只有 plan_cds() 全部校验通过才会传 use_archive=true。
+    // 默认用 -Xlog:cds=off 抑制 JVM 的 cds warning 打到 stdout，保证默认 stdout
+    // 仍是 43 行；MCCHAJIAN_CDS_LOG=<file> 时才把 cds 日志写到该文件（诊断用）。
+    if (cds.use_archive) {
+        option_strings.push_back("-XX:SharedArchiveFile=" + cds.archive_path);
+        option_strings.push_back("-Xshare:auto");
+    }
+    if (cds.dump_archive) {
+        option_strings.push_back("-XX:ArchiveClassesAtExit=" + cds.archive_path);
+    }
+    if (cds.jvm_log) {
+        option_strings.push_back("-Xlog:cds=info:file=" + cds.log_path);
+    } else if (cds.use_archive) {
+        option_strings.push_back("-Xlog:cds=off");
+    }
+
+    std::vector<JavaVMOption> options(option_strings.size());
+    for (std::size_t i = 0; i < option_strings.size(); ++i) {
+        options[i].optionString = option_strings[i].data();
+        options[i].extraInfo = nullptr;
+    }
+
+    JavaVMInitArgs vm_args{};
+    vm_args.version = JNI_VERSION_1_8;
+    vm_args.nOptions = static_cast<jint>(options.size());
+    vm_args.options = options.data();
+    vm_args.ignoreUnrecognized = JNI_FALSE;
+
+#if defined(_WIN32)
+    jint rc = create_vm(&vm_, reinterpret_cast<void**>(&env_), &vm_args);
+#else
+    jint rc = JNI_CreateJavaVM(&vm_, reinterpret_cast<void**>(&env_), &vm_args);
+#endif
+    if (rc != JNI_OK) {
+        vm_ = nullptr;
+        env_ = nullptr;
+        error = "JNI_CreateJavaVM returned " + std::to_string(static_cast<int>(rc));
+        return false;
+    }
+    if (env_ == nullptr) {
+        error = "JNI_CreateJavaVM returned null JNIEnv";
+        return false;
+    }
+    return true;
+}
+
+bool JvmHost::bind_bridge(std::string& error) {
+    if (env_ == nullptr) {
+        error = "JVM not created";
+        return false;
+    }
+
+    jclass local = env_->FindClass("com/mcchajian/rt/NativeBridge");
+    if (local == nullptr) {
+        error = "class com/mcchajian/rt/NativeBridge not found";
+        return false;
+    }
+
+    JNINativeMethod methods[] = {
+        {const_cast<char*>("abiVersion"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_abiVersion)},
+        {const_cast<char*>("readTicks"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_readTicks)},
+        {const_cast<char*>("storeGet"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_storeGet_host)},
+        {const_cast<char*>("storeSet"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeSet_host)},
+        {const_cast<char*>("storeApplySilent"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeApplySilent)},
+        {const_cast<char*>("storeRollback"), const_cast<char*>("(IIIII)I"), to_jni_fn(&mc_jni_storeRollback_host)},
+        {const_cast<char*>("queueBlockUpdate"), const_cast<char*>("(IIII)V"), to_jni_fn(&mc_jni_queueBlockUpdate)},
+        {const_cast<char*>("entitySpawn"), const_cast<char*>("(IDDDD)I"), to_jni_fn(&mc_jni_entitySpawn)},
+        {const_cast<char*>("entityDamage"), const_cast<char*>("(ID)I"), to_jni_fn(&mc_jni_entityDamage)},
+        {const_cast<char*>("entitySetHealth"), const_cast<char*>("(ID)V"), to_jni_fn(&mc_jni_entitySetHealth)},
+        {const_cast<char*>("entityDespawn"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_entityDespawn)},
+        // 事件生产者修复：网络 entity_id → Java 实体池槽绑定 / 伤害取消回滚
+        {const_cast<char*>("playerBindSlot"), const_cast<char*>("(II)V"), to_jni_fn(&mc_jni_playerBindSlot)},
+        {const_cast<char*>("combatRestoreHealth"), const_cast<char*>("(IDZ)V"), to_jni_fn(&mc_jni_combatRestoreHealth)},
+        {const_cast<char*>("submit"), const_cast<char*>("(JJJ)J"), to_jni_fn(&mc_jni_submit)},
+        // P16（R27）：Java 在 plugin.onTick 后、drainEvents 前显式 drain 直写通知环
+        {const_cast<char*>("drainWrites"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_storeDrainWrites)},
+        // P0 持久化：Java World.save() -> 只写 store 脏区块（与停服写回同一路径）
+        {const_cast<char*>("worldSave"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldSave)},
+        // P17：世界时间 / 天气（宿主 tick 线程独占的 mc_worldtime 状态机）
+        {const_cast<char*>("worldtimeSetDayTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetDayTime)},
+        {const_cast<char*>("worldtimeSetFullTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetFullTime)},
+        {const_cast<char*>("worldtimeDayTime"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldtimeDayTime)},
+        {const_cast<char*>("worldtimeFullTime"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldtimeFullTime)},
+        // 低危 #1：原版 gameTime（level.dat Time；与 total dayTime 独立）
+        {const_cast<char*>("worldtimeGameTime"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldtimeGameTime)},
+        {const_cast<char*>("worldtimeSetWeather"), const_cast<char*>("(ZZJJ)V"), to_jni_fn(&mc_jni_worldtimeSetWeather)},
+        {const_cast<char*>("worldtimeAdvanceTime"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldtimeAdvanceTime)},
+        {const_cast<char*>("worldtimeSetAdvanceTime"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldtimeSetAdvanceTime)},
+        {const_cast<char*>("worldtimeCommandWeather"), const_cast<char*>("(II)V"), to_jni_fn(&mc_jni_worldtimeCommandWeather)},
+        {const_cast<char*>("worldDifficulty"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldDifficulty)},
+        {const_cast<char*>("worldSetDifficulty"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldSetDifficulty)},
+        {const_cast<char*>("worldtimeClearWeather"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_worldtimeClearWeather)},
+        // P1-05：Java → C++ PLAY 发包（target=0 广播；返回写出连接数；-1=参数错误）
+        {const_cast<char*>("sendPlayPacket"), const_cast<char*>("(II[B)I"), to_jni_fn(&mc_jni_sendPlayPacket)},
+        {const_cast<char*>("setPlayPluginChannels"), const_cast<char*>("([Ljava/lang/String;)V"), to_jni_fn(&mc_jni_setPlayPluginChannels)},
+        {const_cast<char*>("getPlayPluginChannels"), const_cast<char*>("(I)[Ljava/lang/String;"), to_jni_fn(&mc_jni_getPlayPluginChannels)},
+        {const_cast<char*>("sendPlayPluginMessage"), const_cast<char*>("(ILjava/lang/String;[B)V"), to_jni_fn(&mc_jni_sendPlayPluginMessage)},
+        // P1-12：世界群系 / 光照（数据源 = store + attrs side 表 + light BFS 引擎）
+        {const_cast<char*>("worldBiomeAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBiomeAt)},
+        {const_cast<char*>("worldBiomeKey"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBiomeKey)},
+        {const_cast<char*>("worldSkyLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldSkyLightAt)},
+        {const_cast<char*>("worldBlockLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBlockLightAt)},
+        {const_cast<char*>("worldLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldLightAt)},
+        {const_cast<char*>("worldLightCacheStats"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldLightCacheStats)},
+        {const_cast<char*>("worldLightVerify"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldLightVerify)},
+    };
+
+    const jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
+    env_->DeleteLocalRef(local);
+    if (rc != JNI_OK) {
+        error = "RegisterNatives returned " + std::to_string(static_cast<int>(rc));
+        return false;
+    }
+    // 事件生产者修复：把 host 侧"网络 entity_id → Java McPlayer 池槽"查询注入 bridge
+    // 的网络攻击结算路径（acceptor.cpp 的 combat_net_tick 用函数指针调用，不链接 host 符号）。
+    mc_bridge_set_host_player_slot_provider(&mc_host_player_pool_slot);
+    return true;
+}
+
+bool JvmHost::start(std::uint64_t base_address, bool prepare_network_dispatch, std::string& error) {
+    if (env_ == nullptr) {
+        error = "JVM not created";
+        return false;
+    }
+
+    jclass local = env_->FindClass("com/mcchajian/rt/Bootstrap");
+    if (local == nullptr) {
+        error = "class com/mcchajian/rt/Bootstrap not found";
+        return false;
+    }
+    bootstrap_class_ = static_cast<jclass>(env_->NewGlobalRef(local));
+    env_->DeleteLocalRef(local);
+    if (bootstrap_class_ == nullptr) {
+        error = "NewGlobalRef(Bootstrap) failed";
+        return false;
+    }
+
+    start_method_ = env_->GetStaticMethodID(bootstrap_class_, "start", "(J)V");
+    if (start_method_ == nullptr) {
+        error = "Bootstrap.start(J)V not found";
+        return false;
+    }
+    on_tick_method_ = env_->GetStaticMethodID(bootstrap_class_, "onTick", "(J)V");
+    if (on_tick_method_ == nullptr) {
+        error = "Bootstrap.onTick(J)V not found";
+        return false;
+    }
+    shutdown_method_ = env_->GetStaticMethodID(bootstrap_class_, "shutdown", "()V");
+    if (shutdown_method_ == nullptr) {
+        error = "Bootstrap.shutdown()V not found";
+        return false;
+    }
+
+    env_->CallStaticVoidMethod(bootstrap_class_, start_method_, static_cast<jlong>(base_address));
+    if (check_exception("exception from Bootstrap.start", error)) {
+        return false;
+    }
+    if (prepare_network_dispatch) {
+        const jmethodID prepare = env_->GetStaticMethodID(bootstrap_class_, "prepareNetworkDispatch", "()V");
+        if (prepare == nullptr) {
+            error = "Bootstrap.prepareNetworkDispatch()V not found";
+            return false;
+        }
+        env_->CallStaticVoidMethod(bootstrap_class_, prepare);
+        if (check_exception("exception from Bootstrap.prepareNetworkDispatch", error)) {
+            return false;
+        }
+    }
+    managed_placement_method_ = env_->GetStaticMethodID(bootstrap_class_,
+        "allowManagedPlacement", "(IIIIIIIII)Z");
+    if (env_->ExceptionCheck()) env_->ExceptionClear();
+    managed_break_method_ = env_->GetStaticMethodID(bootstrap_class_, "decideManagedBreak", "(IIIIIZ)I");
+    if (env_->ExceptionCheck()) env_->ExceptionClear();
+    after_managed_break_method_ = env_->GetStaticMethodID(bootstrap_class_, "afterManagedBreak", "()V");
+    if (env_->ExceptionCheck()) env_->ExceptionClear();
+    mc::net::managed_placement_enable(managed_placement_method_ != nullptr,
+                                       managed_break_method_ != nullptr);
+    return true;
+}
+
+bool JvmHost::tick(std::uint64_t tick_index, std::string& error) {
+    if (env_ == nullptr || bootstrap_class_ == nullptr || on_tick_method_ == nullptr) {
+        error = "JVM not ready for onTick";
+        return false;
+    }
+
+    env_->CallStaticVoidMethod(bootstrap_class_, on_tick_method_, static_cast<jlong>(tick_index));
+    if (check_exception("exception from Bootstrap.onTick", error)) {
+        return false;
+    }
+    if ((managed_placement_method_ || managed_break_method_) && mc::net::managed_placement_pending()) {
+        try {
+            mc::net::managed_placement_drain([](void* context, int x, int y, int z,
+                    int before, int after, int entity, int item, int face, int count) {
+                auto& host = *static_cast<JvmHost*>(context);
+                if (!host.managed_placement_method_) return false;
+                JNIEnv* env = host.env_;
+                const jvalue args[] = {{.i = x}, {.i = y}, {.i = z}, {.i = before},
+                    {.i = after}, {.i = entity}, {.i = item}, {.i = face}, {.i = count}};
+                const auto decision = env->CallStaticBooleanMethodA(host.bootstrap_class_,
+                    host.managed_placement_method_, args);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionDescribe();
+                    env->ExceptionClear();
+                    return false;
+                }
+                return decision == JNI_TRUE;
+            }, [](void* context, int x, int y, int z, int before, int entity, bool creative) -> int {
+                auto& host = *static_cast<JvmHost*>(context);
+                if (!host.managed_break_method_) return 0;
+                const jvalue args[] = {{.i = x}, {.i = y}, {.i = z}, {.i = before},
+                    {.i = entity}, {.z = static_cast<jboolean>(creative ? JNI_TRUE : JNI_FALSE)}};
+                const auto decision = host.env_->CallStaticIntMethodA(host.bootstrap_class_,
+                    host.managed_break_method_, args);
+                if (host.has_pending_exception()) {
+                    host.describe_and_clear_exception();
+                    return 0;
+                }
+                return static_cast<int>(decision);
+            }, [](void* context) {
+                auto& host = *static_cast<JvmHost*>(context);
+                if (!host.after_managed_break_method_) return;
+                host.env_->CallStaticVoidMethod(host.bootstrap_class_, host.after_managed_break_method_);
+                host.describe_and_clear_exception();
+            }, this);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[managed-block] tick dispatch failed: %s\n", e.what());
+        }
+    }
+    if (mc::net::play_plugin_messages_pending()) {
+        try {
+            drain_play_plugin_messages(env_);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[plugin-message] tick dispatch failed: %s\n", e.what());
+        }
+    }
+    return true;
+}
+
+bool JvmHost::run_world_api_probe(std::string& error) {
+    if (env_ == nullptr) {
+        error = "JVM not created";
+        return false;
+    }
+    jclass local = env_->FindClass("com/mcchajian/rt/bukkit/McWorld");
+    if (local == nullptr) {
+        error = "class com.mcchajian.rt.bukkit.McWorld not found";
+        return false;
+    }
+    const jmethodID probe = env_->GetStaticMethodID(local, "worldApiSelfTest", "()V");
+    if (probe == nullptr) {
+        env_->DeleteLocalRef(local);
+        error = "McWorld.worldApiSelfTest()V not found";
+        return false;
+    }
+    env_->CallStaticVoidMethod(local, probe);
+    env_->DeleteLocalRef(local);
+    if (env_->ExceptionCheck() == JNI_TRUE) {
+        // 保留挂起异常交给 main.cpp 的 describe_and_clear_exception() 打印完整栈。
+        error = "exception from McWorld.worldApiSelfTest";
+        return false;
+    }
+    return true;
+}
+
+void JvmHost::shutdown() noexcept {
+    mc::net::managed_placement_enable(false);
+    if (env_ != nullptr && bootstrap_class_ != nullptr && shutdown_method_ != nullptr) {
+        env_->CallStaticVoidMethod(bootstrap_class_, shutdown_method_);
+        if (env_->ExceptionCheck() == JNI_TRUE) {
+            env_->ExceptionClear();
+        }
+    }
+    mc::net::play_plugin_messages_stop();
+}
+
+void JvmHost::destroy() noexcept {
+    if (env_ != nullptr && bootstrap_class_ != nullptr) {
+        env_->DeleteGlobalRef(bootstrap_class_);
+    }
+    bootstrap_class_ = nullptr;
+    start_method_ = nullptr;
+    on_tick_method_ = nullptr;
+    managed_placement_method_ = nullptr;
+    managed_break_method_ = nullptr;
+    after_managed_break_method_ = nullptr;
+    shutdown_method_ = nullptr;
+
+    if (vm_ != nullptr) {
+        vm_->DestroyJavaVM();
+    }
+    vm_ = nullptr;
+    env_ = nullptr;
+}
+
+bool JvmHost::has_pending_exception() noexcept {
+    return env_ != nullptr && env_->ExceptionCheck() == JNI_TRUE;
+}
+
+void JvmHost::describe_and_clear_exception() noexcept {
+    if (env_ != nullptr && env_->ExceptionCheck() == JNI_TRUE) {
+        env_->ExceptionDescribe();
+        env_->ExceptionClear();
+    }
+}
+
+bool JvmHost::check_exception(const char* context, std::string& error) {
+    if (has_pending_exception()) {
+        error = context;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+//  bind_shadow：把 gen_nms.shadow.ShadowMemory 的 7 个 native 方法绑定到
+//  mc_shadow_* C API（宿主权威，Java 侧零 System.load）。
+//  兼容层懒加载：shadow_requested==false 时立即返回（零探测/零绑定/零日志）。
+//  请求了但影子类不在 classpath 上时返回 true 只记日志 —— 未构建影子树的机器照样跑。
+// ---------------------------------------------------------------------------
+bool JvmHost::bind_shadow(bool shadow_requested, std::string& error) {
+    if (env_ == nullptr) {
+        error = "JVM not created";
+        return false;
+    }
+    // 兼容层懒加载：没请求影子能力时不探测类、不 RegisterNatives、不打日志。
+    // 这正是"默认运行 stdout/stderr 逐字不变"的关键（无 shadow classes absent 行）。
+    if (!shadow_requested) {
+        return true;
+    }
+    jclass local = env_->FindClass("gen_nms/shadow/ShadowMemory");
+    if (local == nullptr) {
+        env_->ExceptionClear();
+        std::fprintf(stderr,
+                     "[host] shadow classes absent, ShadowMemory natives not bound\n");
+        return true;
+    }
+    JNINativeMethod methods[7] = {
+        {const_cast<char*>("nAlloc"), const_cast<char*>("(I)J"), to_jni_fn(&mc_jni_shadowAlloc)},
+        {const_cast<char*>("nFree"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_shadowFree)},
+        {const_cast<char*>("nPoolUsed"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolUsed)},
+        {const_cast<char*>("nPoolPeak"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolPeak)},
+        {const_cast<char*>("nPoolAllocs"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolAllocs)},
+        {const_cast<char*>("nPoolFrees"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowPoolFrees)},
+        {const_cast<char*>("nJniCalls"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_shadowJniCalls)},
+    };
+    const jint rc = env_->RegisterNatives(local, methods, 7);
+    env_->DeleteLocalRef(local);
+    if (rc != JNI_OK) {
+        error = "RegisterNatives(ShadowMemory) returned " +
+                std::to_string(static_cast<int>(rc));
+        return false;
+    }
+    std::fprintf(stderr, "[host] ShadowMemory natives bound (7 methods)\n");
+
+    // C 类影子方法的 C++ 分发表：绑定 ShadowDispatch 的 native 入口（宿主权威）。
+    const int dispatch_bound = mc_shadow_dispatch_bind_jni(env_);
+    if (dispatch_bound < 0) {
+        error = "shadow dispatch bind failed";
+        return false;
+    }
+    std::fprintf(stderr, "[host] ShadowDispatch natives bound (%d, table=%u)\n",
+                 dispatch_bound, mc_shadow_dispatch_table_size());
+    return true;
+}
+
+} // namespace mcchajian::host

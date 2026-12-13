@@ -1,0 +1,65 @@
+package org.bukkit;
+
+public final class GameRules {
+    public static final org.bukkit.GameRule<java.lang.Boolean> ADVANCE_TIME = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> ADVANCE_WEATHER = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> ALLOW_ENTERING_NETHER_USING_PORTALS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> BLOCK_DROPS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> BLOCK_EXPLOSION_DROP_DECAY = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> COMMAND_BLOCK_OUTPUT = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> COMMAND_BLOCKS_WORK = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> DROWNING_DAMAGE = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> ELYTRA_MOVEMENT_CHECK = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> ENDER_PEARLS_VANISH_ON_DEATH = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> ENTITY_DROPS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> FALL_DAMAGE = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> FIRE_DAMAGE = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> FIRE_SPREAD_RADIUS_AROUND_PLAYER = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> FORGIVE_DEAD_PLAYERS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> FREEZE_DAMAGE = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> GLOBAL_SOUND_EVENTS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> IMMEDIATE_RESPAWN = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> KEEP_INVENTORY = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> LAVA_SOURCE_CONVERSION = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> LIMITED_CRAFTING = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> LOCATOR_BAR = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> LOG_ADMIN_COMMANDS = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> MAX_BLOCK_MODIFICATIONS = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> MAX_COMMAND_FORKS = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> MAX_COMMAND_SEQUENCE_LENGTH = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> MAX_ENTITY_CRAMMING = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> MAX_MINECART_SPEED = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> MAX_SNOW_ACCUMULATION_HEIGHT = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> MOB_DROPS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> MOB_EXPLOSION_DROP_DECAY = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> MOB_GRIEFING = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> NATURAL_HEALTH_REGENERATION = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> PLAYER_MOVEMENT_CHECK = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> PLAYERS_NETHER_PORTAL_CREATIVE_DELAY = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> PLAYERS_NETHER_PORTAL_DEFAULT_DELAY = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> PLAYERS_SLEEPING_PERCENTAGE = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> PROJECTILES_CAN_BREAK_BLOCKS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> PVP = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> RAIDS = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> RANDOM_TICK_SPEED = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> REDUCED_DEBUG_INFO = null;
+    public static final org.bukkit.GameRule<java.lang.Integer> RESPAWN_RADIUS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SEND_COMMAND_FEEDBACK = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SHOW_ADVANCEMENT_MESSAGES = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SHOW_DEATH_MESSAGES = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPAWN_MOBS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPAWN_MONSTERS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPAWN_PATROLS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPAWN_PHANTOMS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPAWN_WANDERING_TRADERS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPAWN_WARDENS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPAWNER_BLOCKS_WORK = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPECTATORS_GENERATE_CHUNKS = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> SPREAD_VINES = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> TNT_EXPLODES = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> TNT_EXPLOSION_DROP_DECAY = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> UNIVERSAL_ANGER = null;
+    public static final org.bukkit.GameRule<java.lang.Boolean> WATER_SOURCE_CONVERSION = null;
+    public GameRules() throws java.lang.Throwable { throw new UnsupportedOperationException("stub"); }
+    private static <T extends java.lang.Object> org.bukkit.GameRule<T> getRule(java.lang.String p0) { throw new UnsupportedOperationException("stub"); }
+}

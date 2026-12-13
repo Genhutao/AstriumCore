@@ -1,0 +1,2994 @@
+{
+  "schema": 1,
+  "tool": "tools/gap-audit/gap_audit.py",
+  "tool_version": "1.0.0",
+  "generated_at": "2026-12-10T23:06:40+08:00",
+  "generated_by": "python tools/gap-audit/gap_audit.py baseline --reason \"...\"",
+  "note": "P3-06 缺口门禁基线（可提交）。门禁规则见 tools/gap-audit/README.md 与 scripts/verify-gap.ps1：UOE 抛出点 / 静默假值 / 空实现只许减不许增；新增 TODO/FIXME 仅 WARN。任何 UOE 增加都必须同时更新本文件并在这里的 history 写清理由。扫描根严格为 java/rt/src + native/src。",
+  "scan_roots": {
+    "java": "java/rt/src",
+    "native": "native/src",
+    "java_files": 391,
+    "native_files": 110
+  },
+  "metrics": {
+    "uoe_occurrences_raw": 1202,
+    "uoe_occurrences_code": 1138,
+    "uoe_comment_only": 64,
+    "uoe_sites": 1097,
+    "uoe_sites_honest": 1097,
+    "uoe_sites_honest_strong": 1016,
+    "uoe_sites_honest_context": 81,
+    "uoe_sites_bare": 0,
+    "uoe_non_site_refs": 41,
+    "silent_fake_returns_allowed": 38,
+    "silent_fake_returns_unallowed": 0,
+    "silent_fake_returns_documented": 44,
+    "empty_impls_allowed": 120,
+    "empty_impls_unallowed": 0,
+    "empty_impls_documented": 57,
+    "constructors_excluded": 137,
+    "debt_markers_total": 81,
+    "debt_markers_by_kind": {
+      "TODO": 3,
+      "FIXME": 0,
+      "XXX": 0,
+      "HACK": 0,
+      "未实现": 78,
+      "后续优化": 0,
+      "待完善": 0,
+      "待实现": 0,
+      "待补": 0
+    }
+  },
+  "uoe_by_package": {
+    "com.mcchajian.rt.*": 985,
+    "io.papermc.paper.datacomponent": 3,
+    "native/src/bridge": 2,
+    "net.minecraftforge.*": 11,
+    "net.neoforged.*": 1,
+    "org.bukkit.*": 200
+  },
+  "uoe_sites_by_package": {
+    "com.mcchajian.rt.*": 927,
+    "io.papermc.paper.datacomponent": 3,
+    "native/src/bridge": 1,
+    "net.minecraftforge.*": 7,
+    "net.neoforged.*": 1,
+    "org.bukkit.*": 158
+  },
+  "uoe_by_file": {
+    "java/rt/src/com/mcchajian/rt/BlockRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/Bootstrap.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/BridgeLayout.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/EventRing.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/McPlugin.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/NativeBridge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/RegAttrs.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/ShmLayout.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/UnsafeAccess.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/WorldView.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/boss/BossBridge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/boss/BossRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/boss/BossSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/boss/BossWire.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/boss/McBossBar.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/boss/McKeyedBossBar.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/BukkitBridge.java": {
+      "raw": 5,
+      "code": 4,
+      "sites": 4
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McBiome.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McBiomeRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McBlock.java": {
+      "raw": 33,
+      "code": 30,
+      "sites": 30
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McBlockPlaceEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McBlockState.java": {
+      "raw": 4,
+      "code": 2,
+      "sites": 1
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McOfflinePlayer.java": {
+      "raw": 5,
+      "code": 4,
+      "sites": 2
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McPlayer.java": {
+      "raw": 269,
+      "code": 268,
+      "sites": 268
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McPluginManager.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McServer.java": {
+      "raw": 140,
+      "code": 135,
+      "sites": 135
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McWorld.java": {
+      "raw": 316,
+      "code": 313,
+      "sites": 307
+    },
+    "java/rt/src/com/mcchajian/rt/bukkit/McWorldBorder.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/capability/AstriumNativeCapability.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/capability/BukkitPluginsCapability.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/capability/Capability.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/capability/CapabilityRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/capability/FabricModsCapability.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/capability/ShadowLayerCapability.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ChatBridge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ChatBridgeDemo.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ChatDispatcher.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ChatParticipant.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ChatPlayer.java": {
+      "raw": 6,
+      "code": 5,
+      "sites": 4
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ChatSelfTest.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ChatViewer.java": {
+      "raw": 3,
+      "code": 2,
+      "sites": 1
+    },
+    "java/rt/src/com/mcchajian/rt/chat/ComponentJson.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/DefaultChatRenderer.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/MessageBridge.java": {
+      "raw": 2,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/MessageSelfTest.java": {
+      "raw": 3,
+      "code": 3,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/chat/MessageWire.java": {
+      "raw": 5,
+      "code": 3,
+      "sites": 3
+    },
+    "java/rt/src/com/mcchajian/rt/command/BuiltinCommands.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/CommandBridge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/CommandExecutionSelfTest.java": {
+      "raw": 6,
+      "code": 6,
+      "sites": 5
+    },
+    "java/rt/src/com/mcchajian/rt/command/CommandRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/CommandSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/CommandSuggestions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/McConsoleCommandSender.java": {
+      "raw": 4,
+      "code": 4,
+      "sites": 3
+    },
+    "java/rt/src/com/mcchajian/rt/command/PluginYmlCommands.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/PluginYmlManifest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/TabCompletion.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/BuiltinCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/BuiltinCommandAdapter.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/BuiltinCommandRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/ClearCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/CommandSupport.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/GameModeCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/GiveCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/HelpCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/KillCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/ListCommand.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/SayCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/SeedCommand.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/SpawnPointCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/TeleportCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/TimeCommand.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/builtin/UnimplementedCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/command/probe/CommandProbePlugin.java": {
+      "raw": 5,
+      "code": 5,
+      "sites": 5
+    },
+    "java/rt/src/com/mcchajian/rt/config/PluginConfigStore.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/config/ServerProperties.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/config/ServerSpigot.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/config/WhitelistSource.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/entity/CombatProbe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/entity/CombatState.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/entity/EntityProbe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/entity/McEntity.java": {
+      "raw": 70,
+      "code": 69,
+      "sites": 69
+    },
+    "java/rt/src/com/mcchajian/rt/entity/McItem.java": {
+      "raw": 68,
+      "code": 68,
+      "sites": 68
+    },
+    "java/rt/src/com/mcchajian/rt/event/BlockEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/event/Event.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/event/EventBus.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/event/Listener.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/event/TickEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/ComponentTypeImpl.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/InventoryBridge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/InventoryDefaults.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/InventoryLayout.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/InventorySelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/ItemComponentCodec.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/ItemMetaImpl.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 1
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/ItemMetaSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/ItemRegistryIds.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/McPersistentDataContainer.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/Nbt.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/PdcView.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/inventory/PlayerInventoryImpl.java": {
+      "raw": 2,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/CallbackInfo.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinApplication.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinConfig.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinConfigParser.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinDispatch.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinException.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinInfo.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinScanner.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinSide.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinTransformer.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/MixinVerifier.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/ShadowClassLoader.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/ShadowSource.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/UnsupportedMixinFeatureException.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/At.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/Inject.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/Mixin.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/ModifyArg.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/ModifyConstant.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/ModifyVariable.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/Overwrite.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/Redirect.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/annotation/Shadow.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mixin/selftest/MixinSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/AnnotationScanner.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/FabricApiClassLoader.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/FabricApiEvents.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/FabricApiStubs.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/FabricApiSurface.java": {
+      "raw": 5,
+      "code": 4,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/FabricApiSurfaceData.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/Json.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModClassLoader.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModDependencyResolver.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModDiscoverer.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModException.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModLoader.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModLoaderType.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModMetadata.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ModMixinBinder.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/NamespaceShadowLayers.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/ShadowNamespace.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/Toml.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/VersionRange.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/ApiAudit.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/ConsumerTypeResolver.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/EventBusCore.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/ForgeApiSurface.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/ForgeFailure.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/ForgeModContext.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/ForgeRuntime.java": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/mod/forge/SubscriberScanner.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/permission/BuiltinPermissions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/permission/OpsJsonSource.java": {
+      "raw": 2,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/com/mcchajian/rt/permission/OpsOperator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/permission/PermissionGroup.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/permission/PermissionSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/permission/PermissionService.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/permission/PermissionsYml.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/permission/PluginYmlPermissions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/player/PlayerRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/playerdata/McBanEntry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/playerdata/McBanList.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/playerdata/NativePlayerData.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/playerdata/PlayerAccounts.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/playerdata/PlayerBans.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/playerdata/PlayerDataSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/playerdata/PlayerStatistics.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/plugin/PluginLoader.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/plugin/PluginManifest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/plugin/ResourcePackBridge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/plugin/ResourcePackConfig.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/plugin/ResourcePackSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/plugin/ResourcePackWire.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/recipe/KeyedRecipe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/recipe/NamespacedKeySelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/recipe/RecipeRegistry.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/com/mcchajian/rt/recipe/RecipeSelfTest.java": {
+      "raw": 4,
+      "code": 4,
+      "sites": 1
+    },
+    "java/rt/src/com/mcchajian/rt/recipe/RecipeTable.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scheduler/McScheduler.java": {
+      "raw": 10,
+      "code": 9,
+      "sites": 9
+    },
+    "java/rt/src/com/mcchajian/rt/scheduler/McTask.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scheduler/McWorker.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scheduler/SchedulerSelfTest.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/McCriteria.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/McObjective.java": {
+      "raw": 4,
+      "code": 4,
+      "sites": 4
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/McScore.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/McScoreboard.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/McScoreboardManager.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/McTeam.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/PlayerInfoWire.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/ScoreboardBridge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/ScoreboardSelfTest.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/ScoreboardWire.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/scoreboard/TeamParameters.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/com/mcchajian/rt/store/StoreView.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/io/papermc/paper/datacomponent/DataComponentTypes.java": {
+      "raw": 3,
+      "code": 3,
+      "sites": 3
+    },
+    "java/rt/src/net/minecraftforge/api/distmarker/Dist.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/api/distmarker/OnlyIn.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/common/MinecraftForge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/eventbus/EventBus.java": {
+      "raw": 3,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/net/minecraftforge/eventbus/api/BusBuilder.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/eventbus/api/Event.java": {
+      "raw": 4,
+      "code": 3,
+      "sites": 3
+    },
+    "java/rt/src/net/minecraftforge/eventbus/api/EventListener.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/eventbus/api/EventPriority.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/eventbus/api/GenericEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/eventbus/api/IEventBus.java": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/eventbus/api/SubscribeEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/ModContainer.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/ModList.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/ModLoadingContext.java": {
+      "raw": 3,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/net/minecraftforge/fml/common/Mod.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/config/IConfigSpec.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/config/ModConfig.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/event/IModBusEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/event/lifecycle/FMLClientSetupEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/event/lifecycle/FMLCommonSetupEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/event/lifecycle/FMLDedicatedServerSetupEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/event/lifecycle/FMLLoadCompleteEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/event/lifecycle/ModLifecycleEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/event/lifecycle/ParallelDispatchEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/fml/javafmlmod/FMLJavaModLoadingContext.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/registries/DeferredRegister.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/registries/ForgeRegistries.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/registries/IForgeRegistry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/registries/RegisterEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/minecraftforge/registries/RegistryObject.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/api/distmarker/Dist.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/api/distmarker/OnlyIn.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/bus/EventBus.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/net/neoforged/bus/api/BusBuilder.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/bus/api/Event.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/bus/api/EventPriority.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/bus/api/GenericEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/bus/api/ICancellableEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/bus/api/IEventBus.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/bus/api/SubscribeEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/ModContainer.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/ModList.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/ModLoadingContext.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/common/EventBusSubscriber.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/common/Mod.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/event/IModBusEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/event/ParallelDispatchEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/event/lifecycle/FMLClientSetupEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/event/lifecycle/FMLCommonSetupEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/event/lifecycle/FMLDedicatedServerSetupEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/event/lifecycle/FMLLoadCompleteEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/fml/javafmlmod/FMLJavaModLoadingContext.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/neoforge/common/NeoForge.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/neoforge/registries/DeferredHolder.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/neoforge/registries/DeferredRegister.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/neoforge/registries/NeoForgeRegistries.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/neoforge/registries/RegisterEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/net/neoforged/neoforge/registries/RegistryHandle.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/Art.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/BanEntry.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/BanList.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/Bukkit.java": {
+      "raw": 2,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/ChatColor.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/Color.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/Difficulty.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/DyeColor.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/FireworkEffect.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/GameMode.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/JukeboxSong.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/Location.java": {
+      "raw": 13,
+      "code": 12,
+      "sites": 12
+    },
+    "java/rt/src/org/bukkit/Material.java": {
+      "raw": 32,
+      "code": 32,
+      "sites": 32
+    },
+    "java/rt/src/org/bukkit/NamespacedKey.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/Note.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/OfflinePlayer.java": {
+      "raw": 7,
+      "code": 6,
+      "sites": 6
+    },
+    "java/rt/src/org/bukkit/Particle.java": {
+      "raw": 2,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/Rotation.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/Server.java": {
+      "raw": 26,
+      "code": 26,
+      "sites": 26
+    },
+    "java/rt/src/org/bukkit/Statistic.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/WorldBorder.java": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/WorldCreator.java": {
+      "raw": 4,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/attribute/Attribute.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/attribute/AttributeModifier.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/block/Biome.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/block/Block.java": {
+      "raw": 4,
+      "code": 4,
+      "sites": 4
+    },
+    "java/rt/src/org/bukkit/block/BlockBehavior.java": {
+      "raw": 9,
+      "code": 7,
+      "sites": 3
+    },
+    "java/rt/src/org/bukkit/block/BlockBehaviorData.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/block/BlockFace.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/block/BlockState.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/block/banner/PatternType.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/command/Command.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/command/CommandException.java": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/command/CommandExecutor.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/command/CommandMap.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/command/CommandSender.java": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/command/PluginCommand.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/command/SimpleCommandMap.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/command/TabCompleter.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/Configuration.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/ConfigurationOptions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/ConfigurationSection.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/InvalidConfigurationException.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/MemoryConfiguration.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/MemoryConfigurationOptions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/MemorySection.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/configuration/SectionPathData.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/file/FileConfiguration.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/file/FileConfigurationOptions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/file/YamlConfiguration.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/file/YamlConfigurationOptions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/file/YamlConstructor.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/file/YamlRepresenter.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/serialization/ConfigurationSerializable.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/serialization/ConfigurationSerialization.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/serialization/DelegateDeserialization.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/configuration/serialization/SerializableAs.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/damage/DamageEffect.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/damage/DamageType.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/enchantments/Enchantment.java": {
+      "raw": 3,
+      "code": 3,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/entity/EntityType.java": {
+      "raw": 7,
+      "code": 7,
+      "sites": 7
+    },
+    "java/rt/src/org/bukkit/entity/Item.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/event/Cancellable.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/event/Event.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/event/EventHandler.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/event/EventPriority.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/event/Listener.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/event/block/BlockBreakEvent.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/event/block/BlockEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/event/block/BlockPlaceEvent.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/event/entity/EntityDamageEvent.java": {
+      "raw": 7,
+      "code": 7,
+      "sites": 6
+    },
+    "java/rt/src/org/bukkit/event/entity/EntityDeathEvent.java": {
+      "raw": 6,
+      "code": 6,
+      "sites": 6
+    },
+    "java/rt/src/org/bukkit/event/player/AsyncChatEvent.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/event/player/AsyncPlayerChatEvent.java": {
+      "raw": 4,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/event/player/PlayerChatEvent.java": {
+      "raw": 3,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/event/player/PlayerCommandPreprocessEvent.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/event/player/PlayerEvent.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/event/player/PlayerJoinEvent.java": {
+      "raw": 4,
+      "code": 4,
+      "sites": 4
+    },
+    "java/rt/src/org/bukkit/generator/BiomeProvider.java": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/CookingRecipe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/CraftingRecipe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/EmptyRecipeChoice.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/inventory/EquipmentSlot.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/EquipmentSlotGroup.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/FurnaceRecipe.java": {
+      "raw": 3,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/inventory/ItemStack.java": {
+      "raw": 2,
+      "code": 2,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/inventory/MerchantRecipe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/Recipe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/RecipeChoice.java": {
+      "raw": 6,
+      "code": 4,
+      "sites": 4
+    },
+    "java/rt/src/org/bukkit/inventory/ShapedRecipe.java": {
+      "raw": 4,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/inventory/ShapelessRecipe.java": {
+      "raw": 3,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/inventory/SmithingRecipe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/StonecuttingRecipe.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/meta/ItemMeta.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/meta/trim/TrimMaterial.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/inventory/meta/trim/TrimPattern.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/map/MapCursor.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/map/MapCursorCollection.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/map/MapFont.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/permissions/Permissible.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/permissions/PermissibleBase.java": {
+      "raw": 3,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/permissions/Permission.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/permissions/PermissionAttachment.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/permissions/PermissionAttachmentInfo.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/permissions/PermissionDefault.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/permissions/PermissionRemovedExecutor.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/permissions/ServerOperator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/persistence/PersistentDataType.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/plugin/Plugin.java": {
+      "raw": 3,
+      "code": 3,
+      "sites": 3
+    },
+    "java/rt/src/org/bukkit/plugin/PluginBase.java": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java": {
+      "raw": 2,
+      "code": 1,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/plugin/PluginManager.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/plugin/SimplePluginManager.java": {
+      "raw": 6,
+      "code": 6,
+      "sites": 6
+    },
+    "java/rt/src/org/bukkit/plugin/java/JavaPlugin.java": {
+      "raw": 5,
+      "code": 4,
+      "sites": 4
+    },
+    "java/rt/src/org/bukkit/potion/PotionEffect.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/potion/PotionEffectType.java": {
+      "raw": 4,
+      "code": 2,
+      "sites": 2
+    },
+    "java/rt/src/org/bukkit/potion/PotionType.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/scheduler/BukkitRunnable.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/scheduler/BukkitScheduler.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/scheduler/BukkitTask.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/scheduler/BukkitWorker.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/scoreboard/Criteria.java": {
+      "raw": 3,
+      "code": 2,
+      "sites": 1
+    },
+    "java/rt/src/org/bukkit/scoreboard/DisplaySlot.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/BlockVector.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/BoundingBox.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/EulerAngle.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/NumberConversions.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/RayTraceResult.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/StringUtil.java": {
+      "raw": 1,
+      "code": 1,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/Transformation.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/Vector.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/noise/NoiseGenerator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/noise/OctaveGenerator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/noise/PerlinNoiseGenerator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/noise/PerlinOctaveGenerator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/noise/SimplexNoiseGenerator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "java/rt/src/org/bukkit/util/noise/SimplexOctaveGenerator.java": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/astrium/batch.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/astrium/batch.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/astrium/bench.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/astrium/bench.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/astrium/host.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/astrium/host.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/anvil.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/anvil.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/attrs.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/attrs.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/blockentity.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/blockentity.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/bridge.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/combat.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/combat.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/entity_jni.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/entitypool.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/entitypool.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/itemdrop.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/itemdrop.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/jni_exports.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/layout.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/layout.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/layout_regions.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/layout_sizing.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/nbt.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/nbt.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/regionwrite.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/regionwrite.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/registry_selftest.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/regstate.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/shadowdispatch.cpp": {
+      "raw": 1,
+      "code": 1,
+      "sites": 1
+    },
+    "native/src/bridge/shadowdispatch.h": {
+      "raw": 1,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/shadowmem.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/shadowmem.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/store.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/store.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/store_jni.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/storeview.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/storeview.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/threadpool.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/threadpool.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/world.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/world.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/worldload.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/bridge/worldload.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/datapack.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/datapack.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/json.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/json.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/pack.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/pack.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/recipe.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/recipe.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/recipe_export.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/ziprd.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/datapack/ziprd.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/host/jvm_host.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/host/jvm_host.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/host/main.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/acceptor.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/acceptor.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/buffer.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/buffer.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/chunk_packet.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/chunk_packet.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/compress.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/compress.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/config_state.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/config_state.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/crypt.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/crypt.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/handshake.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/handshake.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/join_game.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/join_game.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/login.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/login.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/packet.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/packet.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/play_state.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/play_state.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/status.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/status.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/tags_data.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/tags_data.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/varint.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/net/varint.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/plugin/discovery.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/plugin/discovery.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/plugin/yaml.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/plugin/yaml.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/plugin/zip.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/plugin/zip.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/bans.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/bans.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/blockupdates.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/blockupdates.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/leveldat.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/leveldat.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/light.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/light.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/playerdata.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/playerdata.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/serverprops.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/serverprops.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/worldsave.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/worldsave.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/worldtime.cpp": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    },
+    "native/src/world/worldtime.h": {
+      "raw": 0,
+      "code": 0,
+      "sites": 0
+    }
+  },
+  "debt_markers": [
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/BukkitBridge.java",
+      "kind": "未实现",
+      "text": "未实现方法时按返回类型给出默认值（void→null，boolean→false，数值→0，引用→null）。 */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/BukkitBridge.java",
+      "kind": "未实现",
+      "text": "未实现，绝不编造属性值"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/BukkitBridge.java",
+      "kind": "未实现",
+      "text": "未实现的 Inventory 成员：装备槽 BODY（玩家背包无该槽）等。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McBlock.java",
+      "kind": "未实现",
+      "text": "未实现清单。      *      * @return 只读最小 BlockData 壳（永不 null）      */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McBlock.java",
+      "kind": "未实现",
+      "text": "未实现的      * 破坏速度计算（B 类），本方法<b>不编造</b>这些加成，{@code p0} 不参与计算。      */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McBlock.java",
+      "kind": "未实现",
+      "text": "未实现）"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McBlock.java",
+      "kind": "未实现",
+      "text": "未实现），此处不编造加成。      *      * @param tool 工具（可为 {@code null}；当前不参与计算）      * @return 方块 hardness（IEEE-754 float32 还原值）"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McBlock.java",
+      "kind": "未实现",
+      "text": "未实现）"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McBlockState.java",
+      "kind": "未实现",
+      "text": "未实现，不返回编造的 0/15"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McBlockState.java",
+      "kind": "未实现",
+      "text": "未实现\"出口（与 {@code ItemStack.nie(...)} 同风格）。      *      * <p>本类有 8 条<b>数据缺口</b>（光照/掉落/Chunk/legacy MaterialData/legacy raw"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McOfflinePlayer.java",
+      "kind": "未实现",
+      "text": "未实现（明确报）"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McPlayer.java",
+      "kind": "未实现",
+      "text": "未实现）；组件内容按 System Chat 送达。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McPlayer.java",
+      "kind": "未实现",
+      "text": "未实现，OpsJsonSource 会打印一次明确警告）"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McServer.java",
+      "kind": "未实现",
+      "text": "未实现的占位。      *      * @param name 玩家名（null / 不存在 → null）      * @return 在线玩家句柄或 {@code null}      */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McServer.java",
+      "kind": "未实现",
+      "text": "未实现，不返回编造的上限"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McServer.java",
+      "kind": "未实现",
+      "text": "未实现）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/McServer.java",
+      "kind": "未实现",
+      "text": "未实现的配置热更新）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/CommandBridge.java",
+      "kind": "未实现",
+      "text": "未实现，与背包系统的同一条架构遗留）。  *  * <p>线程安全：静态方法无状态；内部只读命令表与权限表的并发结构。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/CommandExecutionSelfTest.java",
+      "kind": "未实现",
+      "text": "未实现命令不再是 Unknown command：{@code /weather} 明确报告\"无执行器 + 缺什么\"；</li>  *   <li>{@code /help} 从真实命令表按权限生成列表/usage；{@code /list"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/McConsoleCommandSender.java",
+      "kind": "未实现",
+      "text": "未实现，相关方法抛 UOE / 空操作（{@code isConversing=false}）。</li>  * </ul>  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/BuiltinCommandRegistry.java",
+      "kind": "未实现",
+      "text": "未实现/不存在返回 null      */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/entity/CombatState.java",
+      "kind": "未实现",
+      "text": "未实现      * （无火焰伤害结算子系统，见 combat.h 限制）。      */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/entity/McItem.java",
+      "kind": "未实现",
+      "text": "未实现  * （与背包系统同口径：无组件物品）；owner/thrower 仅记录不限制拾取；生物拾取路径  * 未实现（只有玩家拾取）；物品实体不参与 {@code World.getEntities()} 的池快照。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/entity/McItem.java",
+      "kind": "未实现",
+      "text": "未实现（只有玩家拾取）；物品实体不参与 {@code World.getEntities()} 的池快照。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/entity/McItem.java",
+      "kind": "未实现",
+      "text": "未实现的部分"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/entity/McItem.java",
+      "kind": "未实现",
+      "text": "未实现）。 */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ItemMetaImpl.java",
+      "kind": "未实现",
+      "text": "未实现（UOE，消息写清缺什么）</b>：物品旗帜/隐藏 tooltip（tooltip_display）、  * 属性修饰符、食物/工具/可装备/唱片机/使用冷却/使用次数、can_break/can_place_on、  * legac"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ItemMetaImpl.java",
+      "kind": "未实现",
+      "text": "未实现，版本不参与 DataComponent 线缆编码）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ItemMetaImpl.java",
+      "kind": "未实现",
+      "text": "未实现的组件两边都不存在）。 */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/McPersistentDataContainer.java",
+      "kind": "未实现",
+      "text": "未实现\"。  *  * <p><b>未实现</b>：{@link #readFromBytes}（需要 NBT 二进制解析器；写出方向  * {@link #serializeToBytes} 已真实实现）。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/McPersistentDataContainer.java",
+      "kind": "未实现",
+      "text": "未实现</b>：{@link #readFromBytes}（需要 NBT 二进制解析器；写出方向  * {@link #serializeToBytes} 已真实实现）。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/PlayerInventoryImpl.java",
+      "kind": "未实现",
+      "text": "未实现（见 {@code org.bukkit.inventory.ItemStack}），  * 因此本类只保证 类型/数量/耐久 三字段；堆叠合并按 type+durability。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/mod/forge/ForgeRuntime.java",
+      "kind": "未实现",
+      "text": "未实现的 API 方法直接抛  *       {@link UnsupportedOperationException}。绝不返回假值让 mod 跑到不可预期状态。</li>  * </ul>  *  * <p><b>与 Fabric /"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/scheduler/SchedulerSelfTest.java",
+      "kind": "未实现",
+      "text": "未实现方法的安全默认值（void→null, boolean→false, 数值→0, 引用→null）。 */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/scoreboard/McObjective.java",
+      "kind": "未实现",
+      "text": "未实现（UOE，带原因）</b>：{@code numberFormat}（Paper 的数字格式子系统未接线）、  * {@code willAutoUpdateDisplay}/{@code setAutoUpdateDisplay}（"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/scoreboard/McObjective.java",
+      "kind": "未实现",
+      "text": "未实现 → UOE 带原因）"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/scoreboard/McScore.java",
+      "kind": "未实现",
+      "text": "未实现</b>：{@code numberFormat}（Paper 数字格式子系统未接线，UOE 带原因）。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/scoreboard/McScoreboardManager.java",
+      "kind": "未实现",
+      "text": "未实现的  * 存档子系统），因此主计分板是<b>进程内</b>状态，重启不保留——这是明确的范围外行为，  * 不是\"看起来保存了其实没保存\"（本类不写任何假存档文件）。  */"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/scoreboard/ScoreboardWire.java",
+      "kind": "未实现",
+      "text": "未实现 → 不伪造）"
+    },
+    {
+      "file": "java/rt/src/io/papermc/paper/datacomponent/DataComponentTypes.java",
+      "kind": "未实现",
+      "text": "未实现组件的 type 时会明确失败（{@code ItemStack#getData} 抛  * \"组件类型未实现\" UOE），而不是静默返回假值。  *  * <p>该文件是手写运行时类（已登记 {@code tools/codegen"
+    },
+    {
+      "file": "java/rt/src/io/papermc/paper/datacomponent/DataComponentTypes.java",
+      "kind": "未实现",
+      "text": "未实现\" UOE），而不是静默返回假值。  *  * <p>该文件是手写运行时类（已登记 {@code tools/codegen/skip-runtime.txt}），  * 防止 gen-api 把 7 个真实常量覆盖回 {@code"
+    },
+    {
+      "file": "java/rt/src/net/minecraftforge/fml/ModLoadingContext.java",
+      "kind": "未实现",
+      "text": "未实现</b>：{@link #registerConfig} 明确抛  * {@link UnsupportedOperationException}（缺 ForgeConfigSpec/toml 配置加载），不静默接受。</p>  */"
+    },
+    {
+      "file": "java/rt/src/net/minecraftforge/fml/config/IConfigSpec.java",
+      "kind": "未实现",
+      "text": "未实现）。  */"
+    },
+    {
+      "file": "java/rt/src/net/minecraftforge/fml/config/ModConfig.java",
+      "kind": "未实现",
+      "text": "未实现）。  */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/Bukkit.java",
+      "kind": "未实现",
+      "text": "未实现则抛出带原因的 UOE）。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/JukeboxSong.java",
+      "kind": "未实现",
+      "text": "未实现，见报告 B 类）。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/command/Command.java",
+      "kind": "未实现",
+      "text": "未实现</b>：Paper 的 timings 子系统（字段恒为 null，不假装计时；  * 本运行时没有 Aikar timings 管理器）。  */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/command/CommandException.java",
+      "kind": "未实现",
+      "text": "未实现必须原样可见）。插件也可自行抛出本异常表示命令执行失败。  */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/command/CommandMap.java",
+      "kind": "未实现",
+      "text": "未实现 UOE 原样上抛，见实现注释）      */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/command/SimpleCommandMap.java",
+      "kind": "未实现",
+      "text": "未实现必须原样可见（不包装成 CommandException 掩盖\"缺什么\"）。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/command/SimpleCommandMap.java",
+      "kind": "未实现",
+      "text": "未实现），保持空操作——不是静默丢弃。      */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/configuration/MemorySection.java",
+      "kind": "未实现",
+      "text": "未实现 ConfigurationSerializable（不在本任务写域），"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/enchantments/Enchantment.java",
+      "kind": "未实现",
+      "text": "未实现（UOE，消息写清缺什么）</b>：supported_items/primary_items 的  * RegistryKeySet（需要 ItemType 注册表集合）、min/max modified cost 公式、伤害加成、"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/enchantments/Enchantment.java",
+      "kind": "未实现",
+      "text": "未实现"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/entity/Item.java",
+      "kind": "未实现",
+      "text": "未实现</b>（不伪造）：ItemStack 的 DataComponent/NBT 线缆（当前背包  * 系统同样只发\"无组件\"物品）、owner/thrower 的拾取限制（仅记录状态）、生物拾取  * （C++ 只有玩家拾取路径）、物"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/event/player/AsyncChatEvent.java",
+      "kind": "未实现",
+      "text": "未实现 {@code HandlerList}（同 {@link AsyncPlayerChatEvent#getHandlers()}）。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/event/player/AsyncPlayerChatEvent.java",
+      "kind": "未实现",
+      "text": "未实现 {@code HandlerList/RegisteredListener}；</li>  *   <li>构造器不校验 {@code recipients} 的 null（真实 Bukkit 用非空集合；本类对 null  *"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/event/player/AsyncPlayerChatEvent.java",
+      "kind": "未实现",
+      "text": "未实现 {@code HandlerList}：本运行时的派发走 {@code SimplePluginManager}。      *      * @throws UnsupportedOperationException 恒抛"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/event/player/PlayerChatEvent.java",
+      "kind": "未实现",
+      "text": "未实现 {@code HandlerList}（同 {@link AsyncPlayerChatEvent#getHandlers()}）。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/event/player/PlayerCommandPreprocessEvent.java",
+      "kind": "未实现",
+      "text": "未实现 {@code HandlerList}（同 {@link AsyncPlayerChatEvent#getHandlers()}）。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/inventory/ItemStack.java",
+      "kind": "未实现",
+      "text": "未实现（UOE，消息写清缺什么）</b>：MaterialData / legacy byte data、  * 物品翻译键 / i18n（{@link #translationKey()}）、稀有度与使用时长（ItemType 注册表"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/inventory/ItemStack.java",
+      "kind": "未实现",
+      "text": "未实现）、{@link #effectiveName()} / hoverEvent（需要物品默认名原型）、  * {@link #serializeAsBytes()}（需要 NBT 物品序列化 codec）、can_break/can_"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/inventory/ItemStack.java",
+      "kind": "未实现",
+      "text": "未实现的常量是 null，或非 7 个已支持 id）。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/inventory/ItemStack.java",
+      "kind": "未实现",
+      "text": "未实现（UOE，消息写清缺什么）"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/inventory/ItemStack.java",
+      "kind": "未实现",
+      "text": "未实现」异常，消息写清缺什么。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/inventory/meta/ItemMeta.java",
+      "kind": "未实现",
+      "text": "未实现（UOE 写明缺什么）</b>：物品旗帜/隐藏 tooltip（tooltip_display 组件）、  * 属性修饰符、食物/工具/可装备/唱片机/使用冷却等组件、can_break/can_place_on、  * legacy"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/persistence/PersistentDataType.java",
+      "kind": "未实现",
+      "text": "未实现</u></b>：{@link #LIST}（{@code ListPersistentDataTypeProvider}  * 需要列表类型的 NBT 元素判定；本运行时的 PDC 支持 12 个标量/数组/容器类型）。  */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/persistence/PersistentDataType.java",
+      "kind": "未实现",
+      "text": "未实现；见类注释）。 */"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/java/JavaPlugin.java",
+      "kind": "未实现",
+      "text": "未实现：本运行时的生命周期由      * {@code com.mcchajian.rt.plugin.PluginLoader} 直接调 onLoad/onEnable/onDisable。      * 返回 null（不假装注册了生"
+    },
+    {
+      "file": "native/src/host/main.cpp",
+      "kind": "未实现",
+      "text": "未实现或失败则回退 v1（完整镜像）"
+    },
+    {
+      "file": "native/src/host/main.cpp",
+      "kind": "未实现",
+      "text": "未实现 → 明确告警（绝不静默冒充正版）。"
+    },
+    {
+      "file": "native/src/net/acceptor.cpp",
+      "kind": "未实现",
+      "text": "未实现包\"安全忽略 -> 服务端背包仍是进服夹具 STONE x64 -> 放块写 state=1"
+    },
+    {
+      "file": "native/src/net/join_game.h",
+      "kind": "未实现",
+      "text": "未实现（dimension_count 不在"
+    },
+    {
+      "file": "native/src/net/login.h",
+      "kind": "TODO",
+      "text": "TODO N3：在 handshake.h 正式加入 ConnectionState::play，并实现 PLAY 包处理，"
+    },
+    {
+      "file": "native/src/net/play_state.cpp",
+      "kind": "未实现",
+      "text": "未实现 → 用默认方块，但必须**明确**"
+    },
+    {
+      "file": "native/src/net/play_state.h",
+      "kind": "未实现",
+      "text": "未实现时用它把一切放置都"
+    },
+    {
+      "file": "native/src/net/play_state.h",
+      "kind": "未实现",
+      "text": "未实现\" 而不是静默丢弃、也不假装执行过。"
+    },
+    {
+      "file": "native/src/net/status.h",
+      "kind": "未实现",
+      "text": "未实现时干净断开）。"
+    },
+    {
+      "file": "native/src/world/blockupdates.h",
+      "kind": "TODO",
+      "text": "TODO。"
+    },
+    {
+      "file": "native/src/world/blockupdates.h",
+      "kind": "未实现",
+      "text": "未实现，见下方 TODO。"
+    },
+    {
+      "file": "native/src/world/blockupdates.h",
+      "kind": "TODO",
+      "text": "TODO(G2+)：真实方块行为规则表（红石供电、栅栏/墙连接形状、沙砾下落、"
+    }
+  ],
+  "allowlist_sha256": "e0ab7592534472c264bc222d0903e985ce69e4dbaa674e4d10f686641ca2e1df",
+  "history": [
+    {
+      "generated_at": "2026-12-10T19:20:50+08:00",
+      "uoe_occurrences_raw": 1203,
+      "uoe_occurrences_code": 1150,
+      "uoe_sites": 1121,
+      "uoe_sites_bare": 0,
+      "reason": "P3-06 门禁初始基线（测试快照；并行 agent 仍在改 java/rt/src，最终由 lead 在安静快照上重建）"
+    },
+    {
+      "generated_at": "2026-12-10T23:06:40+08:00",
+      "uoe_occurrences_raw": 1202,
+      "uoe_occurrences_code": 1138,
+      "uoe_sites": 1097,
+      "uoe_sites_bare": 0,
+      "reason": "P1-01/P1-03/bukkit-facade 批量实现后固化：UOE 抛出点 1121→1097（-24，全部诚实：strong 1016 + context 81，裸 0）；静默假值未登记 0（Nbt.ListTag.child 判定为「可选查找契约的真实答案」并按 ADR-6 就地文档化，非静默假值）；未登记空实现 0；债务标记 81（+23，均为并行改动新增的诚实『未实现』说明，非回退）。"
+    }
+  ],
+  "history_note": "历史数字：文档 836 → legacy-sweep 实测 935（纯 grep 口径）→ mcworld-truth 把 126 处静默假值转成诚实 UOE 后 1178 → 其它并行整改后任务书口径 1228。本工具在声明扫描根内实测 1225（java/rt/src）+ 2（native/src）= 1227；任务书的 1228 多出的 1 处是 java/demo/src 的 catch 引用（不在声明扫描根内），故不计入；为保证门禁零松弛，基线取实测值，绝不预留 +1。"
+}

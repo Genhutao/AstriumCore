@@ -1,0 +1,286 @@
+# 手写运行时类白名单：生成器跳过这些 FQN（契约 bukkit-event-subset-v1 §6）
+org.bukkit.Server
+org.bukkit.block.Block
+# ---- P0-03：BlockState 改为手写真实接口（真实实现类
+#      com.mcchajian.rt.bukkit.McBlockState；不跳会被生成器覆盖回全 athrow 桩）----
+#      注意：gen-api 未重跑时 tools/codegen/gen-api/org/bukkit/block/BlockState.java 仍是旧桩，
+#      运行期由 build-java-rt 的“手写类优先、不覆盖” merge 规则保证加载手写类
+#      （同 org.bukkit.block.BlockFace / PlayerEvent 的处理方式）。
+org.bukkit.block.BlockState
+org.bukkit.event.Event
+org.bukkit.event.Cancellable
+org.bukkit.event.Listener
+org.bukkit.event.EventHandler
+org.bukkit.event.EventPriority
+org.bukkit.event.block.BlockEvent
+org.bukkit.event.block.BlockBreakEvent
+org.bukkit.plugin.Plugin
+org.bukkit.plugin.PluginManager
+org.bukkit.plugin.SimplePluginManager
+org.bukkit.event.player.PlayerJoinEvent
+# ---- 审计 C-1：PlayerRespawnEvent 改为手写真实实现（重生时真实派发；不再生成 athrow 桩）----
+#   java/rt/src/org/bukkit/event/player/PlayerRespawnEvent.java（真实构造器 + HandlerList +
+#   Located 重生点读写；派发点 Bootstrap.networkPlayerRespawn）。不跳会被生成器覆盖回桩。
+org.bukkit.event.player.PlayerRespawnEvent
+# ---- P1-12：群系（1.21.11 holder/registry 形态）手写最小实现 ----
+#   org.bukkit.block.Biome 是接口（65 个常量 + getBiome/valueOf/values）；生成壳
+#   常量全是 null、静态方法全 athrow，无法承载 native 真实群系。手写文件：
+#   java/rt/src/org/bukkit/block/Biome.java（常量/key 由 paper-api jar 的
+#   Biome.class static{} 逐条导出）；实现类 com.mcchajian.rt.bukkit.McBiome。
+#   org.bukkit.generator.BiomeProvider 的生成壳构造器直接 throw，无法被子类化；
+#   手写 java/rt/src/org/bukkit/generator/BiomeProvider.java 后由
+#   McWorld.NativeBiomeProvider 提供真实存档群系。
+org.bukkit.block.Biome
+org.bukkit.generator.BiomeProvider
+org.bukkit.Location
+org.bukkit.event.block.BlockPlaceEvent
+org.bukkit.event.entity.EntityDamageEvent
+org.bukkit.event.entity.EntityDeathEvent
+org.bukkit.inventory.ItemStack
+org.bukkit.util.Vector
+# ---- task-123 插件真实加载：手写功能版（替代生成壳；不跳会被生成器覆盖回 athrow 桩）----
+org.bukkit.Bukkit
+org.bukkit.plugin.PluginBase
+org.bukkit.plugin.PluginDescriptionFile
+org.bukkit.plugin.java.JavaPlugin
+# ---- task-124 命令系统：手写真实实现（替代生成壳；不跳会被生成器覆盖回 athrow 桩）----
+org.bukkit.command.Command
+org.bukkit.command.PluginCommand
+org.bukkit.command.CommandExecutor
+org.bukkit.command.TabCompleter
+org.bukkit.command.CommandMap
+org.bukkit.command.SimpleCommandMap
+org.bukkit.command.CommandSender
+org.bukkit.command.CommandException
+# ---- task 权限系统：手写真实实现（Permission 注册表 / ops.json OP 数据源 /
+#      PermissionAttachment / 继承环检测；不跳会被生成器覆盖回 athrow 桩）----
+org.bukkit.permissions.ServerOperator
+org.bukkit.permissions.Permissible
+org.bukkit.permissions.PermissibleBase
+org.bukkit.permissions.Permission
+org.bukkit.permissions.PermissionDefault
+org.bukkit.permissions.PermissionAttachment
+org.bukkit.permissions.PermissionAttachmentInfo
+org.bukkit.permissions.PermissionRemovedExecutor
+# ---- 配方系统（C++ datapack 解析结果 → Bukkit API）：手写真实实现
+#      （不跳会被生成器覆盖回 athrow 桩；RecipeChoice 的生成嵌套类也一并替换）----
+org.bukkit.inventory.Recipe
+org.bukkit.inventory.RecipeChoice
+org.bukkit.inventory.ShapedRecipe
+org.bukkit.inventory.ShapelessRecipe
+org.bukkit.inventory.FurnaceRecipe
+
+# ---- 聊天 Bukkit 事件：手写真实实现（AsyncPlayerChatEvent / PlayerChatEvent /
+#      PlayerCommandPreprocessEvent / PlayerEvent 见下；被跳过的基类的生成子类必须
+#      一起跳过：生成壳子类的隐式 super() 依赖生成基类的 public 无参构造器，而真实
+#      Paper 基类没有无参构造器 —— 只跳过基类会让 gen-api 的 javac 失败（已实测）----
+org.bukkit.event.player.AsyncPlayerChatEvent
+org.bukkit.event.player.AsyncPlayerChatPreviewEvent
+org.bukkit.event.player.PlayerChatEvent
+org.bukkit.event.player.PlayerCommandPreprocessEvent
+io.papermc.paper.event.player.PlayerSignCommandPreprocessEvent
+# 现代聊天事件：真实 Paper FQN 为 io.papermc.paper.event.player.AsyncChatEvent（生成壳仍
+# 保留；写域未含 io/papermc/**，见交付报告）；本运行时应用侧契约是
+# org.bukkit.event.player.AsyncChatEvent（Paper API 无此 FQN，生成器本就不会生成，
+# 列出以明示“手写、勿覆盖”）。
+org.bukkit.event.player.AsyncChatEvent
+# 注意：org.bukkit.event.player.PlayerEvent 是手写真实实现，但**不能**列入本白名单：
+# 生成器有大量 PlayerXxxEvent 子类（隐式 super()），真实 Paper PlayerEvent 无无参构造器，
+# 跳过它会让 gen-api javac 直接失败。运行期由 build-java-rt 的“手写类优先、不覆盖”
+# merge 规则保证加载手写类（见交付报告）。
+# ---- NamespacedKey：手写真实实现（生成壳构造/取值 UOE；配方/权限/命令/计分板共用）----
+org.bukkit.NamespacedKey
+# ---- Forge / NeoForge 运行时等价层：手搓 API 面 + 实现（task forge-runtime）----
+# 不加入白名单的话 gen-api 若将来把这些 FQN 纳入生成范围会覆盖手写实现。
+net.minecraftforge.api.distmarker.Dist
+net.minecraftforge.api.distmarker.OnlyIn
+net.minecraftforge.common.MinecraftForge
+net.minecraftforge.eventbus.EventBus
+net.minecraftforge.eventbus.api.BusBuilder
+net.minecraftforge.eventbus.api.Event
+net.minecraftforge.eventbus.api.EventListener
+net.minecraftforge.eventbus.api.EventPriority
+net.minecraftforge.eventbus.api.GenericEvent
+net.minecraftforge.eventbus.api.IEventBus
+net.minecraftforge.eventbus.api.SubscribeEvent
+net.minecraftforge.fml.ModContainer
+net.minecraftforge.fml.ModList
+net.minecraftforge.fml.ModLoadingContext
+net.minecraftforge.fml.common.Mod
+net.minecraftforge.fml.config.IConfigSpec
+net.minecraftforge.fml.config.ModConfig
+net.minecraftforge.fml.event.IModBusEvent
+net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent
+net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent
+net.minecraftforge.fml.event.lifecycle.FMLDedicatedServerSetupEvent
+net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent
+net.minecraftforge.fml.event.lifecycle.ModLifecycleEvent
+net.minecraftforge.fml.event.lifecycle.ParallelDispatchEvent
+net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext
+net.minecraftforge.registries.DeferredRegister
+net.minecraftforge.registries.ForgeRegistries
+net.minecraftforge.registries.IForgeRegistry
+net.minecraftforge.registries.RegisterEvent
+net.minecraftforge.registries.RegistryObject
+net.neoforged.api.distmarker.Dist
+net.neoforged.api.distmarker.OnlyIn
+net.neoforged.bus.EventBus
+net.neoforged.bus.api.BusBuilder
+net.neoforged.bus.api.Event
+net.neoforged.bus.api.EventPriority
+net.neoforged.bus.api.GenericEvent
+net.neoforged.bus.api.ICancellableEvent
+net.neoforged.bus.api.IEventBus
+net.neoforged.bus.api.SubscribeEvent
+net.neoforged.fml.ModContainer
+net.neoforged.fml.ModList
+net.neoforged.fml.ModLoadingContext
+net.neoforged.fml.common.EventBusSubscriber
+net.neoforged.fml.common.Mod
+net.neoforged.fml.event.IModBusEvent
+net.neoforged.fml.event.ParallelDispatchEvent
+net.neoforged.fml.event.lifecycle.FMLClientSetupEvent
+net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent
+net.neoforged.fml.event.lifecycle.FMLDedicatedServerSetupEvent
+net.neoforged.fml.event.lifecycle.FMLLoadCompleteEvent
+net.neoforged.fml.javafmlmod.FMLJavaModLoadingContext
+net.neoforged.neoforge.common.NeoForge
+net.neoforged.neoforge.registries.DeferredHolder
+net.neoforged.neoforge.registries.DeferredRegister
+net.neoforged.neoforge.registries.NeoForgeRegistries
+net.neoforged.neoforge.registries.RegisterEvent
+net.neoforged.neoforge.registries.RegistryHandle
+# ---- Forge/NeoForge 运行时等价层实现体（task forge-runtime；手写，不经生成器）----
+com.mcchajian.rt.mod.forge.ApiAudit
+com.mcchajian.rt.mod.forge.ConsumerTypeResolver
+com.mcchajian.rt.mod.forge.EventBusCore
+com.mcchajian.rt.mod.forge.ForgeApiSurface
+com.mcchajian.rt.mod.forge.ForgeFailure
+com.mcchajian.rt.mod.forge.ForgeModContext
+com.mcchajian.rt.mod.forge.ForgeRuntime
+com.mcchajian.rt.mod.forge.SubscriberScanner
+# ---- Bukkit UOE 高频清理（task bukkit-uoe）：手写真实实现，替代生成壳 ----
+# Material：isBlock/isItem/getKey/translationKey/getMaterial/matchMaterial 等接真实数据
+# （C++ kAttrs + items.json）；不跳会被生成器覆盖回 UOE 桩。
+org.bukkit.Material
+# ChatColor：颜色/格式码是协议固定常量，全部方法真实实现（含 stripColor/translate）。
+org.bukkit.ChatColor
+# BoundingBox：纯几何 AABB，全部方法真实实现（仅 rayTrace 因 RayTraceResult 壳仍桩而 UOE）。
+org.bukkit.util.BoundingBox
+# 纯固定数据/纯数学类（颜色/染料/模式/难度/朝向/实体名单）：全部方法真实实现或明确 UOE。
+org.bukkit.Color
+org.bukkit.DyeColor
+org.bukkit.GameMode
+org.bukkit.Difficulty
+org.bukkit.block.BlockFace
+org.bukkit.entity.EntityType
+# ---- Bukkit 调度器（task bukkit-scheduler）：手写真实实现
+#      BukkitScheduler/BukkitTask/BukkitWorker/BukkitRunnable 全部替换生成壳；
+#      不跳会被生成器生成回 athrow 桩。----
+org.bukkit.scheduler.BukkitScheduler
+org.bukkit.scheduler.BukkitTask
+org.bukkit.scheduler.BukkitWorker
+org.bukkit.scheduler.BukkitRunnable
+# ---- Bukkit 配置系统（task bukkit-config）：手写真实实现
+#      MemorySection/MemoryConfiguration/FileConfiguration/YamlConfiguration +
+#      ConfigurationSection/Configuration/Options + ConfigurationSerialization；
+#      YAML 读写走 SnakeYAML 2.2（与 Paper 1.21.11 同算法）。不跳会被生成器覆盖回 UOE 桩。
+org.bukkit.configuration.Configuration
+org.bukkit.configuration.ConfigurationOptions
+org.bukkit.configuration.ConfigurationSection
+org.bukkit.configuration.InvalidConfigurationException
+org.bukkit.configuration.MemoryConfiguration
+org.bukkit.configuration.MemoryConfigurationOptions
+org.bukkit.configuration.MemorySection
+org.bukkit.configuration.SectionPathData
+org.bukkit.configuration.file.FileConfiguration
+org.bukkit.configuration.file.FileConfigurationOptions
+org.bukkit.configuration.file.YamlConfiguration
+org.bukkit.configuration.file.YamlConfigurationOptions
+org.bukkit.configuration.file.YamlConstructor
+org.bukkit.configuration.file.YamlRepresenter
+org.bukkit.configuration.serialization.ConfigurationSerializable
+org.bukkit.configuration.serialization.ConfigurationSerialization
+org.bukkit.configuration.serialization.DelegateDeserialization
+org.bukkit.configuration.serialization.SerializableAs
+# ---- Bukkit UOE 第二批（task bukkit-uoe2）：手写真实实现（纯值/纯数学，A 类）
+#      Vector/BlockVector：整数格点向量；NumberConversions/EulerAngle/RayTraceResult/
+#      Transformation/StringUtil：纯值工具；Rotation：8 方向枚举。
+#      不跳会被生成器覆盖回 athrow 桩。
+org.bukkit.util.BlockVector
+org.bukkit.util.NumberConversions
+org.bukkit.util.EulerAngle
+org.bukkit.util.RayTraceResult
+org.bukkit.util.Transformation
+org.bukkit.util.StringUtil
+org.bukkit.Rotation
+# ---- Bukkit UOE 第二批（task bukkit-uoe2）：值对象/枚举（A 类，纯固定数据）
+#      FireworkEffect（含 Builder/Type）、Note（含 Tone）、MapFont/MapCursor/
+#      MapCursorCollection（含 Type）、AttributeModifier + EquipmentSlot/
+#      EquipmentSlotGroup（装备槽语义，属性修饰符的真实依赖）。
+org.bukkit.FireworkEffect
+org.bukkit.Note
+org.bukkit.map.MapFont
+org.bukkit.map.MapCursor
+org.bukkit.map.MapCursorCollection
+org.bukkit.attribute.AttributeModifier
+org.bukkit.inventory.EquipmentSlot
+org.bukkit.inventory.EquipmentSlotGroup
+#      WorldCreator：字段/生成器按名解析真实接线（createWorld 与按世界名造 key 保持 UOE）
+org.bukkit.WorldCreator
+# ---- Bukkit UOE 第二批：配方值类型（A 类；Recipe/RecipeChoice 已是手写真实实现）
+org.bukkit.inventory.CraftingRecipe
+org.bukkit.inventory.CookingRecipe
+org.bukkit.inventory.StonecuttingRecipe
+org.bukkit.inventory.SmithingRecipe
+org.bukkit.inventory.EmptyRecipeChoice
+org.bukkit.inventory.MerchantRecipe
+
+# ---- P1-10 掉落物实体：org.bukkit.entity.Item 改为手写真实接口（实现 McItem）
+#      不跳会被生成器覆盖回"全 trait 接口壳"版本（与 EntityType 同款处理）。
+org.bukkit.entity.Item
+
+# ---- L-P1-04 玩家数据子系统：手写真实接口（实现类在 com.mcchajian.rt.playerdata /
+#      com.mcchajian.rt.bukkit.McOfflinePlayer；不跳会被生成器覆盖回全 athrow 桩）。
+#      Statistic 的 type/key 表由 paper-api 1.21.11 反射实测固化。
+org.bukkit.OfflinePlayer
+org.bukkit.BanList
+org.bukkit.BanEntry
+org.bukkit.Statistic
+# ---- Bukkit UOE 第三批（task bukkit-uoe2-3）：注册表/数据驱动类（A 类，数据从原版客户端 jar 导出）
+#      Particle / Attribute / potion.*；数据：reference/mcdata/{attributes,mob_effects,potions}.json
+org.bukkit.Particle
+org.bukkit.attribute.Attribute
+org.bukkit.potion.PotionEffect
+org.bukkit.potion.PotionEffectType
+org.bukkit.potion.PotionType
+
+# ---- P1-08 BossBar / 计分板：手写真实接口（实现类在 com.mcchajian.rt.boss /
+#      com.mcchajian.rt.scoreboard）。不跳会被生成器覆盖回 athrow 桩。
+#      · Criteria：生成壳把 42 个内置准则常量置 null、create() 抛 UOE；手写版直连
+#        McCriteria（内置名/只读标记/RenderType 由 paper-api 反汇编固化），并拒绝
+#        statistic（缺 Statistic→准则名 映射数据源）。
+#      · DisplaySlot：生成壳 getId()/toString()/NAMES 全 stub；手写版按 paper-api
+#        逐字实现 id 表 + Index NAMES，并提供 wireOrdinal()（0x60 的 slot 序数）。
+org.bukkit.scoreboard.Criteria
+org.bukkit.scoreboard.DisplaySlot
+# ---- P2-05：ItemStack ItemMeta / NBT / 附魔 手写运行时类 ----
+#   org.bukkit.inventory.meta.ItemMeta：真实 DataComponent 实现的接口（impl 在
+#   com.mcchajian.rt.inventory.ItemMetaImpl）。
+org.bukkit.inventory.meta.ItemMeta
+#   org.bukkit.enchantments.Enchantment：真实 1.21.11 附魔注册表（43 条，线缆 id 0..42）。
+org.bukkit.enchantments.Enchantment
+#   org.bukkit.persistence.PersistentDataType：生成壳的类型常量全是 null，插件会 NPE；
+#   手写真实常量（custom_data 组件 = PDC 根 compound）。
+org.bukkit.persistence.PersistentDataType
+#   io.papermc.paper.datacomponent.DataComponentTypes：生成壳 96 个组件常量全是 null；
+#   手写 7 个已实现组件的真实线缆 id（其余保持 null = 明确未实现）。
+io.papermc.paper.datacomponent.DataComponentTypes
+
+# ---- P1-14 世界边界：手写真实接口（实现类 com.mcchajian.rt.bukkit.McWorldBorder）----
+#  生成壳把默认方法（setSize(double,long)/setSize(double,TimeUnit,long)/getWarningTime/
+#  setWarningTime）全部写成 throw UOE，且没有真实实现类可承载 774 边界包下发；
+#  手写版按 Paper 语义（1 tick = 50 ms）实现默认方法，McWorldBorder 持有真实状态并
+#  在 setter 里广播 InitializeBorder/SetBorderCenter/SetBorderSize/SetBorderLerpSize/
+#  SetBorderWarningDelay/SetBorderWarningDistance。不跳会被生成器覆盖回全 throw 桩。
+org.bukkit.WorldBorder

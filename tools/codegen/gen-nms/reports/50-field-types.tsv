@@ -1,0 +1,13 @@
+# field type recovery: mapping file carried no field descriptor (Forge TSRG2 joined.tsrg)
+# class(primary)	field(primary)	classfile(obf) descriptor	obf type	intermediary type	srg type
+net/minecraft/server/Main#f_129670_	Lorg/slf4j/Logger;	org.slf4j.Logger	org.slf4j.Logger	org.slf4j.Logger
+net/minecraft/server/Main$C_4976_#f_129700_	Lary;	ary	net.minecraft.class_5407	net.minecraft.src.C_5407_
+net/minecraft/server/MinecraftServer#f_129705_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129706_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129709_	Ljava/lang/String;	java.lang.String	java.lang.String	java.lang.String
+net/minecraft/server/MinecraftServer#f_129711_	I	int	int	int
+net/minecraft/server/MinecraftServer#f_129712_	Ljava/security/KeyPair;	java.security.KeyPair	java.security.KeyPair	java.security.KeyPair
+net/minecraft/server/MinecraftServer#f_129714_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129717_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129724_	J	long	long	long
+# recovered in total: 32405

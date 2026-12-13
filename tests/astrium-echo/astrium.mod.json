@@ -1,0 +1,5 @@
+{
+  "id": "astrium_echo_fixture",
+  "version": "1.0.0",
+  "entrypoint": "fixture.echo.EchoMod"
+}

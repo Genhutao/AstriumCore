@@ -1,0 +1,882 @@
+package com.mcchajian.rt.mixin.selftest;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+
+import com.mcchajian.rt.mixin.MixinConfig;
+import com.mcchajian.rt.mixin.MixinConfigParser;
+import com.mcchajian.rt.mixin.MixinDispatch;
+import com.mcchajian.rt.mixin.MixinException;
+import com.mcchajian.rt.mixin.MixinRegistry;
+import com.mcchajian.rt.mixin.MixinSide;
+import com.mcchajian.rt.mixin.MixinVerifier;
+import com.mcchajian.rt.mixin.ShadowClassLoader;
+import com.mcchajian.rt.mixin.ShadowSource;
+
+/**
+ * End-to-end self test for the hand-rolled minimal Mixin converter.
+ *
+ * <p>Builds a synthetic mod jar with {@code javac} (mixin class + our annotation classes),
+ * loads a shadow class through {@link ShadowClassLoader}, calls the target methods and
+ * asserts that the handlers ran, that {@code @Inject(at=RETURN)} fires, that
+ * {@code cancellable} really skips the rest of the method, and that
+ * {@code @ModifyVariable} rewrites the local. Unsupported mixin annotations and missing
+ * targets are asserted to fail loudly. Every transformed class goes through
+ * {@link MixinVerifier} and through the JVM ({@code defineClass} + execute).</p>
+ *
+ * <p>Run from the repository root:</p>
+ * <pre>
+ *   java -cp "java/rt/build/classes;$(cat tools/codegen/deps-cp.txt)" \
+ *        com.mcchajian.rt.mixin.selftest.MixinSelfTest
+ * </pre>
+ * <p>Optional system properties: {@code -Dmixtest.work=...},
+ * {@code -Dmixtest.shadowDir=...}, {@code -Dmixtest.rtClasses=...}.</p>
+ */
+public final class MixinSelfTest {
+
+    private static final String PACKAGE = "test.mixin";
+
+    private static int passed;
+    private static int failed;
+    private static PrintStream out = System.out;
+    private static Path work;
+    private static Path shadowClasses;
+    private static Path mixinClasses;
+    private static Path shadowDir;
+    private static String rtClasses;
+
+    private MixinSelfTest() {
+    }
+
+    public static void main(String[] args) {
+        out = System.out;
+        try {
+            run();
+        } catch (Throwable t) {
+            out.println("RESULT: FAIL (harness error)");
+            t.printStackTrace(out);
+            System.exit(2);
+        }
+        out.println();
+        if (failed == 0) {
+            out.println("RESULT: PASS (" + passed + " checks)");
+        } else {
+            out.println("RESULT: FAIL (" + failed + " failed, " + passed + " passed)");
+            System.exit(1);
+        }
+    }
+
+    // ------------------------------------------------------------------ main flow
+
+    private static void run() throws Exception {
+        work = Path.of(System.getProperty("mixtest.work", "build/tmp/mixtest")).toAbsolutePath().normalize();
+        shadowDir = Path.of(System.getProperty("mixtest.shadowDir",
+                "tools/codegen/gen-nms/build/tmp/compile-real")).toAbsolutePath().normalize();
+        rtClasses = locateRtClasses();
+
+        printHeader();
+        prepareWorkDirectory();
+        writeShadowSources();
+        compileHeadless(work.resolve("src/shadow"), shadowClasses, null);
+        out.println("[shadow] synthetic shadow class net.minecraft.world.level.Level compiled by javac -> "
+                + shadowClasses);
+
+        writeMixinSources();
+        compileHeadless(work.resolve("src/mixin"), mixinClasses, rtClasses);
+        out.println("[mixin ] synthetic mixin classes compiled by javac against " + rtClasses);
+
+        Path goodJar = makeModJar("testmod.jar", List.of("MixinLevel"));
+        Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
+        Map<String, Path> badJars = new LinkedHashMap<String, Path>();
+        for (String bad : new String[] {"MixinRedirect", "MixinOverwrite", "MixinBadAt",
+                "MixinBadModifyAt", "MixinBadHandlerSig", "MixinBadMultiMethod",
+                "MixinBadShadow", "MixinBadMethod", "MixinBadTarget"}) {
+            badJars.put(bad, makeModJar(bad + ".jar", List.of(bad)));
+        }
+        out.println("[mod  ] synthetic mod jars: " + goodJar.getFileName() + ", "
+                + realJar.getFileName() + ", " + badJars.size() + " negative jars (in "
+                + goodJar.getParent() + ")");
+
+        out.println();
+        caseConfigParser();
+        out.println();
+        caseGoodEndToEnd(goodJar);
+        out.println();
+        caseRealShadowClass(realJar);
+        out.println();
+        caseUnsupported(badJars);
+        out.println();
+        out.println("[summary] " + passed + " passed, " + failed + " failed");
+    }
+
+    private static void printHeader() {
+        out.println("=== MixinSelfTest: hand-rolled minimal Mixin converter (ASM) ===");
+        out.println("[java ] " + System.getProperty("java.vm.name") + " "
+                + System.getProperty("java.runtime.version"));
+        String asmVersion;
+        try {
+            Package pkg = org.objectweb.asm.ClassReader.class.getPackage();
+            asmVersion = pkg.getImplementationVersion() != null ? pkg.getImplementationVersion()
+                    : "unknown (jar without manifest version)";
+        } catch (Throwable t) {
+            asmVersion = "unavailable: " + t;
+        }
+        out.println("[asm  ] ClassReader from " + org.objectweb.asm.ClassReader.class.getProtectionDomain()
+                .getCodeSource().getLocation() + " version=" + asmVersion);
+        out.println("[work ] " + work);
+        out.println("[shadow-tree] " + shadowDir);
+    }
+
+    // ------------------------------------------------------------------ case 1: config parser
+
+    private static void caseConfigParser() {
+        out.println("--- Case 1: mixin config parsing (Fabric format) ---");
+        MixinConfig config = MixinConfigParser.parse(
+                "{\"required\":true,\"package\":\"com.example.mixin\",\"compatibilityLevel\":\"JAVA_21\","
+                        + "\"mixins\":[\"MixinFoo\"],\"client\":[\"MixinClient\"],"
+                        + "\"server\":[\"MixinServer\"],\"injectors\":{\"defaultRequire\":2},"
+                        + "\"refmap\":\"example-refmap.json\"}",
+                "example.mixins.json");
+        out.println("[config] " + config);
+        check("config package parsed", "com.example.mixin".equals(config.packageName()));
+        check("config defaultRequire=2", config.defaultRequire() == 2);
+        check("config SERVER classes", config.mixinFqns(MixinSide.SERVER).equals(
+                List.of("com.example.mixin.MixinFoo", "com.example.mixin.MixinServer")));
+        check("config CLIENT classes", config.mixinFqns(MixinSide.CLIENT).equals(
+                List.of("com.example.mixin.MixinFoo", "com.example.mixin.MixinClient")));
+        check("unknown keys noted", config.unknownKeys().contains("refmap"));
+        expectThrow("missing 'package' rejected", "missing required string key 'package'",
+                () -> MixinConfigParser.parse("{\"mixins\":[\"X\"]}", "broken.mixins.json"));
+    }
+
+    // ------------------------------------------------------------------ case 2: good end-to-end
+
+    private static void caseGoodEndToEnd(Path goodJar) throws Exception {
+        out.println("--- Case 2: synthetic mod jar -> shadow class load -> injections ---");
+        MixinDispatch.clear();
+        MixinRegistry registry = new MixinRegistry();
+        registry.registerJar(goodJar);
+        for (String note : registry.notes()) {
+            out.println("[registry] " + note);
+        }
+        ShadowClassLoader loader = registry.newShadowClassLoader(shadowClasses);
+        registry.validateTargets(loader.shadowSource());
+        out.println("[registry] targets present in shadow tree: " + registry.targets());
+
+        Map<String, Class<?>> preloaded = loader.preloadAllTargets();
+        out.println("[loader] preloaded: " + preloaded.keySet());
+        for (String log : loader.transformationLog()) {
+            out.println("[loader] " + log);
+        }
+        byte[] raw = loader.readShadowBytes("net.minecraft.world.level.Level");
+        byte[] transformed = loader.transformedBytes("net.minecraft.world.level.Level");
+        check("shadow bytes changed by transform", transformed != null && raw.length != transformed.length);
+        MixinVerifier.VerifyResult verifyResult = MixinVerifier.verify(transformed,
+                "net.minecraft.world.level.Level");
+        out.println("[verify] " + verifyResult.summary());
+        check("transformed class verified by ASM dataflow checker", verifyResult.methodsChecked() >= 4);
+
+        Class<?> levelClass = preloaded.get("net.minecraft.world.level.Level");
+        Object level = levelClass.getDeclaredConstructor().newInstance();
+
+        // ---- HEAD (non-cancellable)
+        String tickOut = capture(() -> levelClass.getMethod("tick").invoke(level));
+        printCaptured(tickOut);
+        check("HEAD handler invoked", tickOut.contains("[mixin] HEAD tick handler called"));
+        check("HEAD handler ran before shadow body",
+                tickOut.indexOf("[mixin] HEAD") >= 0
+                        && tickOut.indexOf("[mixin] HEAD") < tickOut.indexOf("[shadow] Level.tick body"));
+        check("HEAD non-cancellable keeps body running", tickOut.contains("[shadow] Level.tick body"));
+
+        // ---- RETURN (+ cancellable RETURN skips later RETURN hooks)
+        String[] scoreHolder = new String[1];
+        String returnOut = capture(() -> {
+            Object value = levelClass.getMethod("getScore").invoke(level);
+            scoreHolder[0] = String.valueOf(value);
+        });
+        printCaptured(returnOut);
+        check("RETURN hook invoked", returnOut.contains("[mixin] RETURN-1 getScore handler called"));
+        check("RETURN cancellation skipped the next RETURN hook",
+                !returnOut.contains("[mixin] RETURN-2 should be skipped"));
+        check("RETURN hook ran after body", returnOut.contains("[shadow] Level.getScore body")
+                && returnOut.indexOf("[shadow] Level.getScore body")
+                        < returnOut.indexOf("[mixin] RETURN-1"));
+        check("RETURN method value unchanged (7)", "7".equals(scoreHolder[0]));
+
+        // ---- cancellable HEAD on void method
+        String explodeOut = capture(() -> levelClass.getMethod("explode").invoke(level));
+        printCaptured(explodeOut);
+        check("cancellable handler invoked", explodeOut.contains("[mixin] cancellable explode handler"));
+        check("cancellable HEAD skipped the whole body",
+                !explodeOut.contains("Level.explode body"));
+
+        // ---- cancellable HEAD on value-returning static method -> JVM default value
+        String[] staticHolder = new String[1];
+        String staticOut = capture(() -> {
+            Object value = levelClass.getMethod("staticName").invoke(null);
+            staticHolder[0] = String.valueOf(value);
+        });
+        printCaptured(staticOut);
+        check("cancellable static handler got null target",
+                staticOut.contains("target=null"));
+        check("cancellable HEAD non-void returned default value (null)", "null".equals(staticHolder[0]));
+        check("cancellable HEAD non-void skipped body",
+                !staticOut.contains("[shadow] Level.staticName body"));
+
+        // ---- @ModifyVariable
+        String[] damageHolder = new String[1];
+        String damageOut = capture(() -> {
+            Object value = levelClass.getMethod("damage", int.class).invoke(level, 5);
+            damageHolder[0] = String.valueOf(value);
+        });
+        printCaptured(damageOut);
+        check("ModifyVariable handler invoked", damageOut.contains("amount 5 -> 10"));
+        check("ModifyVariable rewrote the local (target saw amount=10)",
+                damageOut.contains("[shadow] Level.damage body amount=10"));
+        check("ModifyVariable result propagated (-3)", "-3".equals(damageHolder[0]));
+
+        loader.close();
+        MixinDispatch.clear();
+        registry.close();
+    }
+
+    // ------------------------------------------------------------------ case 3: real shadow class
+
+    private static void caseRealShadowClass(Path realJar) throws Exception {
+        out.println("--- Case 3: real generated shadow class (named namespace, 397 compiled classes) ---");
+        MixinDispatch.clear();
+        MixinRegistry registry = new MixinRegistry();
+        registry.registerJar(realJar);
+        for (String note : registry.notes()) {
+            out.println("[registry] " + note);
+        }
+        ShadowSource source = ShadowSource.open(shadowDir);
+        registry.validateTargets(source);
+        ShadowClassLoader loader = new ShadowClassLoader(source, registry,
+                MixinSelfTest.class.getClassLoader(), true);
+        Class<?> targetClass = loader.loadShadowClass("net.minecraft.advancements.AdvancementProgress");
+        byte[] transformed = loader.transformedBytes("net.minecraft.advancements.AdvancementProgress");
+        check("real shadow class transformed", transformed != null);
+        MixinVerifier.VerifyResult result = MixinVerifier.verify(transformed,
+                "net.minecraft.advancements.AdvancementProgress");
+        out.println("[verify] " + result.summary());
+        check("real shadow class bytecode verified", result.methodsChecked() > 0);
+
+        Object instance = targetClass.getDeclaredConstructor().newInstance();
+        String[] failure = new String[1];
+        java.lang.invoke.MethodHandle handle = java.lang.invoke.MethodHandles.lookup().findVirtual(
+                targetClass, "countCompletedRequirements",
+                java.lang.invoke.MethodType.methodType(int.class));
+        String handlerOut = capture(() -> {
+            try {
+                Object value = handle.invoke(instance);
+                failure[0] = "no exception (unexpected value " + value + ")";
+            } catch (Throwable t) {
+                failure[0] = String.valueOf(t);
+            }
+        });
+        printCaptured(handlerOut);
+        out.println("[jvm   ] target method threw after the handler: " + failure[0]);
+        check("real shadow HEAD handler invoked", handlerOut.contains("[mixin] real shadow HEAD handler called"));
+        // The injected handler must run first, then the real shadow body must still execute and
+        // fail honestly (the shadow layer never invents a value).  Which explicit shadow-layer
+        // message comes out depends on how the class was generated: an old stub ("not wired"), a
+        // dispatched C method whose curated table/Java tree generations differ ("C++ dispatch ..."
+        // fingerprint mismatch), an unimplemented entry ("not implemented in C++"), an
+        // uncarryable signature ("cannot carry") or an unbound shadow object ("not bound").
+        final boolean honestShadowFailure = failure[0].contains("shadow:")
+                && (failure[0].contains("not wired")
+                    || failure[0].contains("C++ dispatch")
+                    || failure[0].contains("not implemented in C++")
+                    || failure[0].contains("cannot carry")
+                    || failure[0].contains("not bound"));
+        check("real shadow body executed after handler", honestShadowFailure);
+        out.println("[jvm   ] defineClass+link+execute accepted the transformed real shadow class");
+        loader.close();
+        MixinDispatch.clear();
+        registry.close();
+    }
+
+    // ------------------------------------------------------------------ case 4: unsupported / errors
+
+    private static void caseUnsupported(Map<String, Path> badJars) throws Exception {
+        out.println("--- Case 4: unsupported mixins / missing injection points must fail loudly ---");
+
+        expectThrow("@Redirect rejected at scan time",
+                "unsupported mixin feature '@Redirect'",
+                () -> registerOnly(badJars.get("MixinRedirect")));
+        expectThrow("@Overwrite rejected at scan time",
+                "unsupported mixin feature '@Overwrite'",
+                () -> registerOnly(badJars.get("MixinOverwrite")));
+        expectThrow("@At(\"INVOKE\") rejected at scan time",
+                "@At(\"INVOKE\")",
+                () -> registerOnly(badJars.get("MixinBadAt")));
+        expectThrow("@ModifyVariable at RETURN rejected at scan time",
+                "only @At(\"HEAD\") is implemented for @ModifyVariable",
+                () -> registerOnly(badJars.get("MixinBadModifyAt")));
+        expectThrow("@Inject handler signature rejected at scan time",
+                "@Inject handler signature",
+                () -> registerOnly(badJars.get("MixinBadHandlerSig")));
+        expectThrow("multi-target @Inject.method rejected at scan time",
+                "exactly one target method",
+                () -> registerOnly(badJars.get("MixinBadMultiMethod")));
+        expectThrow("@Shadow missing on target rejected at load time",
+                "@Shadow field not found",
+                () -> loadWithMixin(badJars.get("MixinBadShadow"), shadowClasses,
+                        "net.minecraft.world.level.Level"));
+        expectThrow("missing injection point rejected (defaultRequire=1)",
+                "injection point not found",
+                () -> loadWithMixin(badJars.get("MixinBadMethod"), shadowClasses,
+                        "net.minecraft.world.level.Level"));
+        expectThrow("mixin target not in shadow tree rejected by validateTargets",
+                "not present in",
+                () -> {
+                    MixinDispatch.clear();
+                    MixinRegistry registry = new MixinRegistry();
+                    registry.registerJar(badJars.get("MixinBadTarget"));
+                    ShadowSource source = ShadowSource.open(shadowClasses);
+                    try {
+                        registry.validateTargets(source);
+                    } finally {
+                        registry.close();
+                    }
+                });
+        expectThrow("mixin target not in shadow tree rejected by preloadAllTargets",
+                "not present in the shadow tree",
+                () -> {
+                    MixinDispatch.clear();
+                    MixinRegistry registry = new MixinRegistry();
+                    registry.registerJar(badJars.get("MixinBadTarget"));
+                    ShadowSource source = ShadowSource.open(shadowClasses);
+                    try (ShadowClassLoader loader = new ShadowClassLoader(source, registry,
+                            MixinSelfTest.class.getClassLoader(), true)) {
+                        loader.preloadAllTargets();
+                    }
+                });
+    }
+
+    private static void registerOnly(Path jar) {
+        MixinDispatch.clear();
+        MixinRegistry registry = new MixinRegistry();
+        try {
+            registry.registerJar(jar);
+        } finally {
+            registry.close();
+        }
+    }
+
+    private static void loadWithMixin(Path jar, Path shadowRoot, String targetClass) throws Exception {
+        MixinDispatch.clear();
+        MixinRegistry registry = new MixinRegistry();
+        try {
+            registry.registerJar(jar);
+            ShadowSource source = ShadowSource.open(shadowRoot);
+            try (ShadowClassLoader loader = new ShadowClassLoader(source, registry,
+                    MixinSelfTest.class.getClassLoader(), true)) {
+                loader.loadShadowClass(targetClass);
+            }
+        } finally {
+            registry.close();
+        }
+    }
+
+    // ------------------------------------------------------------------ workspace
+
+    private static void prepareWorkDirectory() throws IOException {
+        if (Files.exists(work)) {
+            try (Stream<Path> stream = Files.walk(work)) {
+                stream.sorted(Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+            }
+        }
+        shadowClasses = work.resolve("shadow-classes");
+        mixinClasses = work.resolve("mixin-classes");
+        Files.createDirectories(work);
+        Files.createDirectories(shadowClasses);
+        Files.createDirectories(mixinClasses);
+    }
+
+    private static void writeShadowSources() throws IOException {
+        Path root = work.resolve("src/shadow");
+        writeSource(root, "net/minecraft/world/level/Level.java", SHADOW_LEVEL_SOURCE);
+    }
+
+    private static void writeMixinSources() throws IOException {
+        Path root = work.resolve("src/mixin");
+        writeSource(root, "test/mixin/MixinLevel.java", MIXIN_LEVEL_SOURCE);
+        writeSource(root, "test/mixin/MixinAdvancementProgress.java", MIXIN_REAL_SOURCE);
+        writeSource(root, "test/mixin/MixinRedirect.java", MIXIN_REDIRECT_SOURCE);
+        writeSource(root, "test/mixin/MixinOverwrite.java", MIXIN_OVERWRITE_SOURCE);
+        writeSource(root, "test/mixin/MixinBadAt.java", MIXIN_BAD_AT_SOURCE);
+        writeSource(root, "test/mixin/MixinBadModifyAt.java", MIXIN_BAD_MODIFY_AT_SOURCE);
+        writeSource(root, "test/mixin/MixinBadHandlerSig.java", MIXIN_BAD_HANDLER_SIG_SOURCE);
+        writeSource(root, "test/mixin/MixinBadMultiMethod.java", MIXIN_BAD_MULTI_METHOD_SOURCE);
+        writeSource(root, "test/mixin/MixinBadShadow.java", MIXIN_BAD_SHADOW_SOURCE);
+        writeSource(root, "test/mixin/MixinBadMethod.java", MIXIN_BAD_METHOD_SOURCE);
+        writeSource(root, "test/mixin/MixinBadTarget.java", MIXIN_BAD_TARGET_SOURCE);
+    }
+
+    private static void writeSource(Path root, String relative, String content) throws IOException {
+        Path file = root.resolve(relative);
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, content, StandardCharsets.UTF_8);
+    }
+
+    private static void compileHeadless(Path sourceRoot, Path classesDir, String classpath) throws IOException {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            throw new IllegalStateException("selftest needs a JDK (javac); run it with JDK 21, not a JRE");
+        }
+        List<String> sources = new ArrayList<String>();
+        try (Stream<Path> stream = Files.walk(sourceRoot)) {
+            stream.filter(path -> path.toString().endsWith(".java")).sorted()
+                    .forEach(path -> sources.add(path.toString()));
+        }
+        List<String> args = new ArrayList<String>();
+        args.add("-encoding");
+        args.add("UTF-8");
+        args.add("-proc:none");
+        args.add("-nowarn");
+        if (classpath != null && !classpath.isEmpty()) {
+            args.add("-classpath");
+            args.add(classpath);
+        }
+        args.add("-d");
+        args.add(classesDir.toString());
+        args.addAll(sources);
+        ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
+        int result = compiler.run(null, null,
+                new PrintStream(diagnostics, true, StandardCharsets.UTF_8), args.toArray(new String[0]));
+        if (result != 0) {
+            throw new IllegalStateException("javac failed:\n" + diagnostics.toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static Path makeModJar(String jarName, List<String> simpleNames) throws IOException {
+        Path jars = work.resolve("jars");
+        Files.createDirectories(jars);
+        Path jar = jars.resolve(jarName);
+        String configName = jarName.substring(0, jarName.length() - ".jar".length()) + ".mixins.json";
+        String config = "{\"required\":true,\"package\":\"" + PACKAGE + "\","
+                + "\"compatibilityLevel\":\"JAVA_21\","
+                + "\"mixins\":" + jsonArray(simpleNames) + ",\"client\":[],\"server\":[],"
+                + "\"injectors\":{\"defaultRequire\":1}}";
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+            zip.putNextEntry(new ZipEntry(configName));
+            zip.write(config.getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+            for (String simple : simpleNames) {
+                String entryName = PACKAGE.replace('.', '/') + "/" + simple + ".class";
+                Path classFile = mixinClasses.resolve(entryName);
+                if (!Files.isRegularFile(classFile)) {
+                    throw new IllegalStateException("compiled mixin class missing: " + classFile);
+                }
+                zip.putNextEntry(new ZipEntry(entryName));
+                zip.write(Files.readAllBytes(classFile));
+                zip.closeEntry();
+            }
+        }
+        return jar;
+    }
+
+    private static String jsonArray(List<String> values) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append('"').append(values.get(i)).append('"');
+        }
+        return sb.append(']').toString();
+    }
+
+    private static String locateRtClasses() {
+        String override = System.getProperty("mixtest.rtClasses");
+        if (override != null && !override.isEmpty()) {
+            return Path.of(override).toAbsolutePath().toString();
+        }
+        try {
+            URI uri = MixinSelfTest.class.getProtectionDomain().getCodeSource().getLocation().toURI();
+            Path path = Path.of(uri);
+            if (Files.isDirectory(path)) {
+                return path.toAbsolutePath().toString();
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        throw new IllegalStateException(
+                "cannot locate the java/rt classes directory; run with -Dmixtest.rtClasses=java/rt/build/classes");
+    }
+
+    // ------------------------------------------------------------------ assertions
+
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    private interface Action {
+        void run() throws Exception;
+    }
+
+    private static void check(String label, boolean condition) {
+        if (condition) {
+            passed++;
+            out.println("PASS " + label);
+        } else {
+            failed++;
+            out.println("FAIL " + label);
+        }
+    }
+
+    private static void expectThrow(String label, String expectedFragment, ThrowingRunnable action) {
+        try {
+            action.run();
+            check(label, false);
+            out.println("     (no exception was thrown)");
+        } catch (Throwable t) {
+            String text = t.getClass().getName()
+                    + (t.getMessage() == null ? "" : ": " + t.getMessage());
+            out.println("[error] " + text);
+            check(label, t instanceof MixinException
+                    && t.getMessage() != null && t.getMessage().contains(expectedFragment));
+        }
+    }
+
+    private static String capture(Action action) throws Exception {
+        PrintStream original = System.out;
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        PrintStream tee = new PrintStream(new TeeOutputStream(original, buffer), true,
+                StandardCharsets.UTF_8);
+        System.setOut(tee);
+        try {
+            action.run();
+        } finally {
+            System.out.flush();
+            System.setOut(original);
+            tee.close();
+        }
+        return buffer.toString(StandardCharsets.UTF_8);
+    }
+
+    private static void printCaptured(String captured) {
+        for (String line : captured.split("\\R")) {
+            if (!line.isEmpty()) {
+                out.println("[out  ] " + line);
+            }
+        }
+    }
+
+    private static final class TeeOutputStream extends OutputStream {
+
+        private final OutputStream first;
+        private final OutputStream second;
+
+        TeeOutputStream(OutputStream first, OutputStream second) {
+            this.first = first;
+            this.second = second;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            first.write(b);
+            second.write(b);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            first.write(bytes, offset, length);
+            second.write(bytes, offset, length);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            first.flush();
+            second.flush();
+        }
+    }
+
+    // ------------------------------------------------------------------ synthetic sources
+
+    private static final String SHADOW_LEVEL_SOURCE = """
+            package net.minecraft.world.level;
+
+            public class Level {
+                private int score = 7;
+
+                public void tick() {
+                    System.out.println("[shadow] Level.tick body (kept running: HEAD not cancellable)");
+                }
+
+                public int getScore() {
+                    System.out.println("[shadow] Level.getScore body");
+                    return score;
+                }
+
+                public int damage(int amount) {
+                    System.out.println("[shadow] Level.damage body amount=" + amount);
+                    return score - amount;
+                }
+
+                public void explode() {
+                    System.out.println("[shadow] Level.explode body (must NOT run: cancelled at HEAD)");
+                }
+
+                public static String staticName() {
+                    System.out.println("[shadow] Level.staticName body (must NOT run: cancelled at HEAD)");
+                    return "static-body";
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.ModifyVariable;
+            import com.mcchajian.rt.mixin.annotation.Shadow;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinLevel {
+
+                @Shadow
+                private int score;
+
+                @Shadow
+                public void tick() {
+                    throw new AssertionError("shadow body must not be called");
+                }
+
+                @Inject(method = "tick", at = @At("HEAD"))
+                public void onTickHead(CallbackInfo ci) {
+                    System.out.println("[mixin] HEAD tick handler called (target="
+                            + ci.getTarget().getClass().getName() + ", method=" + ci.getMethodName() + ")");
+                }
+
+                @Inject(method = "getScore", desc = "()I", at = @At("RETURN"), cancellable = true)
+                public void onGetScoreReturnCancellable(CallbackInfo ci) {
+                    System.out.println("[mixin] RETURN-1 getScore handler called, cancelling remaining RETURN hooks");
+                    ci.cancel();
+                }
+
+                @Inject(method = "getScore", desc = "()I", at = @At("RETURN"))
+                public void onGetScoreReturnSecond(CallbackInfo ci) {
+                    System.out.println("[mixin] RETURN-2 should be skipped (cancelled by RETURN-1)");
+                }
+
+                @Inject(method = "explode", at = @At("HEAD"), cancellable = true)
+                public void onExplode(CallbackInfo ci) {
+                    System.out.println("[mixin] cancellable explode handler: cancelling (body must not run)");
+                    ci.cancel();
+                }
+
+                @Inject(method = "staticName", at = @At("HEAD"), cancellable = true)
+                public void onStaticName(CallbackInfo ci) {
+                    System.out.println("[mixin] cancellable static handler: target="
+                            + ci.getTarget() + ", returning default null");
+                    ci.cancel();
+                }
+
+                @ModifyVariable(method = "damage", desc = "(I)I", at = @At("HEAD"), index = 1)
+                public int doubleDamage(int amount) {
+                    System.out.println("[mixin] ModifyVariable damage amount " + amount + " -> " + (amount * 2));
+                    return amount * 2;
+                }
+            }
+            """;
+
+    private static final String MIXIN_REAL_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.advancements.AdvancementProgress")
+            public class MixinAdvancementProgress {
+
+                @Inject(method = "countCompletedRequirements", at = @At("HEAD"))
+                public void onCountCompletedRequirements(CallbackInfo ci) {
+                    System.out.println("[mixin] real shadow HEAD handler called (method="
+                            + ci.getMethodName() + ci.getMethodDesc() + ")");
+                }
+            }
+            """;
+
+    private static final String MIXIN_REDIRECT_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.Redirect;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinRedirect {
+
+                @Redirect(method = "tick")
+                public void onTickRedirect() {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+
+    private static final String MIXIN_OVERWRITE_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.Overwrite;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinOverwrite {
+
+                @Overwrite
+                public void tick() {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+
+    private static final String MIXIN_BAD_AT_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinBadAt {
+
+                @Inject(method = "tick", at = @At("INVOKE"))
+                public void onTick(CallbackInfo ci) {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+
+    private static final String MIXIN_BAD_MODIFY_AT_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.ModifyVariable;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinBadModifyAt {
+
+                @ModifyVariable(method = "damage", at = @At("RETURN"), index = 1)
+                public int onDamage(int amount) {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+
+    private static final String MIXIN_BAD_HANDLER_SIG_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinBadHandlerSig {
+
+                @Inject(method = "tick", at = @At("HEAD"))
+                public void onTick(int wrongParameter) {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+
+    private static final String MIXIN_BAD_MULTI_METHOD_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinBadMultiMethod {
+
+                @Inject(method = {"tick", "explode"}, at = @At("HEAD"))
+                public void onTick(CallbackInfo ci) {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+
+    private static final String MIXIN_BAD_SHADOW_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.Shadow;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinBadShadow {
+
+                @Shadow
+                private int doesNotExistOnTarget;
+            }
+            """;
+
+    private static final String MIXIN_BAD_METHOD_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinBadMethod {
+
+                @Inject(method = "doesNotExist", at = @At("HEAD"))
+                public void onMissing(CallbackInfo ci) {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+
+    private static final String MIXIN_BAD_TARGET_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.NoSuchShadowClass")
+            public class MixinBadTarget {
+
+                @Inject(method = "tick", at = @At("HEAD"))
+                public void onTick(CallbackInfo ci) {
+                    throw new AssertionError("must never be applied");
+                }
+            }
+            """;
+}

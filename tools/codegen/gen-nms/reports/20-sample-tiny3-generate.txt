@@ -1,0 +1,13 @@
+[gen] mapping loaded: samples\sample-tiny3-a.tiny  format=tiny-v2  namespaces=[0=official/OFFICIAL,1=intermediary/INTERMEDIARY]  classes=5
+[gen] mapping loaded: samples\sample-tiny3-b.tiny  format=tiny-v2  namespaces=[0=intermediary/INTERMEDIARY,1=named/NAMED]  classes=5
+[gen] merged mapping: samples\sample-tiny3-b.tiny -> namespaces=[0=official/OFFICIAL,1=intermediary/INTERMEDIARY,2=named/NAMED]
+[gen] primary namespace = named (roles: 0=official/OFFICIAL,1=intermediary/INTERMEDIARY,2=named/NAMED)
+[gen] hierarchy hints applied: samples\sample-tiny3.hierarchy.txt
+[gen] mapping classes=5  selected top level=5  classes incl. nested=5
+[gen] output root: J:\MC-chajian\tools\codegen\gen-nms\out\sample-tiny3
+[gen] namespace official (OFFICIAL): files=5 classes=5 methods(A=9,B=2,C=2) dispatch(routed=2,carried=2,java_native=0,refused=0) fields=5 accessors=8 hierarchy=3  root=out\sample-tiny3
+[gen] namespace intermediary (INTERMEDIARY): files=5 classes=5 methods(A=9,B=2,C=2) dispatch(routed=2,carried=2,java_native=0,refused=0) fields=5 accessors=10 hierarchy=3  root=out\sample-tiny3
+[gen] namespace named (NAMED): files=5 classes=5 methods(A=9,B=2,C=2) dispatch(routed=2,carried=2,java_native=0,refused=0) fields=5 accessors=5 hierarchy=3  root=out\sample-tiny3
+[gen] shadow memory: cells=10 (instance=10, static=0)  slot constants=10  static-region=0B  max-object=44B
+[gen] runtime support: gen_nms.shadow.ShadowBase, ShadowMemory, ShadowDispatch, ShadowIds0..0, ShadowSlots0..0  id constants=18  slot constants=10
+[gen] done in 89 ms

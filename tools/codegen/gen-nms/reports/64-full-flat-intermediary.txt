@@ -1,0 +1,9 @@
+[gen] mapping loaded: J:\MC-chajian\reference\mappings\joined-1.21.11.tiny  format=tiny-v2  namespaces=[0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG]  classes=10291
+[gen] primary namespace = srg (roles: 0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG)
+[gen] classfile index: J:\MC-chajian\build\tmp\server-1.21.11.jar  match-namespace=obf (OFFICIAL)  parsed=7163 failed=0  mapped-classes-enriched=7163  static-methods=17321 static-fields=20670  hierarchy-entries=4084
+[gen] type recovery: fields-from-classfile=32405  fields-object-fallback=0  (fields seen in enriched classes: 32405)
+[gen] mapping classes=10291  selected top level=4660  classes incl. nested=7163
+[gen] output root: J:\MC-chajian\build\tmp\flat-server-intermediary
+[gen] namespace intermediary (INTERMEDIARY): files=4660 classes=7163 methods(A=105,B=1,C=44500) fields=32405 accessors=59900 hierarchy=0  root=J:\MC-chajian\build\tmp\flat-server-intermediary
+[gen] runtime support: gen_nms.shadow.ShadowMemory, ShadowIds0..15  id constants=120880
+[gen] done in 3900 ms

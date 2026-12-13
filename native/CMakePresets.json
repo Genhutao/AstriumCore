@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "msvc-x64-debug",
+      "displayName": "MSVC x64 / Ninja (Debug)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/native/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "msvc-x64-rel",
+      "displayName": "MSVC x64 / Ninja (RelWithDebInfo)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/native/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "msvc-x64-debug", "configurePreset": "msvc-x64-debug" },
+    { "name": "msvc-x64-rel", "configurePreset": "msvc-x64-rel" }
+  ],
+  "testPresets": [
+    {
+      "name": "msvc-x64-debug",
+      "configurePreset": "msvc-x64-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "msvc-x64-rel",
+      "configurePreset": "msvc-x64-rel",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

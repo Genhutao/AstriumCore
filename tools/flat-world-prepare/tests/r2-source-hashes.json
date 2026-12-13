@@ -1,0 +1,11 @@
+{
+  "baseline.txt": "ec2d0e14ff9a54a2a2b91ef7edcfbe4316f28ee8a241ca763d31abae4c1c0216",
+  "data/world_border.dat": "2d60cc42f1703a263a00de3a49e7271afd7daac9e90fda7c586b704f126b77b4",
+  "level.dat": "0e28d2451d9de6151afb1b57ce680107b2776514c5de1672d618babffb4e3545",
+  "level.dat.bak": "55a1df0c53a678cc5c26370020aa9dc8bf0d48a530f99082e865cc1b42d4ac9e",
+  "README.md": "3d58cd8a1c828206a38f50e3be5197d1c30ce7d35fe538535584e867baec1496",
+  "region/r.-1.-1.mca": "05cc79b6a295e21b367b1792e3a6c73ff9f1e6f05e1d7f8cc28a4569a8a0b099",
+  "region/r.-1.0.mca": "1fdd273aecfbd08dcf4699ea497686deeb3b44b3f9348430d6d27f8b08a6437e",
+  "region/r.0.-1.mca": "1012c276c8f1eace69897f0c8da7981bf47d931b4980961b41c4d65931f0457e",
+  "region/r.0.0.mca": "dc4f371b00e0a9afa691afc55345a7e8aabf0826abfd5ef3a478dbfa9e89abec"
+}

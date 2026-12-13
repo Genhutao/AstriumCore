@@ -1,0 +1,1508 @@
+package com.mcchajian.rt.inventory;
+
+import java.util.HashMap;
+import java.util.Objects;
+
+import org.bukkit.Material;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.inventory.ItemStack;
+
+import com.mcchajian.rt.BlockRegistry;
+
+import io.papermc.paper.datacomponent.DataComponentTypes;
+
+/**
+ * 背包系统对<b>网络层（C++）</b>暴露的静态入口（JNI 面）。
+ *
+ * <p><b>背景</b>：网络协议栈在 C++（{@code native/src/net}），玩家背包在 Java 运行时
+ * （本类所在包）。放块/破块/进服同步需要 C++ 在连接线程上<b>同步读取/修改</b>真实
+ * 背包，因此这里提供一组"纯 int/String" 的静态方法（不涉及对象生命周期，JNI 调用
+ * 简单、不会泄漏局部引用）：
+ *
+ * <table border="1">
+ *   <caption>JNI 面（C++ 侧调用点见 {@code native/src/net/acceptor.cpp}）</caption>
+ *   <tr><th>Java 方法</th><th>JNI 签名</th><th>语义</th></tr>
+ *   <tr><td>{@link #heldItemBlockState()}</td><td>{@code ()I}</td>
+ *       <td>主手物品对应的方块 default state；0 = 不能放置（空手/非方块/注册表未挂载）</td></tr>
+ *   <tr><td>{@link #heldItemDebug()}</td><td>{@code ()Ljava/lang/String;}</td>
+ *       <td>主手物品日志文本（ASCII，含槽位/材料/数量/state 或拒绝原因）</td></tr>
+ *   <tr><td>{@link #heldSlot()}</td><td>{@code ()I}</td><td>当前 hotbar 索引（0..8）</td></tr>
+ *   <tr><td>{@link #setHeldSlot(int)}</td><td>{@code (I)I}</td>
+ *       <td>设置 hotbar 索引；1=接受，0=越界拒绝（客户端 0x34 包用）</td></tr>
+ *   <tr><td>{@link #consumeHeldItem(int)}</td><td>{@code (I)I}</td>
+ *       <td>放置成功后扣减主手数量；返回剩余数量（0=已空），-1=主手无物品</td></tr>
+ *   <tr><td>{@link #networkItemId(int)}</td><td>{@code (I)I}</td>
+ *       <td>本地槽 → 网络 item registry id；0=空槽，-1=该 Material 无 item 形态，-2=槽越界</td></tr>
+ *   <tr><td>{@link #itemCount(int)}</td><td>{@code (I)I}</td><td>本地槽数量；-1=槽越界</td></tr>
+ *   <tr><td>{@link #collectBlockDrop(int,int)}</td><td>{@code (II)I}</td>
+ *       <td>把破块产物直接放进背包；返回实际放入数量，-1=该 state 不是方块，-2=背包未就绪</td></tr>
+ *   <tr><td>{@link #materialNameOfState(int)}</td><td>{@code (I)Ljava/lang/String;}</td>
+ *       <td>state → 方块名（破块掉落日志用）</td></tr>
+ *   <tr><td>{@link #networkItemIdOfState(int)}</td><td>{@code (I)I}</td>
+ *       <td>方块 state → 网络 item registry id（掉落物实体 Add Entity/Set Entity Data 用）</td></tr>
+ *   <tr><td>{@link #inventorySummary()}</td><td>{@code ()Ljava/lang/String;}</td>
+ *       <td>背包概览（进服/断线日志用）</td></tr>
+ * </table>
+ *
+ * <p><b>线程模型</b>：C++ 连接线程与 Java tick 线程会并发调用；{@link PlayerInventoryImpl}
+ * 的槽位方法全部 {@code synchronized}，因此这里不额外加锁，读到/写入的都是某一时刻的
+ * 一致状态。
+ *
+ * <p><b>不伪造边界</b>：注册表（{@code BlockRegistry}）未挂载时 {@link #heldItemBlockState()}
+ * 返回 0 并在 {@link #heldItemDebug()} 里写明原因 —— 调用方据此<b>明确拒绝放块</b>，
+ * 绝不回退到"默认 stone"。{@link #networkItemId(int)} 对无法编码的 Material 返回 -1
+ * 而不是 0（0 会被客户端显示成空槽 = 静默丢物品）。
+ */
+public final class InventoryBridge {
+
+    private InventoryBridge() {
+    }
+
+    /** 自检开关（环境变量；默认关闭，默认运行不打印任何东西）。 */
+    public static final String SELFTEST_ENV = "MCCHAJIAN_INVENTORY_SELFTEST";
+
+    /**
+     * 拾取路由诊断开关（环境变量；默认关闭 = 默认运行/热路径 0 输出）。
+     *
+     * <p>{@code MCCHAJIAN_PICKUP_TRACE=1} 时每次 {@code collectItem} upcall 打印
+     * "哪个 entity_id 的背包被写 + 所有已登记背包的该材料总量"，用于多真实客户端
+     * 验收贴背包数字；不参与任何逻辑判定，也不改变返回值。
+     */
+    public static final String PICKUP_TRACE_ENV = "MCCHAJIAN_PICKUP_TRACE";
+
+    /** 拾取路由诊断是否开启（类初始化时读一次环境变量；默认 false）。 */
+    private static final boolean PICKUP_TRACE = pickupTraceFromEnv();
+
+    /**
+     * 合成玩家（无连接、{@code entityId == 0}）的默认背包实例。
+     *
+     * <p><b>审计 P0 修复后的语义</b>：这里只允许 {@link #register(PlayerInventoryImpl)}
+     * （entityId&lt;=0 的合成/兼容路径）写入；<b>真实连接玩家不再覆盖它</b>——
+     * {@link #registerForPlayer(int, PlayerInventoryImpl)} 只写按 entity_id 隔离的表。
+     * 这样 {@link #current()} 永远指向"合成玩家背包"，不会变成"最近登记玩家"，
+     * 从根上消除"A 捡的物品进 B 背包 / 写离线玩家背包"的单例串台入口。
+     */
+    private static volatile PlayerInventoryImpl registered;
+
+    /**
+     * 登记合成玩家（{@code entityId<=0}）的默认背包（{@code McPlayer} 构造时调用一次）。
+     *
+     * <p>仅供 entityId=0 兼容路径使用；真实连接玩家走
+     * {@link #registerForPlayer(int, PlayerInventoryImpl)}。
+     *
+     * @param inventory 新背包（{@code null} 视为注销）
+     */
+    public static void register(final PlayerInventoryImpl inventory) {
+        registered = inventory;
+    }
+
+    /**
+     * 合成玩家（{@code entityId=0}）的默认背包；未注册返回 {@code null}。
+     *
+     * <p><b>禁止</b>用于"由某玩家触发"的操作（拾取/放块/破块/同步）：那些路径必须用
+     * {@link #inventoryOf(int)} 按 entity_id 路由，否则多玩家会串台。保留本方法只为
+     * 合成玩家兼容与诊断（{@code McItem.ready()} / 自测探针）。
+     */
+    public static PlayerInventoryImpl current() {
+        return registered;
+    }
+
+    /**
+     * 按网络实体 id 登记的背包表（L-P2-04 多连接隔离；{@code McPlayer} 构造时写入，
+     * 断线时由 {@code PlayerRegistry} 注销）。
+     *
+     * <p>语义：{@code entityId > 0} 的背包按实体 id 隔离（不同连接互不串台）；
+     * 合成回退玩家（无连接、{@code entityId == 0}）仍走 {@link #registered} 默认实例。
+     */
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, PlayerInventoryImpl>
+            BY_ENTITY_ID = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * 按实体 id 登记真实玩家背包（{@code McPlayer} 构造时调用；{@code entityId <= 0}
+     * 等价 {@link #register(PlayerInventoryImpl)}）。
+     *
+     * <p><b>不写 {@link #registered}</b>（审计 P0）：真实连接只进入隔离表；默认实例
+     * 留给合成玩家。这样即便多连接先后进服，{@code current()} 也不会漂移到"最后进服者"。
+     */
+    public static void registerForPlayer(final int entityId, final PlayerInventoryImpl inventory) {
+        if (entityId <= 0 || inventory == null) {
+            register(inventory);
+            return;
+        }
+        final Integer key = Integer.valueOf(entityId);
+        for (;;) {
+            final PlayerInventoryImpl previous = BY_ENTITY_ID.putIfAbsent(key, inventory);
+            if (previous == null || previous == inventory) {
+                return;
+            }
+            synchronized (previous) {
+                if (BY_ENTITY_ID.replace(key, previous, inventory)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * 注销某实体 id 的背包（断线；重复注销幂等）。
+     *
+     * <p><b>审计 P0 / §1.10</b>：若 {@link #registered} 恰好指向被注销的实例（历史兼容
+     * 路径或外部直接 {@link #register} 的情况），同步清空，**绝不留下指向离线玩家背包
+     * 的悬垂引用**。真实连接不写 {@code registered}，所以正常情况下这里是 no-op。
+     *
+     * @param entityId 网络实体 id（{@code <=0} 视为注销默认实例）
+     */
+    public static void unregisterForPlayer(final int entityId) {
+        if (entityId <= 0) {
+            if (registered != null) {
+                registered = null;
+            }
+            return;
+        }
+        final Integer key = Integer.valueOf(entityId);
+        for (;;) {
+            final PlayerInventoryImpl inventory = BY_ENTITY_ID.get(key);
+            if (inventory == null) {
+                return;
+            }
+            synchronized (inventory) {
+                if (BY_ENTITY_ID.remove(key, inventory)) {
+                    if (registered == inventory) {
+                        registered = null;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * 按实体 id 取背包：{@code entityId > 0} 查隔离表；{@code <= 0} 返回默认实例。
+     *
+     * <p><b>严格路由（审计 P0）</b>：entityId&gt;0 且未登记时返回 {@code null}，
+     * 调用方必须明确拒绝（返回"未放入/未执行"）。<b>没有回退到默认实例</b>——
+     * 旧实现的回退会把 A 连接的操作落到 B（或合成玩家）背包，是多连接串台入口。
+     *
+     * @return 该玩家的背包；未登记返回 {@code null}（绝不编造、绝不回退）
+     */
+    public static PlayerInventoryImpl inventoryOf(final int entityId) {
+        if (entityId <= 0) {
+            return registered;
+        }
+        return BY_ENTITY_ID.get(Integer.valueOf(entityId));
+    }
+
+    /** 当前已登记实体背包数（诊断/自检用）。 */
+    public static int registeredPlayerCount() {
+        return BY_ENTITY_ID.size();
+    }
+
+    /** 是否已有可用背包（C++ 侧快速判断，避免每次调用都读字符串）。 */
+    public static int hasInventory() {
+        return (registered != null) ? 1 : 0;
+    }
+
+    /** L-P2-04：该网络实体是否有可用背包（{@code >0} = 该 entity id 已登记）。 */
+    public static int hasInventory(final int entityId) {
+        return (inventoryOf(entityId) != null) ? 1 : 0;
+    }
+
+    // Fixed per-player ABI, in InventoryLayout local order. See native container_slots.h.
+    private static final int CONTAINER_DESCRIPTOR_WIDTH = 6;
+    private static final int CONTAINER_EDIT_WIDTH = 5;
+    private static final int COMPONENT_PROTOTYPE = 0;
+    private static final int COMPONENT_KNOWN = 1;
+    private static final int COMPONENT_UNKNOWN = 2;
+    private static final int OWNER_UNCHANGED = -1;
+    private static final int OWNER_NONE = 0;
+    private static final int OWNER_PLAYER = 1;
+    private static final int OWNER_TOP = 2;
+    private static final int OWNER_CURSOR = 3;
+    private static final int EQUIPMENT_MASK = 0xff;
+    private static final int STACKABLE = 0x100;
+    private static final int EMPTY_BUCKET = 0x200;
+    private static final int CUSTOM_PICKUP = 0x400;
+    private static final int BINDING_CURSE = 0x800;
+    private static final int UNRELIABLE_SLOT = 0x1000;
+    private static final int HAS_RAW_PATCH = 0x2000;
+
+    /**
+     * Synchronous upcall for a registered, real player. The native token is owned by the
+     * calling thread and is valid only for this upcall. No network I/O may run under this lock.
+     */
+    public static boolean containerClick(final int entityId, final long transaction) {
+        if (entityId <= 0 || transaction == 0) {
+            return false;
+        }
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return false;
+        }
+        ensureItemTables();
+        synchronized (inventory) {
+            if (inventoryOf(entityId) != inventory) {
+                return false;
+            }
+            final int playerLimit = inventory.getMaxStackSize();
+            final ItemStack[] originals = new ItemStack[InventoryLayout.SIZE];
+            final int[] descriptors = describeContainerItems(inventory, originals);
+            final int[] edits = new int[InventoryLayout.SIZE * CONTAINER_EDIT_WIDTH];
+            if (!prepareContainerClick(transaction, inventory.getHeldItemSlot(), playerLimit,
+                                       descriptors, edits)) {
+                return false;
+            }
+            final ItemStack[] after = new ItemStack[InventoryLayout.SIZE];
+            final long changed = prepareContainerItems(transaction, descriptors, originals, edits, after, playerLimit);
+            if (changed < 0 || !commitContainerClick(transaction)) {
+                return false;
+            }
+            // CAS has published the native side. Only prevalidated reference stores remain.
+            inventory.publishContainerItems(after, changed);
+            return true;
+        }
+    }
+
+    /** descriptors: [id,count,max,componentKind,identity,equipment|flags].
+     * edits: [sourceOwner,sourceIndex,id,count,identity]; unchanged uses owner -1.
+     * The native planner validates the original source (including top/cursor payload) and
+     * fills every edit row before returning true. */
+    private static native boolean prepareContainerClick(long transaction, int selectedHotbar,
+                                                        int playerLimit, int[] descriptors,
+                                                        int[] edits);
+
+    /** The native revision CAS and cursor publication. True must return after publication. */
+    private static native boolean commitContainerClick(long transaction);
+
+    // Available only while the prepared transaction still owns its immutable source snapshot.
+    private static native byte[] readContainerTopPayload(long transaction, int slot, int itemId, int identity);
+
+    // Native container snapshots use a fixed big-endian header followed by the wire patch.
+    private static byte[] encodeStoredStack(final String id, final int count, final byte[] payload) {
+        final ContainerStackCodec.Encoded encoded;
+        try {
+            encoded = ContainerStackCodec.encode(id, count, payload);
+        } catch (IllegalArgumentException unsupported) {
+            return null;
+        }
+        final byte[] patch = encoded.wirePatch();
+        final byte[] result = new byte[6 + patch.length];
+        final int item = encoded.itemId();
+        final int traits = encoded.traits();
+        result[0] = (byte) (item >>> 8);
+        result[1] = (byte) item;
+        result[2] = (byte) encoded.maxStackSize();
+        result[3] = (byte) (traits >>> 8);
+        result[4] = (byte) traits;
+        result[5] = 0;
+        System.arraycopy(patch, 0, result, 6, patch.length);
+        return result;
+    }
+
+    private static String storedPrototypeId(final int id) {
+        ensureItemTables();
+        if (id <= 0 || id >= itemMaterials.length || itemMaterials[id] == null) return null;
+        return itemMaterials[id].getKey().toString();
+    }
+
+    private static int[] describeContainerItems(final PlayerInventoryImpl inventory,
+                                                final ItemStack[] originals) {
+        final int[] descriptors = new int[InventoryLayout.SIZE * CONTAINER_DESCRIPTOR_WIDTH];
+        final ItemMetaImpl[] effective = new ItemMetaImpl[InventoryLayout.SIZE];
+        for (int slot = 0; slot < InventoryLayout.SIZE; slot++) {
+            final int row = slot * CONTAINER_DESCRIPTOR_WIDTH;
+            final ItemStack stack = inventory.internalItem(slot);
+            if (!inventory.isContainerItemReliable(slot)) {
+                // An alias may run arbitrary overrides or change outside the monitor, even
+                // from an empty amount. Publish only the explicit unavailable-slot marker.
+                markUnknown(descriptors, row);
+                continue;
+            }
+            if (stack == null || stack.isEmpty()) {
+                continue;
+            }
+            final Material material = stack.getType();
+            final int id = ItemRegistryIds.idOf(material);
+            final int prototype = ItemComponentDefaults.indexOf(material);
+            final int max = stack.getMaxStackSize();
+            if (id <= 0 || prototype < 0 || max <= 0 || stack.getClass() != ItemStack.class) {
+                markUnknown(descriptors, row);
+                continue;
+            }
+            descriptors[row] = id;
+            descriptors[row + 1] = stack.getAmount();
+            descriptors[row + 2] = max;
+            descriptors[row + 3] = COMPONENT_PROTOTYPE;
+            int flags = containerEquipment(material, prototype);
+            if (max > 1 && (!ItemComponentDefaults.has(prototype, ItemComponentCodec.MAX_DAMAGE)
+                    || stack.getDurability() == 0)) {
+                flags |= STACKABLE;
+            }
+            if (material == Material.BUCKET) {
+                flags |= EMPTY_BUCKET;
+            }
+            if (stack.hasData(DataComponentTypes.BUNDLE_CONTENTS)) {
+                flags |= CUSTOM_PICKUP;
+            }
+            if (stack.hasItemMeta()) {
+                flags |= HAS_RAW_PATCH;
+                final ItemMetaImpl normalized = (ItemMetaImpl) stack.getItemMeta();
+                if (normalized.hasEnchant(Enchantment.BINDING_CURSE)) {
+                    flags |= BINDING_CURSE;
+                }
+                normalizeContainerPatch(normalized, prototype);
+                if (!normalized.isEmpty()) {
+                    descriptors[row + 3] = COMPONENT_KNOWN;
+                    int identity = slot + 1;
+                    for (int prior = 0; prior < slot; prior++) {
+                        if (effective[prior] != null
+                                && descriptors[prior * CONTAINER_DESCRIPTOR_WIDTH] == id
+                                && equalContainerPatches(effective[prior], normalized)) {
+                            identity = descriptors[prior * CONTAINER_DESCRIPTOR_WIDTH + 4];
+                            break;
+                        }
+                    }
+                    effective[slot] = normalized;
+                    descriptors[row + 4] = identity;
+                }
+            }
+            descriptors[row + 5] = flags;
+            originals[slot] = stack;
+        }
+        return descriptors;
+    }
+
+    private static void markUnknown(final int[] descriptors, final int row) {
+        descriptors[row + 3] = COMPONENT_UNKNOWN;
+        descriptors[row + 5] = UNRELIABLE_SLOT;
+    }
+
+    private static final int[] CONTAINER_PATCH_TYPES = {
+        ItemComponentCodec.CUSTOM_DATA, ItemComponentCodec.MAX_STACK_SIZE, ItemComponentCodec.DAMAGE,
+        ItemComponentCodec.UNBREAKABLE, ItemComponentCodec.CUSTOM_NAME, ItemComponentCodec.ITEM_NAME,
+        ItemComponentCodec.LORE, ItemComponentCodec.ENCHANTMENTS, ItemComponentCodec.CUSTOM_MODEL_DATA,
+        ItemComponentCodec.REPAIR_COST, ItemComponentCodec.ENCHANTMENT_GLINT_OVERRIDE
+    };
+
+    private static void normalizeContainerPatch(final ItemMetaImpl patch, final int prototype) {
+        for (final int type : CONTAINER_PATCH_TYPES) {
+            final Object value = patch.runtimeDataComponent(type);
+            if (value == null) {
+                continue;
+            }
+            if (ItemComponentDefaults.isImplemented(prototype, type)
+                    && Objects.equals(value, ItemComponentDefaults.value(prototype, type))) {
+                patch.runtimeSetDataComponent(type, null);
+            }
+        }
+        if (patch.customData != null && patch.customData.isEmpty()) {
+            patch.customData = null;
+        }
+        if (patch.lore != null && patch.lore.isEmpty()
+                && ItemComponentDefaults.isImplemented(prototype, ItemComponentCodec.LORE)) {
+            patch.lore = null;
+        }
+        if (patch.enchantments != null && patch.enchantments.isEmpty()
+                && ItemComponentDefaults.isImplemented(prototype, ItemComponentCodec.ENCHANTMENTS)) {
+            patch.enchantments = null;
+        }
+    }
+
+    private static boolean equalContainerPatches(final ItemMetaImpl a, final ItemMetaImpl b) {
+        // Compare runtime values, without the codec's lossy int-to-float custom_model_data
+        // conversion or a hash collision. In particular, numerically equal boxed ints can
+        // have different references.
+        for (final int type : CONTAINER_PATCH_TYPES) {
+            if (type == ItemComponentCodec.CUSTOM_DATA) {
+                if (!equalContainerNbt(a.customData, b.customData)) {
+                    return false;
+                }
+            } else if (!Objects.equals(a.runtimeDataComponent(type), b.runtimeDataComponent(type))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean equalContainerNbt(final Nbt.Tag a, final Nbt.Tag b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null || a.id() != b.id()) {
+            return false;
+        }
+        if (a instanceof Nbt.CompoundTag ca && b instanceof Nbt.CompoundTag cb) {
+            if (ca.entries().size() != cb.entries().size()) {
+                return false;
+            }
+            for (final var entry : ca.entries().entrySet()) {
+                if (!equalContainerNbt(entry.getValue(), cb.get(entry.getKey()))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (a instanceof Nbt.ListTag la && b instanceof Nbt.ListTag lb) {
+            if (la.elementId() != lb.elementId() || la.values().size() != lb.values().size()) {
+                return false;
+            }
+            for (int i = 0; i < la.values().size(); i++) {
+                if (!equalContainerNbt(la.values().get(i), lb.values().get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return java.util.Arrays.equals(Nbt.toBytes(a), Nbt.toBytes(b));
+    }
+
+    /** Values match container_slots::Equipment. The prototype table supplies component
+     * presence, while the runtime currently lacks the equippable value codec. */
+    private static int containerEquipment(final Material material, final int prototype) {
+        if (!ItemComponentDefaults.has(prototype, 32)) {
+            return 0;
+        }
+        final String name = material.name();
+        if (name.endsWith("_HELMET") || name.endsWith("_HEAD") || name.endsWith("_SKULL")
+                || material == Material.CARVED_PUMPKIN) {
+            return 1;
+        }
+        if (name.endsWith("_CHESTPLATE") || material == Material.ELYTRA) {
+            return 2;
+        }
+        if (name.endsWith("_LEGGINGS")) {
+            return 3;
+        }
+        if (name.endsWith("_BOOTS")) {
+            return 4;
+        }
+        return material == Material.SHIELD ? 5 : 0;
+    }
+
+    private static long prepareContainerItems(final long transaction, final int[] descriptors,
+                                              final ItemStack[] originals,
+                                              final int[] edits, final ItemStack[] after,
+                                              final int playerLimit) {
+        long changed = 0L;
+        for (int slot = 0; slot < InventoryLayout.SIZE; slot++) {
+            final int edit = slot * CONTAINER_EDIT_WIDTH;
+            final int owner = edits[edit];
+            if (owner == OWNER_UNCHANGED) {
+                continue;
+            }
+            final int target = slot * CONTAINER_DESCRIPTOR_WIDTH;
+            if (descriptors[target + 3] == COMPONENT_UNKNOWN) {
+                return -1L;
+            }
+            final int index = edits[edit + 1];
+            final int id = edits[edit + 2];
+            final int count = edits[edit + 3];
+            final int identity = edits[edit + 4];
+            changed |= 1L << slot;
+            if (owner == OWNER_NONE) {
+                if (index != 0 || id != 0 || count != 0 || identity != 0 || originals[slot] == null) {
+                    return -1L;
+                }
+                continue;
+            }
+            if (id <= 0 || id >= itemMaterials.length || count <= 0 || count > playerLimit) {
+                return -1L;
+            }
+            final ItemStack replacement;
+            final int equipment;
+            if (owner == OWNER_PLAYER) {
+                if (index < 0 || index >= originals.length) {
+                    return -1L;
+                }
+                final int source = index * CONTAINER_DESCRIPTOR_WIDTH;
+                if (originals[index] == null || descriptors[source] != id
+                        || descriptors[source + 3] == COMPONENT_UNKNOWN
+                        || descriptors[source + 4] != identity) {
+                    return -1L;
+                }
+                final ItemStack original = originals[index];
+                replacement = new ItemStack(original.getType(), count);
+                if (original.hasItemMeta()) {
+                    final ItemMetaImpl meta = (ItemMetaImpl) original.getItemMeta();
+                    if (meta.customData != null) {
+                        // The ordinary meta copy shares nested PDC nodes. A split must
+                        // remain independent when Bukkit later exposes either slot.
+                        meta.customData = (Nbt.CompoundTag) Nbt.fromBytes(Nbt.toBytes(meta.customData));
+                    }
+                    replacement.setItemMeta(meta);
+                }
+                equipment = descriptors[source + 5] & EQUIPMENT_MASK;
+            } else if (owner == OWNER_TOP || owner == OWNER_CURSOR) {
+                final Material material = itemMaterials[id];
+                if (material == null || (owner == OWNER_TOP ? index < 0 || index >= 54 : index != 0)) {
+                    return -1L;
+                }
+                final int prototype = ItemComponentDefaults.indexOf(material);
+                if (prototype < 0) {
+                    return -1L;
+                }
+                if (identity == 0) {
+                    replacement = new ItemStack(material, count);
+                } else {
+                    if (owner != OWNER_TOP || identity < 0) {
+                        return -1L;
+                    }
+                    final byte[] payload = readContainerTopPayload(transaction, index, id, identity);
+                    if (payload == null) {
+                        return -1L;
+                    }
+                    try {
+                        replacement = ContainerStackCodec.decodeDiskStack(material.getKey().toString(), count, payload);
+                    } catch (final IllegalArgumentException incompatible) {
+                        return -1L;
+                    }
+                }
+                equipment = ContainerStackCodec.prototypeEquipment(id);
+            } else {
+                return -1L;
+            }
+            if (count > replacement.getMaxStackSize()
+                    || (slot >= InventoryLayout.SLOT_BOOTS && slot <= InventoryLayout.SLOT_HELMET
+                    && (count != 1 || equipment != InventoryLayout.SLOT_HELMET - slot + 1))) {
+                return -1L;
+            }
+            after[slot] = replacement;
+        }
+        return changed;
+    }
+
+    // ==================================================================
+    // 放块：主手装备
+    // ==================================================================
+
+    /**
+     * 主手物品可放置方块的真实 default state（经 C++ 注册表镜像，0 JNI）。
+     *
+     * @return 方块 default state（&gt;0）；0 = <b>不能放置</b>：空手 / 非方块物品 /
+     *         背包未登记 / 注册表未挂载。0 时调用方必须明确拒绝放块并记录
+     *         {@link #heldItemDebug()}。
+     */
+    public static int heldItemBlockState() {
+        return heldItemBlockState(0);
+    }
+
+    /**
+     * L-P2-04：该网络实体自己的主手可放置方块 state（{@code entityId<=0} = 默认背包）。
+     *
+     * @param entityId 网络实体 id
+     * @return 方块 default state（&gt;0）；0 = 不能放置/该玩家背包未登记
+     */
+    public static int heldItemBlockState(final int entityId) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return 0;
+        }
+        // 审计 #2：主手槽的真实引用在锁外读 type/amount 同样有竞态；读快照必须在同一把锁内。
+        synchronized (inventory) {
+            final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
+            if (stack == null || stack.isEmpty()) {
+                return 0;
+            }
+            final Material type = stack.getType();
+            if (type == null || type == Material.AIR) {
+                return 0;
+            }
+            if (!BlockRegistry.hasTable() || !BlockRegistry.hasDefaultTable()) {
+                return 0;
+            }
+            final int blockIndex = BlockRegistry.blockIndexOf(type);
+            if (blockIndex < 0) {
+                return 0;
+            }
+            return BlockRegistry.defaultState(blockIndex);
+        }
+    }
+
+    /** 主手物品的方块 blockIndex（C++ 注册表的方块序号）；-1 = 不是方块/无物品/注册表未挂载。 */
+    public static int heldItemBlockIndex() {
+        return heldItemBlockIndex(0);
+    }
+
+    /** L-P2-04：该网络实体自己的主手方块 blockIndex；-1 = 非方块/无物品/背包未登记。 */
+    public static int heldItemBlockIndex(final int entityId) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return -1;
+        }
+        synchronized (inventory) {
+            final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
+            if (stack == null || stack.isEmpty()) {
+                return -1;
+            }
+            final Material type = stack.getType();
+            if (type == null || type == Material.AIR || !BlockRegistry.hasTable()) {
+                return -1;
+            }
+            return BlockRegistry.blockIndexOf(type);
+        }
+    }
+
+    /**
+     * 主手物品日志文本（ASCII；放块/拒绝日志用，避免 C++ 侧再拼一堆判断）。
+     *
+     * <p>形态：{@code slot=0 STONE x64 state=1} / {@code slot=0 empty(空手)}
+     * / {@code slot=0 IRON_PICKAXE x1 non-block(不可放置)} / 注册表未挂载原因。
+     */
+    public static String heldItemDebug() {
+        return heldItemDebug(0);
+    }
+
+    /** L-P2-04：该网络实体自己的主手日志文本（拒绝放块日志用）。 */
+    public static String heldItemDebug(final int entityId) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return "inventory=<not registered>";
+        }
+        synchronized (inventory) {
+            final int held = inventory.getHeldItemSlot();
+            final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
+            if (stack == null || stack.isEmpty()) {
+                return "slot=" + held + " empty(空手)";
+            }
+            final Material type = stack.getType();
+            final String base = "slot=" + held + " " + type + " x" + stack.getAmount();
+            if (type == null || type == Material.AIR) {
+                return base + " air(不可放置)";
+            }
+            if (!BlockRegistry.hasTable() || !BlockRegistry.hasDefaultTable()) {
+                return base + " registry=<not attached: 无法解析方块 state>";
+            }
+            final int blockIndex = BlockRegistry.blockIndexOf(type);
+            if (blockIndex < 0) {
+                return base + " non-block(不可放置)";
+            }
+            return base + " state=" + BlockRegistry.defaultState(blockIndex);
+        }
+    }
+
+    // ==================================================================
+    // 放块：hotbar 选择（客户端 Serverbound Set Carried Item 0x34）
+    // ==================================================================
+
+    /** 当前 hotbar 索引（0..8）；背包未登记返回 -1。 */
+    public static int heldSlot() {
+        return heldSlot(0);
+    }
+
+    /** L-P2-04：该网络实体自己的 hotbar 索引（0..8）；背包未登记返回 -1。 */
+    public static int heldSlot(final int entityId) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        return (inventory == null) ? -1 : inventory.getHeldItemSlot();
+    }
+
+    /**
+     * 设置 hotbar 索引（客户端切槽）。
+     *
+     * @param slot 0..8
+     * @return 1 = 接受；0 = 越界/非法（保持原值，不伪造）
+     */
+    public static int setHeldSlot(final int slot) {
+        return setHeldSlot(0, slot);
+    }
+
+    /** L-P2-04：按网络实体 id 设置该玩家自己的 hotbar 索引（1 = 接受，0 = 越界/未登记）。 */
+    public static int setHeldSlot(final int entityId, final int slot) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return 0;
+        }
+        if (slot < 0 || slot >= InventoryLayout.HOTBAR_SIZE) {
+            return 0;
+        }
+        inventory.setHeldItemSlot(slot);
+        return 1;
+    }
+
+    // ==================================================================
+    // 放块：消耗
+    // ==================================================================
+
+    /**
+     * 放置成功后扣减主手物品数量（生存语义；本运行时网络放块统一扣减，见
+     * {@code acceptor.cpp} 说明：当前 Join Game 写 creative，但放块消耗按任务判据统一执行）。
+     *
+     * @param amount 扣减数量（&gt;0）
+     * @return 剩余数量（0 = 已用完、槽已清空）；-1 = 主手没有物品（不改动）
+     */
+    public static int consumeHeldItem(final int amount) {
+        return consumeHeldItem(0, amount);
+    }
+
+    /** L-P2-04：扣该网络实体自己主手的物品数量；返回剩余数量，-1 = 无物品/背包未登记。 */
+    public static int consumeHeldItem(final int entityId, final int amount) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return -1;
+        }
+        // 审计 #2：读数量/递减/判空必须在 PlayerInventoryImpl 的同一把锁内完成。
+        return inventory.consumeMainHand(amount);
+    }
+
+    // ==================================================================
+    // 放块事务：解析主手方块 state + 扣 1（原子）
+    //
+    // 为什么合成一个 JNI 调用（审计 #3）：
+    //   旧实现「先写 store/广播，再 consume」—— JNI 失败或主手被并发清空时方块已落地、
+    //   物品没扣 = 无限免费放块。现在 native 侧流程是：
+    //     ① 校验交互目标 → ② placeHeldBlock()（**原子**：读主手 + 解析 state + 扣 1）
+    //     → ③ 扣成功才写 store → ④ 写失败则由 ② 返回的 slot/state 调 rollbackHeldBlock() 退还。
+    //   ② 返回 0 = 不能放置（空手/非方块/注册表未挂载/JNI 不可用），此时 native 明确拒绝，
+    //   store 一个字节都不写。
+    // ==================================================================
+
+    /** placeHeldBlock 打包字段：state 占低 16 位（注册表 state 上限 29671）。 */
+    public static final int PLACE_STATE_BITS = 16;
+    /** placeHeldBlock 打包字段：剩余数量占 16..27 位（最多 4095，超出截断仅影响日志）。 */
+    public static final int PLACE_REMAINING_SHIFT = 16;
+    /** placeHeldBlock 打包字段：数量掩码。 */
+    public static final int PLACE_REMAINING_MASK = 0xFFF;
+    /** placeHeldBlock 打包字段：被消耗的本地槽占 28..33 位（0..40）。 */
+    public static final int PLACE_SLOT_SHIFT = 28;
+    /** placeHeldBlock 打包字段：槽掩码。 */
+    public static final int PLACE_SLOT_MASK = 0x3F;
+    /**
+     * placeHeldBlock 打包字段：主手物品**网络 item registry id** 占 34..49 位（P1-14）。
+     *
+     * <p>用途：网络放块的 {@code EV_BLOCK_PLACE} 事件要携带"用什么放的"（真实 Bukkit
+     * {@code ItemStack itemInHand}）；item id 在扣减之前从同一把锁内的 ItemStack 取得，
+     * 因此与本次放置严格对应（扣完再读槽可能已空，那样读不到）。
+     * {@link #PLACE_ITEM_ID_UNKNOWN} = 该 Material 没有 item 形态（如 LEGACY_*），
+     * 此时事件携带"未知"而不是伪造 0 = air。
+     */
+    public static final int PLACE_ITEM_ID_SHIFT = 34;
+    /** placeHeldBlock 打包字段：item id 掩码（16 位，registry id 上限 1504）。 */
+    public static final int PLACE_ITEM_ID_MASK = 0xFFFF;
+    /** placeHeldBlock 打包字段：item id 未知哨兵（=2026-12 的全量 item 表上限之外）。 */
+    public static final int PLACE_ITEM_ID_UNKNOWN = 0xFFFF;
+
+    /**
+     * <b>原子</b>放块事务：主手是可放置方块则解析其 default state 并扣 1 个。
+     *
+     * <p>“读 held slot / 读 ItemStack / 判方块 / 解析 state / 扣 1”全部在
+     * {@code synchronized (inventory)} 内完成（与 {@link PlayerInventoryImpl} 的方法同一把锁），
+     * 因此并发放块不会丢更新，也不会出现“读到 A 方块却扣了 B 槽”的中间态。
+     *
+     * @return 打包 {@code long}（见 {@link #placeState(long)} 等）：
+     *         <b>0</b> = 不能放置（空手 / 非方块 / 注册表未挂载 / 背包未登记），<b>未扣任何物品</b>；
+     *         非 0 = 已扣 1 个，调用方必须随后写块；写块失败要调 {@link #rollbackHeldBlock(int,int)} 退还。
+     */
+    public static long placeHeldBlock() {
+        return placeHeldBlock(0);
+    }
+
+    /**
+     * L-P2-04：<b>原子</b>放块事务（该网络实体自己的主手）。
+     *
+     * @param entityId 网络实体 id
+     * @return 打包 {@code long}（语义同无参版本）；0 = 不能放置（未扣任何物品）
+     */
+    public static long placeHeldBlock(final int entityId) {
+        return placeHeldBlock(entityId, -1, 0.0F);
+    }
+
+    /**
+     * 面向「点击面 + 玩家朝向」的<b>原子</b>放块事务（网络 {@code Use Item On(0x3F)} 用）。
+     *
+     * <p>用户实测 bug：旧实现只取 {@link BlockRegistry#defaultState(int)}（= 立地火把），
+     * 完全忽略 {@code clickedFace} / {@code playerYaw} → 对墙/天花板放火把也得到立地火把。
+     * 本方法按 <b>NMS 探针导出的权威放置规则</b>（{@code reference/mcdata/placement_rules.json}
+     * → 生成的 {@link PlacementStateTable}）解析 state：
+     * <ul>
+     *   <li>① 该物品有精确规则 → 用 NMS 导出的权威 stateId（如 wall_torch[facing=east]）；</li>
+     *   <li>② 规则明确「该面/该角度 vanilla 放不上」→ 返回 0（明确拒绝、<b>不扣物品</b>）；</li>
+     *   <li>③ 没有精确规则 → 回退 {@link BlockRegistry#defaultState(int)}（与旧行为一致），
+     *       并记一条「未精确」诊断（{@link PlacementStateTable#fallbackCount()}），<b>不伪造</b>。</li>
+     * </ul>
+     *
+     * @param entityId    网络实体 id
+     * @param clickedFace 点击面（{@code Direction.get3DDataValue()}：0=DOWN 1=UP 2=NORTH
+     *                    3=SOUTH 4=WEST 5=EAST；<b>-1</b> = 旧调用方，按 defaultState）
+     * @param playerYaw   玩家 yaw（MC 约定 0=南 90=西 180=北 270=东）
+     * @return 打包 {@code long}（语义同 {@link #placeHeldBlock(int)}）；0 = 不能放置（未扣物品）
+     */
+    public static long placeHeldBlock(final int entityId, final int clickedFace,
+                                      final float playerYaw) {
+        return placeHeldBlock(entityId, clickedFace, playerYaw, false);
+    }
+
+    /**
+     * A2 真 bug 修复（创造模式放块不扣物品）：{@code instabuild} 版本。
+     *
+     * <p>vanilla 创造模式（{@code Abilities.instabuild}）放置方块**不消耗**物品
+     * （{@code Inventory} 层对 creative 走"不消耗"分支），因此当
+     * {@code instabuild == true} 时本事务只解析 state、**不调用 consumeMainHand**，
+     * 返回的"剩余数量"= 当前数量（调用方据此不发扣减同步包、不登记退款观察）。
+     *
+     * <p>与 3 参版本一样，"读 held slot / 读 ItemStack / 判方块 / 解析 state（+ 扣 1）"
+     * 全在 {@code synchronized (inventory)} 内完成，保持原子事务语义。
+     *
+     * @param entityId    网络实体 id
+     * @param clickedFace 点击面（{@code Direction.get3DDataValue()}；-1 = 旧调用方）
+     * @param playerYaw   玩家 yaw（MC 约定 0=南 90=西 180=北 270=东）
+     * @param instabuild  true = 创造模式：不消耗主手物品
+     * @return 打包 {@code long}（语义同 {@link #placeHeldBlock(int, int, float)}）
+     */
+    public static long placeHeldBlock(final int entityId, final int clickedFace,
+                                      final float playerYaw, final boolean instabuild) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return 0L;
+        }
+        if (!BlockRegistry.hasTable() || !BlockRegistry.hasDefaultTable()) {
+            return 0L;
+        }
+        synchronized (inventory) {
+            final int held = inventory.getHeldItemSlot();
+            final ItemStack stack = inventory.internalItem(held);
+            if (stack == null || stack.isEmpty()) {
+                return 0L;
+            }
+            final Material type = stack.getType();
+            if (type == null || type == Material.AIR) {
+                return 0L;
+            }
+            final int blockIndex = BlockRegistry.blockIndexOf(type);
+            if (blockIndex < 0) {
+                return 0L;  // 非方块物品不可放置（明确拒绝，不是伪造）
+            }
+            int state;
+            if (clickedFace >= 0) {
+                // 网络路径：先查 NMS 权威放置规则（面 + yaw 分桶）。
+                final int rule = PlacementStateTable.stateFor(
+                        type, clickedFace, PlacementStateTable.yawBucket(playerYaw));
+                if (rule == PlacementStateTable.NOT_PLACEABLE) {
+                    // vanilla 在该面/该角度放不上（如天花板火把）：明确拒绝，不消耗物品。
+                    PlacementStateTable.noteNotPlaceable();
+                    return 0L;
+                }
+                if (rule > 0) {
+                    state = rule;  // 权威 state（如 wall_torch[facing=east]）
+                } else {
+                    // 没有精确规则：回退 defaultState（旧行为），并记“未精确”诊断。
+                    state = BlockRegistry.defaultState(blockIndex);
+                    PlacementStateTable.noteFallback();
+                }
+            } else {
+                // 旧调用方（自检/无面语义）：保持 defaultState 行为，不计入“未精确”。
+                state = BlockRegistry.defaultState(blockIndex);
+            }
+            if (state <= 0 || state > 0xFFFF) {
+                return 0L;  // air / 非法 state：不可放置
+            }
+            // P1-14：事件用的主手物品 registry id（扣减前读，保证与本次放置对应）。
+            final int itemId = ItemRegistryIds.idOf(type);
+            final int left;
+            if (instabuild) {
+                // A2：创造模式不消耗（vanilla Abilities.instabuild 分支）。剩余数量 =
+                // 当前数量；本次事务没有扣减，调用方不得再调 rollbackHeldBlock 退还。
+                left = stack.getAmount();
+            } else {
+                final int consumed = inventory.consumeMainHand(1);
+                if (consumed < 0) {
+                    return 0L;  // 理论不可达（上面已判非空）；双保险：没扣成功就当不能放置
+                }
+                left = consumed;
+            }
+            final int packedRemaining = Math.min(left, PLACE_REMAINING_MASK);
+            final int packedItemId = (itemId < 0) ? PLACE_ITEM_ID_UNKNOWN : itemId;
+            return ((long) state & 0xFFFFL)
+                    | (((long) packedRemaining & PLACE_REMAINING_MASK) << PLACE_REMAINING_SHIFT)
+                    | (((long) held & PLACE_SLOT_MASK) << PLACE_SLOT_SHIFT)
+                    | (((long) packedItemId & PLACE_ITEM_ID_MASK) << PLACE_ITEM_ID_SHIFT);
+        }
+    }
+
+    // The preview uses the same placement rules without consuming the held item.
+    private static long previewManagedPlacement(final int entityId, final int face,
+                                                final float yaw) {
+        return placeHeldBlock(entityId, face, yaw, true);
+    }
+
+    private static boolean commitManagedPlacement(final int entityId, final long preview,
+                                                  final boolean creative, final long token) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        final org.bukkit.entity.Player player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (inventory == null || player == null || token == 0L
+                || player.getGameMode() != (creative ? org.bukkit.GameMode.CREATIVE
+                                                     : org.bukkit.GameMode.SURVIVAL)) {
+            return false;
+        }
+        synchronized (inventory) {
+            final int slot = placeSlot(preview);
+            if (inventoryOf(entityId) != inventory || inventory.getHeldItemSlot() != slot) {
+                return false;
+            }
+            final ItemStack stack = inventory.internalItem(slot);
+            if (stack == null || stack.getClass() != ItemStack.class || stack.isEmpty()
+                    || stack.getAmount() != placeRemaining(preview)
+                    || ItemRegistryIds.idOf(stack.getType()) != placeItemId(preview)) {
+                return false;
+            }
+            if (!applyManagedPlacement(token)) return false;
+            if (!creative) inventory.consumeMainHand(1);
+            return true;
+        }
+    }
+
+    private static native boolean applyManagedPlacement(long token);
+
+    /** 取 {@link #placeHeldBlock()} 打包结果里的方块 default state（0 = 无）。 */
+    public static int placeState(final long packed) {
+        return (int) (packed & 0xFFFFL);
+    }
+
+    /** 取打包结果里"扣减后剩余数量"。 */
+    public static int placeRemaining(final long packed) {
+        return (int) ((packed >>> PLACE_REMAINING_SHIFT) & PLACE_REMAINING_MASK);
+    }
+
+    /** 取打包结果里被扣减的本地槽（0..40）。 */
+    public static int placeSlot(final long packed) {
+        return (int) ((packed >>> PLACE_SLOT_SHIFT) & PLACE_SLOT_MASK);
+    }
+
+    /**
+     * 取打包结果里主手物品的网络 item registry id（P1-14）。
+     *
+     * @return registry id（&gt;0）；-1 = 该 Material 没有 item 形态 / 未知
+     *         （{@link #PLACE_ITEM_ID_UNKNOWN} 哨兵）
+     */
+    public static int placeItemId(final long packed) {
+        final int raw = (int) ((packed >>> PLACE_ITEM_ID_SHIFT) & PLACE_ITEM_ID_MASK);
+        return (raw == PLACE_ITEM_ID_UNKNOWN) ? -1 : raw;
+    }
+
+    /**
+     * 放块失败补偿：把 {@link #placeHeldBlock()} 扣掉的 1 个物品退还到原槽。
+     *
+     * <p>用于"已扣物品但 store 写入失败"（审计 #3 的补偿路径）。state 用于还原物品材料
+     * （{@code materialOfState(state)} 对"按 defaultState 放置的方块"是精确逆映射）。
+     *
+     * @param slot  被扣减的本地槽（{@link #placeSlot(long)}）
+     * @param state 被放置方块的 default state（{@link #placeState(long)}）
+     * @return 1 = 已退还；0 = 无法退还（槽越界 / 注册表不可用 / 材料未知）
+     */
+    public static int rollbackHeldBlock(final int slot, final int state) {
+        return rollbackHeldBlock(0, slot, state);
+    }
+
+    /** L-P2-04：退还该网络实体自己被扣的 1 个物品（1 = 已退还，0 = 无法退还）。 */
+    public static int rollbackHeldBlock(final int entityId, final int slot, final int state) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null || slot < 0 || slot >= InventoryLayout.SIZE) {
+            return 0;
+        }
+        if (!BlockRegistry.hasTable()) {
+            return 0;
+        }
+        final Material material = itemMaterialOfState(state);
+        if (material == null || material == Material.AIR) {
+            return 0;
+        }
+        synchronized (inventory) {
+            final ItemStack existing = inventory.internalItem(slot);
+            if (existing == null || existing.isEmpty()) {
+                inventory.setInternalItem(slot, new ItemStack(material, 1));
+                return 1;
+            }
+            if (existing.getType() == material) {
+                // 精确逆操作：退还 1 个（不做 maxStackSize 夹取，保证"扣 1 还 1"）。
+                existing.setAmount(existing.getAmount() + 1);
+                return 1;
+            }
+            // 槽里已换成别的物品（插件并发改动）：退到任意空槽/同种堆叠。
+            final HashMap<Integer, ItemStack> leftover =
+                    inventory.addItem(new ItemStack(material, 1));
+            return leftover.isEmpty() ? 1 : 0;
+        }
+    }
+
+    /**
+     * 放置失败退还用的「物品材料」：墙上变体（wall_torch / oak_wall_sign /
+     * red_wall_banner 等）在物品注册表里**没有同名 item**（它们由基础物品放置产生），
+     * 直接退还 WALL_* 会退成客户端不认识的 item。这里按 NMS 命名规则回到基础物品
+     * （WALL_TORCH→TORCH、OAK_WALL_SIGN→OAK_SIGN、RED_WALL_BANNER→RED_BANNER），
+     * 且只有候选**确实有 item 形态**时才采用；否则退 BlockRegistry 的真实材料。
+     */
+    static Material itemMaterialOfState(final int state) {
+        final Material blockMaterial = BlockRegistry.materialOfState(state);
+        if (blockMaterial == null || blockMaterial == Material.AIR) {
+            return blockMaterial;
+        }
+        final String name = blockMaterial.name();
+        String candidate = null;
+        if (name.startsWith("WALL_")) {
+            candidate = name.substring(5);  // "WALL_".length()
+        } else if (name.contains("_WALL_")) {
+            candidate = name.replace("_WALL_", "_");
+        }
+        if (candidate != null) {
+            try {
+                final Material item = Material.valueOf(candidate);
+                if (ItemRegistryIds.idOf(item) >= 0) {
+                    return item;
+                }
+            } catch (final IllegalArgumentException ignored) {
+                // 没有该 Material：按真实材料退还（不伪造）
+            }
+        }
+        return blockMaterial;
+    }
+
+    // ==================================================================
+    // 创造模式：Serverbound Set Creative Mode Slot(0x37)
+    //
+    // 客户端在创造模式物品栏里选中物品时，会发 0x37 告知"客户端本地背包这一格
+    // 变成了什么"。不处理它就会出现实测 bug：服务端背包仍是进服夹具（STONE x64），
+    // 放块写进 store 的 state 变成 1(stone)，再被 0x6A/0x12 同步回客户端，手里也变回
+    // stone。这里只做"把选中物品写进该玩家自己的服务端背包"，不做创造物品栏同步
+    // （客户端自己管理）；生存/旁观模式由 native 侧直接拒绝，不会调用到这里。
+    //
+    // 返回码（native 侧据此写日志并明确拒绝，绝不伪造）：
+    //    1 = 已写入物品；2 = 已清空该槽（count <= 0）
+    //   -1 = entityId 的背包未登记；-2 = 菜单槽非法（合成槽 0..4 / 越界）
+    //   -3 = itemId 不在物品注册表；-4 = count 超过 maxStackSize
+    // 组件补丁：首版在 native 侧显式拒绝（不伪造），因此本方法只接受无组件栈。
+    // ==================================================================
+
+    /** 创造模式槽写入结果：已写入物品。 */
+    public static final int CREATIVE_SET_APPLIED = 1;
+    /** 创造模式槽写入结果：已清空该槽。 */
+    public static final int CREATIVE_SET_CLEARED = 2;
+    /** 创造模式槽写入结果：该 player entityId 的背包未登记。 */
+    public static final int CREATIVE_SET_NO_INVENTORY = -1;
+    /** 创造模式槽写入结果：菜单槽非法（0..4 合成槽或 0..45 之外）。 */
+    public static final int CREATIVE_SET_BAD_SLOT = -2;
+    /** 创造模式槽写入结果：itemId 不在物品注册表（或不是 item 形态）。 */
+    public static final int CREATIVE_SET_BAD_ITEM = -3;
+    /** 创造模式槽写入结果：count 超过该物品 maxStackSize（选择拒绝而非夹取）。 */
+    public static final int CREATIVE_SET_BAD_COUNT = -4;
+
+    /** itemId → Material 反查表（懒构建；null = 未构建，0 = air/未知）。 */
+    private static volatile Material[] itemMaterials;
+    /** itemId → maxStackSize 表（懒构建；0 = 未填充）。 */
+    private static volatile int[] itemMaxStacks;
+
+    /**
+     * 构建 itemId → Material / maxStackSize 反查表。
+     *
+     * <p>1505 项一次构建（{@code Material.values()} × {@code ItemRegistryIds.idOf}
+     * 二分 ≈ 1ms），之后每次 0x37 处理是 O(1) 数组索引；不在热路径上做名字匹配或
+     * {@code new ItemStack().getMaxStackSize()} 这类会分配的动作。
+     */
+    private static synchronized void ensureItemTables() {
+        if (itemMaterials != null && itemMaxStacks != null) {
+            return;
+        }
+        final Material[] materials = new Material[ItemRegistryIds.COUNT];
+        final int[] maxStacks = new int[ItemRegistryIds.COUNT];
+        for (final Material material : Material.values()) {
+            final int id = ItemRegistryIds.idOf(material);
+            if (id <= 0 || id >= ItemRegistryIds.COUNT) {
+                continue;   // 0 = air（空栈走 count <= 0 分支）；legacy 等 = -1
+            }
+            materials[id] = material;
+            maxStacks[id] = material.getMaxStackSize();
+        }
+        itemMaxStacks = maxStacks;
+        itemMaterials = materials;
+    }
+
+    /**
+     * 创造模式 Set Creative Mode Slot(0x37)：把客户端选中的物品写进该玩家的服务端背包。
+     *
+     * @param entityId 网络实体 id（{@code PlaySlot::entity_id}，&gt;0）
+     * @param menuSlot 774 {@code InventoryMenu} 菜单槽序（1..45 有效；0..4 是合成槽）
+     * @param count    ItemStack 数量；{@code <= 0} = 清空该槽
+     * @param itemId   网络 item registry id（来自客户端 ItemStack，非 0 且 &lt; 1505）
+     * @return 见 {@link #CREATIVE_SET_APPLIED} 等返回码常量
+     */
+    public static int setCreativeItem(final int entityId, final int menuSlot,
+                                      final int count, final int itemId) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return CREATIVE_SET_NO_INVENTORY;
+        }
+        final int localSlot;
+        try {
+            localSlot = InventoryLayout.localSlotOf(menuSlot);
+        } catch (final IllegalArgumentException badSlot) {
+            return CREATIVE_SET_BAD_SLOT;
+        }
+        if (count <= 0) {
+            // 客户端"清手/清槽"：真实写空，不是伪造一个 air 物品。
+            synchronized (inventory) {
+                inventory.setInternalItem(localSlot, null);
+            }
+            return CREATIVE_SET_CLEARED;
+        }
+        ensureItemTables();
+        final Material[] materials = itemMaterials;
+        final int[] maxStacks = itemMaxStacks;
+        final Material material = (itemId > 0 && itemId < ItemRegistryIds.COUNT)
+                ? materials[itemId] : null;
+        if (material == null || material == Material.AIR) {
+            return CREATIVE_SET_BAD_ITEM;
+        }
+        final int maxStack = maxStacks[itemId];
+        if (maxStack <= 0) {
+            return CREATIVE_SET_BAD_ITEM;   // 表未覆盖（理论不可达：上面已取到 material）
+        }
+        if (count > maxStack) {
+            return CREATIVE_SET_BAD_COUNT;
+        }
+        synchronized (inventory) {
+            inventory.setInternalItem(localSlot, new ItemStack(material, count));
+        }
+        return CREATIVE_SET_APPLIED;
+    }
+
+    /**
+     * 兼容旧 JNI 面（无 entityId 参数）：写到"最近登记"的当前背包。
+     *
+     * <p>与既有 {@code placeHeldBlock()}/{@code setHeldSlot(int)} 的无参重载同语义；
+     * 单连接路径与 {@link #setCreativeItem(int,int,int,int)} 等价。
+     */
+    public static int setCreativeItem(final int menuSlot, final int count, final int itemId) {
+        final PlayerInventoryImpl inventory = registered;
+        if (inventory == null) {
+            return CREATIVE_SET_NO_INVENTORY;
+        }
+        final int localSlot;
+        try {
+            localSlot = InventoryLayout.localSlotOf(menuSlot);
+        } catch (final IllegalArgumentException badSlot) {
+            return CREATIVE_SET_BAD_SLOT;
+        }
+        if (count <= 0) {
+            synchronized (inventory) {
+                inventory.setInternalItem(localSlot, null);
+            }
+            return CREATIVE_SET_CLEARED;
+        }
+        ensureItemTables();
+        final Material[] materials = itemMaterials;
+        final int[] maxStacks = itemMaxStacks;
+        final Material material = (itemId > 0 && itemId < ItemRegistryIds.COUNT)
+                ? materials[itemId] : null;
+        if (material == null || material == Material.AIR) {
+            return CREATIVE_SET_BAD_ITEM;
+        }
+        final int maxStack = maxStacks[itemId];
+        if (maxStack <= 0) {
+            return CREATIVE_SET_BAD_ITEM;
+        }
+        if (count > maxStack) {
+            return CREATIVE_SET_BAD_COUNT;
+        }
+        synchronized (inventory) {
+            inventory.setInternalItem(localSlot, new ItemStack(material, count));
+        }
+        return CREATIVE_SET_APPLIED;
+    }
+
+    // ==================================================================
+    // 进服/放置后同步：网络槽 → item registry id
+    // ==================================================================
+
+    /**
+     * 本地槽（0..40）内容 → 774 网络 item registry id。
+     *
+     * @param slot 本地槽 0..40（0..8 hotbar、9..35 主背包、36 靴、37 腿、38 胸、39 头、40 副手）
+     * @return 0 = 空槽 / {@code minecraft:air}；&gt;0 = registry id；-1 = 该 Material 没有
+     *         item 形态（调用方不得当空槽静默丢弃，应记录"无法编码"）；-2 = 槽越界/背包未登记
+     */
+    public static int networkItemId(final int slot) {
+        return networkItemId(0, slot);
+    }
+
+    /** L-P2-04：该网络实体自己的本地槽 → 网络 item registry id（语义同无参版本）。 */
+    public static int networkItemId(final int entityId, final int slot) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null || slot < 0 || slot >= InventoryLayout.SIZE) {
+            return -2;
+        }
+        synchronized (inventory) {
+            final ItemStack stack = inventory.internalItem(slot);
+            if (stack == null || stack.isEmpty()) {
+                return 0;
+            }
+            final Material type = stack.getType();
+            if (type == null || type == Material.AIR) {
+                return 0;
+            }
+            return ItemRegistryIds.idOf(type);
+        }
+    }
+
+    /**
+     * 本地槽（0..40）物品的 {@code DataComponentPatch} 字节（协议 774 真实格式）。
+     *
+     * <p><b>P2-05</b>：网络层（C++）在编码 ItemStack 的 count+itemId 之后直接追加本字节：
+     * <pre>
+     *   VarInt(addedCount) + [VarInt(组件 id) + 组件值]* + VarInt(removedCount=0)
+     * </pre>
+     * 无组件时返回 {@code {0,0}}（与既有"无组件"线缆逐字节一致 = 零成本快路径）；
+     * 结果在 {@link org.bukkit.inventory.ItemStack} 内缓存（meta 整体替换才失效）。
+     *
+     * @param slot 本地槽 0..40（**不是** 0x12 的菜单槽序）
+     * @return 补丁字节（永不 null）；{@code null} = 槽越界/背包未登记（调用方回退 0,0）
+     */
+    public static byte[] itemComponents(final int slot) {
+        return itemComponents(0, slot);
+    }
+
+    /**
+     * L-P2-04：该网络实体自己的本地槽组件补丁字节（每玩家背包独立）。
+     *
+     * @param entityId 网络实体 id
+     * @param slot     本地槽 0..40
+     * @return 补丁字节；{@code null} = 槽越界/该玩家背包未登记（调用方回退 0,0）
+     */
+    public static byte[] itemComponents(final int entityId, final int slot) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null || slot < 0 || slot >= InventoryLayout.SIZE) {
+            return null;
+        }
+        synchronized (inventory) {
+            final ItemStack stack = inventory.internalItem(slot);
+            if (stack == null || stack.isEmpty()) {
+                return EMPTY_COMPONENTS;
+            }
+            return stack.componentPatchBytes();
+        }
+    }
+
+    /**
+     * 774 {@code Container Set Content(0x12)} 的**菜单槽**（0..45）→ 组件补丁字节。
+     *
+     * <p>菜单槽 0..4（合成输出/输入）恒空 → {@code {0,0}}；其余经
+     * {@link InventoryLayout#localSlotOf(int)} 映射到本地槽后取真实补丁。
+     *
+     * @param menuSlot 菜单槽 0..45
+     * @return 补丁字节（永不 null）；{@code null} = 菜单槽越界（调用方回退 0,0）
+     */
+    public static byte[] itemComponentsOfMenu(final int menuSlot) {
+        return itemComponentsOfMenu(0, menuSlot);
+    }
+
+    /** L-P2-04：该网络实体自己的菜单槽组件补丁字节（语义同无参版本）。 */
+    public static byte[] itemComponentsOfMenu(final int entityId, final int menuSlot) {
+        if (menuSlot < 0 || menuSlot >= InventoryLayout.MENU_SIZE) {
+            return null;
+        }
+        if (InventoryLayout.isMenuSlotAlwaysEmpty(menuSlot)) {
+            return EMPTY_COMPONENTS;
+        }
+        return itemComponents(entityId, InventoryLayout.localSlotOf(menuSlot));
+    }
+
+    /** 无组件补丁（{@code DataComponentPatch.EMPTY} 的真实线缆字节：added=0, removed=0）。 */
+    public static final byte[] EMPTY_COMPONENTS = {0, 0};
+
+    /**
+     * 本地槽（0..40）数量。
+     *
+     * @return 数量（&gt;0）；0 = 空槽；-1 = 槽越界/背包未登记
+     */
+    public static int itemCount(final int slot) {
+        return itemCount(0, slot);
+    }
+
+    /** L-P2-04：该网络实体自己的本地槽数量（语义同无参版本）。 */
+    public static int itemCount(final int entityId, final int slot) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null || slot < 0 || slot >= InventoryLayout.SIZE) {
+            return -1;
+        }
+        synchronized (inventory) {
+            final ItemStack stack = inventory.internalItem(slot);
+            if (stack == null || stack.isEmpty()) {
+                return 0;
+            }
+            return stack.getAmount();
+        }
+    }
+
+    // ==================================================================
+    // 破块：掉落物进背包（**兼容/回退路径**）
+    //
+    // P1-10 接线后，正常破块掉落走"C++ 掉落物实体 + 玩家走近拾取"（Add Entity /
+    // Set Entity Data / Remove Entities，见 native/src/net/acceptor.cpp）。本组方法
+    // 只服务于两种没有实体通道的场景：
+    //   · 桥/事件通道不可用（无 JVM）时的"兼容旧行为立即入包"；
+    //   · 其它需要把方块 state 直接折成物品放进背包的调试/回退路径。
+    // ==================================================================
+
+    /**
+     * 破块产物直接放进背包（<b>兼容/回退路径</b>；背包满时明确记日志，不静默丢失）。
+     *
+     * @param blockState 被破坏方块的 state（来自 store 写前读值）
+     * @param amount     掉落数量（通常 1）
+     * @return 实际放入数量；-1 = 该 state 不对应可掉落方块（air/越界）；-2 = 背包/注册表未就绪
+     */
+    public static int collectBlockDrop(final int blockState, final int amount) {
+        return collectBlockDrop(0, blockState, amount);
+    }
+
+    /** L-P2-04：该网络实体自己的背包收破块产物（语义同无参版本）。 */
+    public static int collectBlockDrop(final int entityId, final int blockState,
+                                       final int amount) {
+        final long detailed = collectBlockDropDetailed(entityId, blockState, amount);
+        if (detailed < 0L) {
+            return (int) detailed;  // -1 = 该 state 无物品 / -2 = 背包或注册表未就绪
+        }
+        return (int) (detailed & 0xFFFFL);
+    }
+
+    /**
+     * 破块掉落放进背包，并报告<b>第一件落位的本地槽</b>（兼容/回退路径；
+     * 只发单槽 0x6A 而非整包）。
+     *
+     * @return 打包 {@code long}：低 16 位 = 实际放入数量（0 = 没放下，背包满）；
+     *         16..22 位 = 第一件落位槽（0..40）；<b>-1</b> = 该 state 不是可掉落方块；
+     *         <b>-2</b> = 背包/注册表未就绪。调用方对 slot 未知（-1）时回退整包同步。
+     */
+    public static long collectBlockDropDetailed(final int blockState, final int amount) {
+        return collectBlockDropDetailed(0, blockState, amount);
+    }
+
+    /** L-P2-04：该网络实体自己的背包收破块产物（语义同无参版本）。 */
+    public static long collectBlockDropDetailed(final int entityId, final int blockState,
+                                                final int amount) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null || !BlockRegistry.hasTable()) {
+            return -2L;
+        }
+        if (amount <= 0) {
+            return 0L;
+        }
+        final Material material = BlockRegistry.materialOfState(blockState);
+        if (material == null || material == Material.AIR) {
+            return -1L;
+        }
+        final long packed;
+        synchronized (inventory) {
+            packed = inventory.addItemReportSlot(new ItemStack(material, amount));
+        }
+        final int added = (int) (packed & 0xFFFFL);
+        final int slot = (int) ((packed >>> 16) & 0x3FL);
+        if (added < amount) {
+            System.out.println("[inventory] 背包已满: 破块掉落 " + material + " x"
+                    + (amount - added) + " 未能放入（兼容/回退路径；正常路径走掉落物实体）");
+        }
+        return packed;
+    }
+
+    /** state → 方块名（掉落日志用）；注册表未挂载/越界返回 {@code ""}。 */
+    public static String materialNameOfState(final int blockState) {
+        if (!BlockRegistry.hasTable()) {
+            return "";
+        }
+        final Material material = BlockRegistry.materialOfState(blockState);
+        return (material == null) ? "" : material.name();
+    }
+
+    /**
+     * 方块 state → 网络 item registry id（P1-10 掉落物实体用：Add Entity +
+     * Set Entity Data(0x61) 的 ItemStack 需要真实 itemId）。
+     *
+     * @param blockState 被破坏方块的 state（来自 store 写前读值）
+     * @return item registry id（&gt;0）；-1 = air/该 state 无对应物品/注册表未挂载
+     *         （调用方据此**不生成**掉落物，绝不编造 item id）
+     */
+    public static int networkItemIdOfState(final int blockState) {
+        if (!BlockRegistry.hasTable()) {
+            return -1;
+        }
+        final Material material = BlockRegistry.materialOfState(blockState);
+        if (material == null || material == Material.AIR) {
+            return -1;
+        }
+        return ItemRegistryIds.idOf(material);
+    }
+
+    // ==================================================================
+    // 诊断
+    // ==================================================================
+
+    /** 背包概览（进服/断线日志用；ASCII）。 */
+    public static String inventorySummary() {
+        return inventorySummary(0);
+    }
+
+    /** L-P2-04：该网络实体自己的背包概览（进服/断线日志用）。 */
+    public static String inventorySummary(final int entityId) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return "inventory=<not registered>";
+        }
+        return inventory.describe() + " defaults={" + InventoryDefaults.describe() + "}";
+    }
+
+    /** 读环境变量 {@value #PICKUP_TRACE_ENV}：1/true 开启拾取路由诊断，其余关闭。 */
+    private static boolean pickupTraceFromEnv() {
+        final String value = System.getenv(PICKUP_TRACE_ENV);
+        if (value == null) {
+            return false;
+        }
+        final String trimmed = value.trim();
+        return trimmed.equals("1") || trimmed.equalsIgnoreCase("true");
+    }
+
+    /**
+     * 拾取路由诊断（默认关闭）：打印本次 upcall 的 playerEntityId / itemId / count /
+     * 实际放入件数，以及**每个已登记玩家背包**中该材料的总量（验收证据：A 捡 → 只有
+     * A 的数字变化，B 不变）。{@code placed == -2} 表示没有该玩家背包（明确未放入）。
+     *
+     * <p>只在 {@value #PICKUP_TRACE_ENV}=1 时输出；不参与路由/返回值。
+     */
+    public static void tracePickupRoute(final int playerEntityId, final int itemId,
+                                        final int count, final int placed,
+                                        final org.bukkit.Material material) {
+        if (!PICKUP_TRACE) {
+            return;
+        }
+        final String materialName = (material == null) ? "<null>" : material.name();
+        System.out.println("[inventory-trace] pickup playerEntityId=" + playerEntityId
+                + " itemId=" + itemId + " count=" + count + " placed=" + placed
+                + " material=" + materialName);
+        final java.util.TreeMap<Integer, PlayerInventoryImpl> snapshot =
+                new java.util.TreeMap<>(BY_ENTITY_ID);
+        for (final java.util.Map.Entry<Integer, PlayerInventoryImpl> entry : snapshot.entrySet()) {
+            final PlayerInventoryImpl inventory = entry.getValue();
+            if (inventory == null) {
+                continue;
+            }
+            System.out.println("[inventory-trace]  entityId=" + entry.getKey()
+                    + " materialTotal=" + inventory.totalAmount(material)
+                    + " " + inventory.describe());
+        }
+        final PlayerInventoryImpl fallback = registered;
+        System.out.println("[inventory-trace]  default="
+                + (fallback == null ? "<null>" : fallback.describe()));
+    }
+
+    /**
+     * 若设置了 {@value #SELFTEST_ENV}，跑一遍背包自检（默认关闭、默认运行零输出）。
+     *
+     * <p>由 {@code McPlayer} 构造时调用一次（此时 C++ 注册表镜像已由宿主注入，
+     * 放块 state 解析子项可以真实执行）。
+     */
+    public static void runSelfTestIfRequested() {
+        final String value = System.getenv(SELFTEST_ENV);
+        if (value == null) {
+            return;
+        }
+        final String trimmed = value.trim();
+        if (!trimmed.equals("1") && !trimmed.equalsIgnoreCase("true")) {
+            return;
+        }
+        InventorySelfTest.run(registered);
+        com.mcchajian.rt.inventory.ItemMetaSelfTest.runIfRequested();
+    }
+}

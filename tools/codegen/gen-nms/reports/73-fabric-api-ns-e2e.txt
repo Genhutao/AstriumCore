@@ -1,0 +1,49 @@
+=== P2-02 Fabric API minimal surface + P2-03 three-namespace shadow trees ===
+date: 2026-12-11 19:20:17
+host: build/native/msvc-x64-debug/mcchajian_host.exe
+[harness] nsmod.jar      2 entries
+[harness] srgmod.jar     1 entries
+[harness] apimod.jar     3 entries (Fabric API dump 62 classes)
+[harness] scenarios: scenario-intermediary scenario-srg scenario-both scenario-fabricapi
+
+--- 1) default startup (no mods) ---
+default stdout lines = 43 (baseline 43); stderr lines = 1
+[PASS] default output is 43 lines (unchanged)
+shadow/mixin class+load entries in default run = 0
+[PASS] default startup loads 0 shadow/mixin classes (-Xlog:class+load)
+[PASS] default startup has no [mod] output
+
+--- 2) intermediary-named Fabric mod (lazy intermediary tree) ---
+[PASS] intermediary tree opened lazily (shadow-ns=intermediary)
+[PASS] mixin applied on intermediary tree target net.minecraft.class_328
+[PASS] intermediary mod loaded class_328 from namespace tree
+[PASS] mixin handler fired on intermediary tree
+[PASS] shadow object allocated + A-category field read (0 JNI) works
+[PASS] SRG tree not visible in intermediary loader chain (namespace isolation)
+[PASS] SRG tree NOT opened for intermediary-only run (lazy)
+[PASS] class+load shows class_328 loaded
+[PASS] no named/SRG shadow classes loaded in intermediary run
+
+--- 3) SRG-named mod (lazy SRG tree) ---
+[PASS] SRG tree opened lazily (shadow-ns=srg)
+[PASS] SRG mod loaded C_328_ from SRG tree
+[PASS] SRG shadow object field read works
+[PASS] intermediary tree NOT opened for SRG-only run (lazy)
+
+--- 4) both namespaces in one process ---
+[PASS] both namespace trees opened for the combined run
+[PASS] both mods worked in the same process (each from its own tree)
+[PASS] combined summary discovered=2
+
+--- 5) Fabric API minimal surface (real signatures from local Fabric API jar) ---
+[PASS] Fabric API surface summary line present
+surface=42 classes events=19 generated=22 lifecycle-fired=1
+[PASS] Fabric API surface declares 42 classes (>=20)
+[PASS] Fabric API surface declares 19 dispatchable events (>=8)
+[PASS] Event.register + invoker() direct dispatch works (tick listener fired)
+[PASS] ServerLifecycleEvents.SERVER_STARTED really dispatched by runtime
+[PASS] unimplemented member throws explicit UnsupportedOperationException
+[PASS] Fabric API mod loaded/initialized with 0 failures
+[PASS] classlog shows synthesized Fabric API classes loaded
+
+=== summary: PASS=27 FAIL=0 ===

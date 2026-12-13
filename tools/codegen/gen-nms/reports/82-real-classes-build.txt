@@ -1,0 +1,12 @@
+# real shadow tree -> classes (gen-nms, stable runtime classpath dir)
+# generated: 2026-12-10 22:58:54
+source-dir: J:\MC-chajian\tools\codegen\gen-nms\out\real\named
+out-dir:    J:\MC-chajian\tools\codegen\gen-nms\classes-real-named
+javac:      F:\JDK21\jdk-21.0.3+9\bin\javac.exe
+sources:    213
+classpath:  115 jar(s) (local Paper 1.21.11 server jar + _testserver/libraries)
+javac exit: 0  errors=0 warnings=0
+--- javac output ---
+classes:    401
+key classes present: 5/5 
+RESULT: PASS

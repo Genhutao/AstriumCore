@@ -1,0 +1,10 @@
+# TSRG intermediary/srg shadow trees
+mapping classes parsed: 10291
+fields recovered from real bytecode: 32405
+fields with Object fallback (client-only classes, not generated): 0
+out-intermediary: 200 files (nested classes inlined; binary names Outer$Inner)
+intermediary nested binary classes: 143
+out-srg:          200 files / 343 classes
+full flat intermediary: 4677 sources
+full flat srg:          4677 sources
+PASS=20 FAIL=0

@@ -1,0 +1,27 @@
+# nested class naming proof (intermediary mapping now carries Outer$Inner, converter fixed)
+# out-intermediary: files=200 classes=343 (nested classes are inlined into outer files)
+
+sample 1:
+  source file      : class_1011.java
+  intermediary name: net/minecraft/class_1011$class_1012
+  srg name         : net/minecraft/src/C_1011_$C_1012_
+  java structure   : public class class_1011 { ... public static class class_1012 { ... } }
+  compiled binary  : build/tmp/classes-out-intermediary-flat/net/minecraft/class_1011$class_1012.class
+sample 2:
+  source file      : class_1017.java
+  intermediary name: net/minecraft/class_1017$class_1018
+  srg name         : net/minecraft/src/C_1017_$C_1018_
+  java structure   : public class class_1017 { ... public static class class_1018 { ... } }
+  compiled binary  : build/tmp/classes-out-intermediary-flat/net/minecraft/class_1017$class_1018.class
+sample 3:
+  source file      : class_102.java
+  intermediary name: net/minecraft/class_102$class_103
+  srg name         : net/minecraft/src/C_102_$C_103_
+  java structure   : public class class_102 { ... public static class class_103 { ... } }
+  compiled binary  : build/tmp/classes-out-intermediary-flat/net/minecraft/class_102$class_103.class
+binary classes containing '$': 143
+build/tmp/classes-out-intermediary-flat/net/minecraft/class_1011$class_1012.class
+build/tmp/classes-out-intermediary-flat/net/minecraft/class_1011$class_1013.class
+build/tmp/classes-out-intermediary-flat/net/minecraft/class_1011$class_1014.class
+build/tmp/classes-out-intermediary-flat/net/minecraft/class_1011$class_1015.class
+build/tmp/classes-out-intermediary-flat/net/minecraft/class_1017$class_1018.class

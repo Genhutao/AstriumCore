@@ -1,0 +1,259 @@
+package com.mcchajian.rt.command.builtin;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Server;
+import org.bukkit.World;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+
+/**
+ * 内置命令执行器的共用工具：权限拒绝文案、usage/错误输出、目标玩家解析、
+ * 世界解析、数字解析、参数补全候选。
+ *
+ * <p>所有数据源都是运行时真实对象（{@code Server#getOnlinePlayers()}、
+ * {@code Server#getWorlds()}、玩家的 {@code getWorld()}），不在本类里缓存或编造。
+ *
+ * <p>手写真实实现（命令执行子系统 P1-13）。
+ */
+public final class CommandSupport {
+
+    /**
+     * 无权限提示（P1-13 判据要求的原文；与 Bukkit {@code Command} 默认提示首句一致）。
+     */
+    static final String PERMISSION_DENIED =
+            "I'm sorry, but you do not have permission to perform this command.";
+
+    /** 参数位补全最多返回的玩家名（与补全层上限同量级，防止大服务器撑爆包）。 */
+    private static final int MAX_PLAYER_SUGGESTIONS = 100;
+
+    private CommandSupport() {
+    }
+
+    // ---------------------------------------------------------------- 输出
+
+    /** 发送一行消息（null 消息忽略）。 */
+    static void send(final CommandSender sender, final String message) {
+        if (sender != null && message != null) {
+            sender.sendMessage(message);
+        }
+    }
+
+    /** 发送 usage 并返回 {@code false}（命令执行器的"用法错误"返回约定）。 */
+    static boolean usage(final CommandSender sender, final BuiltinCommand command) {
+        send(sender, "Usage: " + command.usage());
+        return false;
+    }
+
+    /** 发送明确错误并返回 {@code false}。 */
+    static boolean error(final CommandSender sender, final String message) {
+        send(sender, message);
+        return false;
+    }
+
+    // ---------------------------------------------------------------- 发送者/世界
+
+    /** 发送者若是玩家则返回之，否则 null（控制台）。 */
+    static Player senderPlayer(final CommandSender sender) {
+        return (sender instanceof Player) ? (Player) sender : null;
+    }
+
+    /** 宿主服务器（{@code sender.getServer()} 优先，回退 {@link Bukkit#getServer()}）。 */
+    static Server server(final CommandSender sender) {
+        final Server fromSender = (sender != null) ? sender.getServer() : null;
+        return (fromSender != null) ? fromSender : Bukkit.getServer();
+    }
+
+    /**
+     * 命令作用的世界：玩家 → 自己所在世界；控制台 → 服务器的第一个世界。
+     *
+     * @return 世界；运行时没有世界时返回 null（调用方明确报错，不编造坐标）
+     */
+    static World world(final CommandSender sender) {
+        final Player player = senderPlayer(sender);
+        if (player != null) {
+            final World w = player.getWorld();
+            if (w != null) {
+                return w;
+            }
+        }
+        final Server s = server(sender);
+        if (s == null) {
+            return null;
+        }
+        final List<World> worlds = s.getWorlds();
+        return (worlds == null || worlds.isEmpty()) ? null : worlds.get(0);
+    }
+
+    // ---------------------------------------------------------------- 目标解析
+
+    public static boolean canUseSelectors(final CommandSender sender) {
+        return sender != null && sender.hasPermission("minecraft.command.selector");
+    }
+
+    /**
+     * 按名字查在线玩家（精确名，大小写敏感，与 Bukkit {@code Server#getPlayer(String)} 一致）。
+     *
+     * @return 在线玩家；不存在返回 null
+     */
+    static Player onlinePlayer(final CommandSender sender, final String name) {
+        if (name == null || name.isEmpty()) {
+            return null;
+        }
+        final Server s = server(sender);
+        if (s == null) {
+            return null;
+        }
+        // Bukkit 语义：精确名字匹配（getPlayer 内部就是 getName().equals）。
+        // 匹配不到返回 null，由调用方明确报 "Player not found"（不做模糊匹配、不编造玩家）。
+        return s.getPlayer(name);
+    }
+
+    private static final List<String> PLAYER_SELECTORS = List.of("@a", "@p", "@r", "@s");
+
+    /** Resolve online names, UUIDs, or the runtime's supported unfiltered player selectors. */
+    static List<Player> playerTargets(final CommandSender sender, final String target) {
+        if (!target.startsWith("@")) {
+            final Player named = onlinePlayer(sender, target);
+            if (named != null) {
+                return List.of(named);
+            }
+            final Server server = server(sender);
+            if (server != null && target.length() == 36) {
+                try {
+                    final Player byId = server.getPlayer(UUID.fromString(target));
+                    if (byId != null) {
+                        return List.of(byId);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // The token is neither an online player name nor a UUID.
+                }
+            }
+            return List.of();
+        }
+        if (!canUseSelectors(sender)) {
+            throw new IllegalArgumentException("You do not have permission to use entity selectors.");
+        }
+        if (!PLAYER_SELECTORS.contains(target)) {
+            throw new IllegalArgumentException("Unsupported player selector " + target
+                    + ". Supported selectors are @a, @p, @r and @s without options.");
+        }
+        final Player player = senderPlayer(sender);
+        if ("@s".equals(target)) {
+            return player == null ? List.of() : List.of(player);
+        }
+        final Server server = server(sender);
+        final Collection<? extends Player> online = server == null ? List.of() : server.getOnlinePlayers();
+        if (online.isEmpty() || "@a".equals(target)) {
+            return List.copyOf(online);
+        }
+        if ("@r".equals(target)) {
+            return List.of(List.copyOf(online).get(ThreadLocalRandom.current().nextInt(online.size())));
+        }
+        final World world = world(sender);
+        final Location origin = player == null ? (world == null ? null : world.getSpawnLocation())
+                : player.getLocation();
+        if (origin == null) {
+            throw new IllegalArgumentException("Cannot resolve @p without a command source position.");
+        }
+        // Vanilla computes the distance using coordinates even when players are in different worlds.
+        return online.stream().map(Player.class::cast)
+                .min(Comparator.comparingDouble(candidate -> candidate.getLocation().toVector()
+                        .distanceSquared(origin.toVector())))
+                .map(List::of).orElseGet(List::of);
+    }
+
+    static boolean isPlayerTargetSyntax(final CommandSender sender, final String target) {
+        return !target.isEmpty() && (!target.startsWith("@")
+                || (canUseSelectors(sender) && PLAYER_SELECTORS.contains(target)));
+    }
+
+    static List<String> tabPlayerTargets(final CommandSender sender) {
+        final List<String> names = tabPlayers(sender);
+        if (!canUseSelectors(sender)) {
+            return names;
+        }
+        final List<String> candidates = new ArrayList<>(PLAYER_SELECTORS);
+        candidates.addAll(names);
+        return candidates;
+    }
+
+    /** 在线玩家名快照（真实 {@code Server#getOnlinePlayers()}，按名字排序）。 */
+    static List<String> playerNames(final CommandSender sender) {
+        final Server s = server(sender);
+        if (s == null) {
+            return Collections.emptyList();
+        }
+        final List<String> names = new ArrayList<>();
+        for (final Player player : s.getOnlinePlayers()) {
+            final String name = (player == null) ? null : player.getName();
+            if (name != null && !name.isEmpty()) {
+                names.add(name);
+            }
+        }
+        names.sort(String.CASE_INSENSITIVE_ORDER);
+        return names;
+    }
+
+    /** 参数位补全：在线玩家名（最多 {@value #MAX_PLAYER_SUGGESTIONS} 条）。 */
+    static List<String> tabPlayers(final CommandSender sender) {
+        final List<String> names = playerNames(sender);
+        if (names.size() <= MAX_PLAYER_SUGGESTIONS) {
+            return names;
+        }
+        return names.subList(0, MAX_PLAYER_SUGGESTIONS);
+    }
+
+    // ---------------------------------------------------------------- 数字解析
+
+    /** 解析 double；非法/非有限值（NaN/Infinity）返回 null。 */
+    static Double parseDouble(final String token) {
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
+        try {
+            final double value = Double.parseDouble(token);
+            return Double.isFinite(value) ? Double.valueOf(value) : null;
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    /** 解析 long；非法返回 null。 */
+    static Long parseLong(final String token) {
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
+        try {
+            return Long.valueOf(Long.parseLong(token));
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    /** 解析 int；非法返回 null。 */
+    static Integer parseInt(final String token) {
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(Integer.parseInt(token));
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    /** 小写化（{@link Locale#ENGLISH}，命令/参数解析统一口径）。 */
+    static String lower(final String value) {
+        return (value == null) ? "" : value.toLowerCase(Locale.ENGLISH);
+    }
+}

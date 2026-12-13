@@ -1,0 +1,7 @@
+[gen] mapping loaded: J:\MC-chajian\reference\mappings\joined-1.21.11.tiny  format=tiny-v2  namespaces=[0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG]  classes=10291
+[gen] primary namespace = srg (roles: 0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG)
+[gen] mapping classes=10291  selected top level=5  classes incl. nested=7  filter='net/minecraft'
+[gen] output root: J:\MC-chajian\tools\codegen\gen-nms\build\tmp\robustness-fallback
+[gen] namespace intermediary (INTERMEDIARY): files=5 classes=7 methods(A=2,B=0,C=24) fields=3 accessors=6 hierarchy=0  root=build\tmp\robustness-fallback
+[gen] runtime support: gen_nms.shadow.ShadowMemory, ShadowIds0..15  id constants=120880
+[gen] done in 1021 ms

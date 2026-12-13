@@ -1,0 +1,271 @@
+package com.mcchajian.rt.mixin;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * Scanned description of one mixin class: its targets plus the injection requests and
+ * shadow declarations found by {@link MixinScanner}.
+ *
+ * <p>Instances are produced once at registration time and then carried by
+ * {@link MixinApplication} into the transformer, which turns them into bytecode edits on
+ * the (generated) shadow class.</p>
+ */
+public final class MixinInfo {
+
+    private final String mixinFqn;
+    private final String mixinInternalName;
+    private final String sourceEntry;
+    private final List<String> targets;
+    private final List<InjectSpec> injects;
+    private final List<ModifyVariableSpec> modifyVariables;
+    private final List<ShadowMember> shadows;
+
+    MixinInfo(String mixinFqn,
+              String sourceEntry,
+              List<String> targets,
+              List<InjectSpec> injects,
+              List<ModifyVariableSpec> modifyVariables,
+              List<ShadowMember> shadows) {
+        this.mixinFqn = mixinFqn;
+        this.mixinInternalName = mixinFqn.replace('.', '/');
+        this.sourceEntry = sourceEntry;
+        this.targets = Collections.unmodifiableList(new ArrayList<String>(targets));
+        this.injects = Collections.unmodifiableList(new ArrayList<InjectSpec>(injects));
+        this.modifyVariables = Collections.unmodifiableList(new ArrayList<ModifyVariableSpec>(modifyVariables));
+        this.shadows = Collections.unmodifiableList(new ArrayList<ShadowMember>(shadows));
+    }
+
+    /** Fully qualified mixin class name. */
+    public String mixinFqn() {
+        return mixinFqn;
+    }
+
+    /** Internal form of the mixin class name. */
+    public String mixinInternalName() {
+        return mixinInternalName;
+    }
+
+    /** Config entry the mixin was declared in. */
+    public String sourceEntry() {
+        return sourceEntry;
+    }
+
+    /** Target classes in internal form ({@code net/minecraft/...}). */
+    public List<String> targets() {
+        return targets;
+    }
+
+    /** {@code @Inject} requests, in source order. */
+    public List<InjectSpec> injects() {
+        return injects;
+    }
+
+    /** {@code @ModifyVariable} requests, in source order. */
+    public List<ModifyVariableSpec> modifyVariables() {
+        return modifyVariables;
+    }
+
+    /** {@code @Shadow} declarations (validated against the target, not merged in v1). */
+    public List<ShadowMember> shadows() {
+        return shadows;
+    }
+
+    @Override
+    public String toString() {
+        return "MixinInfo[" + mixinFqn + " -> " + targets + ", injects=" + injects.size()
+                + ", modifyVariable=" + modifyVariables.size() + ", shadows=" + shadows.size() + "]";
+    }
+
+    /** One {@code @Inject} request plus the runtime handler id assigned at registration. */
+    public static final class InjectSpec {
+
+        private final String handlerName;
+        private final String handlerDesc;
+        private final String methodName;
+        private final String methodDesc;
+        private final String at;
+        private final boolean cancellable;
+        private final int require;
+        private final int expect;
+        private int handlerId = -1;
+
+        InjectSpec(String handlerName, String handlerDesc, String methodName, String methodDesc,
+                   String at, boolean cancellable, int require, int expect) {
+            this.handlerName = handlerName;
+            this.handlerDesc = handlerDesc;
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.at = at;
+            this.cancellable = cancellable;
+            this.require = require;
+            this.expect = expect;
+        }
+
+        /** Mixin-side handler method name. */
+        public String handlerName() {
+            return handlerName;
+        }
+
+        /** Mixin-side handler JVM descriptor. */
+        public String handlerDesc() {
+            return handlerDesc;
+        }
+
+        /** Target method name (exact). */
+        public String methodName() {
+            return methodName;
+        }
+
+        /** Target method descriptor, empty string means "any". */
+        public String methodDesc() {
+            return methodDesc;
+        }
+
+        /** {@code HEAD} or {@code RETURN}. */
+        public String at() {
+            return at;
+        }
+
+        /** Whether the injected code honours {@code ci.cancel()}. */
+        public boolean cancellable() {
+            return cancellable;
+        }
+
+        /** Minimum matched injection points (resolved against config defaultRequire). */
+        public int require() {
+            return require;
+        }
+
+        /** Expected matched injection points, -1 = unchecked. */
+        public int expect() {
+            return expect;
+        }
+
+        /** Runtime dispatch id assigned by {@link MixinRegistry}. */
+        public int handlerId() {
+            return handlerId;
+        }
+
+        void assignHandlerId(int id) {
+            this.handlerId = id;
+        }
+
+        @Override
+        public String toString() {
+            return "@Inject(handler=" + handlerName + handlerDesc + ", method=" + methodName
+                    + (methodDesc.isEmpty() ? "" : methodDesc)
+                    + ", at=" + at + (cancellable ? ", cancellable" : "") + ", require=" + require + ")";
+        }
+    }
+
+    /** One {@code @ModifyVariable} request plus the runtime handler id. */
+    public static final class ModifyVariableSpec {
+
+        private final String handlerName;
+        private final String handlerDesc;
+        private final String methodName;
+        private final String methodDesc;
+        private final String at;
+        private final int index;
+        private final int require;
+        private int handlerId = -1;
+
+        ModifyVariableSpec(String handlerName, String handlerDesc, String methodName, String methodDesc,
+                           String at, int index, int require) {
+            this.handlerName = handlerName;
+            this.handlerDesc = handlerDesc;
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.at = at;
+            this.index = index;
+            this.require = require;
+        }
+
+        public String handlerName() {
+            return handlerName;
+        }
+
+        public String handlerDesc() {
+            return handlerDesc;
+        }
+
+        public String methodName() {
+            return methodName;
+        }
+
+        public String methodDesc() {
+            return methodDesc;
+        }
+
+        public String at() {
+            return at;
+        }
+
+        public int index() {
+            return index;
+        }
+
+        public int require() {
+            return require;
+        }
+
+        public int handlerId() {
+            return handlerId;
+        }
+
+        void assignHandlerId(int id) {
+            this.handlerId = id;
+        }
+
+        @Override
+        public String toString() {
+            return "@ModifyVariable(handler=" + handlerName + handlerDesc + ", method=" + methodName
+                    + (methodDesc.isEmpty() ? "" : methodDesc) + ", at=" + at
+                    + ", index=" + index + ", require=" + require + ")";
+        }
+    }
+
+    /** One {@code @Shadow} declaration found on the mixin class. */
+    public static final class ShadowMember {
+
+        private final boolean field;
+        private final String name;
+        private final String desc;
+        private final int access;
+
+        ShadowMember(boolean field, String name, String desc, int access) {
+            this.field = field;
+            this.name = name;
+            this.desc = desc;
+            this.access = access;
+        }
+
+        public boolean isField() {
+            return field;
+        }
+
+        public String name() {
+            return name;
+        }
+
+        public String desc() {
+            return desc;
+        }
+
+        /** Access flags declared on the shadow member (used to check static-ness). */
+        public int access() {
+            return access;
+        }
+
+        public boolean isStatic() {
+            return (access & org.objectweb.asm.Opcodes.ACC_STATIC) != 0;
+        }
+
+        @Override
+        public String toString() {
+            return "@Shadow " + (field ? "field " : "method ") + name + " " + desc;
+        }
+    }
+}

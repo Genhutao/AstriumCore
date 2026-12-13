@@ -1,0 +1,872 @@
+# Curated dispatch subset (M-A shadow layer, dispatch ABI v3: 0..8
+# parameters, bridged enum ordinals, state carriers, java_native bodies).
+#
+# Format: <canonicalKey> TAB <C++ handler symbol>
+#   canonicalKey = exactly MappingSet.canonicalKey: "<slash/Class>#<primaryName>:<jvmDescriptor>"
+#
+# A third form exists for methods whose generated body is ordinary Java (0 JNI):
+#   <canonicalKey> TAB java_native TAB <rule>
+#     rule = expr:<java expression>   -> `return <expression>;`
+#            stmts:<java statements>  -> body verbatim (must return/throw)
+#            algo:<java statements>   -> like stmts:, but the body is a hand-verified
+#                                      algorithm replica whose bit parity against the REAL
+#                                      server class is asserted by mth-expected.tsv
+#            singleton:<class>        -> the process-wide single host-world instance
+#                                      (generated <class>.shadowSingleton())
+#   A java_native entry is recorded in the generated C++ table with the java_native
+#   category (never as absent); no JNI and no libm call of our own is involved beyond
+#   what the real bytecode itself calls.
+#   handler      = function implemented in native/src/bridge/shadowdispatch.cpp:
+#                  int <symbol>(mc_shadow_call* call);   // 1 = ok, 0 = failed (message in
+#                                                         // mc_shadow_dispatch_last_error())
+#
+# What this file means (and what it does NOT mean):
+#   * listed method -> the generator emits ONE thin ShadowDispatch call as the Java body, even
+#     when the method would otherwise be an A/B Unsafe field stub (the C++ side is authoritative
+#     here), and emits a non-null fn pointer into the generated dispatch table;
+#   * every other C-category method is still emitted as a dispatch call, but its table entry has
+#     fn == nullptr and the native dispatcher throws UnsupportedOperationException naming
+#     class#member/descriptor/methodId and what is missing (no fake 0/null/false);
+#   * only methods whose data really lives in C++, or whose result is a pure function of the
+#     arguments with exact Java semantics, belong here.  Nothing is listed "for coverage".
+#
+# Implemented (all data exists, none is invented):
+#   LevelAccessor.getGameTime()J          -> host bridge tick_index (mc_bridge_begin_tick)
+#   Entity.getX/getY/getZ()D              -> entity-pool slot x/y/z (bound via ShadowDispatch.bindEntity)
+#   Vec3i.setX/setY/setZ(I)LVec3i;        -> write the int slot of the receiver, return the receiver
+#   BlockPos.offset(LVec3i;)LBlockPos;    -> new BlockPos(x+dx, y+dy, z+dz); both operands are shadow
+#                                            objects whose data lives in C++ shadow memory
+#   Entity.blockPosition()LBlockPos;      -> BlockPos(floor(x),floor(y),floor(z)) from the entity-pool
+#                                            coords (setPosRaw stores exactly that cached position)
+#
+# --- shadow-expand (2026-12), ordered by measured NMS call frequency ---
+# The frequency source is the real 1.21.11 server jar usage matrix (test/dispatch/FrequencyScan.java
+# scans every invoke instruction with owner net/minecraft/**: 207564 NMS invokes over 9983 classes;
+# top-50 table in build/tmp/shadow-expand/frequency.md).  Grouping below follows that ranking:
+#
+#   * BlockPos / Vec3i integer vectors: the components are the C++ shadow-memory slots themselves
+#     (the same bytes the generated Java tree reads with Unsafe).  Direction shifts, offset,
+#     subtract, cross, multiply and the metric methods are replications of the real bytecode,
+#     including Java two's-complement wrap-around and the `offset(0,0,0) -> this` shortcut.
+#   * BlockPos long packing (asLong/of/getX/getY/getZ(J)), factories (min/max/atY) and the mutable
+#     view (mutable/immutable; MutableBlockPos.setX/setY/setZ/set/move) are the same slot data.
+#   * Entity: getId / position / distanceToSqr / distanceTo / closerThan read the C++ entity pool
+#     (ShadowDispatch.bindEntity is still required; an unbound object fails explicitly).
+#   * Vec3: the double components live in C++ shadow memory; arithmetic is the real bytecode math.
+#   * Mth: pure functions of the arguments, replicated bit-for-bit (JLS narrowing, float/double
+#     operation order).  Exception (see the shadow-expand batch 2 group below): Mth.sin/cos in
+#     1.21.11 are a 65536-entry float table and Mth.atan2 a lookup-table approximation, so their
+#     java_native bodies inline the same table entry computation instead of calling Math.*.
+#   * Level.getDayTime()J reads the host-bound mc_worldtime state machine (the host must call
+#     mc_shadow_dispatch_bind_worldtime(&world_time); unbound -> explicit IllegalStateException).
+#   * LevelAccessor.hasChunk(II)Z reads the C++ chunk store (mc_store_has_chunk / mc_store_current).
+#
+#
+# Explicitly NOT implemented (kept as honest UnsupportedOperationException; the
+# generator's refusal or the dispatcher's message names the exact missing piece):
+#   * signatures the ABI still cannot carry: arrays, varargs and a non-generated
+#     reference type; >8 parameters stays refused for every uncurated method (e.g. the
+#     11-parameter Mth.lerp3), while a >8-parameter method whose real body is a trivial
+#     no-op can still be implemented by the java_native category (9-parameter
+#     Level.addParticle(ParticleOptions,ZZDDDDDD) IS implemented: its real dedicated-server
+#     body is `return`);
+#   * methods whose data is not in C++ and is not a pure function of their arguments:
+#     Level.getFluidState/getBlockEntity/playSound/setBlock, Entity.getYRot/getXRot/
+#     getDeltaMovement/getType/getBoundingBox/getUUID (orientation, velocity, type
+#     registry and bounding-box dimensions are not in C++ -- fabricating them would be
+#     lying), Mth.getSeed(Vec3i) variants that need the Java-side random state, etc.;
+#   * Level.getBlockState(BlockPos): IMPLEMENTED (BlockState carrier slot stateId).
+#   * Entity.level(): IMPLEMENTED via the java_native single-host-world singleton
+#     (the real bytecode returns the stored level field; one host world = one instance).
+#   * the static ZERO singletons (Vec3i.ZERO/BlockPos.ZERO/Vec3.ZERO) and
+#     immutable()/normalize() zero-length branches: they return Java static reference
+#     handles; a fresh equal object would break identity semantics.
+# ============================================================================
+#  group: implemented baseline (9 methods)
+# ============================================================================
+net/minecraft/world/level/LevelAccessor#getGameTime:()J	mc_shadow_h_level_get_game_time
+net/minecraft/world/entity/Entity#getX:()D	mc_shadow_h_entity_get_x
+net/minecraft/world/entity/Entity#getY:()D	mc_shadow_h_entity_get_y
+net/minecraft/world/entity/Entity#getZ:()D	mc_shadow_h_entity_get_z
+net/minecraft/core/Vec3i#setX:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_set_x
+net/minecraft/core/Vec3i#setY:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_set_y
+net/minecraft/core/Vec3i#setZ:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_set_z
+net/minecraft/core/BlockPos#offset:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_offset
+net/minecraft/world/entity/Entity#blockPosition:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_entity_block_position
+# ============================================================================
+#  group: Vec3i integer vector (21) -- shadow-memory int slots
+# ============================================================================
+net/minecraft/core/Vec3i#above:()Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_above
+net/minecraft/core/Vec3i#above:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_above_n
+net/minecraft/core/Vec3i#below:()Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_below
+net/minecraft/core/Vec3i#below:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_below_n
+net/minecraft/core/Vec3i#east:()Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_east
+net/minecraft/core/Vec3i#east:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_east_n
+net/minecraft/core/Vec3i#north:()Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_north
+net/minecraft/core/Vec3i#north:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_north_n
+net/minecraft/core/Vec3i#south:()Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_south
+net/minecraft/core/Vec3i#south:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_south_n
+net/minecraft/core/Vec3i#west:()Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_west
+net/minecraft/core/Vec3i#west:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_west_n
+net/minecraft/core/Vec3i#offset:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_offset
+net/minecraft/core/Vec3i#subtract:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_subtract
+net/minecraft/core/Vec3i#multiply:(I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_multiply
+net/minecraft/core/Vec3i#cross:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_cross
+net/minecraft/core/Vec3i#distSqr:(Lnet/minecraft/core/Vec3i;)D	mc_shadow_h_vec3i_dist_sqr
+net/minecraft/core/Vec3i#distManhattan:(Lnet/minecraft/core/Vec3i;)I	mc_shadow_h_vec3i_dist_manhattan
+net/minecraft/core/Vec3i#distChessboard:(Lnet/minecraft/core/Vec3i;)I	mc_shadow_h_vec3i_dist_chessboard
+net/minecraft/core/Vec3i#closerThan:(Lnet/minecraft/core/Vec3i;D)Z	mc_shadow_h_vec3i_closer_than
+net/minecraft/core/Vec3i#compareTo:(Lnet/minecraft/core/Vec3i;)I	mc_shadow_h_vec3i_compare_to
+# ============================================================================
+#  group: BlockPos (22) -- Vec3i prefix + long packing + factories
+# ============================================================================
+net/minecraft/core/BlockPos#above:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_above
+net/minecraft/core/BlockPos#above:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_above_n
+net/minecraft/core/BlockPos#below:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_below
+net/minecraft/core/BlockPos#below:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_below_n
+net/minecraft/core/BlockPos#east:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_east
+net/minecraft/core/BlockPos#east:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_east_n
+net/minecraft/core/BlockPos#north:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_north
+net/minecraft/core/BlockPos#north:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_north_n
+net/minecraft/core/BlockPos#south:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_south
+net/minecraft/core/BlockPos#south:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_south_n
+net/minecraft/core/BlockPos#west:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_west
+net/minecraft/core/BlockPos#west:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_west_n
+net/minecraft/core/BlockPos#subtract:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_subtract
+net/minecraft/core/BlockPos#multiply:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_multiply
+net/minecraft/core/BlockPos#cross:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_cross
+net/minecraft/core/BlockPos#immutable:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_immutable
+net/minecraft/core/BlockPos#mutable:()Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_blockpos_mutable
+net/minecraft/core/BlockPos#asLong:()J	mc_shadow_h_blockpos_as_long
+net/minecraft/core/BlockPos#atY:(I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_at_y
+net/minecraft/core/BlockPos#of:(J)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_of
+net/minecraft/core/BlockPos#min:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_min
+net/minecraft/core/BlockPos#max:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_max
+# ============================================================================
+#  group: BlockPos$MutableBlockPos (6) -- in-place slot writes, returns the receiver
+# ============================================================================
+net/minecraft/core/BlockPos$MutableBlockPos#setX:(I)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutableblockpos_set_x
+net/minecraft/core/BlockPos$MutableBlockPos#setY:(I)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutableblockpos_set_y
+net/minecraft/core/BlockPos$MutableBlockPos#setZ:(I)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutableblockpos_set_z
+net/minecraft/core/BlockPos$MutableBlockPos#set:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutableblockpos_set
+net/minecraft/core/BlockPos$MutableBlockPos#move:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutableblockpos_move
+net/minecraft/core/BlockPos$MutableBlockPos#immutable:()Lnet/minecraft/core/BlockPos;	mc_shadow_h_mutableblockpos_immutable
+# ============================================================================
+#  group: Entity (5) -- C++ entity pool (bindEntity required)
+# ============================================================================
+net/minecraft/world/entity/Entity#getId:()I	mc_shadow_h_entity_get_id
+net/minecraft/world/entity/Entity#position:()Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_entity_position
+net/minecraft/world/entity/Entity#distanceToSqr:(Lnet/minecraft/world/entity/Entity;)D	mc_shadow_h_entity_distance_to_sqr
+net/minecraft/world/entity/Entity#distanceTo:(Lnet/minecraft/world/entity/Entity;)F	mc_shadow_h_entity_distance_to
+net/minecraft/world/entity/Entity#closerThan:(Lnet/minecraft/world/entity/Entity;D)Z	mc_shadow_h_entity_closer_than
+# ============================================================================
+#  group: Vec3 (19) -- double components in C++ shadow memory
+# ============================================================================
+net/minecraft/world/phys/Vec3#x:()D	mc_shadow_h_vec3_x
+net/minecraft/world/phys/Vec3#y:()D	mc_shadow_h_vec3_y
+net/minecraft/world/phys/Vec3#z:()D	mc_shadow_h_vec3_z
+net/minecraft/world/phys/Vec3#lengthSqr:()D	mc_shadow_h_vec3_length_sqr
+net/minecraft/world/phys/Vec3#length:()D	mc_shadow_h_vec3_length
+net/minecraft/world/phys/Vec3#horizontalDistanceSqr:()D	mc_shadow_h_vec3_horizontal_distance_sqr
+net/minecraft/world/phys/Vec3#horizontalDistance:()D	mc_shadow_h_vec3_horizontal_distance
+net/minecraft/world/phys/Vec3#distanceToSqr:(Lnet/minecraft/world/phys/Vec3;)D	mc_shadow_h_vec3_distance_to_sqr
+net/minecraft/world/phys/Vec3#distanceTo:(Lnet/minecraft/world/phys/Vec3;)D	mc_shadow_h_vec3_distance_to
+net/minecraft/world/phys/Vec3#dot:(Lnet/minecraft/world/phys/Vec3;)D	mc_shadow_h_vec3_dot
+net/minecraft/world/phys/Vec3#add:(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_add
+net/minecraft/world/phys/Vec3#subtract:(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_subtract
+net/minecraft/world/phys/Vec3#scale:(D)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_scale
+net/minecraft/world/phys/Vec3#reverse:()Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_reverse
+net/minecraft/world/phys/Vec3#horizontal:()Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_horizontal
+net/minecraft/world/phys/Vec3#normalize:()Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_normalize
+net/minecraft/world/phys/Vec3#atLowerCornerOf:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_at_lower_corner_of
+net/minecraft/world/phys/Vec3#atCenterOf:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_at_center_of
+net/minecraft/world/phys/Vec3#atBottomCenterOf:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_at_bottom_center_of
+# ============================================================================
+#  group: Mth (13) -- pure argument math, exact JLS semantics
+# ============================================================================
+net/minecraft/util/Mth#floor:(D)I	mc_shadow_h_mth_floor_d
+net/minecraft/util/Mth#floor:(F)I	mc_shadow_h_mth_floor_f
+net/minecraft/util/Mth#ceil:(D)I	mc_shadow_h_mth_ceil_d
+net/minecraft/util/Mth#ceil:(F)I	mc_shadow_h_mth_ceil_f
+net/minecraft/util/Mth#abs:(I)I	mc_shadow_h_mth_abs_i
+net/minecraft/util/Mth#abs:(F)F	mc_shadow_h_mth_abs_f
+net/minecraft/util/Mth#square:(D)D	mc_shadow_h_mth_square_d
+net/minecraft/util/Mth#square:(F)F	mc_shadow_h_mth_square_f
+net/minecraft/util/Mth#square:(I)I	mc_shadow_h_mth_square_i
+net/minecraft/util/Mth#sqrt:(F)F	mc_shadow_h_mth_sqrt_f
+net/minecraft/util/Mth#sign:(D)I	mc_shadow_h_mth_sign_d
+net/minecraft/util/Mth#frac:(D)D	mc_shadow_h_mth_frac_d
+net/minecraft/util/Mth#wrapDegrees:(F)F	mc_shadow_h_mth_wrap_degrees_f
+# ============================================================================
+#  group: world data (2) -- mc_worldtime state machine + C++ chunk store
+# ============================================================================
+net/minecraft/world/level/Level#getDayTime:()J	mc_shadow_h_level_get_day_time
+net/minecraft/world/level/LevelAccessor#hasChunk:(II)Z	mc_shadow_h_levelaccessor_has_chunk
+
+# ============================================================================
+#  dispatch ABI v3 (append-only over v2): 0..6 parameters, bridged enum ordinals,
+#  state carriers.  Every entry below is a replication of the real 1.21.11
+#  bytecode; the e2e driver asserts it against real data (mth-expected.tsv was
+#  produced by calling the REAL net.minecraft.util.Mth with the same inputs).
+# ============================================================================
+#  group: ABI v3 arity 3..6 (Mth pure math, 64 methods)
+# ============================================================================
+net/minecraft/core/Direction#getOpposite:()Lnet/minecraft/core/Direction;	mc_shadow_h_direction_opposite
+net/minecraft/core/Direction#get3DDataValue:()I	mc_shadow_h_direction_3d_data
+net/minecraft/core/Direction#get2DDataValue:()I	mc_shadow_h_direction_2d_data
+net/minecraft/core/Direction#getStepX:()I	mc_shadow_h_direction_step_x
+net/minecraft/core/Direction#getStepY:()I	mc_shadow_h_direction_step_y
+net/minecraft/core/Direction#getStepZ:()I	mc_shadow_h_direction_step_z
+net/minecraft/core/Direction#getUnitVec3i:()Lnet/minecraft/core/Vec3i;	mc_shadow_h_direction_unit_vec3i
+net/minecraft/core/Direction#getClockWise:()Lnet/minecraft/core/Direction;	mc_shadow_h_direction_clockwise
+net/minecraft/core/Direction#getCounterClockWise:()Lnet/minecraft/core/Direction;	mc_shadow_h_direction_counter_clockwise
+net/minecraft/core/Direction#from3DDataValue:(I)Lnet/minecraft/core/Direction;	mc_shadow_h_direction_from_3d
+net/minecraft/core/Direction#from2DDataValue:(I)Lnet/minecraft/core/Direction;	mc_shadow_h_direction_from_2d
+net/minecraft/core/Direction#fromYRot:(D)Lnet/minecraft/core/Direction;	mc_shadow_h_direction_from_y_rot
+net/minecraft/core/Direction#getYRot:(Lnet/minecraft/core/Direction;)F	mc_shadow_h_direction_get_y_rot
+net/minecraft/core/Direction#toYRot:()F	mc_shadow_h_direction_to_y_rot
+net/minecraft/core/Direction#isFacingAngle:(F)Z	mc_shadow_h_direction_is_facing_angle
+net/minecraft/core/Direction#getUnitVec3:()Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_direction_unit_vec3
+net/minecraft/core/BlockPos#offset:(III)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_offset_iii
+net/minecraft/core/BlockPos#relative:(Lnet/minecraft/core/Direction;)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_relative_direction
+net/minecraft/core/BlockPos#relative:(Lnet/minecraft/core/Direction;I)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_relative_direction_n
+net/minecraft/core/BlockPos#containing:(DDD)Lnet/minecraft/core/BlockPos;	mc_shadow_h_blockpos_containing_ddd
+net/minecraft/core/BlockPos#asLong:(III)J	mc_shadow_h_blockpos_as_long_iii
+net/minecraft/core/BlockPos#getX:(J)I	mc_shadow_h_blockpos_get_x_long
+net/minecraft/core/BlockPos#getY:(J)I	mc_shadow_h_blockpos_get_y_long
+net/minecraft/core/BlockPos#getZ:(J)I	mc_shadow_h_blockpos_get_z_long
+net/minecraft/core/Vec3i#offset:(III)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_offset_iii
+net/minecraft/core/Vec3i#multiply:(III)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_multiply_iii
+net/minecraft/core/Vec3i#relative:(Lnet/minecraft/core/Direction;I)Lnet/minecraft/core/Vec3i;	mc_shadow_h_vec3i_relative_direction_n
+net/minecraft/core/BlockPos$MutableBlockPos#set:(III)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_set_iii
+net/minecraft/core/BlockPos$MutableBlockPos#set:(DDD)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_set_ddd
+net/minecraft/core/BlockPos$MutableBlockPos#set:(J)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_set_long
+net/minecraft/core/BlockPos$MutableBlockPos#move:(III)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_move_iii
+net/minecraft/core/BlockPos$MutableBlockPos#move:(Lnet/minecraft/core/Direction;)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_move_direction
+net/minecraft/core/BlockPos$MutableBlockPos#move:(Lnet/minecraft/core/Direction;I)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_move_direction_n
+net/minecraft/core/BlockPos$MutableBlockPos#setWithOffset:(Lnet/minecraft/core/Vec3i;Lnet/minecraft/core/Direction;)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_set_with_offset_direction
+net/minecraft/core/BlockPos$MutableBlockPos#setWithOffset:(Lnet/minecraft/core/Vec3i;III)Lnet/minecraft/core/BlockPos$MutableBlockPos;	mc_shadow_h_mutable_set_with_offset_iii
+net/minecraft/world/phys/Vec3#add:(DDD)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_add_ddd
+net/minecraft/world/phys/Vec3#subtract:(DDD)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_subtract_ddd
+net/minecraft/world/phys/Vec3#multiply:(DDD)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_multiply_ddd
+net/minecraft/world/phys/Vec3#add:(D)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_add_d
+net/minecraft/world/phys/Vec3#subtract:(D)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_subtract_d
+net/minecraft/world/phys/Vec3#relative:(Lnet/minecraft/core/Direction;D)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_relative_direction_d
+net/minecraft/world/phys/Vec3#distanceToSqr:(DDD)D	mc_shadow_h_vec3_distance_to_sqr_ddd
+net/minecraft/world/phys/Vec3#cross:(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_cross
+net/minecraft/world/phys/Vec3#vectorTo:(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_vector_to
+net/minecraft/world/phys/Vec3#atLowerCornerWithOffset:(Lnet/minecraft/core/Vec3i;DDD)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_at_lower_corner_with_offset
+net/minecraft/world/phys/Vec3#upFromBottomCenterOf:(Lnet/minecraft/core/Vec3i;D)Lnet/minecraft/world/phys/Vec3;	mc_shadow_h_vec3_up_from_bottom_center_of
+net/minecraft/world/level/Level#getBlockState:(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;	mc_shadow_h_level_get_block_state
+net/minecraft/SystemReport#sizeInMiB:(J)F	mc_shadow_h_systemreport_size_in_mib
+net/minecraft/world/entity/Entity#setPosRaw:(DDD)V	mc_shadow_h_entity_set_pos_raw
+net/minecraft/world/entity/Entity#distanceToSqr:(Lnet/minecraft/world/phys/Vec3;)D	mc_shadow_h_entity_distance_to_sqr_vec3
+net/minecraft/world/entity/Entity#distanceToSqr:(DDD)D	mc_shadow_h_entity_distance_to_sqr_ddd
+net/minecraft/util/Mth#clamp:(III)I	mc_shadow_h_mth_clamp_iii
+net/minecraft/util/Mth#clamp:(JJJ)J	mc_shadow_h_mth_clamp_jjj
+net/minecraft/util/Mth#clamp:(FFF)F	mc_shadow_h_mth_clamp_fff
+net/minecraft/util/Mth#clamp:(DDD)D	mc_shadow_h_mth_clamp_ddd
+net/minecraft/util/Mth#lerp:(DDD)D	mc_shadow_h_mth_lerp_ddd
+net/minecraft/util/Mth#lerp:(FFF)F	mc_shadow_h_mth_lerp_fff
+net/minecraft/util/Mth#lerp2:(DDDDDD)D	mc_shadow_h_mth_lerp2
+net/minecraft/util/Mth#lerpInt:(FII)I	mc_shadow_h_mth_lerp_int
+net/minecraft/util/Mth#lerpDiscrete:(FII)I	mc_shadow_h_mth_lerp_discrete
+net/minecraft/util/Mth#getSeed:(III)J	mc_shadow_h_mth_get_seed_iii
+net/minecraft/util/Mth#getSeed:(Lnet/minecraft/core/Vec3i;)J	mc_shadow_h_mth_get_seed_vec3i
+net/minecraft/util/Mth#square:(J)J	mc_shadow_h_mth_square_j
+net/minecraft/util/Mth#floorDiv:(II)I	mc_shadow_h_mth_floor_div
+net/minecraft/util/Mth#positiveCeilDiv:(II)I	mc_shadow_h_mth_positive_ceil_div
+net/minecraft/util/Mth#ceillog2:(I)I	mc_shadow_h_mth_ceil_log2
+net/minecraft/util/Mth#log2:(I)I	mc_shadow_h_mth_log2
+net/minecraft/util/Mth#isPowerOfTwo:(I)Z	mc_shadow_h_mth_is_power_of_two
+net/minecraft/util/Mth#smallestEncompassingPowerOfTwo:(I)I	mc_shadow_h_mth_smallest_pow2
+net/minecraft/util/Mth#roundToward:(II)I	mc_shadow_h_mth_round_toward
+net/minecraft/util/Mth#positiveModulo:(II)I	mc_shadow_h_mth_positive_modulo_ii
+net/minecraft/util/Mth#positiveModulo:(DD)D	mc_shadow_h_mth_positive_modulo_dd
+net/minecraft/util/Mth#positiveModulo:(FF)F	mc_shadow_h_mth_positive_modulo_ff
+net/minecraft/util/Mth#absMax:(II)I	mc_shadow_h_mth_abs_max_ii
+net/minecraft/util/Mth#absMax:(DD)D	mc_shadow_h_mth_abs_max_dd
+net/minecraft/util/Mth#absMax:(FF)F	mc_shadow_h_mth_abs_max_ff
+net/minecraft/util/Mth#clampedLerp:(FFF)F	mc_shadow_h_mth_clamped_lerp_fff
+net/minecraft/util/Mth#clampedLerp:(DDD)D	mc_shadow_h_mth_clamped_lerp_ddd
+net/minecraft/util/Mth#inverseLerp:(FFF)F	mc_shadow_h_mth_inverse_lerp_fff
+net/minecraft/util/Mth#inverseLerp:(DDD)D	mc_shadow_h_mth_inverse_lerp_ddd
+net/minecraft/util/Mth#clampedMap:(DDDDD)D	mc_shadow_h_mth_clamped_map_ddddd
+net/minecraft/util/Mth#map:(DDDDD)D	mc_shadow_h_mth_map_ddddd
+net/minecraft/util/Mth#rotateIfNecessary:(FFF)F	mc_shadow_h_mth_rotate_if_needed_fff
+net/minecraft/util/Mth#degreesDifference:(FF)F	mc_shadow_h_mth_degrees_difference_ff
+net/minecraft/util/Mth#degreesDifferenceAbs:(FF)F	mc_shadow_h_mth_degrees_difference_abs_ff
+net/minecraft/util/Mth#approach:(FFF)F	mc_shadow_h_mth_approach_fff
+net/minecraft/util/Mth#approachDegrees:(FFF)F	mc_shadow_h_mth_approach_degrees_fff
+net/minecraft/util/Mth#wrapDegrees:(D)D	mc_shadow_h_mth_wrap_degrees_d
+net/minecraft/util/Mth#wrapDegrees:(I)I	mc_shadow_h_mth_wrap_degrees_i
+net/minecraft/util/Mth#wrapDegrees:(J)F	mc_shadow_h_mth_wrap_degrees_j
+net/minecraft/util/Mth#packDegrees:(F)B	mc_shadow_h_mth_pack_degrees
+net/minecraft/util/Mth#unpackDegrees:(B)F	mc_shadow_h_mth_unpack_degrees
+net/minecraft/util/Mth#rotLerp:(FFF)F	mc_shadow_h_mth_rot_lerp_fff
+net/minecraft/util/Mth#rotLerp:(DDD)D	mc_shadow_h_mth_rot_lerp_ddd
+net/minecraft/util/Mth#rotLerpRad:(FFF)F	mc_shadow_h_mth_rot_lerp_rad_fff
+net/minecraft/util/Mth#lengthSquared:(DDD)D	mc_shadow_h_mth_length_squared_ddd
+net/minecraft/util/Mth#lengthSquared:(DD)D	mc_shadow_h_mth_length_squared_dd
+net/minecraft/util/Mth#lengthSquared:(FFF)F	mc_shadow_h_mth_length_squared_fff
+net/minecraft/util/Mth#cube:(F)F	mc_shadow_h_mth_cube_f
+net/minecraft/util/Mth#smoothstep:(D)D	mc_shadow_h_mth_smoothstep
+net/minecraft/util/Mth#smoothstepDerivative:(D)D	mc_shadow_h_mth_smoothstep_derivative
+net/minecraft/util/Mth#quantize:(DI)I	mc_shadow_h_mth_quantize
+net/minecraft/util/Mth#frac:(F)F	mc_shadow_h_mth_frac_f
+net/minecraft/util/Mth#murmurHash3Mixer:(I)I	mc_shadow_h_mth_murmur_hash3_mixer
+net/minecraft/util/Mth#invSqrt:(D)D	mc_shadow_h_mth_inv_sqrt_d
+net/minecraft/util/Mth#invSqrt:(F)F	mc_shadow_h_mth_inv_sqrt_f
+net/minecraft/util/Mth#fastInvSqrt:(D)D	mc_shadow_h_mth_fast_inv_sqrt
+net/minecraft/util/Mth#fastInvCubeRoot:(F)F	mc_shadow_h_mth_fast_inv_cube_root
+net/minecraft/util/Mth#triangleWave:(FF)F	mc_shadow_h_mth_triangle_wave_ff
+net/minecraft/util/Mth#equal:(DD)Z	mc_shadow_h_mth_equal_dd
+net/minecraft/util/Mth#isMultipleOf:(II)Z	mc_shadow_h_mth_is_multiple_of
+net/minecraft/util/Mth#smallestSquareSide:(I)I	mc_shadow_h_mth_smallest_square_side
+net/minecraft/util/Mth#ceilLong:(D)J	mc_shadow_h_mth_ceil_long
+net/minecraft/util/Mth#lfloor:(D)J	mc_shadow_h_mth_lfloor
+net/minecraft/util/Mth#chessboardDistance:(IIII)I	mc_shadow_h_mth_chessboard_distance
+
+
+# ============================================================================
+#  shadow-expand batch 2 (2026-12): Block/BlockState carrier + generated registry,
+#  Direction axis enums, Entity.level single-world singleton, Level particle no-ops
+#  (arity 7/8 ABI), Mth.sin/cos/atan2 java_native algorithm replicas, and the
+#  java_native bodies derived from the real-bytecode pattern scan (BodyPatternScan:
+#  trivial field stores / field reads / empty hooks / self returns).  Every
+#  java_native line below has a recognised real-bytecode pattern in
+#  build/tmp/shadow-expand/patterns.tsv and is re-checked by BodyPatternScan verify.
+# ============================================================================
+# ============================================================================
+#  group: BlockState carrier + generated block registry (4)
+# ============================================================================
+# BlockState.stateId / Block.blockIndex are C++ shadow-memory carrier slots written from
+# the generated block registry (mc_reg_block_of_state / mc_reg_block_default_state).
+# BlockState.is(Block) compares the registry block identity (the real bytecode compares
+# getBlock() by reference; registry blocks are process singletons).
+net/minecraft/world/level/block/state/BlockState#asState:()Lnet/minecraft/world/level/block/state/BlockState;	mc_shadow_h_blockstate_as_state
+net/minecraft/world/level/block/Block#defaultBlockState:()Lnet/minecraft/world/level/block/state/BlockState;	mc_shadow_h_block_default_block_state
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#getBlock:()Lnet/minecraft/world/level/block/Block;	mc_shadow_h_blockstate_get_block
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#is:(Lnet/minecraft/world/level/block/Block;)Z	mc_shadow_h_blockstate_is
+# ============================================================================
+#  group: Direction bridged enums (Direction/Axis/AxisDirection) (14)
+# ============================================================================
+# The Java tree emits real enum shells for Direction, Direction$Axis and
+# Direction$AxisDirection (constants keep the server declaration order); C++ only sees the
+# int ordinal and every table below is a replication of the real javap bytecode.
+# Direction.getAxis/getAxisDirection are real stored per-constant fields -> same values.
+net/minecraft/core/Direction#getAxis:()Lnet/minecraft/core/Direction$Axis;	mc_shadow_h_direction_get_axis
+net/minecraft/core/Direction#getAxisDirection:()Lnet/minecraft/core/Direction$AxisDirection;	mc_shadow_h_direction_get_axis_direction
+net/minecraft/core/Direction#fromAxisAndDirection:(Lnet/minecraft/core/Direction$Axis;Lnet/minecraft/core/Direction$AxisDirection;)Lnet/minecraft/core/Direction;	mc_shadow_h_direction_from_axis_and_direction
+net/minecraft/core/Direction#get:(Lnet/minecraft/core/Direction$AxisDirection;Lnet/minecraft/core/Direction$Axis;)Lnet/minecraft/core/Direction;	mc_shadow_h_direction_get_axis_dir_axis
+net/minecraft/core/Direction$Axis#isVertical:()Z	mc_shadow_h_axis_is_vertical
+net/minecraft/core/Direction$Axis#isHorizontal:()Z	mc_shadow_h_axis_is_horizontal
+net/minecraft/core/Direction$Axis#choose:(III)I	mc_shadow_h_axis_choose_iii
+net/minecraft/core/Direction$Axis#choose:(DDD)D	mc_shadow_h_axis_choose_ddd
+net/minecraft/core/Direction$Axis#choose:(ZZZ)Z	mc_shadow_h_axis_choose_zzz
+net/minecraft/core/Direction$Axis#getPositive:()Lnet/minecraft/core/Direction;	mc_shadow_h_axis_get_positive
+net/minecraft/core/Direction$Axis#getNegative:()Lnet/minecraft/core/Direction;	mc_shadow_h_axis_get_negative
+net/minecraft/core/Direction$Axis#test:(Lnet/minecraft/core/Direction;)Z	mc_shadow_h_axis_test
+net/minecraft/core/Direction$AxisDirection#getStep:()I	mc_shadow_h_axisdirection_get_step
+net/minecraft/core/Direction$AxisDirection#opposite:()Lnet/minecraft/core/Direction$AxisDirection;	mc_shadow_h_axisdirection_opposite
+# ============================================================================
+#  group: Level particle-effect no-ops (arity 7 / 8 ABI) (3)
+# ============================================================================
+# The real level.addParticle/addAlwaysVisibleParticle body on the dedicated server is
+# exactly `return` (only the client subclass renders particles).  The handlers validate
+# the receiver and the carried ParticleOptions shadow object, then report success.
+# addAlwaysVisibleParticle(ParticleOptions,Z,DDDDDD) is 8 parameters and crosses the
+# appended nCall8 ABI entry (append-only: nCall keeps its 6-slot signature).
+net/minecraft/world/level/Level#addParticle:(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V	mc_shadow_h_level_add_particle
+net/minecraft/world/level/Level#addAlwaysVisibleParticle:(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V	mc_shadow_h_level_add_always_visible_particle
+net/minecraft/world/level/Level#addAlwaysVisibleParticle:(Lnet/minecraft/core/particles/ParticleOptions;ZDDDDDD)V	mc_shadow_h_level_add_always_visible_particle_z
+# ============================================================================
+#  group: Entity.level() single-host-world singleton (java_native) (1)
+# ============================================================================
+# Real bytecode: `return this.level;`.  The shadow layer models exactly one host world,
+# so every entity observes the same generated Level instance (Level.shadowSingleton());
+# Level reads its data from the host bridge, not from per-instance slots.
+net/minecraft/world/entity/Entity#level:()Lnet/minecraft/world/level/Level;	java_native	singleton:net/minecraft/world/level/Level
+# ============================================================================
+#  group: Mth.sin/cos/atan2 -- java_native algorithm replicas (0 JNI) (3)
+# ============================================================================
+# NOT `(float) Math.sin(x)`: in 1.21.11 the real Mth.sin/cos are a 65536-entry SIN[]
+# float table (table[i] = (float) Math.sin(i / 10430.378350470453)) and Mth.atan2 is the
+# ASIN_TAB/COS_TAB + fastInvSqrt approximation.  The replicas below compute the same
+# table entry inline, so they are bit-identical to the REAL server class (ground truth:
+# test/dispatch/java/mth-expected.tsv was produced by calling the real net.minecraft.util.Mth).
+net/minecraft/util/Mth#sin:(D)F	java_native	algo:int __idx = (int) ((long) (arg0 * 10430.378350470453D) & 65535L); return (float) java.lang.Math.sin((double) __idx / 10430.378350470453D);
+net/minecraft/util/Mth#cos:(D)F	java_native	algo:int __idx = (int) ((long) (arg0 * 10430.378350470453D + 16384.0D) & 65535L); return (float) java.lang.Math.sin((double) __idx / 10430.378350470453D);
+net/minecraft/util/Mth#atan2:(DD)D	java_native	algo:double __d = arg1 * arg1 + arg0 * arg0; if (java.lang.Double.isNaN(__d)) { return java.lang.Double.NaN; } boolean __negA = arg0 < 0.0D; if (__negA) { arg0 = -arg0; } boolean __negB = arg1 < 0.0D; if (__negB) { arg1 = -arg1; } boolean __swap = arg0 > arg1; if (__swap) { double __t = arg1; arg1 = arg0; arg0 = __t; } double __xhalf = 0.5D * __d; long __bits = java.lang.Double.doubleToRawLongBits(__d); __bits = 6910469410427058090L - (__bits >> 1); double __inv = java.lang.Double.longBitsToDouble(__bits); __inv *= (1.5D - __xhalf * __inv * __inv); arg1 *= __inv; arg0 *= __inv; double __bias = java.lang.Double.longBitsToDouble(4805340802404319232L); double __f = __bias + arg0; int __idx = (int) java.lang.Double.doubleToRawLongBits(__f); __f = __f - __bias; double __asin = java.lang.Math.asin((double) __idx / 256.0D); double __cos = java.lang.Math.cos(__asin); double __x = arg0 * __cos - arg1 * __f; double __g = 6.0D + __x * __x; double __r = __asin + ((__g * __x) * 0.16666666666666666D); if (__swap) { __r = 1.5707963267948966D - __r; } if (__negB) { __r = 3.141592653589793D - __r; } if (__negA) { __r = -__r; } return __r;
+# ============================================================================
+#  group: java_native: trivial field-store builder setters (STORE_SEQ) (53)
+# ============================================================================
+# Real bytecode is `<arg>; putfield <field>; return this` (or Optional.of(arg) before the
+# putfield): the generated body calls the field slot accessor of this shadow class and
+# returns the receiver -- the same storage and the same semantics, 0 JNI.
+net/minecraft/advancements/Advancement$Builder#display:(Lnet/minecraft/advancements/DisplayInfo;)Lnet/minecraft/advancements/Advancement$Builder;	java_native	stmts:setDisplay(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/Advancement$Builder#parent:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/advancements/Advancement$Builder;	java_native	stmts:setParent(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/Advancement$Builder#requirements:(Lnet/minecraft/advancements/AdvancementRequirements$Strategy;)Lnet/minecraft/advancements/Advancement$Builder;	java_native	stmts:setRequirementsStrategy(arg0); return this;
+net/minecraft/advancements/Advancement$Builder#requirements:(Lnet/minecraft/advancements/AdvancementRequirements;)Lnet/minecraft/advancements/Advancement$Builder;	java_native	stmts:setRequirements(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/Advancement$Builder#rewards:(Lnet/minecraft/advancements/AdvancementRewards;)Lnet/minecraft/advancements/Advancement$Builder;	java_native	stmts:setRewards(arg0); return this;
+net/minecraft/advancements/AdvancementRewards$Builder#runs:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/advancements/AdvancementRewards$Builder;	java_native	stmts:setFunction(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/BlockPredicate$Builder#components:(Lnet/minecraft/advancements/criterion/DataComponentMatchers;)Lnet/minecraft/advancements/criterion/BlockPredicate$Builder;	java_native	stmts:setComponents(arg0); return this;
+net/minecraft/advancements/criterion/DamagePredicate$Builder#blocked:(Ljava/lang/Boolean;)Lnet/minecraft/advancements/criterion/DamagePredicate$Builder;	java_native	stmts:setBlocked(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/DamagePredicate$Builder#dealtDamage:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;)Lnet/minecraft/advancements/criterion/DamagePredicate$Builder;	java_native	stmts:setDealtDamage(arg0); return this;
+net/minecraft/advancements/criterion/DamagePredicate$Builder#sourceEntity:(Lnet/minecraft/advancements/criterion/EntityPredicate;)Lnet/minecraft/advancements/criterion/DamagePredicate$Builder;	java_native	stmts:setSourceEntity(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/DamagePredicate$Builder#takenDamage:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;)Lnet/minecraft/advancements/criterion/DamagePredicate$Builder;	java_native	stmts:setTakenDamage(arg0); return this;
+net/minecraft/advancements/criterion/DamagePredicate$Builder#type:(Lnet/minecraft/advancements/criterion/DamageSourcePredicate;)Lnet/minecraft/advancements/criterion/DamagePredicate$Builder;	java_native	stmts:setType(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/DataComponentMatchers$Builder#exact:(Lnet/minecraft/core/component/DataComponentExactPredicate;)Lnet/minecraft/advancements/criterion/DataComponentMatchers$Builder;	java_native	stmts:setExact(arg0); return this;
+net/minecraft/advancements/criterion/EntityFlagsPredicate$Builder#setCrouching:(Ljava/lang/Boolean;)Lnet/minecraft/advancements/criterion/EntityFlagsPredicate$Builder;	java_native	stmts:setIsCrouching(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityFlagsPredicate$Builder#setOnFire:(Ljava/lang/Boolean;)Lnet/minecraft/advancements/criterion/EntityFlagsPredicate$Builder;	java_native	stmts:setIsOnFire(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityFlagsPredicate$Builder#setOnGround:(Ljava/lang/Boolean;)Lnet/minecraft/advancements/criterion/EntityFlagsPredicate$Builder;	java_native	stmts:setIsOnGround(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityFlagsPredicate$Builder#setSprinting:(Ljava/lang/Boolean;)Lnet/minecraft/advancements/criterion/EntityFlagsPredicate$Builder;	java_native	stmts:setIsSprinting(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityFlagsPredicate$Builder#setSwimming:(Ljava/lang/Boolean;)Lnet/minecraft/advancements/criterion/EntityFlagsPredicate$Builder;	java_native	stmts:setIsSwimming(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#components:(Lnet/minecraft/advancements/criterion/DataComponentMatchers;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setComponents(arg0); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#distance:(Lnet/minecraft/advancements/criterion/DistancePredicate;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setDistanceToPlayer(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#entityType:(Lnet/minecraft/advancements/criterion/EntityTypePredicate;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setEntityType(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#equipment:(Lnet/minecraft/advancements/criterion/EntityEquipmentPredicate;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setEquipment(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#moving:(Lnet/minecraft/advancements/criterion/MovementPredicate;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setMovement(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#nbt:(Lnet/minecraft/advancements/criterion/NbtPredicate;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setNbt(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#slots:(Lnet/minecraft/advancements/criterion/SlotsPredicate;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setSlots(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#subPredicate:(Lnet/minecraft/advancements/criterion/EntitySubPredicate;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setSubPredicate(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/EntityPredicate$Builder#team:(Ljava/lang/String;)Lnet/minecraft/advancements/criterion/EntityPredicate$Builder;	java_native	stmts:setTeam(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/FluidPredicate$Builder#of:(Lnet/minecraft/core/HolderSet;)Lnet/minecraft/advancements/criterion/FluidPredicate$Builder;	java_native	stmts:setFluids(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/ItemPredicate$Builder#withComponents:(Lnet/minecraft/advancements/criterion/DataComponentMatchers;)Lnet/minecraft/advancements/criterion/ItemPredicate$Builder;	java_native	stmts:setComponents(arg0); return this;
+net/minecraft/advancements/criterion/ItemPredicate$Builder#withCount:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;)Lnet/minecraft/advancements/criterion/ItemPredicate$Builder;	java_native	stmts:setCount(arg0); return this;
+net/minecraft/advancements/criterion/LightPredicate$Builder#setComposite:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;)Lnet/minecraft/advancements/criterion/LightPredicate$Builder;	java_native	stmts:setComposite(arg0); return this;
+net/minecraft/advancements/criterion/LocationPredicate$Builder#setX:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;)Lnet/minecraft/advancements/criterion/LocationPredicate$Builder;	java_native	stmts:setX(arg0); return this;
+net/minecraft/advancements/criterion/LocationPredicate$Builder#setY:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;)Lnet/minecraft/advancements/criterion/LocationPredicate$Builder;	java_native	stmts:setY(arg0); return this;
+net/minecraft/advancements/criterion/LocationPredicate$Builder#setZ:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;)Lnet/minecraft/advancements/criterion/LocationPredicate$Builder;	java_native	stmts:setZ(arg0); return this;
+net/minecraft/advancements/criterion/PlayerPredicate$Builder#hasInput:(Lnet/minecraft/advancements/criterion/InputPredicate;)Lnet/minecraft/advancements/criterion/PlayerPredicate$Builder;	java_native	stmts:setInput(java.util.Optional.of(arg0)); return this;
+net/minecraft/advancements/criterion/PlayerPredicate$Builder#setGameType:(Lnet/minecraft/advancements/criterion/GameTypePredicate;)Lnet/minecraft/advancements/criterion/PlayerPredicate$Builder;	java_native	stmts:setGameType(arg0); return this;
+net/minecraft/advancements/criterion/PlayerPredicate$Builder#setLevel:(Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;)Lnet/minecraft/advancements/criterion/PlayerPredicate$Builder;	java_native	stmts:setLevel(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#destroyTime:(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setDestroyTime(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#emissiveRendering:(Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setEmissiveRendering(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#friction:(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setFriction(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#hasPostProcess:(Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setHasPostProcess(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#instrument:(Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setInstrument(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#isRedstoneConductor:(Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setIsRedstoneConductor(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#isSuffocating:(Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setIsSuffocating(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#isValidSpawn:(Lnet/minecraft/world/level/block/state/BlockBehaviour$StateArgumentPredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setIsValidSpawn(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#isViewBlocking:(Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setIsViewBlocking(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#jumpFactor:(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setJumpFactor(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#lightLevel:(Ljava/util/function/ToIntFunction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setLightEmission(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#mapColor:(Ljava/util/function/Function;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setMapColor(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#pushReaction:(Lnet/minecraft/world/level/material/PushReaction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setPushReaction(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#setId:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setId(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#sound:(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setSoundType(arg0); return this;
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#speedFactor:(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:setSpeedFactor(arg0); return this;
+# ============================================================================
+#  group: java_native: field-read accessors (GETFIELD_RET) (336)
+# ============================================================================
+# Real bytecode is `return this.<field>;`: the generated body calls the generated field
+# accessor, i.e. the same shadow-memory slot the class stores the field in (0 JNI).
+# Typical records: Advancement/AdvancementHolder accessors, criterion trigger instances,
+# WorldVersion, Entity.getVehicle/level, ...
+net/minecraft/ReportType#header:()Ljava/lang/String;	java_native	expr:getHeader()
+net/minecraft/ReportType#nuggets:()Ljava/util/List;	java_native	expr:getNuggets()
+net/minecraft/TracingExecutor#service:()Ljava/util/concurrent/ExecutorService;	java_native	expr:getService()
+net/minecraft/WorldVersion$Simple#buildTime:()Ljava/util/Date;	java_native	expr:getBuildTime()
+net/minecraft/WorldVersion$Simple#dataVersion:()Lnet/minecraft/world/level/storage/DataVersion;	java_native	expr:getDataVersion()
+net/minecraft/WorldVersion$Simple#datapackVersion:()Lnet/minecraft/server/packs/metadata/pack/PackFormat;	java_native	expr:getDatapackVersion()
+net/minecraft/WorldVersion$Simple#id:()Ljava/lang/String;	java_native	expr:getId()
+net/minecraft/WorldVersion$Simple#name:()Ljava/lang/String;	java_native	expr:getName()
+net/minecraft/WorldVersion$Simple#resourcePackVersion:()Lnet/minecraft/server/packs/metadata/pack/PackFormat;	java_native	expr:getResourcePackVersion()
+net/minecraft/advancements/Advancement#criteria:()Ljava/util/Map;	java_native	expr:getCriteria()
+net/minecraft/advancements/Advancement#display:()Ljava/util/Optional;	java_native	expr:getDisplay()
+net/minecraft/advancements/Advancement#name:()Ljava/util/Optional;	java_native	expr:getName()
+net/minecraft/advancements/Advancement#parent:()Ljava/util/Optional;	java_native	expr:getParent()
+net/minecraft/advancements/Advancement#requirements:()Lnet/minecraft/advancements/AdvancementRequirements;	java_native	expr:getRequirements()
+net/minecraft/advancements/Advancement#rewards:()Lnet/minecraft/advancements/AdvancementRewards;	java_native	expr:getRewards()
+net/minecraft/advancements/AdvancementHolder#id:()Lnet/minecraft/resources/Identifier;	java_native	expr:getId()
+net/minecraft/advancements/AdvancementHolder#value:()Lnet/minecraft/advancements/Advancement;	java_native	expr:getValue()
+net/minecraft/advancements/AdvancementNode#holder:()Lnet/minecraft/advancements/AdvancementHolder;	java_native	expr:getHolder()
+net/minecraft/advancements/AdvancementNode#parent:()Lnet/minecraft/advancements/AdvancementNode;	java_native	expr:getParent()
+net/minecraft/advancements/AdvancementRequirements#requirements:()Ljava/util/List;	java_native	expr:getRequirements()
+net/minecraft/advancements/AdvancementRewards#function:()Ljava/util/Optional;	java_native	expr:getFunction()
+net/minecraft/advancements/AdvancementRewards#loot:()Ljava/util/List;	java_native	expr:getLoot()
+net/minecraft/advancements/AdvancementRewards#recipes:()Ljava/util/List;	java_native	expr:getRecipes()
+net/minecraft/advancements/Criterion#trigger:()Lnet/minecraft/advancements/CriterionTrigger;	java_native	expr:getTrigger()
+net/minecraft/advancements/Criterion#triggerInstance:()Lnet/minecraft/advancements/CriterionTriggerInstance;	java_native	expr:getTriggerInstance()
+net/minecraft/advancements/CriterionTrigger$Listener#advancement:()Lnet/minecraft/advancements/AdvancementHolder;	java_native	expr:getAdvancement()
+net/minecraft/advancements/CriterionTrigger$Listener#criterion:()Ljava/lang/String;	java_native	expr:getCriterion()
+net/minecraft/advancements/CriterionTrigger$Listener#trigger:()Lnet/minecraft/advancements/CriterionTriggerInstance;	java_native	expr:getTrigger()
+net/minecraft/advancements/criterion/AnyBlockInteractionTrigger$TriggerInstance#location:()Ljava/util/Optional;	java_native	expr:getLocation()
+net/minecraft/advancements/criterion/AnyBlockInteractionTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/BeeNestDestroyedTrigger$TriggerInstance#beesInside:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getBeesInside()
+net/minecraft/advancements/criterion/BeeNestDestroyedTrigger$TriggerInstance#block:()Ljava/util/Optional;	java_native	expr:getBlock()
+net/minecraft/advancements/criterion/BeeNestDestroyedTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/BeeNestDestroyedTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/BlockPredicate#blocks:()Ljava/util/Optional;	java_native	expr:getBlocks()
+net/minecraft/advancements/criterion/BlockPredicate#components:()Lnet/minecraft/advancements/criterion/DataComponentMatchers;	java_native	expr:getComponents()
+net/minecraft/advancements/criterion/BlockPredicate#nbt:()Ljava/util/Optional;	java_native	expr:getNbt()
+net/minecraft/advancements/criterion/BlockPredicate#properties:()Ljava/util/Optional;	java_native	expr:getProperties()
+net/minecraft/advancements/criterion/BredAnimalsTrigger$TriggerInstance#child:()Ljava/util/Optional;	java_native	expr:getChild()
+net/minecraft/advancements/criterion/BredAnimalsTrigger$TriggerInstance#parent:()Ljava/util/Optional;	java_native	expr:getParent()
+net/minecraft/advancements/criterion/BredAnimalsTrigger$TriggerInstance#partner:()Ljava/util/Optional;	java_native	expr:getPartner()
+net/minecraft/advancements/criterion/BredAnimalsTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/BrewedPotionTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/BrewedPotionTrigger$TriggerInstance#potion:()Ljava/util/Optional;	java_native	expr:getPotion()
+net/minecraft/advancements/criterion/ChangeDimensionTrigger$TriggerInstance#from:()Ljava/util/Optional;	java_native	expr:getFrom()
+net/minecraft/advancements/criterion/ChangeDimensionTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/ChangeDimensionTrigger$TriggerInstance#to:()Ljava/util/Optional;	java_native	expr:getTo()
+net/minecraft/advancements/criterion/ChanneledLightningTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/ChanneledLightningTrigger$TriggerInstance#victims:()Ljava/util/List;	java_native	expr:getVictims()
+net/minecraft/advancements/criterion/CollectionContentsPredicate$Multiple#tests:()Ljava/util/List;	java_native	expr:getTests()
+net/minecraft/advancements/criterion/CollectionContentsPredicate$Multiple#unpack:()Ljava/util/List;	java_native	expr:getTests()
+net/minecraft/advancements/criterion/CollectionContentsPredicate$Single#test:()Ljava/util/function/Predicate;	java_native	expr:getTest()
+net/minecraft/advancements/criterion/CollectionCountsPredicate$Entry#count:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getCount()
+net/minecraft/advancements/criterion/CollectionCountsPredicate$Entry#test:()Ljava/util/function/Predicate;	java_native	expr:getTest()
+net/minecraft/advancements/criterion/CollectionCountsPredicate$Multiple#entries:()Ljava/util/List;	java_native	expr:getEntries()
+net/minecraft/advancements/criterion/CollectionCountsPredicate$Multiple#unpack:()Ljava/util/List;	java_native	expr:getEntries()
+net/minecraft/advancements/criterion/CollectionCountsPredicate$Single#entry:()Lnet/minecraft/advancements/criterion/CollectionCountsPredicate$Entry;	java_native	expr:getEntry()
+net/minecraft/advancements/criterion/CollectionPredicate#contains:()Ljava/util/Optional;	java_native	expr:getContains()
+net/minecraft/advancements/criterion/CollectionPredicate#counts:()Ljava/util/Optional;	java_native	expr:getCounts()
+net/minecraft/advancements/criterion/CollectionPredicate#size:()Ljava/util/Optional;	java_native	expr:getSize()
+net/minecraft/advancements/criterion/ConstructBeaconTrigger$TriggerInstance#level:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getLevel()
+net/minecraft/advancements/criterion/ConstructBeaconTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/ConsumeItemTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/ConsumeItemTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/CuredZombieVillagerTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/CuredZombieVillagerTrigger$TriggerInstance#villager:()Ljava/util/Optional;	java_native	expr:getVillager()
+net/minecraft/advancements/criterion/CuredZombieVillagerTrigger$TriggerInstance#zombie:()Ljava/util/Optional;	java_native	expr:getZombie()
+net/minecraft/advancements/criterion/DamagePredicate#blocked:()Ljava/util/Optional;	java_native	expr:getBlocked()
+net/minecraft/advancements/criterion/DamagePredicate#dealtDamage:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getDealtDamage()
+net/minecraft/advancements/criterion/DamagePredicate#sourceEntity:()Ljava/util/Optional;	java_native	expr:getSourceEntity()
+net/minecraft/advancements/criterion/DamagePredicate#takenDamage:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getTakenDamage()
+net/minecraft/advancements/criterion/DamagePredicate#type:()Ljava/util/Optional;	java_native	expr:getType()
+net/minecraft/advancements/criterion/DamageSourcePredicate#directEntity:()Ljava/util/Optional;	java_native	expr:getDirectEntity()
+net/minecraft/advancements/criterion/DamageSourcePredicate#sourceEntity:()Ljava/util/Optional;	java_native	expr:getSourceEntity()
+net/minecraft/advancements/criterion/DamageSourcePredicate#tags:()Ljava/util/List;	java_native	expr:getTags()
+net/minecraft/advancements/criterion/DataComponentMatchers#exact:()Lnet/minecraft/core/component/DataComponentExactPredicate;	java_native	expr:getExact()
+net/minecraft/advancements/criterion/DataComponentMatchers#partial:()Ljava/util/Map;	java_native	expr:getPartial()
+net/minecraft/advancements/criterion/DefaultBlockInteractionTrigger$TriggerInstance#location:()Ljava/util/Optional;	java_native	expr:getLocation()
+net/minecraft/advancements/criterion/DefaultBlockInteractionTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/DistancePredicate#absolute:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getAbsolute()
+net/minecraft/advancements/criterion/DistancePredicate#horizontal:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getHorizontal()
+net/minecraft/advancements/criterion/DistancePredicate#x:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getX()
+net/minecraft/advancements/criterion/DistancePredicate#y:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getY()
+net/minecraft/advancements/criterion/DistancePredicate#z:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getZ()
+net/minecraft/advancements/criterion/DistanceTrigger$TriggerInstance#distance:()Ljava/util/Optional;	java_native	expr:getDistance()
+net/minecraft/advancements/criterion/DistanceTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/DistanceTrigger$TriggerInstance#startPosition:()Ljava/util/Optional;	java_native	expr:getStartPosition()
+net/minecraft/advancements/criterion/EffectsChangedTrigger$TriggerInstance#effects:()Ljava/util/Optional;	java_native	expr:getEffects()
+net/minecraft/advancements/criterion/EffectsChangedTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/EffectsChangedTrigger$TriggerInstance#source:()Ljava/util/Optional;	java_native	expr:getSource()
+net/minecraft/advancements/criterion/EnchantedItemTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/EnchantedItemTrigger$TriggerInstance#levels:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getLevels()
+net/minecraft/advancements/criterion/EnchantedItemTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/EnchantmentPredicate#enchantments:()Ljava/util/Optional;	java_native	expr:getEnchantments()
+net/minecraft/advancements/criterion/EnchantmentPredicate#level:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getLevel()
+net/minecraft/advancements/criterion/EnterBlockTrigger$TriggerInstance#block:()Ljava/util/Optional;	java_native	expr:getBlock()
+net/minecraft/advancements/criterion/EnterBlockTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/EnterBlockTrigger$TriggerInstance#state:()Ljava/util/Optional;	java_native	expr:getState()
+net/minecraft/advancements/criterion/EntityEquipmentPredicate#body:()Ljava/util/Optional;	java_native	expr:getBody()
+net/minecraft/advancements/criterion/EntityEquipmentPredicate#chest:()Ljava/util/Optional;	java_native	expr:getChest()
+net/minecraft/advancements/criterion/EntityEquipmentPredicate#feet:()Ljava/util/Optional;	java_native	expr:getFeet()
+net/minecraft/advancements/criterion/EntityEquipmentPredicate#head:()Ljava/util/Optional;	java_native	expr:getHead()
+net/minecraft/advancements/criterion/EntityEquipmentPredicate#legs:()Ljava/util/Optional;	java_native	expr:getLegs()
+net/minecraft/advancements/criterion/EntityEquipmentPredicate#mainhand:()Ljava/util/Optional;	java_native	expr:getMainhand()
+net/minecraft/advancements/criterion/EntityEquipmentPredicate#offhand:()Ljava/util/Optional;	java_native	expr:getOffhand()
+net/minecraft/advancements/criterion/EntityHurtPlayerTrigger$TriggerInstance#damage:()Ljava/util/Optional;	java_native	expr:getDamage()
+net/minecraft/advancements/criterion/EntityHurtPlayerTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/EntityPredicate#components:()Lnet/minecraft/advancements/criterion/DataComponentMatchers;	java_native	expr:getComponents()
+net/minecraft/advancements/criterion/EntityPredicate#distanceToPlayer:()Ljava/util/Optional;	java_native	expr:getDistanceToPlayer()
+net/minecraft/advancements/criterion/EntityPredicate#effects:()Ljava/util/Optional;	java_native	expr:getEffects()
+net/minecraft/advancements/criterion/EntityPredicate#entityType:()Ljava/util/Optional;	java_native	expr:getEntityType()
+net/minecraft/advancements/criterion/EntityPredicate#equipment:()Ljava/util/Optional;	java_native	expr:getEquipment()
+net/minecraft/advancements/criterion/EntityPredicate#flags:()Ljava/util/Optional;	java_native	expr:getFlags()
+net/minecraft/advancements/criterion/EntityPredicate#location:()Lnet/minecraft/advancements/criterion/EntityPredicate$LocationWrapper;	java_native	expr:getLocation()
+net/minecraft/advancements/criterion/EntityPredicate#movement:()Ljava/util/Optional;	java_native	expr:getMovement()
+net/minecraft/advancements/criterion/EntityPredicate#nbt:()Ljava/util/Optional;	java_native	expr:getNbt()
+net/minecraft/advancements/criterion/EntityPredicate#passenger:()Ljava/util/Optional;	java_native	expr:getPassenger()
+net/minecraft/advancements/criterion/EntityPredicate#periodicTick:()Ljava/util/Optional;	java_native	expr:getPeriodicTick()
+net/minecraft/advancements/criterion/EntityPredicate#slots:()Ljava/util/Optional;	java_native	expr:getSlots()
+net/minecraft/advancements/criterion/EntityPredicate#subPredicate:()Ljava/util/Optional;	java_native	expr:getSubPredicate()
+net/minecraft/advancements/criterion/EntityPredicate#targetedEntity:()Ljava/util/Optional;	java_native	expr:getTargetedEntity()
+net/minecraft/advancements/criterion/EntityPredicate#team:()Ljava/util/Optional;	java_native	expr:getTeam()
+net/minecraft/advancements/criterion/EntityPredicate#vehicle:()Ljava/util/Optional;	java_native	expr:getVehicle()
+net/minecraft/advancements/criterion/EntityPredicate$LocationWrapper#affectsMovement:()Ljava/util/Optional;	java_native	expr:getAffectsMovement()
+net/minecraft/advancements/criterion/EntityPredicate$LocationWrapper#located:()Ljava/util/Optional;	java_native	expr:getLocated()
+net/minecraft/advancements/criterion/EntityPredicate$LocationWrapper#steppingOn:()Ljava/util/Optional;	java_native	expr:getSteppingOn()
+net/minecraft/advancements/criterion/EntityTypePredicate#types:()Lnet/minecraft/core/HolderSet;	java_native	expr:getTypes()
+net/minecraft/advancements/criterion/FallAfterExplosionTrigger$TriggerInstance#cause:()Ljava/util/Optional;	java_native	expr:getCause()
+net/minecraft/advancements/criterion/FallAfterExplosionTrigger$TriggerInstance#distance:()Ljava/util/Optional;	java_native	expr:getDistance()
+net/minecraft/advancements/criterion/FallAfterExplosionTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/FallAfterExplosionTrigger$TriggerInstance#startPosition:()Ljava/util/Optional;	java_native	expr:getStartPosition()
+net/minecraft/advancements/criterion/FilledBucketTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/FilledBucketTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/FishingHookPredicate#inOpenWater:()Ljava/util/Optional;	java_native	expr:getInOpenWater()
+net/minecraft/advancements/criterion/FishingRodHookedTrigger$TriggerInstance#entity:()Ljava/util/Optional;	java_native	expr:getEntity()
+net/minecraft/advancements/criterion/FishingRodHookedTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/FishingRodHookedTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/FishingRodHookedTrigger$TriggerInstance#rod:()Ljava/util/Optional;	java_native	expr:getRod()
+net/minecraft/advancements/criterion/FluidPredicate#fluids:()Ljava/util/Optional;	java_native	expr:getFluids()
+net/minecraft/advancements/criterion/FluidPredicate#properties:()Ljava/util/Optional;	java_native	expr:getProperties()
+net/minecraft/advancements/criterion/GameTypePredicate#types:()Ljava/util/List;	java_native	expr:getTypes()
+net/minecraft/advancements/criterion/InputPredicate#backward:()Ljava/util/Optional;	java_native	expr:getBackward()
+net/minecraft/advancements/criterion/InputPredicate#forward:()Ljava/util/Optional;	java_native	expr:getForward()
+net/minecraft/advancements/criterion/InputPredicate#jump:()Ljava/util/Optional;	java_native	expr:getJump()
+net/minecraft/advancements/criterion/InputPredicate#left:()Ljava/util/Optional;	java_native	expr:getLeft()
+net/minecraft/advancements/criterion/InputPredicate#right:()Ljava/util/Optional;	java_native	expr:getRight()
+net/minecraft/advancements/criterion/InputPredicate#sneak:()Ljava/util/Optional;	java_native	expr:getSneak()
+net/minecraft/advancements/criterion/InputPredicate#sprint:()Ljava/util/Optional;	java_native	expr:getSprint()
+net/minecraft/advancements/criterion/InventoryChangeTrigger$TriggerInstance#items:()Ljava/util/List;	java_native	expr:getItems()
+net/minecraft/advancements/criterion/InventoryChangeTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/InventoryChangeTrigger$TriggerInstance#slots:()Lnet/minecraft/advancements/criterion/InventoryChangeTrigger$TriggerInstance$Slots;	java_native	expr:getSlots()
+net/minecraft/advancements/criterion/InventoryChangeTrigger$TriggerInstance$Slots#empty:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getEmpty()
+net/minecraft/advancements/criterion/InventoryChangeTrigger$TriggerInstance$Slots#full:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getFull()
+net/minecraft/advancements/criterion/InventoryChangeTrigger$TriggerInstance$Slots#occupied:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getOccupied()
+net/minecraft/advancements/criterion/ItemDurabilityTrigger$TriggerInstance#delta:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getDelta()
+net/minecraft/advancements/criterion/ItemDurabilityTrigger$TriggerInstance#durability:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getDurability()
+net/minecraft/advancements/criterion/ItemDurabilityTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/ItemDurabilityTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/ItemPredicate#components:()Lnet/minecraft/advancements/criterion/DataComponentMatchers;	java_native	expr:getComponents()
+net/minecraft/advancements/criterion/ItemPredicate#count:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getCount()
+net/minecraft/advancements/criterion/ItemPredicate#items:()Ljava/util/Optional;	java_native	expr:getItems()
+net/minecraft/advancements/criterion/ItemUsedOnLocationTrigger$TriggerInstance#location:()Ljava/util/Optional;	java_native	expr:getLocation()
+net/minecraft/advancements/criterion/ItemUsedOnLocationTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/KilledByArrowTrigger$TriggerInstance#firedFromWeapon:()Ljava/util/Optional;	java_native	expr:getFiredFromWeapon()
+net/minecraft/advancements/criterion/KilledByArrowTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/KilledByArrowTrigger$TriggerInstance#uniqueEntityTypes:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getUniqueEntityTypes()
+net/minecraft/advancements/criterion/KilledByArrowTrigger$TriggerInstance#victims:()Ljava/util/List;	java_native	expr:getVictims()
+net/minecraft/advancements/criterion/KilledTrigger$TriggerInstance#entityPredicate:()Ljava/util/Optional;	java_native	expr:getEntityPredicate()
+net/minecraft/advancements/criterion/KilledTrigger$TriggerInstance#killingBlow:()Ljava/util/Optional;	java_native	expr:getKillingBlow()
+net/minecraft/advancements/criterion/KilledTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/LevitationTrigger$TriggerInstance#distance:()Ljava/util/Optional;	java_native	expr:getDistance()
+net/minecraft/advancements/criterion/LevitationTrigger$TriggerInstance#duration:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getDuration()
+net/minecraft/advancements/criterion/LevitationTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/LightPredicate#composite:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getComposite()
+net/minecraft/advancements/criterion/LightningBoltPredicate#blocksSetOnFire:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getBlocksSetOnFire()
+net/minecraft/advancements/criterion/LightningBoltPredicate#entityStruck:()Ljava/util/Optional;	java_native	expr:getEntityStruck()
+net/minecraft/advancements/criterion/LightningStrikeTrigger$TriggerInstance#bystander:()Ljava/util/Optional;	java_native	expr:getBystander()
+net/minecraft/advancements/criterion/LightningStrikeTrigger$TriggerInstance#lightning:()Ljava/util/Optional;	java_native	expr:getLightning()
+net/minecraft/advancements/criterion/LightningStrikeTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/LocationPredicate#biomes:()Ljava/util/Optional;	java_native	expr:getBiomes()
+net/minecraft/advancements/criterion/LocationPredicate#block:()Ljava/util/Optional;	java_native	expr:getBlock()
+net/minecraft/advancements/criterion/LocationPredicate#dimension:()Ljava/util/Optional;	java_native	expr:getDimension()
+net/minecraft/advancements/criterion/LocationPredicate#fluid:()Ljava/util/Optional;	java_native	expr:getFluid()
+net/minecraft/advancements/criterion/LocationPredicate#light:()Ljava/util/Optional;	java_native	expr:getLight()
+net/minecraft/advancements/criterion/LocationPredicate#position:()Ljava/util/Optional;	java_native	expr:getPosition()
+net/minecraft/advancements/criterion/LocationPredicate#smokey:()Ljava/util/Optional;	java_native	expr:getSmokey()
+net/minecraft/advancements/criterion/LocationPredicate#structures:()Ljava/util/Optional;	java_native	expr:getStructures()
+net/minecraft/advancements/criterion/LocationPredicate$PositionPredicate#x:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getX()
+net/minecraft/advancements/criterion/LocationPredicate$PositionPredicate#y:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getY()
+net/minecraft/advancements/criterion/LocationPredicate$PositionPredicate#z:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getZ()
+net/minecraft/advancements/criterion/LootTableTrigger$TriggerInstance#lootTable:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:getLootTable()
+net/minecraft/advancements/criterion/LootTableTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/MinMaxBounds$Bounds#max:()Ljava/util/Optional;	java_native	expr:getMax()
+net/minecraft/advancements/criterion/MinMaxBounds$Bounds#min:()Ljava/util/Optional;	java_native	expr:getMin()
+net/minecraft/advancements/criterion/MinMaxBounds$Doubles#bounds:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Bounds;	java_native	expr:getBounds()
+net/minecraft/advancements/criterion/MinMaxBounds$Doubles#boundsSqr:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Bounds;	java_native	expr:getBoundsSqr()
+net/minecraft/advancements/criterion/MinMaxBounds$FloatDegrees#bounds:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Bounds;	java_native	expr:getBounds()
+net/minecraft/advancements/criterion/MinMaxBounds$Ints#bounds:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Bounds;	java_native	expr:getBounds()
+net/minecraft/advancements/criterion/MinMaxBounds$Ints#boundsSqr:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Bounds;	java_native	expr:getBoundsSqr()
+net/minecraft/advancements/criterion/MobEffectsPredicate#effectMap:()Ljava/util/Map;	java_native	expr:getEffectMap()
+net/minecraft/advancements/criterion/MobEffectsPredicate$MobEffectInstancePredicate#ambient:()Ljava/util/Optional;	java_native	expr:getAmbient()
+net/minecraft/advancements/criterion/MobEffectsPredicate$MobEffectInstancePredicate#amplifier:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getAmplifier()
+net/minecraft/advancements/criterion/MobEffectsPredicate$MobEffectInstancePredicate#duration:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getDuration()
+net/minecraft/advancements/criterion/MobEffectsPredicate$MobEffectInstancePredicate#visible:()Ljava/util/Optional;	java_native	expr:getVisible()
+net/minecraft/advancements/criterion/MovementPredicate#fallDistance:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getFallDistance()
+net/minecraft/advancements/criterion/MovementPredicate#horizontalSpeed:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getHorizontalSpeed()
+net/minecraft/advancements/criterion/MovementPredicate#speed:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getSpeed()
+net/minecraft/advancements/criterion/MovementPredicate#verticalSpeed:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getVerticalSpeed()
+net/minecraft/advancements/criterion/MovementPredicate#x:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getX()
+net/minecraft/advancements/criterion/MovementPredicate#y:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getY()
+net/minecraft/advancements/criterion/MovementPredicate#z:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getZ()
+net/minecraft/advancements/criterion/NbtPredicate#tag:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:getTag()
+net/minecraft/advancements/criterion/PickedUpItemTrigger$TriggerInstance#entity:()Ljava/util/Optional;	java_native	expr:getEntity()
+net/minecraft/advancements/criterion/PickedUpItemTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/PickedUpItemTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/PlayerHurtEntityTrigger$TriggerInstance#damage:()Ljava/util/Optional;	java_native	expr:getDamage()
+net/minecraft/advancements/criterion/PlayerHurtEntityTrigger$TriggerInstance#entity:()Ljava/util/Optional;	java_native	expr:getEntity()
+net/minecraft/advancements/criterion/PlayerHurtEntityTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/PlayerInteractTrigger$TriggerInstance#entity:()Ljava/util/Optional;	java_native	expr:getEntity()
+net/minecraft/advancements/criterion/PlayerInteractTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/PlayerInteractTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/PlayerPredicate#advancements:()Ljava/util/Map;	java_native	expr:getAdvancements()
+net/minecraft/advancements/criterion/PlayerPredicate#gameType:()Lnet/minecraft/advancements/criterion/GameTypePredicate;	java_native	expr:getGameType()
+net/minecraft/advancements/criterion/PlayerPredicate#input:()Ljava/util/Optional;	java_native	expr:getInput()
+net/minecraft/advancements/criterion/PlayerPredicate#level:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getLevel()
+net/minecraft/advancements/criterion/PlayerPredicate#lookingAt:()Ljava/util/Optional;	java_native	expr:getLookingAt()
+net/minecraft/advancements/criterion/PlayerPredicate#recipes:()Lit/unimi/dsi/fastutil/objects/Object2BooleanMap;	java_native	expr:getRecipes()
+net/minecraft/advancements/criterion/PlayerPredicate#stats:()Ljava/util/List;	java_native	expr:getStats()
+net/minecraft/advancements/criterion/PlayerPredicate$AdvancementCriterionsPredicate#criterions:()Lit/unimi/dsi/fastutil/objects/Object2BooleanMap;	java_native	expr:getCriterions()
+net/minecraft/advancements/criterion/PlayerPredicate$StatMatcher#range:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getRange()
+net/minecraft/advancements/criterion/PlayerPredicate$StatMatcher#stat:()Ljava/util/function/Supplier;	java_native	expr:getStat()
+net/minecraft/advancements/criterion/PlayerPredicate$StatMatcher#type:()Lnet/minecraft/stats/StatType;	java_native	expr:getType()
+net/minecraft/advancements/criterion/PlayerPredicate$StatMatcher#value:()Lnet/minecraft/core/Holder;	java_native	expr:getValue()
+net/minecraft/advancements/criterion/PlayerTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/RecipeCraftedTrigger$TriggerInstance#ingredients:()Ljava/util/List;	java_native	expr:getIngredients()
+net/minecraft/advancements/criterion/RecipeCraftedTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/RecipeCraftedTrigger$TriggerInstance#recipeId:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:getRecipeId()
+net/minecraft/advancements/criterion/RecipeUnlockedTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/RecipeUnlockedTrigger$TriggerInstance#recipe:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:getRecipe()
+net/minecraft/advancements/criterion/SheepPredicate#sheared:()Ljava/util/Optional;	java_native	expr:getSheared()
+net/minecraft/advancements/criterion/ShotCrossbowTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/ShotCrossbowTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/SlideDownBlockTrigger$TriggerInstance#block:()Ljava/util/Optional;	java_native	expr:getBlock()
+net/minecraft/advancements/criterion/SlideDownBlockTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/SlideDownBlockTrigger$TriggerInstance#state:()Ljava/util/Optional;	java_native	expr:getState()
+net/minecraft/advancements/criterion/SlimePredicate#size:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getSize()
+net/minecraft/advancements/criterion/SlotsPredicate#slots:()Ljava/util/Map;	java_native	expr:getSlots()
+net/minecraft/advancements/criterion/SpearMobsTrigger$TriggerInstance#count:()Ljava/util/Optional;	java_native	expr:getCount()
+net/minecraft/advancements/criterion/SpearMobsTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/StartRidingTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/StatePropertiesPredicate#properties:()Ljava/util/List;	java_native	expr:getProperties()
+net/minecraft/advancements/criterion/StatePropertiesPredicate$ExactMatcher#value:()Ljava/lang/String;	java_native	expr:getValue()
+net/minecraft/advancements/criterion/StatePropertiesPredicate$PropertyMatcher#name:()Ljava/lang/String;	java_native	expr:getName()
+net/minecraft/advancements/criterion/StatePropertiesPredicate$PropertyMatcher#valueMatcher:()Lnet/minecraft/advancements/criterion/StatePropertiesPredicate$ValueMatcher;	java_native	expr:getValueMatcher()
+net/minecraft/advancements/criterion/StatePropertiesPredicate$RangedMatcher#maxValue:()Ljava/util/Optional;	java_native	expr:getMaxValue()
+net/minecraft/advancements/criterion/StatePropertiesPredicate$RangedMatcher#minValue:()Ljava/util/Optional;	java_native	expr:getMinValue()
+net/minecraft/advancements/criterion/SummonedEntityTrigger$TriggerInstance#entity:()Ljava/util/Optional;	java_native	expr:getEntity()
+net/minecraft/advancements/criterion/SummonedEntityTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/TagPredicate#tag:()Lnet/minecraft/tags/TagKey;	java_native	expr:getTag()
+net/minecraft/advancements/criterion/TameAnimalTrigger$TriggerInstance#entity:()Ljava/util/Optional;	java_native	expr:getEntity()
+net/minecraft/advancements/criterion/TameAnimalTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/TargetBlockTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/TargetBlockTrigger$TriggerInstance#projectile:()Ljava/util/Optional;	java_native	expr:getProjectile()
+net/minecraft/advancements/criterion/TargetBlockTrigger$TriggerInstance#signalStrength:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Ints;	java_native	expr:getSignalStrength()
+net/minecraft/advancements/criterion/TradeTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/TradeTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/TradeTrigger$TriggerInstance#villager:()Ljava/util/Optional;	java_native	expr:getVillager()
+net/minecraft/advancements/criterion/UsedEnderEyeTrigger$TriggerInstance#distance:()Lnet/minecraft/advancements/criterion/MinMaxBounds$Doubles;	java_native	expr:getDistance()
+net/minecraft/advancements/criterion/UsedEnderEyeTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/UsedTotemTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/UsedTotemTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/advancements/criterion/UsingItemTrigger$TriggerInstance#item:()Ljava/util/Optional;	java_native	expr:getItem()
+net/minecraft/advancements/criterion/UsingItemTrigger$TriggerInstance#player:()Ljava/util/Optional;	java_native	expr:getPlayer()
+net/minecraft/commands/CommandSigningContext$SignedArguments#arguments:()Ljava/util/Map;	java_native	expr:getArguments()
+net/minecraft/commands/CommandSourceStack#callback:()Lnet/minecraft/commands/CommandResultCallback;	java_native	expr:getResultCallback()
+net/minecraft/commands/CommandSourceStack#permissions:()Lnet/minecraft/server/permissions/PermissionSet;	java_native	expr:getPermissions()
+net/minecraft/commands/FunctionInstantiationException#messageComponent:()Lnet/minecraft/network/chat/Component;	java_native	expr:getMessageComponent()
+net/minecraft/commands/arguments/ArgumentSignatures#entries:()Ljava/util/List;	java_native	expr:getEntries()
+net/minecraft/commands/arguments/ArgumentSignatures$Entry#name:()Ljava/lang/String;	java_native	expr:getName()
+net/minecraft/commands/arguments/ArgumentSignatures$Entry#signature:()Lnet/minecraft/network/chat/MessageSignature;	java_native	expr:getSignature()
+net/minecraft/commands/arguments/MessageArgument$Message#parts:()[Lnet/minecraft/commands/arguments/MessageArgument$Part;	java_native	expr:getParts()
+net/minecraft/commands/arguments/MessageArgument$Message#text:()Ljava/lang/String;	java_native	expr:getText()
+net/minecraft/commands/arguments/MessageArgument$Part#selector:()Lnet/minecraft/commands/arguments/selector/EntitySelector;	java_native	expr:getSelector()
+net/minecraft/commands/arguments/NbtPathArgument$NbtPath#asString:()Ljava/lang/String;	java_native	expr:getOriginal()
+net/minecraft/commands/arguments/ResourceOrIdArgument$InlineResult#value:()Ljava/lang/Object;	java_native	expr:getValue()
+net/minecraft/commands/arguments/ResourceOrIdArgument$ReferenceResult#key:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:getKey()
+net/minecraft/commands/arguments/ResourceOrTagArgument$ResourceResult#value:()Lnet/minecraft/core/Holder$Reference;	java_native	expr:getValue()
+net/minecraft/commands/arguments/ResourceOrTagArgument$TagResult#tag:()Lnet/minecraft/core/HolderSet$Named;	java_native	expr:getTag()
+net/minecraft/commands/arguments/ResourceOrTagKeyArgument$ResourceResult#key:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:getKey()
+net/minecraft/commands/arguments/ResourceOrTagKeyArgument$TagResult#key:()Lnet/minecraft/tags/TagKey;	java_native	expr:getKey()
+net/minecraft/commands/arguments/blocks/BlockStateParser$BlockResult#blockState:()Lnet/minecraft/world/level/block/state/BlockState;	java_native	expr:getBlockState()
+net/minecraft/commands/arguments/blocks/BlockStateParser$BlockResult#nbt:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:getNbt()
+net/minecraft/commands/arguments/blocks/BlockStateParser$BlockResult#properties:()Ljava/util/Map;	java_native	expr:getProperties()
+net/minecraft/commands/arguments/blocks/BlockStateParser$TagResult#nbt:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:getNbt()
+net/minecraft/commands/arguments/blocks/BlockStateParser$TagResult#tag:()Lnet/minecraft/core/HolderSet;	java_native	expr:getTag()
+net/minecraft/commands/arguments/blocks/BlockStateParser$TagResult#vagueProperties:()Ljava/util/Map;	java_native	expr:getVagueProperties()
+net/minecraft/commands/arguments/coordinates/WorldCoordinates#x:()Lnet/minecraft/commands/arguments/coordinates/WorldCoordinate;	java_native	expr:getX()
+net/minecraft/commands/arguments/coordinates/WorldCoordinates#y:()Lnet/minecraft/commands/arguments/coordinates/WorldCoordinate;	java_native	expr:getY()
+net/minecraft/commands/arguments/coordinates/WorldCoordinates#z:()Lnet/minecraft/commands/arguments/coordinates/WorldCoordinate;	java_native	expr:getZ()
+net/minecraft/commands/arguments/item/ItemParser$ItemResult#components:()Lnet/minecraft/core/component/DataComponentPatch;	java_native	expr:getComponents()
+net/minecraft/commands/arguments/item/ItemParser$ItemResult#item:()Lnet/minecraft/core/Holder;	java_native	expr:getItem()
+net/minecraft/commands/arguments/item/ItemPredicateArgument$ComponentWrapper#id:()Lnet/minecraft/resources/Identifier;	java_native	expr:getId()
+net/minecraft/commands/arguments/item/ItemPredicateArgument$ComponentWrapper#presenceChecker:()Ljava/util/function/Predicate;	java_native	expr:getPresenceChecker()
+net/minecraft/commands/arguments/item/ItemPredicateArgument$ComponentWrapper#valueChecker:()Lcom/mojang/serialization/Decoder;	java_native	expr:getValueChecker()
+net/minecraft/commands/arguments/item/ItemPredicateArgument$PredicateWrapper#id:()Lnet/minecraft/resources/Identifier;	java_native	expr:getId()
+net/minecraft/commands/arguments/item/ItemPredicateArgument$PredicateWrapper#type:()Lcom/mojang/serialization/Decoder;	java_native	expr:getType()
+net/minecraft/commands/arguments/selector/SelectorPattern#pattern:()Ljava/lang/String;	java_native	expr:getPattern()
+net/minecraft/commands/arguments/selector/SelectorPattern#resolved:()Lnet/minecraft/commands/arguments/selector/EntitySelector;	java_native	expr:getResolved()
+net/minecraft/commands/arguments/selector/options/EntitySelectorOptions$Option#description:()Lnet/minecraft/network/chat/Component;	java_native	expr:getDescription()
+net/minecraft/commands/arguments/selector/options/EntitySelectorOptions$Option#modifier:()Lnet/minecraft/commands/arguments/selector/options/EntitySelectorOptions$Modifier;	java_native	expr:getModifier()
+net/minecraft/commands/execution/CommandQueueEntry#action:()Lnet/minecraft/commands/execution/EntryAction;	java_native	expr:getAction()
+net/minecraft/commands/execution/CommandQueueEntry#frame:()Lnet/minecraft/commands/execution/Frame;	java_native	expr:getFrame()
+net/minecraft/commands/execution/ExecutionContext#profiler:()Lnet/minecraft/util/profiling/ProfilerFiller;	java_native	expr:getProfiler()
+net/minecraft/commands/execution/ExecutionContext#tracer:()Lnet/minecraft/commands/execution/TraceCallbacks;	java_native	expr:getTracer()
+net/minecraft/commands/execution/Frame#frameControl:()Lnet/minecraft/commands/execution/Frame$FrameControl;	java_native	expr:getFrameControl()
+net/minecraft/commands/execution/Frame#returnValueConsumer:()Lnet/minecraft/commands/CommandResultCallback;	java_native	expr:getReturnValueConsumer()
+net/minecraft/core/particles/SimpleParticleType#codec:()Lcom/mojang/serialization/MapCodec;	java_native	expr:getCodec()
+net/minecraft/core/particles/SimpleParticleType#streamCodec:()Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:getStreamCodec()
+net/minecraft/world/entity/Entity#chunkPosition:()Lnet/minecraft/world/level/ChunkPos;	java_native	expr:getChunkPosition()
+net/minecraft/world/entity/Entity$EntityPathElement#entity:()Lnet/minecraft/world/entity/Entity;	java_native	expr:getEntity()
+net/minecraft/world/entity/Entity$Movement#axisDependentOriginalMovement:()Ljava/util/Optional;	java_native	expr:getAxisDependentOriginalMovement()
+net/minecraft/world/entity/Entity$Movement#from:()Lnet/minecraft/world/phys/Vec3;	java_native	expr:getFrom()
+net/minecraft/world/entity/Entity$Movement#to:()Lnet/minecraft/world/phys/Vec3;	java_native	expr:getTo()
+net/minecraft/world/level/Level#damageSources:()Lnet/minecraft/world/damagesource/DamageSources;	java_native	expr:getDamageSources()
+net/minecraft/world/level/Level#dimension:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:getDimension()
+net/minecraft/world/level/Level#dimensionTypeRegistration:()Lnet/minecraft/core/Holder;	java_native	expr:getDimensionTypeRegistration()
+net/minecraft/world/level/Level#palettedContainerFactory:()Lnet/minecraft/world/level/chunk/PalettedContainerFactory;	java_native	expr:getPalettedContainerFactory()
+net/minecraft/world/level/Level#registryAccess:()Lnet/minecraft/core/RegistryAccess;	java_native	expr:getRegistryAccess()
+net/minecraft/world/level/block/Block#builtInRegistryHolder:()Lnet/minecraft/core/Holder$Reference;	java_native	expr:getBuiltInRegistryHolder()
+net/minecraft/world/level/block/Block$ShapePairKey#first:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:getFirst()
+net/minecraft/world/level/block/Block$ShapePairKey#second:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:getSecond()
+net/minecraft/world/level/block/state/BlockBehaviour#getSoundType:(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/SoundType;	java_native	expr:getSoundType()
+net/minecraft/world/level/block/state/BlockBehaviour#properties:()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:getProperties()
+net/minecraft/world/level/block/state/BlockBehaviour#requiredFeatures:()Lnet/minecraft/world/flag/FeatureFlagSet;	java_native	expr:getRequiredFeatures()
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#getMapColor:(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/MapColor;	java_native	expr:getMapColor()
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#instrument:()Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;	java_native	expr:getInstrument()
+# ============================================================================
+#  group: java_native: empty base-class hooks (EMPTY) (59)
+# ============================================================================
+# Real bytecode is exactly `return` (base-class no-op hooks that subclasses override, e.g.
+# Level.addParticle, Level.broadcastEntityEvent, Entity.onRemoval).  The generated body is
+# `return;` -- a faithful replication of the dedicated-server base body.
+net/minecraft/advancements/criterion/ImpossibleTrigger#addPlayerListener:(Lnet/minecraft/server/PlayerAdvancements;Lnet/minecraft/advancements/CriterionTrigger$Listener;)V	java_native	stmts:return;
+net/minecraft/advancements/criterion/ImpossibleTrigger#removePlayerListener:(Lnet/minecraft/server/PlayerAdvancements;Lnet/minecraft/advancements/CriterionTrigger$Listener;)V	java_native	stmts:return;
+net/minecraft/advancements/criterion/ImpossibleTrigger#removePlayerListeners:(Lnet/minecraft/server/PlayerAdvancements;)V	java_native	stmts:return;
+net/minecraft/advancements/criterion/ImpossibleTrigger$TriggerInstance#validate:(Lnet/minecraft/advancements/criterion/CriterionValidator;)V	java_native	stmts:return;
+net/minecraft/commands/CommandSource$1#sendSystemMessage:(Lnet/minecraft/network/chat/Component;)V	java_native	stmts:return;
+net/minecraft/commands/arguments/item/ItemParser$Visitor#visitComponent:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)V	java_native	stmts:return;
+net/minecraft/commands/arguments/item/ItemParser$Visitor#visitItem:(Lnet/minecraft/core/Holder;)V	java_native	stmts:return;
+net/minecraft/commands/arguments/item/ItemParser$Visitor#visitRemovedComponent:(Lnet/minecraft/core/component/DataComponentType;)V	java_native	stmts:return;
+net/minecraft/commands/arguments/item/ItemParser$Visitor#visitSuggestions:(Ljava/util/function/Function;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#animateHurt:(F)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#checkDespawn:()V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#handleDamageEvent:(Lnet/minecraft/world/damagesource/DamageSource;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#notifyLeashHolder:(Lnet/minecraft/world/entity/Leashable;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#notifyLeasheeRemoved:(Lnet/minecraft/world/entity/Leashable;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#onClientRemoval:()V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#onExplosionHit:(Lnet/minecraft/world/entity/Entity;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#onFlap:()V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#onInsideBlock:(Lnet/minecraft/world/level/block/state/BlockState;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#onPassengerTurned:(Lnet/minecraft/world/entity/Entity;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#onRemoval:(Lnet/minecraft/world/entity/Entity$RemovalReason;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#onSyncedDataUpdated:(Ljava/util/List;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#playerTouch:(Lnet/minecraft/world/entity/player/Player;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#registerDebugValues:(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/util/debug/DebugValueSource$Registration;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#startSeenByPlayer:(Lnet/minecraft/server/level/ServerPlayer;)V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#updateDataBeforeSync:()V	java_native	stmts:return;
+net/minecraft/world/entity/Entity#updateDynamicGameEventListener:(Ljava/util/function/BiConsumer;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#addDestroyBlockEffect:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#addParticle:(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDDDD)V	java_native	stmts:return;
+net/minecraft/world/level/Level#broadcastDamageEvent:(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/damagesource/DamageSource;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#broadcastEntityEvent:(Lnet/minecraft/world/entity/Entity;B)V	java_native	stmts:return;
+net/minecraft/world/level/Level#createFireworks:(DDDDDDLjava/util/List;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#globalLevelEvent:(ILnet/minecraft/core/BlockPos;I)V	java_native	stmts:return;
+net/minecraft/world/level/Level#neighborChanged:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#neighborChanged:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V	java_native	stmts:return;
+net/minecraft/world/level/Level#onBlockEntityAdded:(Lnet/minecraft/world/level/block/entity/BlockEntity;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#playLocalSound:(DDDLnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FFZ)V	java_native	stmts:return;
+net/minecraft/world/level/Level#playLocalSound:(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V	java_native	stmts:return;
+net/minecraft/world/level/Level#playPlayerSound:(Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V	java_native	stmts:return;
+net/minecraft/world/level/Level#setBlocksDirty:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#updateNeighborsAt:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#updateNeighborsAtExceptFromFacing:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/core/Direction;Lnet/minecraft/world/level/redstone/Orientation;)V	java_native	stmts:return;
+net/minecraft/world/level/Level#updatePOIOnBlockStateChange:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)V	java_native	stmts:return;
+net/minecraft/world/level/LevelAccessor#updateNeighborsAt:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;)V	java_native	stmts:return;
+net/minecraft/world/level/block/Block#animateTick:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)V	java_native	stmts:return;
+net/minecraft/world/level/block/Block#createBlockStateDefinition:(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V	java_native	stmts:return;
+net/minecraft/world/level/block/Block#destroy:(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V	java_native	stmts:return;
+net/minecraft/world/level/block/Block#handlePrecipitation:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/biome/Biome$Precipitation;)V	java_native	stmts:return;
+net/minecraft/world/level/block/Block#setPlacedBy:(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V	java_native	stmts:return;
+net/minecraft/world/level/block/Block#stepOn:(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/Entity;)V	java_native	stmts:return;
+net/minecraft/world/level/block/Block#wasExploded:(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#affectNeighborsAfterRemoval:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#attack:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#entityInside:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/InsideBlockEffectApplier;Z)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#neighborChanged:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;Z)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#onProjectileHit:(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/phys/BlockHitResult;Lnet/minecraft/world/entity/projectile/Projectile;)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#randomTick:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#spawnAfterBreak:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/item/ItemStack;Z)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#tick:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)V	java_native	stmts:return;
+net/minecraft/world/level/block/state/BlockBehaviour#updateIndirectNeighbourShapes:(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;II)V	java_native	stmts:return;
+# ============================================================================
+#  group: java_native: self-returning overrides (SELF) (1)
+# ============================================================================
+# Real bytecode is exactly `return this`.
+net/minecraft/world/level/block/Block#asBlock:()Lnet/minecraft/world/level/block/Block;	java_native	expr:this

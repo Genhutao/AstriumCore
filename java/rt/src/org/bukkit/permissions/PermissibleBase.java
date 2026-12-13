@@ -1,0 +1,427 @@
+package org.bukkit.permissions;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+import org.bukkit.Bukkit;
+import org.bukkit.Server;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginManager;
+
+/**
+ * {@link Permissible} 的通用真实实现：默认权限表 + 权限附件 + 子权限递归。
+ *
+ * <p>数据流（全部是真实数据，没有"看起来合理的常量"）：
+ * <ol>
+ *   <li>{@link #isOp()} 委托给构造时注入的 {@link ServerOperator}（玩家 = {@code ops.json}
+ *       的真实查询结果）；</li>
+ *   <li>{@link #recalculatePermissions()} 从 {@link PluginManager#getDefaultPermissions(boolean)}
+ *       取出与当前 OP 状态匹配的默认权限，并按 {@code children} 递归展开（真值取反规则同 Bukkit）；</li>
+ *   <li>附件权限在默认权限之后叠加，因此插件 {@code addAttachment → setPermission} 能真实
+ *       覆盖默认值；</li>
+ *   <li>{@link #hasPermission(String)} 先查显式表，未命中时按权限默认值（
+ *       {@link PermissionDefault#getValue(boolean)}）求值。</li>
+ * </ol>
+ *
+ * <p><b>继承环防护</b>：Bukkit 原实现遇到 {@code A→B→A} 会无限递归直到 {@code StackOverflowError}；
+ * 本实现用"当前递归栈"检测环，命中时抛 {@link IllegalStateException} 并给出环路径。
+ *
+ * <p><b>定时附件</b>：Bukkit 用调度器在 N tick 后移除附件；本运行时没有 Java 调度器，
+ * 因此记录"到期 tick"（tick 来自宿主 bridge，{@link com.mcchajian.rt.NativeBridge#unsafeTicks()}），
+ * 在权限查询时惰性过期。宿主未提供 tick 数据源时 {@code addAttachment(plugin, ticks)} 明确抛
+ * {@link UnsupportedOperationException}，绝不静默变成永久附件。
+ *
+ * <p>手写真实实现，已登记在 {@code tools/codegen/skip-runtime.txt}。
+ */
+public class PermissibleBase implements Permissible {
+
+    private final ServerOperator opable;
+    private final Permissible parent;
+    private final List<PermissionAttachment> attachments = new LinkedList<>();
+    private final Map<String, PermissionAttachmentInfo> permissions = new HashMap<>();
+    /**
+     * 与 {@link #permissions} 并行的纯布尔值表（P2-06 性能优化）。
+     *
+     * <p>{@link #hasPermission} 是每命令/每事件都会走的热路径：原来要
+     * {@code permissions.get()} 拿到 {@link PermissionAttachmentInfo} 再取 value（两次解引用）。
+     * 这里在重算期同步维护一份 {@code name → Boolean}，热路径只做<b>一次</b> hash 查表 + 拆箱，
+     * 逼近"hash 查表 ≈ 10–20 ns"的理论下限；{@link #getEffectivePermissions()} 仍返回完整 info。
+     */
+    private final Map<String, Boolean> permissionValues = new HashMap<>();
+    /**
+     * 最近一次重算拿到的 {@link PluginManager}（热路径缓存）。
+     *
+     * <p>{@code Bukkit.getServer().getPluginManager()} 是静态 + 虚调用链；生产环境服务器
+     * 全局唯一，重算期缓存后 hasPermission 不再走调用链（测试换服务器时重算会刷新）。
+     */
+    private volatile PluginManager cachedPluginManager;
+    /** 定时附件 → 到期 tick（仅 {@code addAttachment(plugin, ticks)} 登记）。 */
+    private final Map<PermissionAttachment, Long> expiring = new IdentityHashMap<>();
+
+    public PermissibleBase(final ServerOperator opable) {
+        this.opable = opable;
+        this.parent = (opable instanceof Permissible) ? (Permissible) opable : this;
+        recalculatePermissions();
+    }
+
+    // ------------------------------------------------------------------
+    // OP 状态（真实委托）
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean isOp() {
+        final ServerOperator operator = opable;
+        return operator != null && operator.isOp();
+    }
+
+    @Override
+    public void setOp(final boolean value) {
+        final ServerOperator operator = opable;
+        if (operator == null) {
+            throw new UnsupportedOperationException(
+                    "Cannot change op value as no ServerOperator is set");
+        }
+        operator.setOp(value);
+        recalculatePermissions();
+    }
+
+    // ------------------------------------------------------------------
+    // 权限查询
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean isPermissionSet(final String name) {
+        if (name == null) {
+            throw new IllegalArgumentException("Permission name cannot be null");
+        }
+        purgeExpiredAttachments();
+        // 快路径：权限名几乎总是已是小写 → 直接用原串查表（零扫描零分配）。
+        if (permissionValues.containsKey(name)) {
+            return true;
+        }
+        // 大小写容错：表键是小写，输入含大写时规范化后再查一次。
+        final String lname = name.toLowerCase(Locale.ROOT);
+        return !lname.equals(name) && permissionValues.containsKey(lname);
+    }
+
+    @Override
+    public boolean isPermissionSet(final Permission perm) {
+        if (perm == null) {
+            throw new IllegalArgumentException("Permission cannot be null");
+        }
+        return isPermissionSet(perm.getName());
+    }
+
+    @Override
+    public boolean hasPermission(final String name) {
+        if (name == null) {
+            throw new IllegalArgumentException("Permission name cannot be null");
+        }
+        // 定时附件惰性过期（identity map 为空时是一次字段判空，代价可忽略）。
+        purgeExpiredAttachments();
+        // 快路径：显式表（默认权限 / 权限组 / 附件展开项）一次 hash 查表 + 拆箱。
+        final Boolean explicit = permissionValues.get(lower(name));
+        if (explicit != null) {
+            return explicit.booleanValue();
+        }
+        // 慢路径（未显式设置）：查注册权限的默认值，未注册则用 Permission 的兜底默认值。
+        final PluginManager pm = pluginManagerCached();
+        final Permission perm = (pm == null) ? null : pm.getPermission(lower(name));
+        if (perm != null) {
+            return perm.getDefault().getValue(isOp());
+        }
+        return Permission.DEFAULT_PERMISSION.getValue(isOp());
+    }
+
+    @Override
+    public boolean hasPermission(final Permission perm) {
+        if (perm == null) {
+            throw new IllegalArgumentException("Permission cannot be null");
+        }
+        return hasPermission(perm.getName());
+    }
+
+    // ------------------------------------------------------------------
+    // 权限附件
+    // ------------------------------------------------------------------
+
+    @Override
+    public synchronized PermissionAttachment addAttachment(final Plugin plugin, final String name,
+                                                           final boolean value) {
+        if (name == null) {
+            throw new IllegalArgumentException("Permission name cannot be null");
+        }
+        if (plugin == null) {
+            throw new IllegalArgumentException("Plugin cannot be null");
+        }
+        checkEnabled(plugin);
+        final PermissionAttachment result = addAttachment(plugin);
+        result.setPermission(name, value);
+        recalculatePermissions();
+        return result;
+    }
+
+    @Override
+    public synchronized PermissionAttachment addAttachment(final Plugin plugin) {
+        if (plugin == null) {
+            throw new IllegalArgumentException("Plugin cannot be null");
+        }
+        checkEnabled(plugin);
+        final PermissionAttachment result = new PermissionAttachment(plugin, parent);
+        attachments.add(result);
+        recalculatePermissions();
+        return result;
+    }
+
+    @Override
+    public synchronized PermissionAttachment addAttachment(final Plugin plugin, final String name,
+                                                           final boolean value, final int ticks) {
+        if (name == null) {
+            throw new IllegalArgumentException("Permission name cannot be null");
+        }
+        if (plugin == null) {
+            throw new IllegalArgumentException("Plugin cannot be null");
+        }
+        checkEnabled(plugin);
+        final PermissionAttachment result = addAttachment(plugin, ticks);
+        if (result != null) {
+            result.setPermission(name, value);
+        }
+        return result;
+    }
+
+    @Override
+    public synchronized PermissionAttachment addAttachment(final Plugin plugin, final int ticks) {
+        if (plugin == null) {
+            throw new IllegalArgumentException("Plugin cannot be null");
+        }
+        checkEnabled(plugin);
+        if (ticks < 0) {
+            throw new IllegalArgumentException("Ticks cannot be negative");
+        }
+        // 先取 tick 数据源：失败则不做任何半成品修改（不静默变成永久附件）。
+        final long now = currentTickOrThrow();
+        final PermissionAttachment result = addAttachment(plugin);
+        expiring.put(result, Long.valueOf(now + ticks));
+        return result;
+    }
+
+    @Override
+    public synchronized void removeAttachment(final PermissionAttachment attachment) {
+        if (attachment == null) {
+            throw new IllegalArgumentException("Attachment cannot be null");
+        }
+        if (!attachments.remove(attachment)) {
+            throw new IllegalArgumentException("Attachment " + attachment + " is not attached to "
+                    + parent);
+        }
+        expiring.remove(attachment);
+        final PermissionRemovedExecutor executor = attachment.getRemovalCallback();
+        if (executor != null) {
+            executor.attachmentRemoved(attachment);
+        }
+        recalculatePermissions();
+    }
+
+    // ------------------------------------------------------------------
+    // 权限重算
+    // ------------------------------------------------------------------
+
+    @Override
+    public synchronized void recalculatePermissions() {
+        purgeExpiredAttachments();
+        clearPermissions();
+        final PluginManager pm = pluginManager();
+        cachedPluginManager = pm;
+        final boolean op = isOp();
+        if (pm != null) {
+            for (final Permission perm : pm.getDefaultPermissions(op)) {
+                final String name = perm.getName().toLowerCase(Locale.ROOT);
+                putPermission(name, new PermissionAttachmentInfo(parent, name, null, true));
+                pm.subscribeToPermission(name, parent);
+                calculateChildPermissions(perm.getChildren(), false, null);
+            }
+            pm.subscribeToDefaultPerms(op, parent);
+        }
+        // P2-06（permissions.yml）：default:true 组的有效权限注入到所有 Permissible。
+        // 优先级：注册权限默认值 < 权限组 < 显式附件（附件在后面覆盖）。
+        // 这类权限没有对应 PermissionAttachment/注册 Permission，故不订阅 permSubs
+        // （它们不属于任何 Permission 的重算范围；默认组变更由外部显式 recalculate 触发）。
+        final Map<String, Boolean> groupPermissions =
+                com.mcchajian.rt.permission.PermissionService.defaultGroupPermissions();
+        if (!groupPermissions.isEmpty()) {
+            for (final Map.Entry<String, Boolean> entry : groupPermissions.entrySet()) {
+                final String name = entry.getKey().toLowerCase(Locale.ROOT);
+                putPermission(name,
+                        new PermissionAttachmentInfo(parent, name, null,
+                                entry.getValue().booleanValue()));
+            }
+        }
+        for (final PermissionAttachment attachment : attachments) {
+            calculateChildPermissions(attachment.getPermissions(), false, attachment);
+        }
+    }
+
+    /** 清空有效权限并退订（默认权限 + 附件展开项）。 */
+    public synchronized void clearPermissions() {
+        final PluginManager pm = pluginManager();
+        if (pm != null) {
+            for (final String name : permissions.keySet()) {
+                pm.unsubscribeFromPermission(name, parent);
+            }
+            pm.unsubscribeFromDefaultPerms(false, parent);
+            pm.unsubscribeFromDefaultPerms(true, parent);
+        }
+        permissions.clear();
+        permissionValues.clear();
+    }
+
+    @Override
+    public synchronized Set<PermissionAttachmentInfo> getEffectivePermissions() {
+        purgeExpiredAttachments();
+        return new HashSet<>(permissions.values());
+    }
+
+    // ------------------------------------------------------------------
+    // 子权限递归（含环检测）
+    // ------------------------------------------------------------------
+
+    private void calculateChildPermissions(final Map<String, Boolean> children, final boolean invert,
+                                           final PermissionAttachment attachment) {
+        calculateChildPermissions(children, invert, attachment,
+                new LinkedHashSet<String>(), new HashSet<String>());
+    }
+
+    private void calculateChildPermissions(final Map<String, Boolean> children, final boolean invert,
+                                           final PermissionAttachment attachment,
+                                           final Set<String> stack, final Set<String> expanded) {
+        final PluginManager pm = pluginManager();
+        for (final Map.Entry<String, Boolean> entry : children.entrySet()) {
+            final String name = entry.getKey();
+            final String lname = name.toLowerCase(Locale.ROOT);
+            if (stack.contains(lname)) {
+                throw new IllegalStateException(
+                        "权限继承循环（Permission children cycle）: " + String.join(" -> ", stack)
+                                + " -> " + lname + "；拒绝无限递归（permissible=" + parent + "）");
+            }
+            final boolean value = entry.getValue().booleanValue() ^ invert;
+            putPermission(lname, new PermissionAttachmentInfo(parent, lname, attachment, value));
+            if (pm != null) {
+                pm.subscribeToPermission(name, parent);
+            }
+            final Permission perm = (pm == null) ? null : pm.getPermission(lname);
+            if (perm == null || !expanded.add(lname)) {
+                continue;
+            }
+            stack.add(lname);
+            calculateChildPermissions(perm.getChildren(), !value, attachment, stack, expanded);
+            stack.remove(lname);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 定时附件
+    // ------------------------------------------------------------------
+
+    private void purgeExpiredAttachments() {
+        if (expiring.isEmpty()) {
+            return;
+        }
+        final long now;
+        try {
+            now = com.mcchajian.rt.NativeBridge.unsafeTicks();
+        } catch (final Throwable t) {
+            // tick 数据源不可用：无法判定过期，保留附件（不谎报过期）。
+            return;
+        }
+        List<PermissionAttachment> expired = null;
+        for (final Map.Entry<PermissionAttachment, Long> entry : expiring.entrySet()) {
+            if (now >= entry.getValue().longValue()) {
+                if (expired == null) {
+                    expired = new java.util.ArrayList<>();
+                }
+                expired.add(entry.getKey());
+            }
+        }
+        if (expired != null) {
+            for (final PermissionAttachment attachment : expired) {
+                if (attachments.contains(attachment)) {
+                    removeAttachment(attachment);
+                } else {
+                    expiring.remove(attachment);
+                }
+            }
+        }
+    }
+
+    private static long currentTickOrThrow() {
+        try {
+            return com.mcchajian.rt.NativeBridge.unsafeTicks();
+        } catch (final Throwable t) {
+            throw new UnsupportedOperationException(
+                    "not implemented: addAttachment(plugin, ticks)（缺 tick 数据源：宿主未挂载 bridge，"
+                            + "无法按 tick 过期权限附件；拒绝静默退化为永久附件）", t);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 工具
+    // ------------------------------------------------------------------
+
+    /** 同步写入 info 表与布尔快表（所有权限写入都走这里，保证两表永远一致）。 */
+    private void putPermission(final String lname, final PermissionAttachmentInfo info) {
+        permissions.put(lname, info);
+        permissionValues.put(lname, info.getValue());
+    }
+
+    /**
+     * 权限名规范化：已是小写 ASCII 时零分配返回原串。
+     *
+     * <p>{@code toLowerCase()} 每次都会新建 String（约 10–20 ns + 一次分配），而权限名
+     * 99% 以上本来就是小写；热路径上避免它是有意义的优化。
+     */
+    private static String lower(final String name) {
+        for (int i = 0; i < name.length(); i++) {
+            final char ch = name.charAt(i);
+            if ((ch >= 'A' && ch <= 'Z') || ch > 0x7F) {
+                return name.toLowerCase(Locale.ROOT);
+            }
+        }
+        return name;
+    }
+
+    /** 热路径用 PluginManager：优先用重算期缓存，未命中才走 Bukkit 静态调用链。 */
+    private PluginManager pluginManagerCached() {
+        PluginManager local = cachedPluginManager;
+        if (local == null) {
+            local = pluginManager();
+            cachedPluginManager = local;
+        }
+        return local;
+    }
+
+    private static void checkEnabled(final Plugin plugin) {
+        if (!plugin.isEnabled()) {
+            throw new IllegalArgumentException("Plugin "
+                    + plugin.getDescription().getFullName() + " is not enabled");
+        }
+    }
+
+    private static PluginManager pluginManager() {
+        final Server server = Bukkit.getServer();
+        return (server == null) ? null : server.getPluginManager();
+    }
+
+    @Override
+    public String toString() {
+        return "PermissibleBase{op=" + isOp() + ", permissions=" + permissions.size()
+                + ", attachments=" + attachments.size() + "}";
+    }
+}

@@ -1,0 +1,47 @@
+package org.bukkit.inventory;
+
+public interface EntityEquipment {
+    void setItem(org.bukkit.inventory.EquipmentSlot p0, org.bukkit.inventory.ItemStack p1);
+    void setItem(org.bukkit.inventory.EquipmentSlot p0, org.bukkit.inventory.ItemStack p1, boolean p2);
+    org.bukkit.inventory.ItemStack getItem(org.bukkit.inventory.EquipmentSlot p0);
+    org.bukkit.inventory.ItemStack getItemInMainHand();
+    void setItemInMainHand(org.bukkit.inventory.ItemStack p0);
+    void setItemInMainHand(org.bukkit.inventory.ItemStack p0, boolean p1);
+    org.bukkit.inventory.ItemStack getItemInOffHand();
+    void setItemInOffHand(org.bukkit.inventory.ItemStack p0);
+    void setItemInOffHand(org.bukkit.inventory.ItemStack p0, boolean p1);
+    org.bukkit.inventory.ItemStack getItemInHand();
+    void setItemInHand(org.bukkit.inventory.ItemStack p0);
+    org.bukkit.inventory.ItemStack getHelmet();
+    void setHelmet(org.bukkit.inventory.ItemStack p0);
+    void setHelmet(org.bukkit.inventory.ItemStack p0, boolean p1);
+    org.bukkit.inventory.ItemStack getChestplate();
+    void setChestplate(org.bukkit.inventory.ItemStack p0);
+    void setChestplate(org.bukkit.inventory.ItemStack p0, boolean p1);
+    org.bukkit.inventory.ItemStack getLeggings();
+    void setLeggings(org.bukkit.inventory.ItemStack p0);
+    void setLeggings(org.bukkit.inventory.ItemStack p0, boolean p1);
+    org.bukkit.inventory.ItemStack getBoots();
+    void setBoots(org.bukkit.inventory.ItemStack p0);
+    void setBoots(org.bukkit.inventory.ItemStack p0, boolean p1);
+    org.bukkit.inventory.ItemStack[] getArmorContents();
+    void setArmorContents(org.bukkit.inventory.ItemStack[] p0);
+    void clear();
+    float getItemInHandDropChance();
+    void setItemInHandDropChance(float p0);
+    float getItemInMainHandDropChance();
+    void setItemInMainHandDropChance(float p0);
+    float getItemInOffHandDropChance();
+    void setItemInOffHandDropChance(float p0);
+    float getHelmetDropChance();
+    void setHelmetDropChance(float p0);
+    float getChestplateDropChance();
+    void setChestplateDropChance(float p0);
+    float getLeggingsDropChance();
+    void setLeggingsDropChance(float p0);
+    float getBootsDropChance();
+    void setBootsDropChance(float p0);
+    org.bukkit.entity.Entity getHolder();
+    float getDropChance(org.bukkit.inventory.EquipmentSlot p0);
+    void setDropChance(org.bukkit.inventory.EquipmentSlot p0, float p1);
+}

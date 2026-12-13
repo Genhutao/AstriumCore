@@ -1,0 +1,17 @@
+# literal criterion: grep -E '^(public|protected|private).*(final|abstract)' out/**/*.java
+literal grep hits = 0
+
+# direct keyword scan over generated shadow classes only (runtime helpers excluded)
+keyword hits = 0
+out/sample-tiny3/a.java:24:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/d.java:24:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/e.java:24:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_53D11D16 };
+out/sample-tiny3/net/minecraft/class_1.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/net/minecraft/class_4.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/net/minecraft/class_5.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_53D11D16 };
+out/sample-tiny3/net/minecraft/world/level/Level.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-tiny3/net/minecraft/server/MinecraftServer.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_53D11D16 };
+out/sample-tiny3/net/minecraft/server/level/ServerLevel.java:26:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_4E910D91 };
+out/sample-mojang/c.java:24:    private static final int[] REF_SLOTS = { gen_nms.shadow.ShadowSlots0.S_386D37FC, gen_nms.shadow.ShadowSlots0.S_5E47028B, gen_nms.shadow.ShadowSlots0.S_4E910D91, gen_nms.shadow.ShadowSlots0.S_72B65B51 };
+
+# generated shadow methods (all public, none final/abstract): 708987 public method lines

@@ -1,0 +1,415 @@
+mth.001.clamp-0|(III)I|int,int,int|-7, -7, -7|-7
+mth.002.clamp-1|(III)I|int,int,int|-1, -7, -7|-7
+mth.003.clamp-2|(III)I|int,int,int|0, -7, -7|-7
+mth.004.clamp-3|(III)I|int,int,int|1, -7, -7|-7
+mth.005.clamp-4|(III)I|int,int,int|2, -7, -7|-7
+mth.006.clamp-5|(III)I|int,int,int|3, -7, -7|-7
+mth.007.clamp-0|(JJJ)J|long,long,long|-7L, -7L, -7L|-7
+mth.008.clamp-1|(JJJ)J|long,long,long|0L, -7L, -7L|-7
+mth.009.clamp-2|(JJJ)J|long,long,long|1L, -7L, -7L|-7
+mth.010.clamp-3|(JJJ)J|long,long,long|5L, -7L, -7L|-7
+mth.011.clamp-4|(JJJ)J|long,long,long|100L, -7L, -7L|-7
+mth.012.clamp-5|(JJJ)J|long,long,long|1234567L, -7L, -7L|-7
+mth.013.clamp-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|-0.0
+mth.014.clamp-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|-0.0
+mth.015.clamp-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|-0.0
+mth.016.clamp-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|-0.0
+mth.017.clamp-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-0.0
+mth.018.clamp-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|-0.0
+mth.019.clamp-0|(DDD)D|double,double,double|-0.0, -0.0, -0.0|-0.0
+mth.020.clamp-1|(DDD)D|double,double,double|0.0, -0.0, -0.0|-0.0
+mth.021.clamp-2|(DDD)D|double,double,double|0.5, -0.0, -0.0|-0.0
+mth.022.clamp-3|(DDD)D|double,double,double|1.0, -0.0, -0.0|-0.0
+mth.023.clamp-4|(DDD)D|double,double,double|-3.2, -0.0, -0.0|-0.0
+mth.024.clamp-5|(DDD)D|double,double,double|3.7, -0.0, -0.0|-0.0
+mth.025.lerp-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|-0.0
+mth.026.lerp-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.027.lerp-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|0.0
+mth.028.lerp-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|0.0
+mth.029.lerp-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-0.0
+mth.030.lerp-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|0.0
+mth.031.lerp-0|(DDD)D|double,double,double|-0.0, -0.0, -0.0|-0.0
+mth.032.lerp-1|(DDD)D|double,double,double|0.0, -0.0, -0.0|0.0
+mth.033.lerp-2|(DDD)D|double,double,double|0.5, -0.0, -0.0|0.0
+mth.034.lerp-3|(DDD)D|double,double,double|1.0, -0.0, -0.0|0.0
+mth.035.lerp-4|(DDD)D|double,double,double|-3.2, -0.0, -0.0|-0.0
+mth.036.lerp-5|(DDD)D|double,double,double|3.7, -0.0, -0.0|0.0
+mth.037.lerp2-0|(DDDDDD)D|double,double,double,double,double,double|-0.0, -0.0, -0.0, -0.0, -0.0, -0.0|-0.0
+mth.038.lerp2-1|(DDDDDD)D|double,double,double,double,double,double|0.0, -0.0, -0.0, -0.0, -0.0, -0.0|0.0
+mth.039.lerp2-2|(DDDDDD)D|double,double,double,double,double,double|0.5, -0.0, -0.0, -0.0, -0.0, -0.0|0.0
+mth.040.lerp2-3|(DDDDDD)D|double,double,double,double,double,double|1.0, -0.0, -0.0, -0.0, -0.0, -0.0|0.0
+mth.041.lerp2-4|(DDDDDD)D|double,double,double,double,double,double|-3.2, -0.0, -0.0, -0.0, -0.0, -0.0|-0.0
+mth.042.lerp2-5|(DDDDDD)D|double,double,double,double,double,double|3.7, -0.0, -0.0, -0.0, -0.0, -0.0|0.0
+mth.043.lerpInt-0|(FII)I|float,int,int|-0.0f, -7, -7|-7
+mth.044.lerpInt-1|(FII)I|float,int,int|0.0f, -7, -7|-7
+mth.045.lerpInt-2|(FII)I|float,int,int|0.5f, -7, -7|-7
+mth.046.lerpInt-3|(FII)I|float,int,int|1.0f, -7, -7|-7
+mth.047.lerpInt-4|(FII)I|float,int,int|-3.2f, -7, -7|-7
+mth.048.lerpInt-5|(FII)I|float,int,int|3.7f, -7, -7|-7
+mth.049.lerpDiscrete-0|(FII)I|float,int,int|-0.0f, -7, -7|-7
+mth.050.lerpDiscrete-1|(FII)I|float,int,int|0.0f, -7, -7|-7
+mth.051.lerpDiscrete-2|(FII)I|float,int,int|0.5f, -7, -7|-7
+mth.052.lerpDiscrete-3|(FII)I|float,int,int|1.0f, -7, -7|-7
+mth.053.lerpDiscrete-4|(FII)I|float,int,int|-3.2f, -7, -7|-4
+mth.054.lerpDiscrete-5|(FII)I|float,int,int|3.7f, -7, -7|-10
+mth.055.getSeed-0|(III)J|int,int,int|-7, -7, -7|-35564659227204
+mth.056.getSeed-1|(III)J|int,int,int|-1, -7, -7|-45245452534002
+mth.057.getSeed-2|(III)J|int,int,int|0, -7, -7|109229054724518
+mth.058.getSeed-3|(III)J|int,int,int|1, -7, -7|-45245452261637
+mth.059.getSeed-4|(III)J|int,int,int|2, -7, -7|38539872353306
+mth.060.getSeed-5|(III)J|int,int,int|3, -7, -7|-103486030035350
+mth.061.square-0|(J)J|long|-7L|49
+mth.062.square-1|(J)J|long|0L|0
+mth.063.square-2|(J)J|long|1L|1
+mth.064.square-3|(J)J|long|5L|25
+mth.065.square-4|(J)J|long|100L|10000
+mth.066.square-5|(J)J|long|1234567L|1524155677489
+mth.067.floorDiv-0|(II)I|int,int|-7, -7|1
+mth.068.floorDiv-1|(II)I|int,int|-1, -7|0
+mth.069.floorDiv-2|(II)I|int,int|0, -7|0
+mth.070.floorDiv-3|(II)I|int,int|1, -7|-1
+mth.071.floorDiv-4|(II)I|int,int|2, -7|-1
+mth.072.floorDiv-5|(II)I|int,int|3, -7|-1
+mth.073.positiveCeilDiv-0|(II)I|int,int|-7, -7|1
+mth.074.positiveCeilDiv-1|(II)I|int,int|-1, -7|1
+mth.075.positiveCeilDiv-2|(II)I|int,int|0, -7|0
+mth.076.positiveCeilDiv-3|(II)I|int,int|1, -7|0
+mth.077.positiveCeilDiv-4|(II)I|int,int|2, -7|0
+mth.078.positiveCeilDiv-5|(II)I|int,int|3, -7|0
+mth.079.ceillog2-0|(I)I|int|-7|0
+mth.080.ceillog2-1|(I)I|int|-1|0
+mth.081.ceillog2-2|(I)I|int|0|0
+mth.082.ceillog2-3|(I)I|int|1|0
+mth.083.ceillog2-4|(I)I|int|2|1
+mth.084.ceillog2-5|(I)I|int|3|2
+mth.085.log2-0|(I)I|int|-7|-1
+mth.086.log2-1|(I)I|int|-1|-1
+mth.087.log2-2|(I)I|int|0|-1
+mth.088.log2-3|(I)I|int|1|0
+mth.089.log2-4|(I)I|int|2|1
+mth.090.log2-5|(I)I|int|3|1
+mth.091.isPowerOfTwo-0|(I)Z|int|-7|false
+mth.092.isPowerOfTwo-1|(I)Z|int|-1|false
+mth.093.isPowerOfTwo-2|(I)Z|int|0|false
+mth.094.isPowerOfTwo-3|(I)Z|int|1|true
+mth.095.isPowerOfTwo-4|(I)Z|int|2|true
+mth.096.isPowerOfTwo-5|(I)Z|int|3|false
+mth.097.smallestEncompassingPowerOfTwo-0|(I)I|int|-7|0
+mth.098.smallestEncompassingPowerOfTwo-1|(I)I|int|-1|0
+mth.099.smallestEncompassingPowerOfTwo-2|(I)I|int|0|0
+mth.100.smallestEncompassingPowerOfTwo-3|(I)I|int|1|1
+mth.101.smallestEncompassingPowerOfTwo-4|(I)I|int|2|2
+mth.102.smallestEncompassingPowerOfTwo-5|(I)I|int|3|4
+mth.103.roundToward-0|(II)I|int,int|-7, -7|-7
+mth.104.roundToward-1|(II)I|int,int|-1, -7|-7
+mth.105.roundToward-2|(II)I|int,int|0, -7|0
+mth.106.roundToward-3|(II)I|int,int|1, -7|0
+mth.107.roundToward-4|(II)I|int,int|2, -7|0
+mth.108.roundToward-5|(II)I|int,int|3, -7|0
+mth.109.positiveModulo-0|(II)I|int,int|-7, -7|0
+mth.110.positiveModulo-1|(II)I|int,int|-1, -7|-1
+mth.111.positiveModulo-2|(II)I|int,int|0, -7|0
+mth.112.positiveModulo-3|(II)I|int,int|1, -7|-6
+mth.113.positiveModulo-4|(II)I|int,int|2, -7|-5
+mth.114.positiveModulo-5|(II)I|int,int|3, -7|-4
+mth.115.positiveModulo-0|(DD)D|double,double|-0.0, -0.0|NaN
+mth.116.positiveModulo-1|(DD)D|double,double|0.0, -0.0|NaN
+mth.117.positiveModulo-2|(DD)D|double,double|0.5, -0.0|NaN
+mth.118.positiveModulo-3|(DD)D|double,double|1.0, -0.0|NaN
+mth.119.positiveModulo-4|(DD)D|double,double|-3.2, -0.0|NaN
+mth.120.positiveModulo-5|(DD)D|double,double|3.7, -0.0|NaN
+mth.121.positiveModulo-0|(FF)F|float,float|-0.0f, -0.0f|NaN
+mth.122.positiveModulo-1|(FF)F|float,float|0.0f, -0.0f|NaN
+mth.123.positiveModulo-2|(FF)F|float,float|0.5f, -0.0f|NaN
+mth.124.positiveModulo-3|(FF)F|float,float|1.0f, -0.0f|NaN
+mth.125.positiveModulo-4|(FF)F|float,float|-3.2f, -0.0f|NaN
+mth.126.positiveModulo-5|(FF)F|float,float|3.7f, -0.0f|NaN
+mth.127.absMax-0|(II)I|int,int|-7, -7|7
+mth.128.absMax-1|(II)I|int,int|-1, -7|7
+mth.129.absMax-2|(II)I|int,int|0, -7|7
+mth.130.absMax-3|(II)I|int,int|1, -7|7
+mth.131.absMax-4|(II)I|int,int|2, -7|7
+mth.132.absMax-5|(II)I|int,int|3, -7|7
+mth.133.absMax-0|(DD)D|double,double|-0.0, -0.0|0.0
+mth.134.absMax-1|(DD)D|double,double|0.0, -0.0|0.0
+mth.135.absMax-2|(DD)D|double,double|0.5, -0.0|0.5
+mth.136.absMax-3|(DD)D|double,double|1.0, -0.0|1.0
+mth.137.absMax-4|(DD)D|double,double|-3.2, -0.0|3.2
+mth.138.absMax-5|(DD)D|double,double|3.7, -0.0|3.7
+mth.139.absMax-0|(FF)F|float,float|-0.0f, -0.0f|0.0
+mth.140.absMax-1|(FF)F|float,float|0.0f, -0.0f|0.0
+mth.141.absMax-2|(FF)F|float,float|0.5f, -0.0f|0.5
+mth.142.absMax-3|(FF)F|float,float|1.0f, -0.0f|1.0
+mth.143.absMax-4|(FF)F|float,float|-3.2f, -0.0f|3.2
+mth.144.absMax-5|(FF)F|float,float|3.7f, -0.0f|3.7
+mth.145.clampedLerp-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|-0.0
+mth.146.clampedLerp-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.147.clampedLerp-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|0.0
+mth.148.clampedLerp-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|0.0
+mth.149.clampedLerp-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-0.0
+mth.150.clampedLerp-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|-0.0
+mth.151.clampedLerp-0|(DDD)D|double,double,double|-0.0, -0.0, -0.0|-0.0
+mth.152.clampedLerp-1|(DDD)D|double,double,double|0.0, -0.0, -0.0|0.0
+mth.153.clampedLerp-2|(DDD)D|double,double,double|0.5, -0.0, -0.0|0.0
+mth.154.clampedLerp-3|(DDD)D|double,double,double|1.0, -0.0, -0.0|0.0
+mth.155.clampedLerp-4|(DDD)D|double,double,double|-3.2, -0.0, -0.0|-0.0
+mth.156.clampedLerp-5|(DDD)D|double,double,double|3.7, -0.0, -0.0|-0.0
+mth.157.inverseLerp-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|NaN
+mth.158.inverseLerp-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|NaN
+mth.159.inverseLerp-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|Infinity
+mth.160.inverseLerp-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|Infinity
+mth.161.inverseLerp-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-Infinity
+mth.162.inverseLerp-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|Infinity
+mth.163.inverseLerp-0|(DDD)D|double,double,double|-0.0, -0.0, -0.0|NaN
+mth.164.inverseLerp-1|(DDD)D|double,double,double|0.0, -0.0, -0.0|NaN
+mth.165.inverseLerp-2|(DDD)D|double,double,double|0.5, -0.0, -0.0|Infinity
+mth.166.inverseLerp-3|(DDD)D|double,double,double|1.0, -0.0, -0.0|Infinity
+mth.167.inverseLerp-4|(DDD)D|double,double,double|-3.2, -0.0, -0.0|-Infinity
+mth.168.inverseLerp-5|(DDD)D|double,double,double|3.7, -0.0, -0.0|Infinity
+mth.169.clampedMap-0|(DDDDD)D|double,double,double,double,double|-0.0, -0.0, -0.0, -0.0, -0.0|NaN
+mth.170.clampedMap-1|(DDDDD)D|double,double,double,double,double|0.0, -0.0, -0.0, -0.0, -0.0|NaN
+mth.171.clampedMap-2|(DDDDD)D|double,double,double,double,double|0.5, -0.0, -0.0, -0.0, -0.0|-0.0
+mth.172.clampedMap-3|(DDDDD)D|double,double,double,double,double|1.0, -0.0, -0.0, -0.0, -0.0|-0.0
+mth.173.clampedMap-4|(DDDDD)D|double,double,double,double,double|-3.2, -0.0, -0.0, -0.0, -0.0|-0.0
+mth.174.clampedMap-5|(DDDDD)D|double,double,double,double,double|3.7, -0.0, -0.0, -0.0, -0.0|-0.0
+mth.175.map-0|(DDDDD)D|double,double,double,double,double|-0.0, -0.0, -0.0, -0.0, -0.0|NaN
+mth.176.map-1|(DDDDD)D|double,double,double,double,double|0.0, -0.0, -0.0, -0.0, -0.0|NaN
+mth.177.map-2|(DDDDD)D|double,double,double,double,double|0.5, -0.0, -0.0, -0.0, -0.0|NaN
+mth.178.map-3|(DDDDD)D|double,double,double,double,double|1.0, -0.0, -0.0, -0.0, -0.0|NaN
+mth.179.map-4|(DDDDD)D|double,double,double,double,double|-3.2, -0.0, -0.0, -0.0, -0.0|NaN
+mth.180.map-5|(DDDDD)D|double,double,double,double,double|3.7, -0.0, -0.0, -0.0, -0.0|NaN
+mth.181.rotateIfNecessary-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|0.0
+mth.182.rotateIfNecessary-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.183.rotateIfNecessary-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|-0.0
+mth.184.rotateIfNecessary-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|-0.0
+mth.185.rotateIfNecessary-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|0.0
+mth.186.rotateIfNecessary-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|-0.0
+mth.187.degreesDifference-0|(FF)F|float,float|-0.0f, -0.0f|0.0
+mth.188.degreesDifference-1|(FF)F|float,float|0.0f, -0.0f|-0.0
+mth.189.degreesDifference-2|(FF)F|float,float|0.5f, -0.0f|-0.5
+mth.190.degreesDifference-3|(FF)F|float,float|1.0f, -0.0f|-1.0
+mth.191.degreesDifference-4|(FF)F|float,float|-3.2f, -0.0f|3.2
+mth.192.degreesDifference-5|(FF)F|float,float|3.7f, -0.0f|-3.7
+mth.193.degreesDifferenceAbs-0|(FF)F|float,float|-0.0f, -0.0f|0.0
+mth.194.degreesDifferenceAbs-1|(FF)F|float,float|0.0f, -0.0f|0.0
+mth.195.degreesDifferenceAbs-2|(FF)F|float,float|0.5f, -0.0f|0.5
+mth.196.degreesDifferenceAbs-3|(FF)F|float,float|1.0f, -0.0f|1.0
+mth.197.degreesDifferenceAbs-4|(FF)F|float,float|-3.2f, -0.0f|3.2
+mth.198.degreesDifferenceAbs-5|(FF)F|float,float|3.7f, -0.0f|3.7
+mth.199.approach-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|-0.0
+mth.200.approach-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.201.approach-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|0.5
+mth.202.approach-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|1.0
+mth.203.approach-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-3.2
+mth.204.approach-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|3.7
+mth.205.approachDegrees-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|-0.0
+mth.206.approachDegrees-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.207.approachDegrees-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|0.5
+mth.208.approachDegrees-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|1.0
+mth.209.approachDegrees-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-3.2
+mth.210.approachDegrees-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|3.7
+mth.211.wrapDegrees-0|(D)D|double|-0.0|-0.0
+mth.212.wrapDegrees-1|(D)D|double|0.0|0.0
+mth.213.wrapDegrees-2|(D)D|double|0.5|0.5
+mth.214.wrapDegrees-3|(D)D|double|1.0|1.0
+mth.215.wrapDegrees-4|(D)D|double|-3.2|-3.2
+mth.216.wrapDegrees-5|(D)D|double|3.7|3.7
+mth.217.wrapDegrees-0|(I)I|int|-7|-7
+mth.218.wrapDegrees-1|(I)I|int|-1|-1
+mth.219.wrapDegrees-2|(I)I|int|0|0
+mth.220.wrapDegrees-3|(I)I|int|1|1
+mth.221.wrapDegrees-4|(I)I|int|2|2
+mth.222.wrapDegrees-5|(I)I|int|3|3
+mth.223.wrapDegrees-0|(J)F|long|-7L|-7.0
+mth.224.wrapDegrees-1|(J)F|long|0L|0.0
+mth.225.wrapDegrees-2|(J)F|long|1L|1.0
+mth.226.wrapDegrees-3|(J)F|long|5L|5.0
+mth.227.wrapDegrees-4|(J)F|long|100L|100.0
+mth.228.wrapDegrees-5|(J)F|long|1234567L|127.0
+mth.229.packDegrees-0|(F)B|float|-0.0f|0
+mth.230.packDegrees-1|(F)B|float|0.0f|0
+mth.231.packDegrees-2|(F)B|float|0.5f|0
+mth.232.packDegrees-3|(F)B|float|1.0f|0
+mth.233.packDegrees-4|(F)B|float|-3.2f|-3
+mth.234.packDegrees-5|(F)B|float|3.7f|2
+mth.235.unpackDegrees-0|(B)F|byte|(byte) -128|-180.0
+mth.236.unpackDegrees-1|(B)F|byte|(byte) -1|-1.40625
+mth.237.unpackDegrees-2|(B)F|byte|(byte) 0|0.0
+mth.238.unpackDegrees-3|(B)F|byte|(byte) 1|1.40625
+mth.239.unpackDegrees-4|(B)F|byte|(byte) 64|90.0
+mth.240.unpackDegrees-5|(B)F|byte|(byte) 127|178.59375
+mth.241.rotLerp-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|-0.0
+mth.242.rotLerp-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.243.rotLerp-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|0.0
+mth.244.rotLerp-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|0.0
+mth.245.rotLerp-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-0.0
+mth.246.rotLerp-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|0.0
+mth.247.rotLerp-0|(DDD)D|double,double,double|-0.0, -0.0, -0.0|-0.0
+mth.248.rotLerp-1|(DDD)D|double,double,double|0.0, -0.0, -0.0|0.0
+mth.249.rotLerp-2|(DDD)D|double,double,double|0.5, -0.0, -0.0|0.0
+mth.250.rotLerp-3|(DDD)D|double,double,double|1.0, -0.0, -0.0|0.0
+mth.251.rotLerp-4|(DDD)D|double,double,double|-3.2, -0.0, -0.0|-0.0
+mth.252.rotLerp-5|(DDD)D|double,double,double|3.7, -0.0, -0.0|0.0
+mth.253.rotLerpRad-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|-0.0
+mth.254.rotLerpRad-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.255.rotLerpRad-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|0.0
+mth.256.rotLerpRad-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|0.0
+mth.257.rotLerpRad-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|-0.0
+mth.258.rotLerpRad-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|0.0
+mth.259.lengthSquared-0|(DDD)D|double,double,double|-0.0, -0.0, -0.0|0.0
+mth.260.lengthSquared-1|(DDD)D|double,double,double|0.0, -0.0, -0.0|0.0
+mth.261.lengthSquared-2|(DDD)D|double,double,double|0.5, -0.0, -0.0|0.25
+mth.262.lengthSquared-3|(DDD)D|double,double,double|1.0, -0.0, -0.0|1.0
+mth.263.lengthSquared-4|(DDD)D|double,double,double|-3.2, -0.0, -0.0|10.240000000000002
+mth.264.lengthSquared-5|(DDD)D|double,double,double|3.7, -0.0, -0.0|13.690000000000001
+mth.265.lengthSquared-0|(DD)D|double,double|-0.0, -0.0|0.0
+mth.266.lengthSquared-1|(DD)D|double,double|0.0, -0.0|0.0
+mth.267.lengthSquared-2|(DD)D|double,double|0.5, -0.0|0.25
+mth.268.lengthSquared-3|(DD)D|double,double|1.0, -0.0|1.0
+mth.269.lengthSquared-4|(DD)D|double,double|-3.2, -0.0|10.240000000000002
+mth.270.lengthSquared-5|(DD)D|double,double|3.7, -0.0|13.690000000000001
+mth.271.lengthSquared-0|(FFF)F|float,float,float|-0.0f, -0.0f, -0.0f|0.0
+mth.272.lengthSquared-1|(FFF)F|float,float,float|0.0f, -0.0f, -0.0f|0.0
+mth.273.lengthSquared-2|(FFF)F|float,float,float|0.5f, -0.0f, -0.0f|0.25
+mth.274.lengthSquared-3|(FFF)F|float,float,float|1.0f, -0.0f, -0.0f|1.0
+mth.275.lengthSquared-4|(FFF)F|float,float,float|-3.2f, -0.0f, -0.0f|10.240001
+mth.276.lengthSquared-5|(FFF)F|float,float,float|3.7f, -0.0f, -0.0f|13.690001
+mth.277.cube-0|(F)F|float|-0.0f|-0.0
+mth.278.cube-1|(F)F|float|0.0f|0.0
+mth.279.cube-2|(F)F|float|0.5f|0.125
+mth.280.cube-3|(F)F|float|1.0f|1.0
+mth.281.cube-4|(F)F|float|-3.2f|-32.768
+mth.282.cube-5|(F)F|float|3.7f|50.653004
+mth.283.smoothstep-0|(D)D|double|-0.0|-0.0
+mth.284.smoothstep-1|(D)D|double|0.0|0.0
+mth.285.smoothstep-2|(D)D|double|0.5|0.5
+mth.286.smoothstep-3|(D)D|double|1.0|1.0
+mth.287.smoothstep-4|(D)D|double|-3.2|-3913.8099200000015
+mth.288.smoothstep-5|(D)D|double|3.7|1855.925920000001
+mth.289.smoothstepDerivative-0|(D)D|double|-0.0|0.0
+mth.290.smoothstepDerivative-1|(D)D|double|0.0|0.0
+mth.291.smoothstepDerivative-2|(D)D|double|0.5|1.875
+mth.292.smoothstepDerivative-3|(D)D|double|1.0|0.0
+mth.293.smoothstepDerivative-4|(D)D|double|-3.2|5419.008000000002
+mth.294.smoothstepDerivative-5|(D)D|double|3.7|2994.0030000000006
+mth.295.quantize-0|(DI)I|double,int|-0.0, -7|0
+mth.296.quantize-1|(DI)I|double,int|0.0, -7|0
+mth.297.quantize-2|(DI)I|double,int|0.5, -7|7
+mth.298.quantize-3|(DI)I|double,int|1.0, -7|7
+mth.299.quantize-4|(DI)I|double,int|-3.2, -7|0
+mth.300.quantize-5|(DI)I|double,int|3.7, -7|7
+mth.301.frac-0|(F)F|float|-0.0f|-0.0
+mth.302.frac-1|(F)F|float|0.0f|0.0
+mth.303.frac-2|(F)F|float|0.5f|0.5
+mth.304.frac-3|(F)F|float|1.0f|0.0
+mth.305.frac-4|(F)F|float|-3.2f|0.79999995
+mth.306.frac-5|(F)F|float|3.7f|0.70000005
+mth.307.murmurHash3Mixer-0|(I)I|int|-7|214441827
+mth.308.murmurHash3Mixer-1|(I)I|int|-1|-2114883783
+mth.309.murmurHash3Mixer-2|(I)I|int|0|0
+mth.310.murmurHash3Mixer-3|(I)I|int|1|1364076727
+mth.311.murmurHash3Mixer-4|(I)I|int|2|821347078
+mth.312.murmurHash3Mixer-5|(I)I|int|3|-2047822809
+mth.313.invSqrt-0|(D)D|double|-0.0|-Infinity
+mth.314.invSqrt-1|(D)D|double|0.0|Infinity
+mth.315.invSqrt-2|(D)D|double|0.5|1.414213562373095
+mth.316.invSqrt-3|(D)D|double|1.0|1.0
+mth.317.invSqrt-4|(D)D|double|-3.2|NaN
+mth.318.invSqrt-5|(D)D|double|3.7|0.5198752449100363
+mth.319.invSqrt-0|(F)F|float|-0.0f|-Infinity
+mth.320.invSqrt-1|(F)F|float|0.0f|Infinity
+mth.321.invSqrt-2|(F)F|float|0.5f|1.4142135
+mth.322.invSqrt-3|(F)F|float|1.0f|1.0
+mth.323.invSqrt-4|(F)F|float|-3.2f|NaN
+mth.324.invSqrt-5|(F)F|float|3.7f|0.5198752
+mth.325.fastInvSqrt-0|(D)D|double|-0.0|-8.012775609601134E-155
+mth.326.fastInvSqrt-1|(D)D|double|0.0|1.4404511704572167E154
+mth.327.fastInvSqrt-2|(D)D|double|0.5|1.4138593015909278
+mth.328.fastInvSqrt-3|(D)D|double|1.0|0.9983081427118145
+mth.329.fastInvSqrt-4|(D)D|double|-3.2|Infinity
+mth.330.fastInvSqrt-5|(D)D|double|3.7|0.5191304659099347
+mth.331.fastInvCubeRoot-0|(F)F|float|-0.0f|NaN
+mth.332.fastInvCubeRoot-1|(F)F|float|0.0f|NaN
+mth.333.fastInvCubeRoot-2|(F)F|float|0.5f|1.2599211
+mth.334.fastInvCubeRoot-3|(F)F|float|1.0f|1.000001
+mth.335.fastInvCubeRoot-4|(F)F|float|-3.2f|1.4957907E25
+mth.336.fastInvCubeRoot-5|(F)F|float|3.7f|0.6465462
+mth.337.triangleWave-0|(FF)F|float,float|-0.0f, -0.0f|NaN
+mth.338.triangleWave-1|(FF)F|float,float|0.0f, -0.0f|NaN
+mth.339.triangleWave-2|(FF)F|float,float|0.5f, -0.0f|NaN
+mth.340.triangleWave-3|(FF)F|float,float|1.0f, -0.0f|NaN
+mth.341.triangleWave-4|(FF)F|float,float|-3.2f, -0.0f|NaN
+mth.342.triangleWave-5|(FF)F|float,float|3.7f, -0.0f|NaN
+mth.343.equal-0|(DD)Z|double,double|-0.0, -0.0|true
+mth.344.equal-1|(DD)Z|double,double|0.0, -0.0|true
+mth.345.equal-2|(DD)Z|double,double|0.5, -0.0|false
+mth.346.equal-3|(DD)Z|double,double|1.0, -0.0|false
+mth.347.equal-4|(DD)Z|double,double|-3.2, -0.0|false
+mth.348.equal-5|(DD)Z|double,double|3.7, -0.0|false
+mth.349.isMultipleOf-0|(II)Z|int,int|-7, -7|true
+mth.350.isMultipleOf-1|(II)Z|int,int|-1, -7|false
+mth.351.isMultipleOf-2|(II)Z|int,int|0, -7|true
+mth.352.isMultipleOf-3|(II)Z|int,int|1, -7|false
+mth.353.isMultipleOf-4|(II)Z|int,int|2, -7|false
+mth.354.isMultipleOf-5|(II)Z|int,int|3, -7|false
+mth.355.smallestSquareSide-0|(I)I|int|-7|throw:IllegalArgumentException
+mth.356.smallestSquareSide-1|(I)I|int|-1|throw:IllegalArgumentException
+mth.357.smallestSquareSide-2|(I)I|int|0|0
+mth.358.smallestSquareSide-3|(I)I|int|1|1
+mth.359.smallestSquareSide-4|(I)I|int|2|2
+mth.360.smallestSquareSide-5|(I)I|int|3|2
+mth.361.ceilLong-0|(D)J|double|-0.0|0
+mth.362.ceilLong-1|(D)J|double|0.0|0
+mth.363.ceilLong-2|(D)J|double|0.5|1
+mth.364.ceilLong-3|(D)J|double|1.0|1
+mth.365.ceilLong-4|(D)J|double|-3.2|-3
+mth.366.ceilLong-5|(D)J|double|3.7|4
+mth.367.lfloor-0|(D)J|double|-0.0|0
+mth.368.lfloor-1|(D)J|double|0.0|0
+mth.369.lfloor-2|(D)J|double|0.5|0
+mth.370.lfloor-3|(D)J|double|1.0|1
+mth.371.lfloor-4|(D)J|double|-3.2|-4
+mth.372.lfloor-5|(D)J|double|3.7|3
+mth.373.chessboardDistance-0|(IIII)I|int,int,int,int|-7, -7, -7, -7|0
+mth.374.chessboardDistance-1|(IIII)I|int,int,int,int|-1, -7, -7, -7|6
+mth.375.chessboardDistance-2|(IIII)I|int,int,int,int|0, -7, -7, -7|7
+mth.376.chessboardDistance-3|(IIII)I|int,int,int,int|1, -7, -7, -7|8
+mth.377.chessboardDistance-4|(IIII)I|int,int,int,int|2, -7, -7, -7|9
+mth.378.chessboardDistance-5|(IIII)I|int,int,int,int|3, -7, -7, -7|10
+mth.379.sin-0|(D)F|double|-0.0|0.0
+mth.380.sin-1|(D)F|double|0.0|0.0
+mth.381.sin-2|(D)F|double|0.5|0.47940964
+mth.382.sin-3|(D)F|double|1.0|0.8414514
+mth.383.sin-4|(D)F|double|-3.2|0.058353975
+mth.384.sin-5|(D)F|double|3.7|-0.52980363
+mth.385.cos-0|(D)F|double|-0.0|1.0
+mth.386.cos-1|(D)F|double|0.0|1.0
+mth.387.cos-2|(D)F|double|0.5|0.87759125
+mth.388.cos-3|(D)F|double|1.0|0.54033285
+mth.389.cos-4|(D)F|double|-3.2|-0.99829596
+mth.390.cos-5|(D)F|double|3.7|-0.84812033
+mth.391.atan2-0|(DD)D|double,double|-0.0, -0.0|0.0
+mth.392.atan2-1|(DD)D|double,double|0.0, -0.0|0.0
+mth.393.atan2-2|(DD)D|double,double|0.5, -0.0|1.5707963267948966
+mth.394.atan2-3|(DD)D|double,double|1.0, -0.0|1.5707963267948966
+mth.395.atan2-4|(DD)D|double,double|-3.2, -0.0|-1.5707963267948966
+mth.396.atan2-5|(DD)D|double,double|3.7, -0.0|1.5707963267948966
+mth.397.sin-custom|(D)F|double|9.587379924285257e-05|9.58738E-5
+mth.398.sin-custom|(D)F|double|1.183562051653015|0.925957
+mth.399.sin-custom|(D)F|double|6.2830894333803435|-9.58738E-5
+mth.400.cos-custom|(D)F|double|9.587379924285257e-05|1.0
+mth.401.cos-custom|(D)F|double|1.183562051653015|0.37762892
+mth.402.cos-custom|(D)F|double|4.71238898038469|0.0
+mth.403.atan2-custom|(DD)D|double,double|1.0, 2.0|0.4636472634610012
+mth.404.atan2-custom|(DD)D|double,double|2.0, 1.0|1.1071490633338954
+mth.405.atan2-custom|(DD)D|double,double|-1.0, 2.0|-0.4636472634610012
+mth.406.atan2-custom|(DD)D|double,double|1.0, -2.0|2.6779453901287917
+mth.407.atan2-custom|(DD)D|double,double|-3.0, -4.0|-2.498096087845431
+mth.408.atan2-custom|(DD)D|double,double|0.0, 0.0|0.0
+mth.409.atan2-custom|(DD)D|double,double|1.0, 0.0|1.5707963267948966
+mth.410.atan2-custom|(DD)D|double,double|0.0, 1.0|0.0
+mth.411.atan2-custom|(DD)D|double,double|1.0E8, 1.0|1.5707963168052808
+mth.412.atan2-custom|(DD)D|double,double|1.0E-9, 1.0E-9|0.7853980222606968
+mth.413.atan2-custom|(DD)D|double,double|0.2231, 6.28|0.03550996104885218
+mth.414.atan2-custom|(DD)D|double,double|-720.5, 3.7|-1.565661456209342
+mth.415.atan2-custom|(DD)D|double,double|12345.678, -0.5|1.5708367776957737

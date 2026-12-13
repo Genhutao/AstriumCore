@@ -1,0 +1,8 @@
+# summary
+sample-mojang:  10 generated classes, javac see log
+sample-tiny3:   15 generated classes across 3 namespaces
+real named:     200 generated classes
+real named-flat:200 generated classes
+real intermediary:4354 generated sources (P2-03)
+real srg:        4354 generated sources (P2-03)
+PASS=17 FAIL=0

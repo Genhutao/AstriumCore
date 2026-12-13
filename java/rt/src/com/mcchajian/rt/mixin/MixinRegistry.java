@@ -1,0 +1,320 @@
+package com.mcchajian.rt.mixin;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import org.objectweb.asm.Type;
+
+import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
+import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
+
+/**
+ * Registry of mixins loaded from mod jars, plus the runtime handler table wiring.
+ *
+ * <p>One registry corresponds to one mod set / one shadow class loader. It parses each
+ * jar's mixin configs, scans the listed mixin classes with ASM, instantiates the mixin
+ * classes (dummy handler holders, exactly like Mixin), resolves handler methods, assigns
+ * dispatch ids and groups the requests per target shadow class.</p>
+ *
+ * <h2>Wiring API (for PluginLoader integration)</h2>
+ * <pre>
+ *   MixinRegistry registry = new MixinRegistry();
+ *   for (Path modJar : modJars) registry.registerJar(modJar);        // SERVER side by default
+ *   ShadowClassLoader loader = registry.newShadowClassLoader(shadowRoot); // dir or jar
+ *   registry.validateTargets(loader.shadowSource());                 // fail on namespace mismatch
+ *   Class&lt;?&gt; c = loader.loadShadowClass("net.minecraft...");
+ *   // or: loader.preloadAllTargets();                                 // apply everything eagerly
+ * </pre>
+ *
+ * <p>Failure policy: unsupported mixin features throw
+ * {@link UnsupportedMixinFeatureException}; missing targets/injection points throw
+ * {@link MixinException}. Nothing is skipped silently.</p>
+ *
+ * <p>Handler ids live in the process-wide {@link MixinDispatch} table, so a runtime should
+ * create a single registry for its whole lifetime. Tests that build several registries must
+ * call {@link MixinDispatch#clear()} between them.</p>
+ */
+public final class MixinRegistry implements Closeable {
+
+    private final Map<String, List<MixinApplication>> applications =
+            new LinkedHashMap<String, List<MixinApplication>>();
+    private final List<MixinInfo> mixins = new ArrayList<MixinInfo>();
+    private final List<String> notes = new ArrayList<String>();
+    private final List<URLClassLoader> classLoaders = new ArrayList<URLClassLoader>();
+    private int nextHandlerId;
+
+    /** Registers all mixins of a jar for the dedicated-server side. */
+    public void registerJar(Path jar) {
+        registerJar(jar, MixinSide.SERVER);
+    }
+
+    /** Registers all mixins of a jar applicable on {@code side}. */
+    public void registerJar(Path jar, MixinSide side) {
+        List<MixinConfig> configs = MixinConfigParser.parseJar(jar);
+        if (configs.isEmpty()) {
+            notes.add(jar.getFileName() + ": no mixin config found (plain mod)");
+            return;
+        }
+        URLClassLoader loader = new URLClassLoader(new URL[] {toUrl(jar)},
+                MixinRegistry.class.getClassLoader());
+        classLoaders.add(loader);
+        for (MixinConfig config : configs) {
+            List<String> classNames = config.mixinFqns(side);
+            notes.add("config " + config.sourceEntry() + " from " + jar.getFileName()
+                    + ": " + classNames.size() + " mixin class(es) for " + side
+                    + ", defaultRequire=" + config.defaultRequire());
+            if (side == MixinSide.SERVER && !config.client().isEmpty()) {
+                notes.add("config " + config.sourceEntry() + ": skipped client-side mixins "
+                        + config.client() + " (server side)");
+            }
+            if (side == MixinSide.CLIENT && !config.server().isEmpty()) {
+                notes.add("config " + config.sourceEntry() + ": skipped server-side mixins "
+                        + config.server() + " (client side)");
+            }
+            for (String mixinFqn : classNames) {
+                registerMixin(config, mixinFqn, loader);
+            }
+        }
+    }
+
+    private void registerMixin(MixinConfig config, String mixinFqn, URLClassLoader loader) {
+        byte[] bytes = readClassBytes(loader, mixinFqn);
+        MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes, config.defaultRequire());
+
+        Class<?> mixinClass;
+        try {
+            mixinClass = Class.forName(mixinFqn, true, loader);
+        } catch (ClassNotFoundException e) {
+            throw new MixinException("mixin class " + mixinFqn + " listed in "
+                    + config.sourceEntry() + " is not present in the jar", e);
+        }
+
+        List<ResolvedHandler> handlers = new ArrayList<ResolvedHandler>();
+        boolean needsInstance = false;
+        for (InjectSpec spec : info.injects()) {
+            Method method = resolveHandler(mixinClass, mixinFqn, spec.handlerName(), spec.handlerDesc());
+            handlers.add(new ResolvedHandler(spec, method));
+            needsInstance |= !Modifier.isStatic(method.getModifiers());
+        }
+        for (ModifyVariableSpec spec : info.modifyVariables()) {
+            Method method = resolveHandler(mixinClass, mixinFqn, spec.handlerName(), spec.handlerDesc());
+            handlers.add(new ResolvedHandler(spec, method));
+            needsInstance |= !Modifier.isStatic(method.getModifiers());
+        }
+        Object instance = needsInstance ? instantiate(mixinClass, mixinFqn) : null;
+
+        for (ResolvedHandler handler : handlers) {
+            int id = nextHandlerId++;
+            if (handler.inject != null) {
+                handler.inject.assignHandlerId(id);
+                MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc, instance,
+                        handler.method);
+            } else {
+                handler.modifyVariable.assignHandlerId(id);
+                MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc, instance,
+                        handler.method);
+            }
+        }
+
+        for (String target : info.targets()) {
+            List<MixinApplication> list = applications.get(target);
+            if (list == null) {
+                list = new ArrayList<MixinApplication>();
+                applications.put(target, list);
+            }
+            list.add(new MixinApplication(mixinFqn, target, info));
+        }
+        mixins.add(info);
+        notes.add("mixin " + mixinFqn + " -> " + info.targets() + " (" + info.injects().size()
+                + " @Inject, " + info.modifyVariables().size() + " @ModifyVariable, "
+                + info.shadows().size() + " @Shadow)");
+    }
+
+    /** Applications bound to a target class internal name (empty list when none). */
+    public List<MixinApplication> applicationsFor(String targetInternalName) {
+        List<MixinApplication> list = applications.get(targetInternalName);
+        return list == null ? Collections.<MixinApplication>emptyList() : Collections.unmodifiableList(list);
+    }
+
+    /**
+     * Convenience wiring for PluginLoader: creates a {@link ShadowClassLoader} over a
+     * generated shadow tree (directory or jar) bound to this registry.
+     *
+     * <p>Typical use: {@code registry.newShadowClassLoader(shadowRoot)} then
+     * {@code loader.loadShadowClass(name)} per class, or {@code loader.preloadAllTargets()}
+     * to apply every registered mixin eagerly. Keep the loader (and this registry) alive as
+     * long as the classes are used.</p>
+     */
+    public ShadowClassLoader newShadowClassLoader(Path shadowRoot) {
+        return new ShadowClassLoader(shadowRoot, this);
+    }
+
+    /** Same as {@link #newShadowClassLoader(Path)} with an explicit parent class loader. */
+    public ShadowClassLoader newShadowClassLoader(Path shadowRoot, ClassLoader parent) {
+        return new ShadowClassLoader(shadowRoot, this, parent);
+    }
+
+    /** True when at least one mixin targets the given internal name. */
+    public boolean hasTarget(String targetInternalName) {
+        return applications.containsKey(targetInternalName);
+    }
+
+    /** All target class internal names, in registration order. */
+    public Set<String> targets() {
+        return Collections.unmodifiableSet(new LinkedHashSet<String>(applications.keySet()));
+    }
+
+    /** All scanned mixin descriptions, in registration order. */
+    public List<MixinInfo> mixins() {
+        return Collections.unmodifiableList(mixins);
+    }
+
+    /** Diagnostic notes collected while registering jars. */
+    public List<String> notes() {
+        return Collections.unmodifiableList(notes);
+    }
+
+    /**
+     * Fails if a registered target class is not present in the shadow tree — this catches
+     * a mixin config / shadow namespace mismatch loudly instead of letting the injection
+     * silently never happen.
+     */
+    public void validateTargets(ShadowSource source) {
+        List<String> missing = new ArrayList<String>();
+        for (String target : applications.keySet()) {
+            if (!source.has(target)) {
+                missing.add(target.replace('/', '.'));
+            }
+        }
+        if (!missing.isEmpty()) {
+            throw new MixinException("mixin target class(es) not present in " + source.description()
+                    + ": " + missing + " (mixin config namespace does not match the generated"
+                    + " shadow tree; targets registered: " + targets() + ")");
+        }
+    }
+
+    /** One-line description of what gets applied to a target class, for logs/gates. */
+    public String describeApplications(String targetInternalName, List<MixinApplication> list) {
+        StringBuilder sb = new StringBuilder("transform ").append(targetInternalName).append(" <- ");
+        for (int i = 0; i < list.size(); i++) {
+            MixinApplication application = list.get(i);
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(application.mixinFqn()).append("(inject=")
+                    .append(application.info().injects().size())
+                    .append(", modifyVariable=").append(application.info().modifyVariables().size())
+                    .append(')');
+        }
+        return sb.toString();
+    }
+
+    @Override
+    public void close() {
+        for (URLClassLoader loader : classLoaders) {
+            try {
+                loader.close();
+            } catch (IOException ignored) {
+                // best effort
+            }
+        }
+        classLoaders.clear();
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private static URL toUrl(Path jar) {
+        try {
+            return jar.toUri().toURL();
+        } catch (java.net.MalformedURLException e) {
+            throw new MixinException("invalid mod jar path: " + jar, e);
+        }
+    }
+
+    private static byte[] readClassBytes(ClassLoader loader, String fqn) {
+        String resource = fqn.replace('.', '/') + ".class";
+        try (java.io.InputStream in = loader.getResourceAsStream(resource)) {
+            if (in == null) {
+                throw new MixinException("mixin class resource " + resource + " not found in mod jar");
+            }
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(4096);
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) >= 0) {
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            throw new MixinException("cannot read mixin class " + fqn + ": " + e, e);
+        }
+    }
+
+    private static Method resolveHandler(Class<?> mixinClass, String mixinFqn, String name, String desc) {
+        Class<?> current = mixinClass;
+        while (current != null && current != Object.class) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (!method.getName().equals(name)) {
+                    continue;
+                }
+                if (Type.getMethodDescriptor(method).equals(desc)) {
+                    return method;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        throw new MixinException("mixin handler " + mixinFqn + "#" + name + desc
+                + " not found (scanned from annotations, so class and annotation are out of sync)");
+    }
+
+    private static Object instantiate(Class<?> mixinClass, String mixinFqn) {
+        if (Modifier.isAbstract(mixinClass.getModifiers()) || mixinClass.isInterface()) {
+            throw new MixinException("mixin class " + mixinFqn
+                    + " is abstract/interface but has instance handlers; v1 requires a concrete"
+                    + " no-arg constructor to create the handler holder");
+        }
+        try {
+            Constructor<?> constructor = mixinClass.getDeclaredConstructor();
+            constructor.setAccessible(true);
+            return constructor.newInstance();
+        } catch (NoSuchMethodException e) {
+            throw new MixinException("mixin class " + mixinFqn
+                    + " has no no-arg constructor; v1 requires one to create handler instances", e);
+        } catch (ReflectiveOperationException e) {
+            throw new MixinException("cannot instantiate mixin class " + mixinFqn + ": " + e, e);
+        }
+    }
+
+    private static final class ResolvedHandler {
+        final InjectSpec inject;
+        final ModifyVariableSpec modifyVariable;
+        final Method method;
+        final String desc;
+
+        ResolvedHandler(InjectSpec inject, Method method) {
+            this.inject = inject;
+            this.modifyVariable = null;
+            this.method = method;
+            this.desc = inject.handlerDesc();
+        }
+
+        ResolvedHandler(ModifyVariableSpec modifyVariable, Method method) {
+            this.inject = null;
+            this.modifyVariable = modifyVariable;
+            this.method = method;
+            this.desc = modifyVariable.handlerDesc();
+        }
+    }
+}

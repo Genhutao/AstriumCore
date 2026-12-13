@@ -1,0 +1,25 @@
+[gen] mapping loaded: J:\MC-chajian\reference\mappings\joined-1.21.11.tiny  format=tiny-v2  namespaces=[0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG]  classes=10291
+[gen] primary namespace = srg (roles: 0=obf/OFFICIAL,1=intermediary/INTERMEDIARY,2=srg/SRG)
+[gen] classfile index: J:\MC-chajian\build\tmp\server-1.21.11.jar  match-namespace=obf (OFFICIAL)  parsed=7163 failed=0  mapped-classes-enriched=7163  static-methods=17321 static-fields=20670  hierarchy-entries=4084
+[gen] type recovery: fields-from-classfile=32405  fields-object-fallback=0  (fields seen in enriched classes: 32405)
+[gen] field type report -> reports\50-field-types.tsv
+[gen] mapping classes=10291  selected top level=5  classes incl. nested=7  filter='net/minecraft'
+[gen] output root: J:\MC-chajian\tools\codegen\gen-nms\build\tmp\recovery-probe
+[gen] namespace intermediary (INTERMEDIARY): files=5 classes=7 methods(A=2,B=0,C=16) fields=3 accessors=6 hierarchy=0  root=build\tmp\recovery-probe
+[gen] namespace srg (SRG): files=5 classes=7 methods(A=2,B=0,C=16) fields=3 accessors=6 hierarchy=0  root=build\tmp\recovery-probe
+[gen] runtime support: gen_nms.shadow.ShadowMemory, ShadowIds0..15  id constants=120880
+[gen] done in 1891 ms
+
+# first 10 recovered fields: class(file)  obf descriptor -> obf/intermediary/srg source types
+# field type recovery: mapping file carried no field descriptor (Forge TSRG2 joined.tsrg)
+# class(primary)	field(primary)	classfile(obf) descriptor	obf type	intermediary type	srg type
+net/minecraft/server/Main#f_129670_	Lorg/slf4j/Logger;	org.slf4j.Logger	org.slf4j.Logger	org.slf4j.Logger
+net/minecraft/server/Main$C_4976_#f_129700_	Lary;	ary	net.minecraft.class_5407	net.minecraft.src.C_5407_
+net/minecraft/server/MinecraftServer#f_129705_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129706_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129709_	Ljava/lang/String;	java.lang.String	java.lang.String	java.lang.String
+net/minecraft/server/MinecraftServer#f_129711_	I	int	int	int
+net/minecraft/server/MinecraftServer#f_129712_	Ljava/security/KeyPair;	java.security.KeyPair	java.security.KeyPair	java.security.KeyPair
+net/minecraft/server/MinecraftServer#f_129714_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129717_	Z	boolean	boolean	boolean
+net/minecraft/server/MinecraftServer#f_129724_	J	long	long	long

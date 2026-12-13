@@ -1,0 +1,564 @@
+package com.mcchajian.rt.mixin;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import org.objectweb.asm.AnnotationVisitor;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.FieldVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+
+import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
+import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
+import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
+
+/**
+ * Reads a mixin class with ASM (no code loading required) and extracts the supported
+ * subset of the Mixin annotation surface.
+ *
+ * <p>Supported: class-level {@code @Mixin}, method-level {@code @Inject} with
+ * {@code @At("HEAD"|"RETURN")} and {@code cancellable}, method-level
+ * {@code @ModifyVariable} with {@code @At("HEAD")} and an explicit {@code index}, and
+ * {@code @Shadow} declarations on fields/methods.</p>
+ *
+ * <p>Everything else — {@code @Redirect}, {@code @Overwrite}, {@code @ModifyArg},
+ * {@code @ModifyConstant}, other {@code @At} selectors, multi-target method arrays,
+ * {@code locals} capture, handler signatures other than the documented ones — throws
+ * {@link UnsupportedMixinFeatureException} with the offending location. Nothing is
+ * skipped silently.</p>
+ */
+public final class MixinScanner {
+
+    /** Annotation package descriptor prefix. */
+    private static final String PKG = "Lcom/mcchajian/rt/mixin/annotation/";
+
+    static final String DESC_MIXIN = PKG + "Mixin;";
+    static final String DESC_INJECT = PKG + "Inject;";
+    static final String DESC_AT = PKG + "At;";
+    static final String DESC_SHADOW = PKG + "Shadow;";
+    static final String DESC_MODIFY_VARIABLE = PKG + "ModifyVariable;";
+    static final String DESC_REDIRECT = PKG + "Redirect;";
+    static final String DESC_OVERWRITE = PKG + "Overwrite;";
+    static final String DESC_MODIFY_ARG = PKG + "ModifyArg;";
+    static final String DESC_MODIFY_CONSTANT = PKG + "ModifyConstant;";
+
+    /** Runtime CallbackInfo descriptor used for handler signature validation. */
+    static final String CALLBACK_INFO_DESC = "Lcom/mcchajian/rt/mixin/CallbackInfo;";
+
+    private MixinScanner() {
+    }
+
+    /** Scans a mixin class. */
+    public static MixinInfo scan(String mixinFqn, byte[] classBytes, int defaultRequire) {
+        return scan(mixinFqn, "<unknown>", classBytes, defaultRequire);
+    }
+
+    /** Scans a mixin class; {@code sourceEntry} is only used for diagnostics. */
+    public static MixinInfo scan(String mixinFqn, String sourceEntry, byte[] classBytes, int defaultRequire) {
+        if (classBytes == null || classBytes.length == 0) {
+            throw new MixinException("mixin class " + mixinFqn + " has no bytecode");
+        }
+        Scan scan = new Scan(mixinFqn, sourceEntry, defaultRequire);
+        try {
+            new ClassReader(classBytes).accept(scan,
+                    ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        } catch (UnsupportedMixinFeatureException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new MixinException("cannot scan mixin class " + mixinFqn + ": " + e, e);
+        }
+        return scan.result();
+    }
+
+    // ------------------------------------------------------------------ visitor
+
+    private static final class Scan extends ClassVisitor {
+
+        private final String mixinFqn;
+        private final String sourceEntry;
+        private final int defaultRequire;
+
+        private final List<String> targets = new ArrayList<String>();
+        private final List<InjectSpec> injects = new ArrayList<InjectSpec>();
+        private final List<ModifyVariableSpec> modifyVariables = new ArrayList<ModifyVariableSpec>();
+        private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
+
+        private Collector classMixin;
+        private MixinInfo result;
+
+        Scan(String mixinFqn, String sourceEntry, int defaultRequire) {
+            super(Opcodes.ASM9);
+            this.mixinFqn = mixinFqn;
+            this.sourceEntry = sourceEntry;
+            this.defaultRequire = defaultRequire;
+        }
+
+        MixinInfo result() {
+            if (result == null) {
+                throw new MixinException("mixin class " + mixinFqn + " could not be scanned");
+            }
+            return result;
+        }
+
+        @Override
+        public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
+            if (DESC_MIXIN.equals(descriptor)) {
+                classMixin = new Collector();
+                return classMixin;
+            }
+            if (descriptor.startsWith(PKG)) {
+                throw unsupportedAnnotation(descriptor, "class " + mixinFqn);
+            }
+            return null;
+        }
+
+        @Override
+        public FieldVisitor visitField(int access, final String name, final String descriptor,
+                                       String signature, Object value) {
+            return new FieldVisitor(Opcodes.ASM9) {
+                private Collector shadow;
+
+                @Override
+                public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
+                    if (DESC_SHADOW.equals(annotationDesc)) {
+                        shadow = new Collector();
+                        return shadow;
+                    }
+                    if (annotationDesc.startsWith(PKG)) {
+                        throw unsupportedAnnotation(annotationDesc, "field " + mixinFqn + "#" + name);
+                    }
+                    return null;
+                }
+
+                @Override
+                public void visitEnd() {
+                    if (shadow != null) {
+                        String location = "field " + mixinFqn + "#" + name;
+                        requireEmptyPrefix(shadow.values(), location);
+                        shadows.add(new ShadowMember(true, name, descriptor, access));
+                    }
+                }
+            };
+        }
+
+        @Override
+        public MethodVisitor visitMethod(int access, final String name, final String descriptor,
+                                         String signature, String[] exceptions) {
+            return new MethodVisitor(Opcodes.ASM9) {
+                private Collector inject;
+                private Collector modifyVariable;
+                private Collector shadow;
+
+                @Override
+                public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
+                    String location = "method " + mixinFqn + "#" + name + descriptor;
+                    if (DESC_INJECT.equals(annotationDesc)) {
+                        inject = new Collector();
+                        return inject;
+                    }
+                    if (DESC_MODIFY_VARIABLE.equals(annotationDesc)) {
+                        modifyVariable = new Collector();
+                        return modifyVariable;
+                    }
+                    if (DESC_SHADOW.equals(annotationDesc)) {
+                        shadow = new Collector();
+                        return shadow;
+                    }
+                    if (DESC_REDIRECT.equals(annotationDesc)) {
+                        throw new UnsupportedMixinFeatureException("@Redirect", location,
+                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    }
+                    if (DESC_OVERWRITE.equals(annotationDesc)) {
+                        throw new UnsupportedMixinFeatureException("@Overwrite", location,
+                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    }
+                    if (DESC_MODIFY_ARG.equals(annotationDesc)) {
+                        throw new UnsupportedMixinFeatureException("@ModifyArg", location,
+                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    }
+                    if (DESC_MODIFY_CONSTANT.equals(annotationDesc)) {
+                        throw new UnsupportedMixinFeatureException("@ModifyConstant", location,
+                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    }
+                    if (annotationDesc.startsWith(PKG)) {
+                        throw unsupportedAnnotation(annotationDesc, location);
+                    }
+                    return null;
+                }
+
+                @Override
+                public void visitEnd() {
+                    String location = "method " + mixinFqn + "#" + name + descriptor;
+                    if (shadow != null) {
+                        requireEmptyPrefix(shadow.values(), location);
+                        shadows.add(new ShadowMember(false, name, descriptor, access));
+                    }
+                    if (inject != null) {
+                        injects.add(buildInject(name, descriptor, inject.values(), location));
+                    }
+                    if (modifyVariable != null) {
+                        modifyVariables.add(buildModifyVariable(name, descriptor,
+                                modifyVariable.values(), location));
+                    }
+                }
+            };
+        }
+
+        @Override
+        public void visitEnd() {
+            if (classMixin == null) {
+                throw new MixinException("mixin class " + mixinFqn
+                        + " has no @Mixin annotation (declared in " + sourceEntry + ")");
+            }
+            Map<String, Object> values = classMixin.values();
+            int priority = intValue(values.get("priority"), 1000);
+            if (priority != 1000) {
+                throw new UnsupportedMixinFeatureException("@Mixin.priority",
+                        "class " + mixinFqn,
+                        "only the default priority 1000 is supported in v1 (got " + priority
+                                + "); mixin ordering is registration order");
+            }
+            collectTargets(values, targets, mixinFqn);
+            if (targets.isEmpty()) {
+                throw new MixinException("mixin class " + mixinFqn
+                        + " declares no target class (@Mixin value/targets is empty)");
+            }
+            result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows);
+        }
+
+        // -------------------------------------------------------------- builders
+
+        private InjectSpec buildInject(String handlerName, String handlerDesc,
+                                       Map<String, Object> values, String location) {
+            String methodName = singleMethodPattern(values.get("method"), "@Inject.method", location);
+            String methodDesc = singleDescriptor(values.get("desc"), "@Inject.desc", location);
+            String at = singleAt(values.get("at"), false, "@Inject.at", location);
+            boolean cancellable = boolValue(values.get("cancellable"), false);
+            int require = intValue(values.get("require"), -1);
+            int expect = intValue(values.get("expect"), -1);
+            List<Object> locals = listValue(values.get("locals"));
+            if (!locals.isEmpty()) {
+                throw new UnsupportedMixinFeatureException("@Inject.locals", location,
+                        "local capture is not implemented in v1 (got " + locals.size() + " entries)");
+            }
+            validateInjectHandler(handlerDesc, location);
+            int resolvedRequire = require >= 0 ? require : defaultRequire;
+            if (expect >= 0 && resolvedRequire > expect) {
+                throw new MixinException("@Inject at " + location
+                        + ": require(" + resolvedRequire + ") > expect(" + expect + ")");
+            }
+            return new InjectSpec(handlerName, handlerDesc, methodName, methodDesc, at,
+                    cancellable, resolvedRequire, expect);
+        }
+
+        private ModifyVariableSpec buildModifyVariable(String handlerName, String handlerDesc,
+                                                       Map<String, Object> values, String location) {
+            String methodName = singleMethodPattern(values.get("method"), "@ModifyVariable.method", location);
+            String methodDesc = singleDescriptor(values.get("desc"), "@ModifyVariable.desc", location);
+            String at = singleAt(values.get("at"), true, "@ModifyVariable.at", location);
+            int index = intValue(values.get("index"), -1);
+            int ordinal = intValue(values.get("ordinal"), -1);
+            boolean argsOnly = boolValue(values.get("argsOnly"), false);
+            boolean print = boolValue(values.get("print"), false);
+            int require = intValue(values.get("require"), -1);
+            if (index < 0) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable.index", location,
+                        "v1 requires an explicit non-negative parameter slot index() (got " + index + ")");
+            }
+            if (ordinal != -1) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable.ordinal", location,
+                        "local ordinal selection is not implemented in v1; use index()");
+            }
+            if (argsOnly) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable.argsOnly", location,
+                        "argsOnly is not implemented in v1");
+            }
+            if (print) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable.print", location,
+                        "debug printing is not implemented in v1");
+            }
+            validateModifyVariableHandler(handlerDesc, location);
+            int resolvedRequire = require >= 0 ? require : defaultRequire;
+            return new ModifyVariableSpec(handlerName, handlerDesc, methodName, methodDesc, at,
+                    index, resolvedRequire);
+        }
+
+        private String singleAt(Object value, boolean headOnly, String what, String location) {
+            List<Object> ats = listValue(value);
+            if (ats.isEmpty()) {
+                throw new MixinException(what + " is required at " + location);
+            }
+            if (ats.size() != 1) {
+                throw new UnsupportedMixinFeatureException(what, location,
+                        "exactly one @At is supported in v1 (got " + ats.size() + ")");
+            }
+            Map<String, Object> at = annotationMap(ats.get(0), what, location);
+            String selector = stringValue(at.get("value"));
+            if (selector == null || selector.isEmpty()) {
+                throw new MixinException(what + ": @At has no value() at " + location);
+            }
+            String target = stringValue(at.get("target"));
+            if (target != null && !target.isEmpty()) {
+                throw new UnsupportedMixinFeatureException(what + ".target", location,
+                        "@At.target is not implemented in v1 (got '" + target + "')");
+            }
+            int ordinal = intValue(at.get("ordinal"), -1);
+            if (ordinal != -1) {
+                throw new UnsupportedMixinFeatureException(what + ".ordinal", location,
+                        "@At.ordinal is not implemented in v1 (got " + ordinal + ")");
+            }
+            int shift = intValue(at.get("shift"), 0);
+            if (shift != 0) {
+                throw new UnsupportedMixinFeatureException(what + ".shift", location,
+                        "@At.shift is not implemented in v1 (got " + shift + ")");
+            }
+            List<Object> args = listValue(at.get("args"));
+            if (!args.isEmpty()) {
+                throw new UnsupportedMixinFeatureException(what + ".args", location,
+                        "@At.args is not implemented in v1");
+            }
+            String upper = selector.toUpperCase(Locale.ROOT);
+            if (!"HEAD".equals(upper) && !"RETURN".equals(upper)) {
+                throw new UnsupportedMixinFeatureException("@At(\"" + selector + "\")", location,
+                        "only @At(\"HEAD\") and @At(\"RETURN\") are implemented in v1");
+            }
+            if (headOnly && !"HEAD".equals(upper)) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable @At(\"" + selector + "\")",
+                        location, "only @At(\"HEAD\") is implemented for @ModifyVariable in v1");
+            }
+            return upper;
+        }
+
+        private String singleMethodPattern(Object value, String what, String location) {
+            List<Object> methods = listValue(value);
+            if (methods.isEmpty()) {
+                throw new MixinException(what + " is required at " + location);
+            }
+            if (methods.size() != 1) {
+                throw new UnsupportedMixinFeatureException(what, location,
+                        "v1 supports exactly one target method name (got " + methods.size() + ")");
+            }
+            String name = stringValue(methods.get(0));
+            if (name == null || name.isEmpty()) {
+                throw new MixinException(what + ": empty method name at " + location);
+            }
+            if (name.indexOf('(') >= 0) {
+                throw new UnsupportedMixinFeatureException(what + "(\"" + name + "\")", location,
+                        "descriptor syntax in method() is not supported in v1; use method() + desc()");
+            }
+            if (name.indexOf('*') >= 0 && !"*".equals(name)) {
+                throw new UnsupportedMixinFeatureException(what + "(\"" + name + "\")", location,
+                        "wildcard method patterns are not implemented in v1");
+            }
+            return name;
+        }
+
+        private String singleDescriptor(Object value, String what, String location) {
+            List<Object> descs = listValue(value);
+            if (descs.isEmpty()) {
+                return "";
+            }
+            if (descs.size() != 1) {
+                throw new UnsupportedMixinFeatureException(what, location,
+                        "v1 supports at most one target descriptor (got " + descs.size() + ")");
+            }
+            String descriptor = stringValue(descs.get(0));
+            if (descriptor == null || descriptor.isEmpty()) {
+                return "";
+            }
+            try {
+                Type.getMethodType(descriptor);
+            } catch (IllegalArgumentException e) {
+                throw new MixinException(what + ": invalid JVM method descriptor '" + descriptor
+                        + "' at " + location);
+            }
+            return descriptor;
+        }
+
+        private void validateInjectHandler(String handlerDesc, String location) {
+            Type methodType = Type.getMethodType(handlerDesc);
+            if (methodType.getReturnType().getSort() != Type.VOID) {
+                throw new UnsupportedMixinFeatureException("@Inject handler return type", location,
+                        "handler must return void, got " + handlerDesc);
+            }
+            Type[] args = methodType.getArgumentTypes();
+            if (args.length == 0) {
+                return;
+            }
+            if (args.length == 1 && CALLBACK_INFO_DESC.equals(args[0].getDescriptor())) {
+                return;
+            }
+            throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
+                    "v1 supports ()V or (" + CALLBACK_INFO_DESC + ")V, got " + handlerDesc);
+        }
+
+        private void validateModifyVariableHandler(String handlerDesc, String location) {
+            Type methodType = Type.getMethodType(handlerDesc);
+            if (methodType.getReturnType().getSort() == Type.VOID) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable handler return type", location,
+                        "handler must return the modified value, got " + handlerDesc);
+            }
+            if (methodType.getArgumentTypes().length != 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature", location,
+                        "v1 supports exactly one parameter (the local value), got " + handlerDesc);
+            }
+        }
+
+        private void requireEmptyPrefix(Map<String, Object> values, String location) {
+            String prefix = stringValue(values.get("prefix"));
+            if (prefix != null && !prefix.isEmpty()) {
+                throw new UnsupportedMixinFeatureException("@Shadow.prefix", location,
+                        "accessor-prefix shadows are not implemented in v1 (got '" + prefix + "')");
+            }
+        }
+
+        private void collectTargets(Map<String, Object> values, List<String> out, String location) {
+            for (Object item : listValue(values.get("value"))) {
+                if (!(item instanceof Type)) {
+                    throw new MixinException("@Mixin.value at class " + location
+                            + " must contain class literals");
+                }
+                Type type = (Type) item;
+                if (type.getSort() != Type.OBJECT) {
+                    throw new MixinException("@Mixin.value at class " + location
+                            + " must be a plain class, got " + type);
+                }
+                addTarget(out, type.getInternalName(), location);
+            }
+            for (Object item : listValue(values.get("targets"))) {
+                String text = stringValue(item);
+                if (text == null || text.trim().isEmpty()) {
+                    throw new MixinException("@Mixin.targets at class " + location
+                            + " contains an empty target name");
+                }
+                addTarget(out, toInternalName(text.trim()), location);
+            }
+        }
+
+        private void addTarget(List<String> out, String internalName, String location) {
+            if (internalName.isEmpty() || internalName.charAt(0) == '[') {
+                throw new MixinException("@Mixin target at class " + location
+                        + " must be a class, got '" + internalName + "'");
+            }
+            if (!out.contains(internalName)) {
+                out.add(internalName);
+            }
+        }
+
+        private static String toInternalName(String name) {
+            return name.replace('.', '/');
+        }
+
+        private UnsupportedMixinFeatureException unsupportedAnnotation(String descriptor, String location) {
+            String shortName = descriptor;
+            int start = shortName.lastIndexOf('/');
+            if (start >= 0) {
+                shortName = shortName.substring(start + 1);
+            }
+            if (shortName.endsWith(";")) {
+                shortName = shortName.substring(0, shortName.length() - 1);
+            }
+            return new UnsupportedMixinFeatureException("@" + shortName, location,
+                    "annotation is not implemented in v1 (supported: @Mixin, @Inject, @At, @ModifyVariable, @Shadow)");
+        }
+    }
+
+    // ------------------------------------------------------------------ annotation values
+
+    /** Generic annotation value collector. */
+    private static final class Collector extends AnnotationVisitor {
+
+        private final Map<String, Object> values = new LinkedHashMap<String, Object>();
+
+        Collector() {
+            super(Opcodes.ASM9);
+        }
+
+        Map<String, Object> values() {
+            return values;
+        }
+
+        @Override
+        public void visit(String name, Object value) {
+            values.put(name, value);
+        }
+
+        @Override
+        public void visitEnum(String name, String descriptor, String value) {
+            values.put(name, value);
+        }
+
+        @Override
+        public AnnotationVisitor visitAnnotation(String name, String descriptor) {
+            Collector child = new Collector();
+            values.put(name, child);
+            return child;
+        }
+
+        @Override
+        public AnnotationVisitor visitArray(String name) {
+            final List<Object> list = new ArrayList<Object>();
+            values.put(name, list);
+            return new AnnotationVisitor(Opcodes.ASM9) {
+                @Override
+                public void visit(String elementName, Object value) {
+                    list.add(value);
+                }
+
+                @Override
+                public void visitEnum(String elementName, String descriptor, String value) {
+                    list.add(value);
+                }
+
+                @Override
+                public AnnotationVisitor visitAnnotation(String elementName, String descriptor) {
+                    Collector child = new Collector();
+                    list.add(child);
+                    return child;
+                }
+            };
+        }
+    }
+
+    private static Map<String, Object> annotationMap(Object value, String what, String location) {
+        if (value instanceof Collector) {
+            return ((Collector) value).values();
+        }
+        if (value instanceof Map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> map = (Map<String, Object>) value;
+            return map;
+        }
+        throw new MixinException(what + ": malformed nested annotation at " + location);
+    }
+
+    private static List<Object> listValue(Object value) {
+        if (value == null) {
+            return new ArrayList<Object>(0);
+        }
+        if (!(value instanceof List)) {
+            throw new MixinException("annotation value is not an array: " + value);
+        }
+        @SuppressWarnings("unchecked")
+        List<Object> list = (List<Object>) value;
+        return list;
+    }
+
+    private static String stringValue(Object value) {
+        return value instanceof String ? (String) value : null;
+    }
+
+    private static boolean boolValue(Object value, boolean defaultValue) {
+        return value instanceof Boolean ? ((Boolean) value).booleanValue() : defaultValue;
+    }
+
+    private static int intValue(Object value, int defaultValue) {
+        return value instanceof Number ? ((Number) value).intValue() : defaultValue;
+    }
+}

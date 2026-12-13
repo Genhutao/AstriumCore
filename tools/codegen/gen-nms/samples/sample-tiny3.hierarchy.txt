@@ -1,0 +1,7 @@
+# hierarchy side-car for the merged sample-tiny3
+# names are in the primary (named) namespace.
+interface net.minecraft.world.level.LevelReader
+interface net.minecraft.world.level.LevelAccessor
+class net.minecraft.world.level.LevelAccessor extends net.minecraft.world.level.LevelReader
+class net.minecraft.world.level.Level implements net.minecraft.world.level.LevelAccessor
+class net.minecraft.server.level.ServerLevel extends net.minecraft.world.level.Level

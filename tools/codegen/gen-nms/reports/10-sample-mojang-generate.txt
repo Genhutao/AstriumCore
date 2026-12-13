@@ -1,0 +1,10 @@
+[gen] mapping loaded: samples\sample-mojang.txt  format=proguard  namespaces=[0=named/NAMED,1=official/OFFICIAL]  classes=5
+[gen] primary namespace = named (roles: 0=named/NAMED,1=official/OFFICIAL)
+[gen] hierarchy hints applied: samples\sample-mojang.hierarchy.txt
+[gen] mapping classes=5  selected top level=5  classes incl. nested=5
+[gen] output root: J:\MC-chajian\tools\codegen\gen-nms\out\sample-mojang
+[gen] namespace named (NAMED): files=5 classes=5 methods(A=10,B=3,C=6) dispatch(routed=6,carried=0,java_native=0,refused=6) fields=7 accessors=8 hierarchy=3  root=out\sample-mojang
+[gen] namespace official (OFFICIAL): files=5 classes=5 methods(A=10,B=3,C=6) dispatch(routed=6,carried=0,java_native=0,refused=6) fields=7 accessors=12 hierarchy=3  root=out\sample-mojang
+[gen] shadow memory: cells=12 (instance=12, static=0)  slot constants=12  static-region=0B  max-object=52B
+[gen] runtime support: gen_nms.shadow.ShadowBase, ShadowMemory, ShadowDispatch, ShadowIds0..0, ShadowSlots0..0  id constants=26  slot constants=12
+[gen] done in 205 ms

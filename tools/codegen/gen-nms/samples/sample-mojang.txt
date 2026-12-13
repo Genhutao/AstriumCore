@@ -1,0 +1,42 @@
+# --- self-made Mojang ProGuard format sample (5 classes) -------------------------
+# Format:   named -> official:
+#             <return> <name>(<params>) -> <obf>
+#             <type> <name> -> <obf>
+# Left = named namespace, right = obfuscated (official) namespace.
+#
+# NOTE on override names: as required by real obfuscation, override-equivalent methods
+# carry the SAME obf name across the hierarchy (LevelReader/LevelAccessor/Level getLevel -> b,
+# Level/ServerLevel tick -> e).  Java source cannot express methods that only differ in return
+# type, so the sample avoids that (real obf mappings do contain such pairs; the generator
+# de-duplicates them and reports the count).
+net.minecraft.world.level.LevelReader -> a:
+    boolean hasChunk(int, int) -> a
+    net.minecraft.world.level.Level getLevel() -> b
+net.minecraft.world.level.LevelAccessor -> b:
+    net.minecraft.world.level.Level getLevel() -> b
+    void setLevel(net.minecraft.world.level.Level) -> a
+net.minecraft.world.level.Level -> c:
+    long ticks -> a
+    java.lang.String name -> b
+    net.minecraft.world.level.LevelReader levelReader -> c
+    java.util.List<java.lang.String> players -> d
+    long getTicks() -> a
+    java.util.List<java.lang.String> getPlayers() -> c
+    net.minecraft.world.level.Level getLevel() -> b
+    boolean isRunning() -> d
+    void tick() -> e
+    void setTicks(long) -> f
+    static <T> T identity(T) -> g
+    void addPlayers(java.lang.String...) -> h
+net.minecraft.server.level.ServerLevel -> d:
+    int dimension -> a
+    int getDimension() -> i
+    void tick() -> e
+net.minecraft.server.MinecraftServer -> e:
+    net.minecraft.world.level.Level level -> a
+    boolean running -> b
+    net.minecraft.world.level.Level getLevel() -> a
+    void setLevel(net.minecraft.world.level.Level) -> b
+    boolean isRunning() -> c
+    void tick() -> d
+    java.lang.String getName() -> e

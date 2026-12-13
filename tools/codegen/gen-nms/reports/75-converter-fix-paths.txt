@@ -1,0 +1,3 @@
+# converter-fix path checks
+double net/minecraft path matches: 0
+MinecraftServer.java: J:\MC-chajian\build\tmp\out-intermediary\net\minecraft\server\MinecraftServer.java

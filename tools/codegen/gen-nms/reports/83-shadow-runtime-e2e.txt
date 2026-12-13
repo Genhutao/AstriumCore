@@ -1,0 +1,222 @@
+=== Shadow runtime E2E (gen-nms shadow tree -> host classpath -> mixin -> C++ memory) ===
+repo: /j/MC-chajian
+date: 2026-12-10 10:49:01
+
+=== [1/8] compile gen-nms generator + regenerate out/real/named ===
+[gen] warning: shadow cell width conflict: net/minecraft/commands/CommandSourceStack i:player has 8 and 1 byte uses; using 8
+[gen] runtime support: gen_nms.shadow.ShadowBase, ShadowMemory, ShadowDispatch, ShadowIds0..8, ShadowSlots0..0  id constants=71312  slot constants=1408
+[gen] done in 1980 ms
+generated sources: 213
+
+=== [2/8] compile out/real/named -> classes-real-named (stable runtime classpath) ===
+[build-real-classes] javac = F:\JDK21\jdk-21.0.3+9\bin\javac.exe
+[build-real-classes] source = J:\MC-chajian\tools\codegen\gen-nms\out\real\named (213 files)
+[build-real-classes] out    = J:\MC-chajian\tools\codegen\gen-nms\classes-real-named
+[build-real-classes] cp     = 115 jar(s)
+[build-real-classes] ok: 401 class files -> J:\MC-chajian\tools\codegen\gen-nms\classes-real-named
+[build-real-classes] report: J:\MC-chajian\tools\codegen\gen-nms\reports\82-real-classes-build.txt
+
+=== [3/8] compile Java driver + test mod (mixin) against java/rt ===
+mod jar: /j/MC-chajian/tools/codegen/gen-nms/build/tmp/shadow-runtime/shadowmod.jar (6 entries)
+
+=== [4/8] build embedding-host harness against the production bridge DLL ===
+[build-runtime-host] cl /nologo /EHsc /W4 /O2 /std:c++17 /utf-8 /MD /IF:\JDK21\jdk-21.0.3+9\include /IF:\JDK21\jdk-21.0.3+9\include\win32 /IJ:\MC-chajian\native\src\bridge /IJ:\MC-chajian\native\include J:\MC-chajian\tools\codegen\gen-nms\test\shadow\runtime\HostShadowRuntime.cpp J:\MC-chajian\build\native\msvc-x64-debug\mcchajian_bridge.lib /Fe:J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\HostShadowRuntime.exe
+HostShadowRuntime.cpp
+[build-runtime-host] ok, warnings=0 -> J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\HostShadowRuntime.exe
+
+=== [5/8] derive accessor slots from generated source + shadow-layout.tsv ===
+net.minecraft.ChatFormatting|getChar|-|C|instance|0|2
+net.minecraft.commands.execution.ChainModifiers|getFlags|setFlags|I8|instance|0|1
+net.minecraft.ChatFormatting|getId|setId|I32|instance|20|4
+net.minecraft.SystemReport|getBYTES_PER_MEBIBYTE|setBYTES_PER_MEBIBYTE|I64|static|624|8
+net.minecraft.advancements.AdvancementProgress|getPercent|-|F32|instance|32|4
+net.minecraft.advancements.DisplayInfo|getX|setX|F32|instance|64|4
+net.minecraft.commands.arguments.coordinates.LocalCoordinates|getForwards|setForwards|F64|instance|0|8
+net.minecraft.ChatFormatting|getIsFormat|setIsFormat|Z|instance|24|1
+
+=== [6/8] host mode: C++ RegisterNatives (host authority, generated Java does not load) ===
+[host] HostShadowRuntime (embedding-host shadow runtime E2E)
+[host] mode=host
+[host] bridge=J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll
+[host] classes=J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\driver-classes;J:\MC-chajian\tools\codegen\gen-nms\classes-real-named;J:\MC-chajian\java\rt\build\classes;J:\MC-chajian\_testserver\libraries\org\ow2\asm\asm\9.9.1\asm-9.9.1.jar;J:\MC-chajian\_testserver\libraries\org\ow2\asm\asm-tree\9.9.1\asm-tree-9.9.1.jar;J:\MC-chajian\_testserver\libraries\org\ow2\asm\asm-commons\9.9.1\asm-commons-9.9.1.jar
+[host] bridge pool before JVM: allocs=0 used=0
+[host] accessor points: 8 (from J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\shadow-points.tsv)
+[host] jvm created (RegisterNatives)
+[host] RegisterNatives(gen_nms.shadow.ShadowMemory) -> 7 methods bound
+[host] static shadow region base=0x1efcc6cad00 (SHADOW_STATIC_BYTES block from C++ pool)
+
+== [test 0] native binding (host mode) ==
+[native] status: bound probed=true | host prebind probe: native methods are not bound yet | host claims RegisterNatives binding; library load skipped | bound by host (RegisterNatives)
+PASS ShadowMemory reports a live native binding
+[native] duplicateLoadTolerance: ensure1=true ensure2=true load1=ok load2=ok status=bound probed=true | host prebind probe: native methods are not bound yet | host claims RegisterNatives binding; library load skipped | bound by host (RegisterNatives)
+PASS repeated System.load of the same bridge DLL does not raise an exception
+PASS ensureNativeLoaded() is idempotent (true, true)
+[native] secondLoaderShadowMemory: second-loader defined; ensureNativeLoaded=false; status=unbound probed=true | host prebind probe: native methods are not bound yet | host claims RegisterNatives binding; library load skipped
+PASS a second class-loader copy of ShadowMemory tolerates the duplicate library load
+
+== [test 1] generated shadow getters/setters <-> C++ shadow-object memory ==
+
+[point] net.minecraft.ChatFormatting.getChar C storage=instance offset=0 width=2
+PASS new net.minecraft.ChatFormatting -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote U+4E2D at +0 -> Java net.minecraft.ChatFormatting.getChar() read U+4E2D
+
+[point] net.minecraft.commands.execution.ChainModifiers.getFlags I8 storage=instance offset=0 width=1
+PASS new net.minecraft.commands.execution.ChainModifiers -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote -77 at +0 -> Java net.minecraft.commands.execution.ChainModifiers.getFlags() read -77
+PASS Java net.minecraft.commands.execution.ChainModifiers.setFlags(42) -> C++ read back 42 at +0
+
+[point] net.minecraft.ChatFormatting.getId I32 storage=instance offset=20 width=4
+PASS new net.minecraft.ChatFormatting -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 0x1234ABCD at +20 -> Java net.minecraft.ChatFormatting.getId() read 305441741
+PASS Java net.minecraft.ChatFormatting.setId(-12345678) -> C++ read back -12345678 at +20
+
+[point] net.minecraft.SystemReport.getBYTES_PER_MEBIBYTE I64 storage=static offset=624 width=8
+PASS new net.minecraft.SystemReport -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 0x1122334455667788 at +624 -> Java net.minecraft.SystemReport.getBYTES_PER_MEBIBYTE() read 1234605616436508552
+PASS Java net.minecraft.SystemReport.setBYTES_PER_MEBIBYTE(-2000000000) -> C++ read back -2000000000 at +624
+
+[point] net.minecraft.advancements.AdvancementProgress.getPercent F32 storage=instance offset=32 width=4
+PASS new net.minecraft.advancements.AdvancementProgress -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 3.75f at +32 -> Java net.minecraft.advancements.AdvancementProgress.getPercent() read 3.75
+
+[point] net.minecraft.advancements.DisplayInfo.getX F32 storage=instance offset=64 width=4
+PASS new net.minecraft.advancements.DisplayInfo -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 3.75f at +64 -> Java net.minecraft.advancements.DisplayInfo.getX() read 3.75
+PASS Java net.minecraft.advancements.DisplayInfo.setX(-8.5f) -> C++ read back -8.5 at +64
+
+[point] net.minecraft.commands.arguments.coordinates.LocalCoordinates.getForwards F64 storage=instance offset=0 width=8
+PASS new net.minecraft.commands.arguments.coordinates.LocalCoordinates -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote -2.25 at +0 -> Java net.minecraft.commands.arguments.coordinates.LocalCoordinates.getForwards() read -2.25
+PASS Java net.minecraft.commands.arguments.coordinates.LocalCoordinates.setForwards(1.0e9+0.5) -> C++ read back 1000000000.5 at +0
+
+[point] net.minecraft.ChatFormatting.getIsFormat Z storage=instance offset=24 width=1
+PASS new net.minecraft.ChatFormatting -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote true at +24 -> Java net.minecraft.ChatFormatting.getIsFormat() read true
+PASS Java net.minecraft.ChatFormatting.setIsFormat(false) -> C++ read back false at +24
+
+== [test 2] I16 primitive coverage through ShadowMemory.readI16/writeI16 ==
+[note] the 200-class real window has no generated short-typed accessor; this uses the
+       same ShadowMemory primitive API that generated accessors would call.
+PASS C++ wrote short 0x8123 at +16 -> Java ShadowMemory.readI16 -> 0x8123
+PASS Java ShadowMemory.writeI16(0x7FFF) -> C++ read back 0x7FFF
+
+== [test 3] mod jar -> MixinRegistry -> MixinTransformer -> shadow class -> C++ data ==
+[mixin] transformation log: transform net/minecraft/advancements/AdvancementProgress <- shadowmod.mixin.MixinAdvancementProgress(inject=1, modifyVariable=0)
+PASS mixin registry applied MixinAdvancementProgress to the shadow class
+PASS transformation log reports inject=1
+PASS ShadowClassLoader retained rewritten bytes for net.minecraft.advancements.AdvancementProgress
+PASS new transformed shadow instance (C++ pool allocation through rewritten constructor)
+PASS transformed shadow object has a C++ shadow pointer
+[mod] MixinAdvancementProgress @Inject(HEAD) fired: getPercent()F
+[mixin] handler call count: before=0 after=1 recorded=getPercent()F
+PASS mod mixin handler executed exactly once (Counter 0 -> 1)
+PASS handler saw the target method getPercent()F
+PASS transformed getPercent() returned the C++-written float 4.25
+
+== C++ shadow-object pool telemetry ==
+[pool] allocs=11 frees=10 used=4368 peak=4624 chunks=1 jni_calls=21
+PASS C++ pool served the shadow allocations
+PASS shadowRelease returned blocks to the C++ pool
+
+RESULT: PASS (38 checks)
+
+=== [7/8] load mode: no RegisterNatives; ShadowMemory System.load + duplicate tolerance ===
+[host] HostShadowRuntime (embedding-host shadow runtime E2E)
+[host] mode=load
+[host] bridge=J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll
+[host] classes=J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\driver-classes;J:\MC-chajian\tools\codegen\gen-nms\classes-real-named;J:\MC-chajian\java\rt\build\classes;J:\MC-chajian\_testserver\libraries\org\ow2\asm\asm\9.9.1\asm-9.9.1.jar;J:\MC-chajian\_testserver\libraries\org\ow2\asm\asm-tree\9.9.1\asm-tree-9.9.1.jar;J:\MC-chajian\_testserver\libraries\org\ow2\asm\asm-commons\9.9.1\asm-commons-9.9.1.jar
+[host] bridge pool before JVM: allocs=0 used=0
+[host] accessor points: 8 (from J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\shadow-points.tsv)
+[host] jvm created (System.load)
+[host] static shadow region base=0x27b70743ba0 (SHADOW_STATIC_BYTES block from C++ pool)
+
+== [test 0] native binding (load mode) ==
+[native] status: bound probed=true | host prebind probe: native methods are not bound yet | System.load(J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll)
+PASS ShadowMemory reports a live native binding
+[native] duplicateLoadTolerance: ensure1=true ensure2=true load1=ok load2=ok status=bound probed=true | host prebind probe: native methods are not bound yet | System.load(J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll)
+PASS repeated System.load of the same bridge DLL does not raise an exception
+PASS ensureNativeLoaded() is idempotent (true, true)
+[native] secondLoaderShadowMemory: second-loader defined; ensureNativeLoaded=false; status=unbound probed=true | host prebind probe: native methods are not bound yet | System.load(J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll): UnsatisfiedLinkError: Native Library J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll already loaded in another classloader | duplicate load tolerated (already loaded by another class loader) | System.loadLibrary(mcchajian_bridge): UnsatisfiedLinkError: Native Library J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll already loaded in another classloader | duplicate load tolerated (already loaded by another class loader)
+PASS a second class-loader copy of ShadowMemory tolerates the duplicate library load
+
+== [test 1] generated shadow getters/setters <-> C++ shadow-object memory ==
+
+[point] net.minecraft.ChatFormatting.getChar C storage=instance offset=0 width=2
+PASS new net.minecraft.ChatFormatting -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote U+4E2D at +0 -> Java net.minecraft.ChatFormatting.getChar() read U+4E2D
+
+[point] net.minecraft.commands.execution.ChainModifiers.getFlags I8 storage=instance offset=0 width=1
+PASS new net.minecraft.commands.execution.ChainModifiers -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote -77 at +0 -> Java net.minecraft.commands.execution.ChainModifiers.getFlags() read -77
+PASS Java net.minecraft.commands.execution.ChainModifiers.setFlags(42) -> C++ read back 42 at +0
+
+[point] net.minecraft.ChatFormatting.getId I32 storage=instance offset=20 width=4
+PASS new net.minecraft.ChatFormatting -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 0x1234ABCD at +20 -> Java net.minecraft.ChatFormatting.getId() read 305441741
+PASS Java net.minecraft.ChatFormatting.setId(-12345678) -> C++ read back -12345678 at +20
+
+[point] net.minecraft.SystemReport.getBYTES_PER_MEBIBYTE I64 storage=static offset=624 width=8
+PASS new net.minecraft.SystemReport -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 0x1122334455667788 at +624 -> Java net.minecraft.SystemReport.getBYTES_PER_MEBIBYTE() read 1234605616436508552
+PASS Java net.minecraft.SystemReport.setBYTES_PER_MEBIBYTE(-2000000000) -> C++ read back -2000000000 at +624
+
+[point] net.minecraft.advancements.AdvancementProgress.getPercent F32 storage=instance offset=32 width=4
+PASS new net.minecraft.advancements.AdvancementProgress -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 3.75f at +32 -> Java net.minecraft.advancements.AdvancementProgress.getPercent() read 3.75
+
+[point] net.minecraft.advancements.DisplayInfo.getX F32 storage=instance offset=64 width=4
+PASS new net.minecraft.advancements.DisplayInfo -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote 3.75f at +64 -> Java net.minecraft.advancements.DisplayInfo.getX() read 3.75
+PASS Java net.minecraft.advancements.DisplayInfo.setX(-8.5f) -> C++ read back -8.5 at +64
+
+[point] net.minecraft.commands.arguments.coordinates.LocalCoordinates.getForwards F64 storage=instance offset=0 width=8
+PASS new net.minecraft.commands.arguments.coordinates.LocalCoordinates -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote -2.25 at +0 -> Java net.minecraft.commands.arguments.coordinates.LocalCoordinates.getForwards() read -2.25
+PASS Java net.minecraft.commands.arguments.coordinates.LocalCoordinates.setForwards(1.0e9+0.5) -> C++ read back 1000000000.5 at +0
+
+[point] net.minecraft.ChatFormatting.getIsFormat Z storage=instance offset=24 width=1
+PASS new net.minecraft.ChatFormatting -> C++ shadow object allocated (shadowPtr!=0)
+PASS C++ wrote true at +24 -> Java net.minecraft.ChatFormatting.getIsFormat() read true
+PASS Java net.minecraft.ChatFormatting.setIsFormat(false) -> C++ read back false at +24
+
+== [test 2] I16 primitive coverage through ShadowMemory.readI16/writeI16 ==
+[note] the 200-class real window has no generated short-typed accessor; this uses the
+       same ShadowMemory primitive API that generated accessors would call.
+PASS C++ wrote short 0x8123 at +16 -> Java ShadowMemory.readI16 -> 0x8123
+PASS Java ShadowMemory.writeI16(0x7FFF) -> C++ read back 0x7FFF
+
+== [test 3] mod jar -> MixinRegistry -> MixinTransformer -> shadow class -> C++ data ==
+[mixin] transformation log: transform net/minecraft/advancements/AdvancementProgress <- shadowmod.mixin.MixinAdvancementProgress(inject=1, modifyVariable=0)
+PASS mixin registry applied MixinAdvancementProgress to the shadow class
+PASS transformation log reports inject=1
+PASS ShadowClassLoader retained rewritten bytes for net.minecraft.advancements.AdvancementProgress
+PASS new transformed shadow instance (C++ pool allocation through rewritten constructor)
+PASS transformed shadow object has a C++ shadow pointer
+[mod] MixinAdvancementProgress @Inject(HEAD) fired: getPercent()F
+[mixin] handler call count: before=0 after=1 recorded=getPercent()F
+PASS mod mixin handler executed exactly once (Counter 0 -> 1)
+PASS handler saw the target method getPercent()F
+PASS transformed getPercent() returned the C++-written float 4.25
+
+== C++ shadow-object pool telemetry ==
+[pool] allocs=11 frees=10 used=4368 peak=4624 chunks=1 jni_calls=21
+PASS C++ pool served the shadow allocations
+PASS shadowRelease returned blocks to the C++ pool
+
+RESULT: PASS (38 checks)
+
+=== [8/8] standalone java: -Dmcchajian.shadow.library fallback (no embedding host) ===
+[standalone] java=OpenJDK 64-Bit Server VM 21.0.3+9-LTS
+[standalone] dll=J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll
+[standalone] nativeLoadStatus=bound probed=true | host prebind probe: native methods are not bound yet | System.load(J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll)
+[standalone] ensure1=true ensure2=true
+[standalone] duplicateLoadTolerance=ensure1=true ensure2=true load1=ok load2=ok status=bound probed=true | host prebind probe: native methods are not bound yet | System.load(J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll)
+[standalone] secondLoaderShadowMemory=second-loader defined; ensureNativeLoaded=false; status=unbound probed=true | host prebind probe: native methods are not bound yet | System.load(J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll): UnsatisfiedLinkError: Native Library J:\MC-chajian\tools\codegen\gen-nms\build\tmp\shadow-runtime\mcchajian_bridge.dll already loaded in another classloader | duplicate load tolerated (already loaded by another class loader) | System.loadLibrary(mcchajian_bridge): UnsatisfiedLinkError: no mcchajian_bridge in java.library.path: F:\JDK21\jdk-21.0.3+9\bin;C:\Windows\Sun\Java\bin;C:\Windows\system32;C:\Windows;C:\Users\PC\.dsh\dsh-ops\shells\niubash-prepared\e3765d439d5d873f50e910706e380ece9fa29d6349c02cf383cb54aeae4e4701\winuxcmd\usr\local\bin;C:\Users\PC\.dsh\dsh-ops\shells\niubash-prepared\e3765d439d5d873f50e910706e380ece9fa29d6349c02cf383cb54aeae4e4701\winuxcmd\usr\bin;C:\Users\PC\.dsh\dsh-ops\shells\niubash-prepared\e3765d439d5d873f50e910706e380ece9fa29d6349c02cf383cb54aeae4e4701\winuxcmd\bin;C:\Users\PC\.dsh\dsh-ops\shells\niubash-prepared\e3765d439d5d873f50e910706e380ece9fa29d6349c02cf383cb54aeae4e4701\winuxcmd;C:\Users\PC\.dsh\dsh-ops\shells\niubash-prepared\e3765d439d5d873f50e910706e380ece9fa29d6349c02cf383cb54aeae4e4701;C:\Users\PC\.dsh\dsh-ops\shells\niubash-prepared\e3765d439d5d873f50e910706e380ece9fa29d6349c02cf383cb54aeae4e4701\bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\Git\cmd;G:\go\bin;C:\Users\PC\go\bin;C:\Users\PC\.cargo\bin;G:\python3.12;G:\python3.12\Scripts;E:\Python310;E:\Python310\Scripts;F:\JDK21\jdk-21.0.3+9\bin;F:\JDK17\bin;C:\Users\PC\.workbuddy\binaries\node\versions\22.22.2;F:\vcpkg;C:\Users\PC\AppData\Local\Microsoft\WindowsApps;J:\MC-chajian\_env\apache-maven-3.10.2\bin;J:\MC-chajian\_env\gradle-8.14.3\gradle-8.14.3\bin;J:\MC-chajian\_env\PortableGit\cmd;C:\Users\PC\.dsh\remote-terminal;.
+[standalone] new shadow object ptr=0x15d4d515f70 poolAllocs delta=1 -> PASS
+[standalone] zero-init=0.0 java write/read F32=9.5 -> PASS
+[standalone] shadowRelease -> poolFrees=1 poolUsed=0 -> PASS
+
+STANDALONE RESULT: PASS
+
+SHADOW-RUNTIME E2E: PASS (host=0 load=0 standalone=0)
+report: /j/MC-chajian/tools/codegen/gen-nms/reports/83-shadow-runtime-e2e.txt

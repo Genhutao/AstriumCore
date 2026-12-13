@@ -1,0 +1,575 @@
+package com.mcchajian.rt;
+
+/**
+ * P0 桥 JNI 面（冻结契约，见 docs/contracts/bridge-abi-v1.md §4）。
+ *
+ * <p><b>重要：</b>三个 native 方法由宿主通过 {@code RegisterNatives} 绑定，
+ * 这里<b>绝不</b>调用 {@code System.loadLibrary}。
+ *
+ * <p>另外提供纯 Java + Unsafe 的 0-JNI 快路径：{@link #unsafeAbi()}、
+ * {@link #unsafeTicks()}、{@link #submitUnsafe(long, long, long)}。
+ * 快路径直接读写宿主映射的桥内存，不经过 JNI 调用。
+ *
+ * <p>P15（{@code docs/C++优先准则与搬运度矩阵.md} §8）：这里还承载
+ * <b>Java→C++ 通知环</b>（SPSC，容量 16384 = 512 KiB）的追加逻辑。环基址由宿主在 JVM 创建前写入
+ * 环境变量 {@code MCCHAJIAN_CMD_RING}（十进制地址；兼容 {@code -Dmcchajian.cmdRing}）。
+ * 布局（冻结）：
+ * <pre>
+ *   +0  u64 magic   = 0x4D43434D44524731 ("MCCMDRG1")
+ *   +8  u64 abi     = 1
+ *   +16 u64 capacity = 16384（运行期从头部动态读取，Java 侧不写死）
+ *   +24 u64 head    （C++ 消费推进）
+ *   +32 u64 tail    （Java 生产推进）
+ *   +40 u64 dropped （C++ 丢弃累计）
+ *   +48/+56 reserved
+ *   +64 起记录区，每条 32B：
+ *     +0 u32 x  +4 u32 y  +8 u32 z
+ *     +12 u32 newState  +16 u32 oldState  +20 u32 flags
+ *     +24 u64 seq
+ * </pre>
+ * Java 是<b>唯一生产者</b>（只推进 tail），C++ 是唯一消费者（只推进 head），因此
+ * {@link #cmdRingReserve()} 预留后 {@link #cmdRingPublish(long, int, int, int, int, int)}
+ * 之间不可能被他人填满。记录字段用普通写、tail 用 volatile 写发布（release 语义；
+ * x86-TSO 下普通写不会越过其后的 volatile 写），C++ 侧以 acquire 读 tail 后消费。
+ */
+public final class NativeBridge {
+
+    private NativeBridge() {
+    }
+
+    // ==================================================================
+    // JNI 面（宿主导入并 RegisterNatives 绑定；不要 System.loadLibrary）
+    // ==================================================================
+
+    /** {@code ()I} —— 返回 {@code MC_BRIDGE_ABI_VERSION}（应为 1）。 */
+    public static native int abiVersion();
+
+    /** {@code ()J} —— 返回 {@code header.tick_index}（JNI 下行，证明桥可达）。 */
+    public static native long readTicks();
+
+    /**
+     * {@code (JJJ)J} —— 写一条命令到命令环，返回分配的 {@code seq}；环满返回 {@code -1}。
+     */
+    public static native long submit(long op, long a, long b);
+
+    /**
+     * {@code (IIII)I} —— P8b-4a 下调用：把一格的写入经 C++ store 覆盖层入队
+     * （契约 {@code docs/contracts/store-set-jni-v1.md} §2）。返回 {@code 1}=入队成功，
+     * {@code 0}=未挂载/越界/覆盖层满（失败不抛异常）。
+     *
+     * <p>宿主通过 {@code RegisterNatives} 绑定（host 第 4 个方法），这里<b>不</b>调用
+     * {@code System.loadLibrary}。真正的落地与 {@code EV_BLOCK2} 事件由 host 每 tick 前的
+     * {@code mc_store_commit} 统一提交。
+     *
+     * <p>P15：这是写路径的<b>慢路径/回退</b>——稳态写由 {@code StoreView.setState} 直写段内存
+     * + 通知环完成（0 JNI）；只有"段未分配（ptr=0）"、"通知环未挂载"或"环满"时才回退到这里
+     * （由 C++ 分配段并保证事件不丢）。
+     */
+    public static native int storeSet(int x, int y, int z, int state);
+
+    /** Read the authoritative store outside the shared view, loading saved terrain if necessary. */
+    public static native int storeGet(int x, int y, int z);
+
+    /**
+     * {@code ()V} —— P16（{@code docs/contracts/bridge-abi-v1.md} §4，宿主第 10 个方法）：
+     * 把 Java 直写通知环里<b>本 tick 已发布</b>的记录交给 C++ 消费（发 {@code EV_BLOCK2}
+     * 并标脏，1 次 JNI / tick）。
+     *
+     * <p>调用点固定在 {@code Bootstrap.onTick} 内：{@code plugin.onTick(tick)} <b>之后</b>、
+     * {@link EventRing#drainRecords} 消费事件 <b>之前</b>。这样 tick N 内产生的直写事件
+     * 在 tick N 的 {@code drainEvents()} 里就能被派发（消除"延迟一整 tick"），且最后一个
+     * tick 的直写也会被排空（不再静默丢失）。
+     *
+     * <p>数据路径仍是 0 JNI：只有这条控制流每 tick 过桥一次。
+     */
+    public static native void drainWrites();
+
+    /**
+     * A-7：事件取消后的<b>静默回滚</b>——写 C++ store 段 + 只刷该指针表槽位，<b>不发事件</b>。
+     * 取代原先 Java 侧 {@code StoreView.setState} 直写权威段（绕过 C++ 的做法）。
+     *
+     * @return 1 = 已写入；0 = 未挂载 / 越界 / 参数无效
+     */
+    public static native int storeApplySilent(int x, int y, int z, int state);
+
+    /** Restore an ordinary block only while the proposed state is still live. */
+    public static native int storeRollback(int x, int y, int z, int expected, int prior);
+
+    /** Queue an authoritative block update for the next packet flush. */
+    public static native void queueBlockUpdate(int x, int y, int z, int state);
+
+    /**
+     * {@code ()I} —— P0 持久化：把权威 store 的<b>脏区块</b>落盘
+     * （worldsave 事务写回：只写脏区块、其余槽位逐字节保留、.tmp + fsync + rename
+     * 原子替换；与停服清理链调用的是同一条路径）。
+     *
+     * <p>脏区块由方块写路径（放块/破块/红石交互/方块刻引擎）在写成功后登记，
+     * 本调用<b>不在 tick 路径</b>逐块写盘。返回值：{@code >=0} = 本次写回的区块数
+     * （0 = 无脏区块 / 无 store / 未装载存档，均"无需写盘"）；负值 = {@code MC_WS_ERR_*}
+     * 落盘失败（{@code World.save()} 据此抛 {@code IllegalStateException}，绝不静默成功）。
+     */
+    public static native int worldSave();
+
+    // ==================================================================
+    // 第9轮（A-4）：C++ 实体池写接口（契约 docs/contracts/entity-pool-v1.md §2.2）
+    //
+    // 血量/死亡计算全部在 C++ 侧；Java 只在<b>低频写</b>时过桥（spawn/damage/setHealth/
+    // despawn 各 1 次 JNI），<b>读</b> health/dead 走 Unsafe 直读池（0 JNI，见 McEntity）。
+    // 池基址由宿主在 JVM_Create 前写入环境变量 MCCHAJIAN_ENTITY_POOL（十进制）。
+    // 宿主通过 RegisterNatives 绑定（host 第 5/6/7 个方法），这里同样不 loadLibrary。
+    // ==================================================================
+
+    /**
+     * {@code (IDDDD)I} —— 在 C++ 实体池里占一个槽，返回 slot；池满返回 {@code -1}。
+     *
+     * @param type   实体类型（{@code 0}=PLAYER，{@code 1}=ZOMBIE）
+     * @param x      世界坐标 X
+     * @param y      世界坐标 Y
+     * @param z      世界坐标 Z
+     * @param health 初始血量（{@code <=0} 即死）
+     */
+    public static native int entitySpawn(int type, double x, double y, double z, double health);
+
+    /**
+     * {@code (ID)I} —— C++ 侧结算一次伤害，返回 {@code 1}=本次致死，{@code 0}=存活/未结算，
+     * {@code -1}=无效 slot。只在 {@code amount > 0} 且未死亡时扣血。
+     */
+    public static native int entityDamage(int slot, double amount);
+
+    /** {@code (ID)V} —— C++ 侧直接设置血量（{@code max(0,h)}，{@code <=0} 置死亡）。 */
+    public static native void entitySetHealth(int slot, double health);
+
+    /**
+     * {@code (I)V} —— 释放一个池槽（槽泄漏整改 R1）：整槽清零、id=0，后续
+     * {@link #entitySpawn} 可复用该槽；无效 slot 静默忽略。
+     *
+     * <p>由 {@code McEntity.remove()} 调用（1 次 JNI）；Java 侧 {@code removed} 标记
+     * 保证 {@code remove() → isValid()==false} 语义不被槽复用翻转。
+     */
+    public static native void entityDespawn(int slot);
+
+    /**
+     * {@code (II)V} —— <b>网络玩家 entity_id → 该连接 McPlayer 的 C++ 实体池槽</b>绑定。
+     *
+     * <p>为什么需要：网络层（acceptor）只知道 Join Game 的 {@code entity_id}；玩家血量/
+     * 死亡/无敌帧在 C++ 实体池槽里（{@link McEntity} 分配的那个槽）。真实客户端攻击
+     * 实体（serverbound {@code Use Entity 0x19}, mouse=attack）要在 tick 线程用
+     * {@code mc_combat_attack} 结算，必须先由 Java（唯一知道两者对应关系的一侧）在
+     * {@code McPlayer} 构造时登记这张映射。
+     *
+     * <p>值 {@code -1} = 解绑（{@code McPlayer#remove()} 时调用，防止槽复用后误结算
+     * 到别的实体）。线程安全（native 侧互斥表）；连接线程登记 / tick 线程读取。
+     */
+    public static native void playerBindSlot(int entityId, int poolSlot);
+
+    /**
+     * {@code (IDZ)V} —— 取消 {@code EntityDamageEvent} 后的<b>血量回滚</b>（C++ 结算的
+     * 逆操作）。
+     *
+     * <p>C++ 在推 {@code EV_ENTITY_DAMAGE} 前已用 {@code mc_combat_attack} 结算（扣血/
+     * 无敌帧/死亡/击退）。Java 派发事件后若插件 {@code setCancelled(true)}，用本入口把
+     * 该玩家池槽恢复成事件前的血量：血量、死亡位（{@code wasKilled} 时清死亡并回退
+     * 死亡计数）、无敌帧 {@code hurt_until_tick} 归零；击退速度**明确不回滚**（见报告
+     * 限制说明）。
+     *
+     * <p>未知 entity id / 槽已回收 → 静默忽略（不写假值）。
+     */
+    public static native void combatRestoreHealth(int entityId, double health,
+                                                 boolean wasKilled);
+
+    // ==================================================================
+    // P17：世界时间 / 天气（宿主 mc_worldtime 状态机，JNI 直调）
+    //
+    // 宿主在 bind_bridge 的 RegisterNatives 里把这 6 个方法绑定到进程内唯一的
+    // mc_worldtime 状态机（native/src/host/main.cpp 的 world_time；单写者 = tick 线程）。
+    //
+    // **线程约束（硬）**：只允许在 **tick 线程** 调用 —— 即 Bootstrap.onTick /
+    // 插件 tick 回调 / 由 tick 线程派发的命令执行所在的同一线程。mc_worldtime 是
+    // 单写者无锁状态机（worldtime.h 头部契约），从连接线程 / Java 异步线程调用会被
+    // native 侧以 IllegalStateException 明确拒绝（不产生数据竞争、不静默返回假时间）。
+    //
+    // 未接线（宿主未调用 set_host_worldtime / 未 RegisterNatives）时同样抛
+    // IllegalStateException / UnsatisfiedLinkError；McWorld 仅在该场景回退到
+    // level.dat / 命令覆盖值，并打印一次明确日志。
+    // ==================================================================
+
+    /** {@code (J)V} —— 设置当日时刻（Bukkit World#setTime；CraftWorld 语义：把总
+     *  dayTime 前进到「当日时刻 = dayTime」）。 */
+    public static native void worldtimeSetDayTime(long dayTime);
+
+    /** {@code (J)V} —— 设置**总 dayTime**（Bukkit World#setFullTime；gameTime 不被改写）。 */
+    public static native void worldtimeSetFullTime(long fullTime);
+
+    /** {@code ()J} —— 当前当日时间（总 dayTime mod 24000；0..23999，真实 tick 值）。 */
+    public static native long worldtimeDayTime();
+
+    /** {@code ()J} —— 当前**总 dayTime**（Bukkit World#getFullTime / 日计数·月相；
+     *  不是原版 gameTime）。 */
+    public static native long worldtimeFullTime();
+
+    /**
+     * {@code ()J} —— 当前**原版 gameTime**（level.dat `Time`；Bukkit
+     * {@code World#getGameTime()}）。
+     *
+     * <p>与 {@link #worldtimeFullTime()}（总 dayTime）是同一状态机的两个独立字段：
+     * gameTime 每 tick 恒 +1、不受 {@code doDaylightCycle} 影响；total dayTime 仅在
+     * daylight_cycle 时 +1。线程约束与其它 worldtime 入口相同（仅 tick 线程）。
+     */
+    public static native long worldtimeGameTime();
+
+    public static native boolean worldtimeAdvanceTime();
+    public static native void worldtimeSetAdvanceTime(boolean advance);
+
+    /** Weather command modes: 0 clear, 1 rain, 2 thunder. */
+    public static native void worldtimeCommandWeather(int mode, int durationTicks);
+
+    public static native int worldDifficulty();
+    public static native void worldSetDifficulty(int difficulty);
+
+    /**
+     * {@code (ZZJJ)V} —— 设置天气（weather_known 置 1；thundering 隐含 raining；
+     * 倒计时 {@code <= 0} 表示"不定时"、保持当前天气）。
+     */
+    public static native void worldtimeSetWeather(boolean raining, boolean thundering,
+                                                  long rainTime, long thunderTime);
+
+    /** {@code ()V} —— 强制晴天（清雨清雷、倒计时清零）。 */
+    public static native void worldtimeClearWeather();
+
+    // ==================================================================
+    // P1-12：世界群系 / 光照（宿主 store + attrs side 表 + light BFS 引擎）
+    //
+    // 数据源（native 真实数据，不是 Java 侧编造）：
+    //   群系 = bridge/attrs.cpp 解析的区块 sections[].biomes（mc_attrs_biome）；
+    //   光照 = world/light.cpp 的 mc_light_compute（读 store 已提交方块的 BFS，
+    //          与 chunk_packet 发给客户端的光照同一引擎/同一数据源选择规则）。
+    //
+    // **线程约束（硬）**：只允许在 **tick 线程** 调用（与 worldtime 同款）。
+    // attrs side 表 / store / 逐区块光照缓存都是 tick 线程独占（连接线程同时在
+    // 读 store 段内存），从连接线程 / Java 异步线程调用会被 native 以
+    // IllegalStateException 明确拒绝（不产生数据竞争、不返回假值）。
+    // 未接线（默认无 --store-attach 运行）同样抛 IllegalStateException。
+    //
+    // 光照值返回约定（负值 = 错误，绝不混进 0..15）：
+    //   -1 = y 越界（不在世界高度 -64..319）
+    //   -2 = 该区块未装载 / 无光照数据（绝不返回 0 假装"黑"）
+    //   -3 = native 内部失败（内存等）
+    // ==================================================================
+
+    /** {@code (III)I} —— 世界坐标群系数值 id；0 = 未知（无数据/越界），绝不返回编造 id。 */
+    public static native int worldBiomeAt(int x, int y, int z);
+
+    /**
+     * {@code (I)Ljava/lang/String;} —— 群系数值 id → 命名空间 key（如
+     * {@code "minecraft:plains"}）；未知 id 返回 {@code null}。
+     *
+     * <p>热路径纪律：id→key 只在**第一次**见到某个 id 时查一次（Java 侧有
+     * id→Biome 实例缓存），不要每格调用。
+     */
+    public static native String worldBiomeKey(int biomeId);
+
+    /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
+    public static native int worldSkyLightAt(int x, int y, int z);
+
+    /** {@code (III)I} —— 方块光原始值 0..15（Bukkit {@code getLightFromBlocks} 语义）。 */
+    public static native int worldBlockLightAt(int x, int y, int z);
+
+    /**
+     * {@code (III)I} —— 一次取三要素（{@code Block#getLightLevel} 热路径，1 次 JNI）：
+     * <pre>packed = sky | (block &lt;&lt; 4) | (skyDarken &lt;&lt; 8)</pre>
+     * {@code skyDarken} ∈ 0..11 为当前日光衰减（vanilla
+     * {@code Level#calculateSkylightSubtracted} 等价式），原始亮度 =
+     * {@code max(sky - skyDarken, block)}。
+     */
+    public static native int worldLightAt(int x, int y, int z);
+
+    /**
+     * {@code ()J} —— 逐区块光照缓存统计（诊断/证据）：4 个 16 位计数打包：
+     * {@code hits | misses&lt;&lt;16 | computes&lt;&lt;32 | from_save&lt;&lt;48}。
+     */
+    public static native long worldLightCacheStats();
+
+    /**
+     * {@code ()J} —— 光照缓存一致性自检（证据）：把缓存结果与一次**同源重算**
+     * 逐 nibble 比对。返回 {@code (chunks << 32) | mismatchedCells}。
+     */
+    public static native long worldLightVerify();
+
+    /**
+     * {@code (II[B)I} —— P1-05：Java → C++ PLAY 发包（唯一接线点）。
+     *
+     * <p>Java 侧把 Adventure Component 编码成 774 网络 NBT 字节后传入，
+     * native 只负责「加帧 + 写到连接」，让 Adventure 语义与帧格式各自单一真源。
+     *
+     * @param target   {@code 0} = 广播给所有 PLAY 连接；{@code >0} = 只发给该 entityId 的连接
+     * @param packetId 774 PLAY 状态下的 clientbound 包 ID（不含长度前缀）
+     * @param payload  已编码的包体（不含包 ID / 长度前缀）
+     * @return 实际写出成功的连接数；{@code -1} = 参数或编码错误（不静默）
+     */
+    public static native int sendPlayPacket(int target, int packetId, byte[] payload);
+
+    /** Publish the runtime's current set of incoming channels. */
+    public static native void setPlayPluginChannels(String[] channels);
+
+    /** Snapshot of the channels advertised by one current PLAY connection. */
+    public static native String[] getPlayPluginChannels(int target);
+
+    /** Send one PLAY payload if the target connection has advertised the channel. */
+    public static native void sendPlayPluginMessage(int target, String channel, byte[] payload);
+
+    // ==================================================================
+    // 0-JNI 快路径（Unsafe 直读直写桥内存）
+    // ==================================================================
+
+    /** 直接读头部 {@code abi_version}（offset 0）。 */
+    public static int unsafeAbi() {
+        return (int) UnsafeAccess.getLong(requireBase() + BridgeLayout.ABI_VERSION);
+    }
+
+    /** 直接读头部 {@code tick_index}（offset 16，volatile 获取）。 */
+    public static long unsafeTicks() {
+        return UnsafeAccess.getLongVolatile(requireBase() + BridgeLayout.TICK_INDEX);
+    }
+
+    /**
+     * 直接写一条命令记录到命令环（单生产者）。
+     *
+     * <p>步骤：读 {@code ring_capacity} / {@code ring_offset} / {@code ring_record_size} 与
+     * 当前 {@code commands_pushed}（即 tail）。若 {@code tail - commands_consumed >= capacity}
+     * 则背压返回 {@code -1}。否则记录地址 =
+     * {@code base + ring_offset + ((tail & (capacity-1)) * record_size)}，依次写
+     * {@code op/a/b/seq}，随后 {@code Unsafe.putLongVolatile(base + 32, tail + 1)} 发布。
+     *
+     * @return 分配的 {@code seq}（= 发布前的 tail），环满返回 {@code -1}
+     */
+    public static long submitUnsafe(long op, long a, long b) {
+        final long base = requireBase();
+
+        final long capacity = UnsafeAccess.getLong(base + BridgeLayout.RING_CAPACITY);
+        if (capacity <= 0L || (capacity & (capacity - 1L)) != 0L) {
+            // 容量为 0 或非 2 的幂：布局非法，直接背压
+            return -1L;
+        }
+        long recordSize = UnsafeAccess.getLong(base + BridgeLayout.RING_RECORD_SIZE);
+        if (recordSize <= 0L) {
+            recordSize = BridgeLayout.RECORD_BYTES;
+        }
+        final long ringOffset = UnsafeAccess.getLong(base + BridgeLayout.RING_OFFSET);
+
+        final long tail = UnsafeAccess.getLongVolatile(base + BridgeLayout.COMMANDS_PUSHED);
+        final long consumed = UnsafeAccess.getLongVolatile(base + BridgeLayout.COMMANDS_CONSUMED);
+        if (tail - consumed >= capacity) {
+            return -1L; // 环满：不阻塞、不覆盖
+        }
+
+        final long recordAddr = base + ringOffset + ((tail & (capacity - 1L)) * recordSize);
+        UnsafeAccess.putLong(recordAddr + BridgeLayout.REC_OP, op);
+        UnsafeAccess.putLong(recordAddr + BridgeLayout.REC_A, a);
+        UnsafeAccess.putLong(recordAddr + BridgeLayout.REC_B, b);
+        UnsafeAccess.putLong(recordAddr + BridgeLayout.REC_SEQ, tail);
+
+        // 记录写完后 release 发布：commands_pushed = tail + 1
+        UnsafeAccess.putLongVolatile(base + BridgeLayout.COMMANDS_PUSHED, tail + 1L);
+        return tail;
+    }
+
+    // ==================================================================
+    // P15：Java→C++ 通知环（0-JNI 写路径的通知通道）
+    // ==================================================================
+
+    /** 通知环 magic："MCCMDRG1"（与 C++ 侧冻结值一致）。 */
+    public static final long CMD_RING_MAGIC = 0x4D43434D44524731L;
+    /** 通知环 abi（冻结）。 */
+    public static final long CMD_RING_ABI = 1L;
+    /**
+     * 通知记录 flags（w2 高 32 位）：{@code BlockBreakEvent#setDropItems(false)} 抑制掉落。
+     * 与 C++ {@code mc::net::kCmdRingFlagDropGuard} 逐位一致（"DRG\0"）。
+     */
+    public static final long CMD_RING_FLAG_DROP_GUARD = 0x44524700L;
+
+    /** 通知环头字段偏移（相对环基址）。 */
+    static final long CR_MAGIC    = 0L;
+    static final long CR_ABI      = 8L;
+    static final long CR_CAPACITY = 16L;
+    static final long CR_HEAD     = 24L;
+    static final long CR_TAIL     = 32L;
+    static final long CR_DROPPED  = 40L;
+    /** 记录区起点偏移（相对环基址）。 */
+    static final long CR_RECORDS  = 64L;
+    /** 单条记录字节数（冻结 32B）。 */
+    static final int CR_RECORD_BYTES = 32;
+    /** 记录内 u64 序号字段偏移（其余字段按 4×u64 打包，见 {@link #cmdRingPublish}）。 */
+    static final long CR_REC_SEQ  = 24L;
+
+    /** 通知环是否已挂载（magic/abi/capacity 全部校验通过）。 */
+    private static volatile boolean cmdRingReady = false;
+    private static long crHeadAddr;
+    private static long crTailAddr;
+    private static long crDroppedAddr;
+    private static long crRecordBase;
+    private static long crCapacity;
+    private static long crCapacityMask;
+
+    /** 热路径计数（单线程 Java，非 volatile；仅供诊断/证据，不影响语义）。 */
+    private static long cmdRingWrites;
+    private static long cmdRingFallbacks;
+
+    /**
+     * 读环境变量 {@code MCCHAJIAN_CMD_RING}（十进制地址；兼容
+     * {@code -Dmcchajian.cmdRing}）→ 校验 magic/abi/capacity。
+     *
+     * <p>由 {@code StoreView.init()} 在挂载 store 视图后调用（环境变量缺失 = 正常，
+     * 返回 {@code false} 并保持慢路径）。地址存在但头非法时抛
+     * {@link IllegalStateException}（不静默降级）。
+     *
+     * @return {@code true} 通知环已就绪；{@code false} 未提供地址（保持 JNI 慢路径）
+     */
+    public static synchronized boolean initCmdRing() {
+        cmdRingReady = false;
+        String v = System.getenv("MCCHAJIAN_CMD_RING");
+        if (v == null || v.trim().isEmpty()) {
+            v = System.getProperty("mcchajian.cmdRing");
+        }
+        if (v == null || v.trim().isEmpty()) {
+            return false;
+        }
+        final long addr;
+        try {
+            addr = Long.parseUnsignedLong(v.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("MCCHAJIAN_CMD_RING 非法地址: " + v, e);
+        }
+        if (addr == 0L) {
+            return false;
+        }
+        final long magic = UnsafeAccess.getLong(addr + CR_MAGIC);
+        if (magic != CMD_RING_MAGIC) {
+            throw new IllegalStateException(String.format(
+                    "cmd ring magic=0x%016x expected 0x%016x (base=0x%x)",
+                    magic, CMD_RING_MAGIC, addr));
+        }
+        final long hAbi = UnsafeAccess.getLong(addr + CR_ABI);
+        if (hAbi != CMD_RING_ABI) {
+            throw new IllegalStateException(String.format(
+                    "cmd ring abi=%d expected %d (base=0x%x)", hAbi, CMD_RING_ABI, addr));
+        }
+        final long cap = UnsafeAccess.getLong(addr + CR_CAPACITY);
+        if (cap <= 0L || (cap & (cap - 1L)) != 0L) {
+            throw new IllegalStateException(String.format(
+                    "cmd ring capacity=%d 非法（须为正的 2 的幂）", cap));
+        }
+        crHeadAddr = addr + CR_HEAD;
+        crTailAddr = addr + CR_TAIL;
+        crDroppedAddr = addr + CR_DROPPED;
+        crRecordBase = addr + CR_RECORDS;
+        crCapacity = cap;
+        crCapacityMask = cap - 1L;
+        cmdRingWrites = 0L;
+        cmdRingFallbacks = 0L;
+        cmdRingReady = true;
+        return true;
+    }
+
+    /** 通知环是否已挂载。 */
+    public static boolean cmdRingReady() {
+        return cmdRingReady;
+    }
+
+    /**
+     * 预留一个记录槽（0 JNI）：若 {@code tail - head >= capacity} 返回 {@code -1}
+     * （环满，调用方须回退 {@link #storeSet} 保证事件不丢），否则返回当前 tail
+     * （单调递增的 seq，也是记录环槽位）。
+     *
+     * <p>Java 是唯一生产者，预留后到 {@link #cmdRingPublish} 之间环只可能变空，
+     * 因此预留成功即保证 publish 成功。
+     *
+     * @return 预留的 tail（&ge; 0）或 {@code -1}（未挂载/环满）
+     */
+    public static long cmdRingReserve() {
+        if (!cmdRingReady) {
+            return -1L;
+        }
+        final long head = UnsafeAccess.getLongVolatile(crHeadAddr);
+        final long tail = UnsafeAccess.getLongVolatile(crTailAddr);
+        if (tail - head >= crCapacity) {
+            return -1L;
+        }
+        return tail;
+    }
+
+    /**
+     * 发布一条写通知（0 JNI）：写记录 {@code {x,y,z,newState,oldState,flags=0,seq}}，
+     * 随后以 volatile 写推进 tail（release 发布）。
+     *
+     * <p>调用前必须已用同一条路径成功 {@link #cmdRingReserve()} 拿到 {@code tail}。
+     */
+    public static void cmdRingPublish(final long tail, final int x, final int y, final int z,
+                                      final int newState, final int oldState) {
+        final long rec = crRecordBase + ((tail & crCapacityMask) * CR_RECORD_BYTES);
+        // 记录按 4×u64 打包（与 C++ 侧 w0/w1/w2/w3 一致），4 次 putLong 完成整条记录，
+        // 比逐 u32 写少 3 次 Unsafe 调用（热路径）。
+        UnsafeAccess.putLong(rec, ((long) x & 0xFFFFFFFFL) | (((long) y & 0xFFFFFFFFL) << 32));
+        UnsafeAccess.putLong(rec + 8L,
+                ((long) z & 0xFFFFFFFFL) | (((long) newState & 0xFFFFL) << 32));
+        UnsafeAccess.putLong(rec + 16L, (long) oldState & 0xFFFFL); // flags=0
+        UnsafeAccess.putLong(rec + CR_REC_SEQ, tail);
+        // 记录写完后再 release 发布 tail（C++ 侧 acquire 后消费）
+        UnsafeAccess.putLongVolatile(crTailAddr, tail + 1L);
+        cmdRingWrites++;
+    }
+
+    /**
+     * P0：{@code BlockBreakEvent#setDropItems(false)} 的**纯 Java 0-JNI 下行通知**。
+     *
+     * <p>写一条 flags 通知记录（{@code w2} 高 32 位 = {@link #CMD_RING_FLAG_DROP_GUARD}）：
+     * C++ {@code store.cpp} 的 {@code cmd_ring_drain} 识别后登记"该坐标网络破块不掉落"，
+     * 连接线程 sweep 确认掉落前消费登记项（不 spawn item entity）。
+     * 与普通直写通知记录共用同一个环/记录布局，但**不落 store、不发 EV_BLOCK2**
+     * （C++ 侧对 flags 记录直接 {@code continue}）。
+     *
+     * @return {@code true} = 已发布；{@code false} = 通知环未挂载/环满（不改语义，掉落按默认）
+     */
+    public static boolean cmdRingPublishDropGuard(final int x, final int y, final int z) {
+        final long tail = cmdRingReserve();
+        if (tail < 0L) {
+            return false;
+        }
+        final long rec = crRecordBase + ((tail & crCapacityMask) * CR_RECORD_BYTES);
+        UnsafeAccess.putLong(rec, ((long) x & 0xFFFFFFFFL) | (((long) y & 0xFFFFFFFFL) << 32));
+        UnsafeAccess.putLong(rec + 8L, ((long) z & 0xFFFFFFFFL));  // newState 不用（=0）
+        // w2 = flags<<32 | oldState(0)：C++ 读 w2 高 32 位为通知种类。
+        UnsafeAccess.putLong(rec + 16L, CMD_RING_FLAG_DROP_GUARD << 32);
+        UnsafeAccess.putLong(rec + CR_REC_SEQ, tail);
+        UnsafeAccess.putLongVolatile(crTailAddr, tail + 1L);
+        cmdRingWrites++;
+        return true;
+    }
+
+    /** 记录一次"因环满/未挂载而回退 JNI storeSet"（诊断/证据用）。 */
+    public static void noteCmdFallback() {
+        cmdRingFallbacks++;
+    }
+
+    /** 通知环累计发布条数（诊断/证据用）。 */
+    public static long cmdRingWrites() {
+        return cmdRingWrites;
+    }
+
+    /** 通知环累计回退 JNI storeSet 次数（诊断/证据用）。 */
+    public static long cmdRingFallbacks() {
+        return cmdRingFallbacks;
+    }
+
+    /** 通知环累计丢弃数（C++ 侧写 +40；正常路径恒 0，防御性越界/dropped 计数）。 */
+    public static long cmdRingDropped() {
+        return cmdRingReady ? UnsafeAccess.getLong(crDroppedAddr) : 0L;
+    }
+
+    private static long requireBase() {
+        final long base = Bootstrap.baseAddress();
+        if (base == 0L) {
+            throw new IllegalStateException("Bootstrap.start 尚未调用：桥基址 base=0");
+        }
+        return base;
+    }
+}

@@ -1,0 +1,4 @@
+name: AstriumEchoFixture
+version: 1.0.0
+main: fixture.echo.EchoAddon
+api-version: '1.21'

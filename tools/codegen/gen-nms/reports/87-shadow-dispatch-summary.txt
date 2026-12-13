@@ -1,0 +1,184 @@
+================================================================================
+ C 类影子方法 —— C++ 分发表（dispatch ABI v1）交付摘要
+ 砖块：M-A shadow layer / C-category dispatch
+ 日期：2026-12-10
+================================================================================
+
+【结论】PASS
+  * 生成器 + native + java 三段构建：0 error / 0 warning（见下方证据）
+  * 端到端 host / load 两模式：getGameTime 返回宿主真实 tick；getX/Y/Z 返回实体池真实坐标；
+    未实现方法明确抛 UOE 并说明缺什么；类型/指纹/id 不符各自明确报错
+  * 生成器确定性：两次生成 C++ 表 + ShadowDispatch.java 字节一致
+  * 门禁 p5b / p6c / p6d / p8b2 / p8b3：5/5 PASS（CI RESULT: PASS (5/5, 1m07s)）
+
+--------------------------------------------------------------------------------
+ 1. 选定子集（只实现数据真的在 C++ 侧的方法）
+--------------------------------------------------------------------------------
+  net/minecraft/world/level/LevelAccessor#getGameTime:()J  -> 宿主桥头 tick_index
+  net/minecraft/world/entity/Entity#getX:()D               -> 实体池槽 x
+  net/minecraft/world/entity/Entity#getY:()D               -> 实体池槽 y
+  net/minecraft/world/entity/Entity#getZ:()D               -> 实体池槽 z
+
+  刻意不实现（并写明理由，绝不返回假值）：
+  * Entity.getYRot/getXRot()F —— 实体池不存朝向（伪造=撒谎）
+  * Entity.getId()I / getUUID() —— Java 值/引用语义，不属 C++ 权威数据
+  * Level.getBlockState(BlockPos)LBlockState; —— 引用参数+引用返回需要 GC 可见句柄表，v1 未做
+    → 生成器直接以 cannotDispatch 精确拒绝（消息含 class#member/descriptor/methodId/缺什么）
+  * BlockPos.getX/Y/Z()I —— 纯 Java 值，A 类字段路径（0 JNI Unsafe 直读）已覆盖，无需分发表
+
+  勘察依据：真实影子树（Paper 1.21.11 tiny 映射 + paper jar 类文件索引）中：
+  LevelAccessor.getGameTime 存在；Level.getBlockState(BlockPos) 存在于 Level；Entity 有
+  getX/getY/getZ/getYRot/getId/getUUID；Entity.getYRot 无 C++ 数据源。
+
+--------------------------------------------------------------------------------
+ 2. 分发表机制（O(1)，不伪造）
+--------------------------------------------------------------------------------
+  生成物（tools/codegen/gen-nms/out/cpp/）：
+    shadow_dispatch_table.h   478392 B，2159 条 methodId 表项 + 生成 switch（O(1) 索引）
+    shadow_dispatch_table.cpp 530 B，可独立编译/独立告警检查的 TU
+
+  表项：
+    struct mc_shadow_method_entry {
+        uint32_t id; uint32_t sig_hash;            // methodId + FNV1a32(descriptor)
+        const char* cls; const char* name; const char* desc;
+        mc_shadow_fn fn;                            // nullptr = 明确未实现
+    };
+    inline int mc_shadow_table_index(uint32_t id) { switch(id){ case 0x...: return i; ... } }
+    （id 按升序排序后生成 switch，编译为跳转表；实测纯查表 2.26–2.53 ns/lookup）
+
+  Java 调用点（生成器产出，一条语句、无装箱、无 varargs）：
+    return gen_nms.shadow.ShadowDispatch.i64(
+        gen_nms.shadow.ShadowIds7.M_5E744AC1, 0x1F1DF670, this, 0L, 0L);
+  - methodId 来自 ShadowIds* 编译期常量（现在真正被引用了）；
+  - sigHash = canonical JVM descriptor 的 FNV-1a 32，由生成器同时写进 Java 与 C++ 表；
+  - self 传 Object（静态方法传 null），native 侧只取 ShadowBase.nativePtr，不发生装箱。
+
+  C++ 分派（native/src/bridge/shadowdispatch.h/.cpp，GLOB 自动收录，CMake 未改）：
+    1) switch 查表 O(1)；
+    2) 比对 sig_hash（调用点 vs 表）+ 返回类型字符（Java 声明 vs 表描述符）
+       → 任一不符：UOE 明确说明 caller/table 两个值和"需要同时重新生成"；
+    3) fn == nullptr：UOE，消息含 class#member + descriptor + methodId + 缺什么 + 已实现 N/M；
+    4) fn 调用；handler 失败（如实体未绑定）→ IllegalStateException 含具体缺的接线；
+    5) 全链无静默 0/null/false 路径。
+
+  防漂移：ShadowDispatch.TABLE_FINGERPRINT（id 常量集 FNV-1a 64）与 native 表指纹在类初始化
+  比对；Java 树与 C++ 表不同源 → 所有 dispatch 明确失败（消息给两个指纹），不会返回错值。
+  实测：java=0xd8da03586edac212 native=0xd8da03586edac212（2159 entries, 4 implemented）。
+
+  参数/返回类型（v1）：primitive/void 返回 + ≤2 个 primitive 参数；float/double 传 IEEE-754
+  位模式（Float.floatToRawIntBits / Double.doubleToRawLongBits），不截断。引用参数/返回、
+  >2 参数、varargs 由生成器在 Java 侧精确拒绝（不是裸 throw）。
+
+--------------------------------------------------------------------------------
+ 3. 端到端实测（reports/86-shadow-dispatch-e2e.txt，全 PASS）
+--------------------------------------------------------------------------------
+  链路：真实 Paper 映射 → 生成 curated 树 + C++ 表 → javac → 生产 bridge DLL →
+        嵌入 JVM（host 模式 RegisterNatives / load 模式 System.load）→ 真实 bridge tick +
+        真实实体池 → Java 影子方法调用。
+
+  host 模式 43 项断言、load 模式 42 项断言，全 PASS。关键实测行：
+
+  [host] PASS host-register-dispatch-natives [registered=15]
+  PASS getGameTime-equals-host-tick [host=4242 shadow=4242]
+  PASS getGameTime-equals-host-tick [host=990001 shadow=990001]        <- 宿主 tick 推进后精确跟随
+  PASS getX [cpp=1.5 shadow=1.5] / getY [cpp=64.0 shadow=64.0] / getZ [cpp=-3.25 shadow=-3.25]
+  PASS getX [cpp=7.5 shadow=7.5] / getY [cpp=-2.0 shadow=-2.0] / getZ [cpp=33.25 shadow=33.25]
+  PASS getX-unbound-throws [shadow: Entity shadow object 0x... is not bound to an entity-pool
+       slot; missing: ShadowDispatch.bindEntity(e.shadowPtr(), slot) after spawn]
+  PASS unimplemented-throws [shadow: net/minecraft/world/entity/Entity#touchingUnloadedChunk()Z
+       [methodId=0x0468A328] is not implemented in C++ -- missing: no curated handler for this
+       method (dispatch table v1 implements 4 of 2159 entries; see ...curated-methods.txt)]
+  PASS ref-return-refused [shadow: C++ dispatch cannot carry net/minecraft/world/level/Level
+       #getBlockState:(Lnet/minecraft/core/BlockPos;)L...; [methodId=0x247b2945] -- missing:
+       reference parameter type net.minecraft.core.BlockPos (...)]
+  PASS unknown-id-throws [shadow: unknown methodId=0x7F123456 -- missing: Java tree and C++ table
+       must be generated from the same mapping/options (native table 2159 entries, fp=0x...)]
+  PASS signature-mismatch-throws [... caller sigHash=0x0BADF00D, table sigHash=0x4ACC493B ...]
+  PASS bindEntity-invalid-slot [IllegalArgumentException: entity slot 100000 out of range (64)]
+
+  构建 0 error / 0 warning 证据（同报告）：
+  * 生成器 javac -Xlint:all -Werror：0；
+  * 生成影子树 + driver javac：0 error / 0 warning；
+  * 生产 bridge（含新分发表）build-native：0 error / 0 warning；
+  * 生成 shadow_dispatch_table.cpp 独立 cl /W4：0 warning；
+  * harness cl /W4：0 warning。
+  * 未生成表时（out/cpp 缺失）native 仍可构建 0 error/0 warning（空表 → 全部调用明确失败）。
+
+--------------------------------------------------------------------------------
+ 4. 性能（诚实报告）
+--------------------------------------------------------------------------------
+  Java -> JNI -> 生成 switch -> 表项校验 -> curated handler -> Java   73.4–76.8 ns/op
+  C++ 纯查表（mc_shadow_dispatch_find，20M 次，无 JNI）                 2.26–2.53 ns/lookup
+
+  目标 "≤20 ns（含 1 次 JNI）" 未达成，且与仓库既有基线矛盾：本仓库 JNI 单次约 90 ns，
+  一次跨界就已超过 20 ns。20 ns 量级只对 0-JNI 的 A/B 字段路径成立（reports/81：0.25 ns）。
+  分发表本身开销 2.3 ns，不是瓶颈；剩余为 JNI 成本。没有用"少调一次 native 但返回假值"来凑指标。
+
+--------------------------------------------------------------------------------
+ 5. 生成器确定性
+--------------------------------------------------------------------------------
+  同一条命令跑两次：shadow_dispatch_table.h / .cpp / ShadowDispatch.java 逐字节一致
+  （cmp 实测：478392 B / 530 B）。表内无时间戳/绝对路径；methodId 与 namespace 无关，
+  且不受 --limit/--filter 影响（同一 mapping + 同一 classfile-index 下）。
+
+--------------------------------------------------------------------------------
+ 6. 门禁（scripts/ci-local.ps1 -Only p5b,p6c,p6d,p8b2,p8b3）
+--------------------------------------------------------------------------------
+  CI RESULT: PASS (5/5, 1m07s, jobs=1)
+  [P5b]  RESULT: PASS (8/8, 14.7s)
+  [P6c]  RESULT: PASS (7/7, 16.0s)
+  [P6d]  RESULT: PASS (7/7, 13.9s)
+  [P8b2] RESULT: PASS (7/7, 6.3s)
+  [P8b3] RESULT: PASS (7/7, 14.8s)
+  证据：build/ci-logs/{14-p5b,17-p6c,18-p6d,22-p8b2,23-p8b3}.log
+
+  既有 gen-nms 自有验证 verify.sh：12 PASS / 1 FAIL。唯一失败项是"过时断言"：
+  step 11 `old methodId call sites = 1718 (must be 0)` —— 该断言写于 C 类未接线时期，
+  现在 dispatch 调用点合法引用 ShadowIds*.M_*。scripts/** 属于被禁止写域，未改。
+  建议 lead 在 scripts/verify.sh 第 11 步把该项改为排除 dispatch 调用点：
+      ID_CALLS=$(grep -rh 'ShadowIds' "$OUT/real/named/net/minecraft" --include='*.java' \
+                 | grep -v 'ShadowDispatch\.' | wc -l)
+  （Mixin grep 的 final/abstract 误报已通过 ShadowDispatch 类不带 final 修复，当前 PASS。）
+
+--------------------------------------------------------------------------------
+ 7. 写域 / 需要 lead/host 作者改的文件
+--------------------------------------------------------------------------------
+  本砖块已改（允许写域内）：
+    tools/codegen/gen-nms/src/gen_nms/ShadowGenerator.java   dispatch 表/Java 体/spec/--include
+    tools/codegen/gen-nms/dispatch/curated-methods.txt        已实现子集（唯一真源）
+    tools/codegen/gen-nms/out/cpp/shadow_dispatch_table.h/.cpp  生成物（native 构建直接 include）
+    tools/codegen/gen-nms/test/dispatch/**                     e2e（driver + harness + 脚本）
+    tools/codegen/gen-nms/README.md                            §8 设计/用法/证据/接线
+    tools/codegen/gen-nms/reports/86-shadow-dispatch-e2e.txt   实跑证据
+    native/src/bridge/shadowdispatch.h/.cpp                   分派核心 + curated handler + JNI + 实体绑定
+
+  需要 lead 改（写域之外，且不在本 brick 伪造）：
+  1) native/src/host/jvm_host.cpp：bind_shadow() 里 RegisterNatives(ShadowMemory) 之后追加
+         #include "shadowdispatch.h"        // native/src/bridge 已在 host include path
+         const int n = mc_shadow_dispatch_bind_jni(env_);
+         std::fprintf(stderr, "[host] ShadowDispatch natives bound (%d, table=%u)\n",
+                      n, mc_shadow_dispatch_table_size());
+     类不在 classpath 时返回 0（不阻断启动）；JNI 符号已导出，load 模式无需注册也能解析。
+     （实测 host 模式注册 15 个 native：8 个 return 类型 dispatch + nV + bind/unbind +
+       sigHashOf/tableFingerprint/tableSize/implementedCount）
+  2) scripts/verify.sh 第 11 步过时断言（见 §6）。
+  3) 后续（下一块，未做）：实体池槽 → 影子 Entity 的自动绑定路径；目前需调用方
+     ShadowDispatch.bindEntity(entity.shadowPtr(), slot)（未绑定会明确抛 IllegalStateException）。
+  4) 生产树 out/real/named（200 类）已由本次生成器重新生成并通过 javac 0 warning；
+     其 C 类方法也走 dispatch，但不在 curated 表的 id 会得到"unknown methodId + 需要同源生成"
+     的明确错误（不会返回假值）。要让生产树全部 C 方法都有元数据，可用 --dispatch-out 对
+     生产树再生成一张更大的表（表大小约 ×2，native 侧只 include 一张表，需先确定"哪张表是
+     生产表"——本 brick 采用 curated 树表作为生产表）。
+
+--------------------------------------------------------------------------------
+ 8. 关键文件/证据索引
+--------------------------------------------------------------------------------
+  设计+用法：tools/codegen/gen-nms/README.md §8
+  实现：      tools/codegen/gen-nms/src/gen_nms/ShadowGenerator.java（dispatch plan/table 生成）
+              native/src/bridge/shadowdispatch.cpp（O(1) 查表/校验/handler/JNI/绑定）
+  生成物：    tools/codegen/gen-nms/out/cpp/shadow_dispatch_table.h（2159 表项 + switch）
+  实跑证据：  reports/86-shadow-dispatch-e2e.txt（host 43 / load 42 断言）
+              reports/81-shadow-memory-e2e.txt（0.25 ns 0-JNI 基线，回归 PASS）
+              reports/82-real-classes-build.txt（javac 0 error/0 warning）
+              reports/83-shadow-runtime-e2e.txt（PASS）/ reports/84-mixin-selftest-runtime.txt（37/37）
+  门禁：      build/ci-logs/{14,17,18,22,23}-*.log

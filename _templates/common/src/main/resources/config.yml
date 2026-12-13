@@ -1,0 +1,11 @@
+# {{PLUGIN_NAME}} 配置文件
+# 修改后执行 /{{CMD}} reload 或重启服务器生效
+
+# 是否输出调试日志
+debug: false
+
+# 消息文本（支持 & 颜色代码）
+messages:
+  prefix: "&8[&e{{PLUGIN_NAME}}&8] "
+  no-permission: "&c你没有权限执行该命令。"
+  reloaded: "&a配置已重载。"

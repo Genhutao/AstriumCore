@@ -1,0 +1,24 @@
+tiny	2	0	intermediary	named
+c	net/minecraft/class_1	net/minecraft/world/level/Level
+	f	J	field_1	ticks
+	f	Ljava/lang/String;	field_2	name
+	f	Z	field_5	isClientSide
+	m	()J	method_1	getTicks
+	m	()Ljava/lang/String;	method_2	getName
+	m	()Z	method_3	isRunning
+	m	()Lnet/minecraft/class_1;	method_4	getLevel
+	m	()V	method_8	tick
+c	net/minecraft/class_2	net/minecraft/world/level/LevelReader
+	m	()Lnet/minecraft/class_1;	method_4	getLevel
+c	net/minecraft/class_3	net/minecraft/world/level/LevelAccessor
+	m	()Lnet/minecraft/class_1;	method_4	getLevel
+	m	(Lnet/minecraft/class_1;)V	method_6	setLevel
+c	net/minecraft/class_4	net/minecraft/server/level/ServerLevel
+	f	I	field_3	dimension
+	m	()I	method_7	getDimension
+	m	()V	method_8	tick
+c	net/minecraft/class_5	net/minecraft/server/MinecraftServer
+	f	Lnet/minecraft/class_1;	field_4	level
+	m	()Lnet/minecraft/class_1;	method_9	getLevel
+	m	(Lnet/minecraft/class_1;)V	method_10	setLevel
+	m	()Z	method_11	isRunning

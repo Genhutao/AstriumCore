@@ -1,0 +1,423 @@
+{
+  "schema": 1,
+  "note": "P3-06 缺口门禁允许清单：只收录「逐条复核过、确属契约语义」的静默假值 / 空实现。新增项必须写理由；能用注释就地说明的优先用注释（本清单是 java/** 只读任务的替代说明载体）。门禁会：静默假值未登记 → FAIL；空实现未登记 → WARN；过期条目 → WARN 提醒清理。",
+  "silent_fake_returns": [
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/CommandExecutionSelfTest.java",
+      "method": "isPermissionSet",
+      "value": "return false;",
+      "justification": "自测/探针用 CommandSender 测试替身：无权限子系统，返回“无权限 / 空集合”是测试语义（非产品路径）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/CommandExecutionSelfTest.java",
+      "method": "isPermissionSet",
+      "value": "return false;",
+      "justification": "自测/探针用 CommandSender 测试替身：无权限子系统，返回“无权限 / 空集合”是测试语义（非产品路径）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/CommandExecutionSelfTest.java",
+      "method": "getEffectivePermissions",
+      "value": "return java.util.Collections.emptySet();",
+      "justification": "自测/探针用 CommandSender 测试替身：无权限子系统，返回“无权限 / 空集合”是测试语义（非产品路径）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/McConsoleCommandSender.java",
+      "method": "isConversing",
+      "value": "return false;",
+      "justification": "控制台命令发送者永不处于会话（Conversation）中，false 是 Bukkit 契约默认值 / 真实值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/ClearCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/GameModeCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/GiveCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/KillCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/ListCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "命令没有补全候选：返回空列表是真实值（无候选 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SayCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SayCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "命令没有补全候选：返回空列表是真实值（无候选 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SeedCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SeedCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "命令没有补全候选：返回空列表是真实值（无候选 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SpawnPointCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TeleportCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TimeCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/UnimplementedCommand.java",
+      "method": "aliases",
+      "value": "return Collections.emptyList();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/probe/CommandProbePlugin.java",
+      "method": "isPermissionSet",
+      "value": "return false;",
+      "justification": "自测/探针用 CommandSender 测试替身：无权限子系统，返回“无权限 / 空集合”是测试语义（非产品路径）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/probe/CommandProbePlugin.java",
+      "method": "isPermissionSet",
+      "value": "return false;",
+      "justification": "自测/探针用 CommandSender 测试替身：无权限子系统，返回“无权限 / 空集合”是测试语义（非产品路径）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/probe/CommandProbePlugin.java",
+      "method": "getEffectivePermissions",
+      "value": "return java.util.Collections.emptySet();",
+      "justification": "自测/探针用 CommandSender 测试替身：无权限子系统，返回“无权限 / 空集合”是测试语义（非产品路径）。"
+    },
+    {
+      "file": "java/rt/src/net/minecraftforge/eventbus/api/Event.java",
+      "method": "isCancelable",
+      "value": "return false;",
+      "justification": "Forge Event 基类默认：默认不可取消（真实 API 语义，可取消事件由子类覆盖）。"
+    },
+    {
+      "file": "java/rt/src/net/minecraftforge/eventbus/api/Event.java",
+      "method": "hasResult",
+      "value": "return false;",
+      "justification": "Forge Event 基类默认：默认无 Result（真实 API 语义，有 Result 的事件由子类覆盖）。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/configuration/MemoryConfiguration.java",
+      "method": "getParent",
+      "value": "return null;",
+      "justification": "根配置（顶层 MemoryConfiguration）没有父级，null 是真实值。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/inventory/EmptyRecipeChoice.java",
+      "method": "test",
+      "value": "return false;",
+      "justification": "空 RecipeChoice 永远匹配不到任何物品，false 是定义性真值。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getLoadBefore",
+      "value": "return Collections.emptyList();",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getLoggerPrefix",
+      "value": "return null;",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getLoadBeforePlugins",
+      "value": "return Collections.emptyList();",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getProvidedPlugins",
+      "value": "return Collections.emptyList();",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getAuthors",
+      "value": "return Collections.emptyList();",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getContributors",
+      "value": "return Collections.emptyList();",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getDescription",
+      "value": "return null;",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getWebsite",
+      "value": "return null;",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getPermissions",
+      "value": "return Collections.emptyList();",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/PluginDescriptionFile.java",
+      "method": "getPrefix",
+      "value": "return null;",
+      "justification": "plugin.yml manifest 缺该段数据源：按 Bukkit 契约返回空/null（文件内「无数据源：空/null（不编造）」分节声明），不是对已有数据的伪装。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/java/JavaPlugin.java",
+      "method": "onCommand",
+      "value": "return false;",
+      "justification": "JavaPlugin#onCommand 默认返回 false（未处理命令）——Bukkit 契约默认实现，真实值。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/java/JavaPlugin.java",
+      "method": "onTabComplete",
+      "value": "return Collections.emptyList();",
+      "justification": "JavaPlugin#onTabComplete 默认返回空列表（无补全）——Bukkit 契约默认实现，真实值。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/java/JavaPlugin.java",
+      "method": "getDefaultWorldGenerator",
+      "value": "return null;",
+      "justification": "插件未声明自定义世界/群系生成器 → null（Bukkit 契约：null = 使用服务端默认），真实值。"
+    },
+    {
+      "file": "java/rt/src/org/bukkit/plugin/java/JavaPlugin.java",
+      "method": "getDefaultBiomeProvider",
+      "value": "return null;",
+      "justification": "插件未声明自定义世界/群系生成器 → null（Bukkit 契约：null = 使用服务端默认），真实值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ComponentValueImpls.java",
+      "method": "lines",
+      "value": "return Collections.emptyList();",
+      "justification": "原型默认 minecraft:lore 的真空值：NMS 探针导出全部 1504 个有原型的物品 lore=[]（export_item_components.py 断言），NMS ItemLore.EMPTY.lines=0 亦由探针断言 —— 空列表是真实默认值，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ComponentValueImpls.java",
+      "method": "styledLines",
+      "value": "return Collections.emptyList();",
+      "justification": "同上：lore 空默认的 styled 视图（0 行），真实值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ComponentValueImpls.java",
+      "method": "enchantments",
+      "value": "return Collections.emptyMap();",
+      "justification": "原型默认 minecraft:enchantments 的真空表：NMS 探针导出全部物品 enchantments={}（1504/1504），ItemEnchantments.EMPTY.size=0 由探针断言 —— 空表是真实默认值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ComponentValueImpls.java",
+      "method": "hideTooltip",
+      "value": "return false;",
+      "justification": "原型默认 minecraft:tooltip_display 的空默认：NMS 探针导出全部物品 tooltip_display={}，TooltipDisplay.DEFAULT.hideTooltip=false 由探针断言 —— false 是真实默认值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ComponentValueImpls.java",
+      "method": "hiddenComponents",
+      "value": "return Collections.emptySet();",
+      "justification": "同上：TooltipDisplay.DEFAULT.hiddenComponents.size=0（探针断言），空集是真实默认值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/TabTrimSelfTest.java",
+      "method": "isPermissionSet",
+      "value": "return false;",
+      "justification": "TabTrimSelfTest 的测试替身 CommandSender（Permissible 桩）没有权限附件子系统：isPermissionSet 表示「该权限未被显式设置」，false 是真实语义，不是产品路径的静默假值（该替身只用于 OP/非 OP 两种权限视角的补全断言）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/TabTrimSelfTest.java",
+      "method": "isPermissionSet",
+      "value": "return false;",
+      "justification": "同上（Permission 重载）：测试替身没有显式权限集合，isPermissionSet=false 是契约默认值，不是产品路径。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/TabTrimSelfTest.java",
+      "method": "getEffectivePermissions",
+      "value": "return java.util.Collections.emptySet();",
+      "justification": "TabTrimSelfTest 的测试替身没有权限附件，所以有效权限集合确实为空（空集是真实值，不是占位假值）；权限判定由 hasPermission 的真实默认值语义单独实现。"
+    }
+  ],
+  "empty_impls": [
+    {
+      "file": "java/rt/src/com/mcchajian/rt/entity/McEntity.java",
+      "signatures": [
+        "broadcastHurtAnimation(java.util.Collection<org.bukkit.entity.Player>)",
+        "clearResourcePacks()",
+        "clearTitle()",
+        "closeDialog()",
+        "deleteMessage(net.kyori.adventure.chat.SignedMessage)",
+        "deleteMessage(net.kyori.adventure.chat.SignedMessage.Signature)",
+        "hideBossBar(net.kyori.adventure.bossbar.BossBar)",
+        "openBook(net.kyori.adventure.inventory.Book)",
+        "openBook(net.kyori.adventure.inventory.Book.Builder)",
+        "playEffect(org.bukkit.EntityEffect)",
+        "playSound(net.kyori.adventure.sound.Sound)",
+        "playSound(net.kyori.adventure.sound.Sound,double,double,double)",
+        "playSound(net.kyori.adventure.sound.Sound,net.kyori.adventure.sound.Sound.Emitter)",
+        "removeResourcePacks(java.lang.Iterable<java.util.UUID>)",
+        "removeResourcePacks(java.util.UUID,java.util.UUID[])",
+        "removeResourcePacks(net.kyori.adventure.resource.ResourcePackInfoLike,net.kyori.adventure.resource.ResourcePackInfoLike[])",
+        "removeResourcePacks(net.kyori.adventure.resource.ResourcePackRequest)",
+        "removeResourcePacks(net.kyori.adventure.resource.ResourcePackRequestLike)",
+        "resetTitle()",
+        "sendActionBar(net.kyori.adventure.text.Component)",
+        "sendActionBar(net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(java.lang.String)",
+        "sendMessage(java.lang.String[])",
+        "sendMessage(java.util.UUID,java.lang.String)",
+        "sendMessage(java.util.UUID,java.lang.String[])",
+        "sendMessage(net.kyori.adventure.chat.SignedMessage,net.kyori.adventure.chat.ChatType.Bound)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.Component)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.Component,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.ComponentLike,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.Component)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.Component,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.ComponentLike,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.text.Component)",
+        "sendMessage(net.kyori.adventure.text.Component,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.text.Component,net.kyori.adventure.chat.ChatType.Bound)",
+        "sendMessage(net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(net.kyori.adventure.text.ComponentLike,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.text.ComponentLike,net.kyori.adventure.chat.ChatType.Bound)",
+        "sendMessage(net.md_5.bungee.api.chat.BaseComponent)",
+        "sendMessage(net.md_5.bungee.api.chat.BaseComponent[])",
+        "sendPlainMessage(java.lang.String)",
+        "sendPlayerListFooter(net.kyori.adventure.text.Component)",
+        "sendPlayerListFooter(net.kyori.adventure.text.ComponentLike)",
+        "sendPlayerListHeader(net.kyori.adventure.text.Component)",
+        "sendPlayerListHeader(net.kyori.adventure.text.ComponentLike)",
+        "sendPlayerListHeaderAndFooter(net.kyori.adventure.text.Component,net.kyori.adventure.text.Component)",
+        "sendPlayerListHeaderAndFooter(net.kyori.adventure.text.ComponentLike,net.kyori.adventure.text.ComponentLike)",
+        "sendResourcePacks(net.kyori.adventure.resource.ResourcePackInfoLike,net.kyori.adventure.resource.ResourcePackInfoLike[])",
+        "sendResourcePacks(net.kyori.adventure.resource.ResourcePackRequest)",
+        "sendResourcePacks(net.kyori.adventure.resource.ResourcePackRequestLike)",
+        "sendRichMessage(java.lang.String)",
+        "sendRichMessage(java.lang.String,net.kyori.adventure.text.minimessage.tag.resolver.TagResolver[])",
+        "sendTitlePart(net.kyori.adventure.title.TitlePart<T>,T)",
+        "showBossBar(net.kyori.adventure.bossbar.BossBar)",
+        "showDialog(net.kyori.adventure.dialog.DialogLike)",
+        "showTitle(net.kyori.adventure.title.Title)",
+        "stopSound(net.kyori.adventure.sound.Sound)",
+        "stopSound(net.kyori.adventure.sound.SoundStop)"
+      ],
+      "justification": "Paper 语义：Entity（非 Player）没有客户端消息通道，Adventure Audience 的发送/标题/BossBar/资源包等方法对 Entity 是标准 no-op（McPlayer 才真实下发）。这批是 Entity 接口实现，空方法即正确语义；登记为已知项，防止新增同类空实现。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/entity/McItem.java",
+      "signatures": [
+        "broadcastHurtAnimation(java.util.Collection<org.bukkit.entity.Player>)",
+        "clearResourcePacks()",
+        "clearTitle()",
+        "closeDialog()",
+        "deleteMessage(net.kyori.adventure.chat.SignedMessage)",
+        "deleteMessage(net.kyori.adventure.chat.SignedMessage.Signature)",
+        "hideBossBar(net.kyori.adventure.bossbar.BossBar)",
+        "openBook(net.kyori.adventure.inventory.Book)",
+        "openBook(net.kyori.adventure.inventory.Book.Builder)",
+        "playEffect(org.bukkit.EntityEffect)",
+        "playSound(net.kyori.adventure.sound.Sound)",
+        "playSound(net.kyori.adventure.sound.Sound,double,double,double)",
+        "playSound(net.kyori.adventure.sound.Sound,net.kyori.adventure.sound.Sound.Emitter)",
+        "removeResourcePacks(java.lang.Iterable<java.util.UUID>)",
+        "removeResourcePacks(java.util.UUID,java.util.UUID[])",
+        "removeResourcePacks(net.kyori.adventure.resource.ResourcePackInfoLike,net.kyori.adventure.resource.ResourcePackInfoLike[])",
+        "removeResourcePacks(net.kyori.adventure.resource.ResourcePackRequest)",
+        "removeResourcePacks(net.kyori.adventure.resource.ResourcePackRequestLike)",
+        "resetTitle()",
+        "sendActionBar(net.kyori.adventure.text.Component)",
+        "sendActionBar(net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(java.lang.String)",
+        "sendMessage(java.lang.String[])",
+        "sendMessage(java.util.UUID,java.lang.String)",
+        "sendMessage(java.util.UUID,java.lang.String[])",
+        "sendMessage(net.kyori.adventure.chat.SignedMessage,net.kyori.adventure.chat.ChatType.Bound)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.Component)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.Component,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(net.kyori.adventure.identity.Identified,net.kyori.adventure.text.ComponentLike,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.Component)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.Component,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(net.kyori.adventure.identity.Identity,net.kyori.adventure.text.ComponentLike,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.text.Component)",
+        "sendMessage(net.kyori.adventure.text.Component,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.text.Component,net.kyori.adventure.chat.ChatType.Bound)",
+        "sendMessage(net.kyori.adventure.text.ComponentLike)",
+        "sendMessage(net.kyori.adventure.text.ComponentLike,net.kyori.adventure.audience.MessageType)",
+        "sendMessage(net.kyori.adventure.text.ComponentLike,net.kyori.adventure.chat.ChatType.Bound)",
+        "sendMessage(net.md_5.bungee.api.chat.BaseComponent)",
+        "sendMessage(net.md_5.bungee.api.chat.BaseComponent[])",
+        "sendPlainMessage(java.lang.String)",
+        "sendPlayerListFooter(net.kyori.adventure.text.Component)",
+        "sendPlayerListFooter(net.kyori.adventure.text.ComponentLike)",
+        "sendPlayerListHeader(net.kyori.adventure.text.Component)",
+        "sendPlayerListHeader(net.kyori.adventure.text.ComponentLike)",
+        "sendPlayerListHeaderAndFooter(net.kyori.adventure.text.Component,net.kyori.adventure.text.Component)",
+        "sendPlayerListHeaderAndFooter(net.kyori.adventure.text.ComponentLike,net.kyori.adventure.text.ComponentLike)",
+        "sendResourcePacks(net.kyori.adventure.resource.ResourcePackInfoLike,net.kyori.adventure.resource.ResourcePackInfoLike[])",
+        "sendResourcePacks(net.kyori.adventure.resource.ResourcePackRequest)",
+        "sendResourcePacks(net.kyori.adventure.resource.ResourcePackRequestLike)",
+        "sendRichMessage(java.lang.String)",
+        "sendRichMessage(java.lang.String,net.kyori.adventure.text.minimessage.tag.resolver.TagResolver[])",
+        "sendTitlePart(net.kyori.adventure.title.TitlePart<T>,T)",
+        "showBossBar(net.kyori.adventure.bossbar.BossBar)",
+        "showDialog(net.kyori.adventure.dialog.DialogLike)",
+        "showTitle(net.kyori.adventure.title.Title)",
+        "stopSound(net.kyori.adventure.sound.Sound)",
+        "stopSound(net.kyori.adventure.sound.SoundStop)"
+      ],
+      "justification": "Paper 语义：Item 实体（掉落物）不接收客户端消息，Adventure Audience 的发送/标题/BossBar/资源包等方法对 Item 是标准 no-op；登记为已知项，防止新增同类空实现。"
+    },
+    {
+      "file": "native/src/net/acceptor.cpp",
+      "signatures": [
+        "astrium_player_move(PlaySlotPtr&,double,double,double)"
+      ],
+      "justification": "逐条复核：该空实现是接口契约允许的空操作（无副作用、无返回值），登记为已知项。"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+paper_whash=0x993B81BCC9028257
+cpp_state_hash=0x1194D730C7995FD2
+cpp_str_hash=0x993B81BCC9028257
+chunks=16
+blocks=262144
