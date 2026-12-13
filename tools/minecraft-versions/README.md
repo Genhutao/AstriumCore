@@ -18,6 +18,30 @@ python -B tools/minecraft-versions/verify_references.py `
 
 53 个版本均保留已校验的官方 JAR 和版本元数据；这不等于每版均已运行 PLAY 验收。对已经执行的联机用例，按各用例报告记录 Java、实际使用的 Astrium 制品和存档校验信息。复测游戏行为时使用独立副本，不写入源存档；1.13 方块状态扁平化、1.18 高度扩展和 1.20.2 登录后配置阶段须分别保留同版本输入和证据。测试端点使用本机回环地址。
 
+## 1.13 / protocol 393 ViaProxy 探针（预备）
+
+`play393.py` 是独立的线协议诊断工具，不修改现有 340 探针。实现以 [ViaVersion 1.13 chunk serializer](https://raw.githubusercontent.com/ViaVersion/ViaVersion/deab6a0caca366c447be35a25f2b1b84703593d1/api/src/main/java/com/viaversion/viaversion/api/type/types/chunk/ChunkType1_13.java)、[1.13 section serializer](https://raw.githubusercontent.com/ViaVersion/ViaVersion/deab6a0caca366c447be35a25f2b1b84703593d1/api/src/main/java/com/viaversion/viaversion/api/type/types/chunk/ChunkSectionType1_13.java) 与 [393 protocol history](https://c4k3.github.io/wiki.vg/Protocol_History.html#1.10.1#1) 为参考；1.13 chunk 格式不含后续版本的 heightmap。运行前需要已启动两个不同回环端口的 ViaProxy 3.5.0 前端：两个前端均以 offline/no-auth 模式连接各自的 1.21.11 / 774 后端，其中一端是 Mojang 控制后端，另一端是 Astrium。先检查两端隔离副本与后端启动记录；本工具不会替你启动代理或服务端。Mojang 1.13 JAR 在本流程中用于核验固定身份，不会由该命令运行；官方 1.13 GUI 验收另列。
+
+```powershell
+$batch = 'build/tmp/minecraft-versions'
+python -B tools/minecraft-versions/play393.py `
+    --mojang-frontend 27891 --astrium-frontend 27892 --timeout 90 `
+    --output "$batch/translated-393-wire-retest.json" `
+    --via-jar 'J:/MC-chajian/build/minecraft-versions/translation/v3.5.0/1.21.11/ViaProxy-3.5.0.jar' `
+    --java 'F:/JDK21/jdk-21.0.3+9/bin/java.exe' `
+    --mojang-113-client-jar 'J:/MC-chajian/build/tmp/minecraft-versions/references/1.13/client.jar' `
+    --mojang-113-server-jar 'J:/MC-chajian/build/tmp/minecraft-versions/references/1.13/server.jar'
+```
+
+报告的 evidence scope 是 `protocol-393 LOGIN+PLAY wire probe; not official GUI`。现有测试只使用离线 transcript 与构造帧：测试通过不能说明真实 Mojang/Astrium 后端登录通过。PLAY 判据要求 Join Game、teleport confirm、full chunk 的 1.13 方块状态解析、Keep Alive 往返以及发出移动后仍收到后续 Keep Alive；单凭该后续帧不证明服务端接受了坐标移动。正式真实验收需在报告内同时保留两端结果、后端运行版本/构建身份及隔离世界身份，并另外做官方客户端 GUI 验收。
+
+运行离线测试（不连接网络服务端）：
+
+```powershell
+python -B -m unittest discover -s tools/minecraft-versions -p 'test_play393.py'
+python -B -m unittest discover -s tools/minecraft-versions -p 'test_viaproxy.py'
+```
+
 ## 验收记录
 
 | 记录项 | 验证内容 |
@@ -38,6 +62,7 @@ python -B tools/minecraft-versions/verify_references.py `
 | 53 个正式版经 ViaProxy 到 1.21.11 | 涵盖 41 个协议号。逐协议实测状态和 Pong，后端保持同一 AstriumCore 774 实例 | [状态验收](../../build/tmp/minecraft-versions/release-status-01/report.json) |
 | 1.12.2 原生 340 | 原版 GUI 与外部模组直连 C++ 监听器，核对旁观模式、真实存档区块、位置确认、心跳和存档哈希 | [GUI 验收](../../build/tmp/minecraft-versions/native-340-gui-05/result.json) · [协议探针](../../build/tmp/minecraft-versions/native-340-wire-02/result.json) |
 | 1.12.2 经 ViaProxy 到 1.21.11 | 340 协议探针在 Mojang、Astrium 两端均完成登录、区块接收、位置确认和心跳 | [配对报告](../../build/tmp/minecraft-versions/translated-340-02/report.json) |
+| 1.13 / protocol 393 探针 | 已新增独立的 LOGIN/PLAY 线协议探针、393 区块解析及离线 transcript 测试；这只证明解析器和测试替身的预期行为，不表示真实代理/后端或官方 GUI 验收已通过。探针还会校验 Mojang 1.13 JAR 与 ViaProxy 3.5.0 身份，并从 pin 制品确认 1.13→393 映射 | [探针与离线测试](play393.py) · [测试](test_play393.py) |
 | 1.21.11 原生 774 | 保留官方客户端到 Astrium、Paper、CraftBukkit 的双向帧及回声记录；用支持 778 的同一构建复验双客户端 PLAY、区块与玩家保存，默认监听仍拒绝 340/778 登录 | [三端验收](<../../docs/10轮三端流量验收记录.md>) · [回声验收](<../../tests/astrium-echo/README.md>) · [同构建 774 对照](<../../build/tmp/server-play-bench/native-778-774-regression-01/summary.json>) · [默认端口分流](<../../build/tmp/server-play-bench/native-778-774-gate-01/astrium/result.json>) |
 | 26.4 官方客户端对 Mojang | Java 25 原版客户端加载外部模组后加入 Mojang；C++ 登录、配置、PLAY 与地形编码各有原版编解码器复核 | [Mojang GUI](../../build/tmp/minecraft-versions/official-26-4-gui-04/result.json) · [778 登录](../../native/tests/modern778_verify.py) · [778 配置](../../native/tests/modern778_config_verify.py) · [778 PLAY](../../native/tests/modern778_play_verify.py) |
 | 26.4 原生 778，超平坦 | 官方客户端不经 ViaProxy 直连，实读 5×5 存档区块；旁观、移动、心跳、正常退出及全部 29 个源世界文件哈希验证通过 | [GUI 验收](<../../build/tmp/minecraft-versions/native-778-direct-02/result.json>) · [宿主退出](<../../build/tmp/minecraft-versions/native-778-direct-host-02/result.json>) · [普通地形版构建的超平坦回归](<../../build/tmp/minecraft-versions/native-778-flat-regression-03/result.json>) |
