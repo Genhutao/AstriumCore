@@ -1,12 +1,14 @@
 package com.mcchajian.rt.bukkit;
 
 import com.mcchajian.rt.BlockRegistry;
+import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.WorldView;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.logging.Logger;
 
 import org.bukkit.Location;
@@ -326,40 +328,36 @@ public final class BukkitBridge {
     // P5：最小只读 BlockData 壳（Block.getBlockData / World.getBlockData）
     // ------------------------------------------------------------------
 
-    /**
-     * P5：按 {@link Material} 构造<b>最小只读 {@link BlockData} 壳</b>。
-     *
-     * <p><b>不假造数据</b>：本壳只镜像世界直读得到的 Material——
-     * {@link BlockData#getMaterial()} 返回真实值、{@link BlockData#clone()} 返回同材质壳；
-     * 需要方块属性（{@code getAsString}/{@code matches}/…）的方法明确抛
-     * {@link UnsupportedOperationException}，因为当前 state→Material 映射<b>不含</b>属性信息，
-     * 编造属性字符串就是假数据。
-     *
-     * <p>用 {@link Proxy} 而非手写实现类：{@code BlockData} 是生成接口（30+ 方法），
-     * 手写类会把 30 个 UOE 桩写进本仓（审计口径下反而抬高桩数），Proxy 只新增 1 个
-     * 分派器（本方法体）。
-     *
-     * @param material 真实 Material（非 null）
-     * @return 只读最小 BlockData 壳（永不 null）
-     */
-    public static BlockData blockDataOf(final Material material) {
-        if (material == null) {
-            throw new IllegalArgumentException("material == null");
-        }
+    /** Read-only Bukkit view of the exact registered block state. */
+    public static BlockData blockDataOf(final int stateId) {
         return (BlockData) Proxy.newProxyInstance(
                 BlockData.class.getClassLoader(),
                 new Class<?>[] {BlockData.class},
-                new BlockDataHandler(material));
+                new BlockDataHandler(stateId, materialOfState(stateId)));
     }
 
-    /**
-     * B1（task-114）：{@link Block#setBlockData(BlockData)} 的实现桥——取最小壳里镜像的
-     * 真实 {@link Material}（{@link #blockDataOf(Material)} 构造的壳永远返回真实值；
-     * 其它实现则直接问 {@link BlockData#getMaterial()}）。不做属性映射、不编造。
-     *
-     * @param data 方块数据（非 null）
-     * @return 对应的真实 Material
-     */
+    // Constructed only when a plugin requests serialization. The native registry is immutable.
+    private static final class BlockStateStrings {
+        private static final AtomicReferenceArray<String> CACHE =
+                new AtomicReferenceArray<>(BlockRegistry.STATE_COUNT);
+
+        private static String get(final int stateId) {
+            if (stateId < 0 || stateId >= CACHE.length()) {
+                return get(0); // Same out-of-range AIR fallback as BlockRegistry.
+            }
+            final String cached = CACHE.get(stateId);
+            if (cached != null) {
+                return cached;
+            }
+            final String text = NativeBridge.blockStateString(stateId);
+            if (text == null) {
+                throw new IllegalStateException("Cannot serialize registered block state " + stateId);
+            }
+            return CACHE.compareAndSet(stateId, null, text) ? text : CACHE.get(stateId);
+        }
+    }
+
+    /** Existing write-side compatibility: foreign BlockData is read through its Bukkit API. */
     public static Material materialOfData(final BlockData data) {
         if (data == null) {
             throw new IllegalArgumentException("data == null");
@@ -367,11 +365,13 @@ public final class BukkitBridge {
         return data.getMaterial();
     }
 
-    /** 最小 BlockData 壳的自省：getMaterial/clone/toString/hashCode/equals 真实，其余 UOE。 */    private static final class BlockDataHandler implements InvocationHandler {
+    private static final class BlockDataHandler implements InvocationHandler {
 
+        private final int stateId;
         private final Material material;
 
-        BlockDataHandler(final Material material) {
+        BlockDataHandler(final int stateId, final Material material) {
+            this.stateId = stateId;
             this.material = material;
         }
 
@@ -381,7 +381,10 @@ public final class BukkitBridge {
                 case "getMaterial":
                     return material;
                 case "clone":
-                    return blockDataOf(material);
+                    return blockDataOf(stateId);
+                case "getAsString":
+                    // World states are complete snapshots, not partially specified text parses.
+                    return BlockStateStrings.get(stateId);
                 case "toString":
                     return "McBlockData{" + material + "}";
                 case "hashCode":
@@ -389,10 +392,7 @@ public final class BukkitBridge {
                 case "equals":
                     return Boolean.valueOf(proxy == (args != null && args.length == 1 ? args[0] : null));
                 default:
-                    // 铁律：属性未镜像 -> 明确未实现，绝不编造属性值
-                    throw new UnsupportedOperationException(
-                            "not implemented: BlockData." + method.getName()
-                                    + " (最小壳只镜像 Material，未镜像方块属性)");
+                    throw new UnsupportedOperationException("not implemented: BlockData." + method.getName());
             }
         }
     }

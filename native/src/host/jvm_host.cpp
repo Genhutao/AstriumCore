@@ -27,6 +27,7 @@
 #include "attrs.h" // P1-12：mc_attrs_biome / mc_attrs_biome_name（群系数据）
 #include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
 #include "mcchajian/bridge/natives.h"
+#include "mcchajian/registry/state.h"
 #include "shadowmem.h"
 #include "shadowdispatch.h"
 
@@ -71,6 +72,14 @@ extern "C" int mc_combat_restore_health(int slot, double health, int was_killed)
 extern "C" void mc_bridge_set_host_player_slot_provider(int (*fn)(int entity_id));
 
 namespace mcchajian::host {
+namespace {
+std::atomic<bool> g_shutdown_requested{false};
+}
+
+bool shutdown_requested() noexcept {
+    return g_shutdown_requested.load(std::memory_order_relaxed);
+}
+
 namespace {
 
 #if defined(_WIN32)
@@ -1523,6 +1532,28 @@ jint JNICALL mc_jni_worldBiomeAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
     MC_JNI_GUARD_END(env, "mc_jni_worldBiomeAt", 0)
 }
 
+void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
+    g_shutdown_requested.store(true, std::memory_order_relaxed);
+}
+
+jstring JNICALL mc_jni_blockStateString(JNIEnv* env, jclass, jint state) {
+    MC_JNI_GUARD_BEGIN
+    char text[256];
+    const int size = mc_reg_state_string(static_cast<std::uint32_t>(state), text, sizeof(text));
+    if (size < 0) {
+        return nullptr;
+    }
+    if (static_cast<std::size_t>(size) < sizeof(text)) {
+        return env->NewStringUTF(text);
+    }
+    std::vector<char> full(static_cast<std::size_t>(size) + 1);
+    if (mc_reg_state_string(static_cast<std::uint32_t>(state), full.data(), full.size()) != size) {
+        return nullptr;
+    }
+    return env->NewStringUTF(full.data());
+    MC_JNI_GUARD_END(env, "mc_jni_blockStateString", nullptr)
+}
+
 jobject JNICALL mc_jni_worldBiomeKey(JNIEnv* env, jclass, jint biome_id) {
     MC_JNI_GUARD_BEGIN
     HostWorldData* const wd = world_data_for_java(env, "worldBiomeKey(int)");
@@ -2416,6 +2447,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("sendPlayPluginMessage"), const_cast<char*>("(ILjava/lang/String;[B)V"), to_jni_fn(&mc_jni_sendPlayPluginMessage)},
         // P1-12：世界群系 / 光照（数据源 = store + attrs side 表 + light BFS 引擎）
         {const_cast<char*>("worldBiomeAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBiomeAt)},
+        {const_cast<char*>("requestShutdown"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_requestShutdown)},
+        {const_cast<char*>("blockStateString"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_blockStateString)},
         {const_cast<char*>("worldBiomeKey"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBiomeKey)},
         {const_cast<char*>("worldSkyLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldSkyLightAt)},
         {const_cast<char*>("worldBlockLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBlockLightAt)},

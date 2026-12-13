@@ -11,6 +11,7 @@ import com.mcchajian.rt.store.StoreView;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.event.block.BlockPlaceEvent;
 
 /**
@@ -67,6 +68,14 @@ public final class P0bSelfTest {
                 + " (" + pass + "/" + total + ")");
     }
 
+    private static void checkBlockData(final String label, final BlockData data, final String expected) {
+        final String text = data.getAsString();
+        check("block-data-" + label, data.getMaterial() == Material.GRASS_BLOCK
+                        && expected.equals(text) && expected.equals(data.getAsString(false))
+                        && expected.equals(data.getAsString(true)) && expected.equals(data.clone().getAsString()),
+                "actual=" + text + " expected=" + expected);
+    }
+
     @SuppressWarnings({"deprecation", "removal"})
     private static void run() {
         final boolean attached = StoreView.isAttached();
@@ -104,6 +113,29 @@ public final class P0bSelfTest {
                 "getState().getType()=" + grassSnap.getType());
         checkIfAttached("grass-snapshot-state-id", stateIdOf(grassSnap) == 9,
                 "getState().getStateId()=" + stateIdOf(grassSnap) + " expect=9");
+
+        // Both grass states share a Material but must serialize as distinct snapshots.
+        final String[] expectedStates = {"minecraft:grass_block[snowy=true]",
+                "minecraft:grass_block[snowy=false]"};
+        for (int i = 0; i < expectedStates.length; i++) {
+            final int state = grassState - 1 + i;
+            final String expected = expectedStates[i];
+            final BlockData snapshot = new McBlockState(null, X, Y, Z, state).getBlockData();
+            checkBlockData("snapshot-" + state, snapshot, expected);
+            if (attached) {
+                writeState(X, Y, Z, state);
+                checkBlockData("block-" + state, grass.getBlockData(), expected);
+                checkBlockData("world-coordinates-" + state,
+                        grass.getWorld().getBlockData(X, Y, Z), expected);
+                checkBlockData("world-location-" + state,
+                        grass.getWorld().getBlockData(grass.getLocation()), expected);
+            }
+        }
+        if (attached) {
+            writeState(X, Y, Z, grassState - 1);
+            checkBlockData("snapshot-after-world-change", grassSnap.getBlockData(), expectedStates[1]);
+            writeState(X, Y, Z, grassState);
+        }
 
         // ---------------------------------------------------------------- 3) update() 真的写回世界
         final BlockState upd = grass.getState();

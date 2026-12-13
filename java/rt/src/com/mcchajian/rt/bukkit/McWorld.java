@@ -945,11 +945,10 @@ public final class McWorld implements org.bukkit.World {
         return p0 == null ? null : getBlockData(p0.getBlockX(), p0.getBlockY(), p0.getBlockZ());
     }
     @Override public org.bukkit.block.data.BlockData getBlockData(int p0, int p1, int p2) {
-        // implemented: 0-JNI 直读 state（StoreView 挂载优先，否则 64³ WorldView）→ Material → 最小 BlockData 壳
         final int state = com.mcchajian.rt.store.StoreView.isAttached()
                 ? com.mcchajian.rt.store.StoreView.getState(p0, p1, p2)
                 : com.mcchajian.rt.WorldView.rawState(p0, p1, p2);
-        return BukkitBridge.blockDataOf(BukkitBridge.materialOfState(state));
+        return BukkitBridge.blockDataOf(state);
     }
     @Override public org.bukkit.block.BlockState getBlockState(org.bukkit.Location p0) {
         // 真实实现：与 getBlockAt 同一句柄 → McBlock.getState()（McBlockState 承载真实 stateId）

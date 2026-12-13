@@ -20,6 +20,9 @@ struct mc_chunk_store;
 
 namespace mcchajian::host {
 
+// Plugins can request that the host leave its tick loop and run normal cleanup.
+bool shutdown_requested() noexcept;
+
 // ----------------------------------------------------------------------------
 //  AppCDS（Application Class Data Sharing）启动优化
 //

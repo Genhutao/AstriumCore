@@ -2601,10 +2601,10 @@ int main(int argc, char** argv) {
     auto next_tick = std::chrono::steady_clock::now();
 
     tick_guard_init();
-    if (g_net != nullptr) {
+    if (g_net != nullptr && !mcchajian::host::shutdown_requested()) {
         g_net->set_login_ready(true);
     }
-    for (int i = 0; i < opt.ticks; ++i) {
+    for (int i = 0; i < opt.ticks && !mcchajian::host::shutdown_requested(); ++i) {
         const auto tick_index = static_cast<std::uint64_t>(i);
         if (!opt.fast) {
             next_tick += tick_period;
@@ -2734,7 +2734,7 @@ int main(int argc, char** argv) {
     //   3) **每 tick 继续 upcall Bootstrap.onTick** —— EV_BLOCK2 只在 onTick 内 drain 并派发给
     //      插件；只 sleep 不 tick 会让 hold 期间零事件、事件环装满 1024 后静默丢弃（审计 #4）。
     // 因此本窗口必须在 jvm.shutdown()/mc_bridge_destroy() **之前**，且按 20 TPS 驱动 tick。
-    if (tick_budget_ok && opt.hold_seconds > 0) {
+    if (tick_budget_ok && opt.hold_seconds > 0 && !mcchajian::host::shutdown_requested()) {
         std::printf("[host] holding for %u s (net port=%u)\n", opt.hold_seconds,
                     g_net != nullptr ? static_cast<unsigned>(g_net->port()) : 0u);
         std::fflush(stdout);
@@ -2757,7 +2757,7 @@ int main(int argc, char** argv) {
         std::size_t sample_count = 0;
         const auto hold_start = hold_next;
         using HoldClock = std::chrono::steady_clock;
-        while (HoldClock::now() < deadline) {
+        while (HoldClock::now() < deadline && !mcchajian::host::shutdown_requested()) {
             const auto tick_start = (profile_hold || samples) ? HoldClock::now() : HoldClock::time_point{};
             const auto sampled_tick = hold_index;
             try {
@@ -2970,6 +2970,10 @@ int main(int argc, char** argv) {
         return 6;  // 明确降级/停机（与有序失败 4/5 区分）
     }
 
+    if (mcchajian::host::shutdown_requested()) {
+        std::printf("[host] plugin-requested shutdown complete\n");
+        return 0;
+    }
     if (tick_budget_ok) {
         std::printf("G1-OK\n");
         return 0;

@@ -743,9 +743,9 @@ public final class McServer implements Server {
         throw new UnsupportedOperationException(
                 "not implemented: McServer.isHardcore（缺服务器配置）");
     }
-    public  void shutdown() {
-        throw new UnsupportedOperationException(
-                "not implemented: McServer.shutdown（缺服务端关停实现）");
+    @Override
+    public void shutdown() {
+        com.mcchajian.rt.NativeBridge.requestShutdown();
     }
     @Override
     public  int broadcast(net.kyori.adventure.text.Component p0, java.lang.String p1) {

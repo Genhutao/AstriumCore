@@ -222,23 +222,12 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
         return new McBlock(world, x + modX(face), y + modY(face), z + modZ(face));
     }
 
-    /**
-     * P5：方块数据最小壳（{@link BlockData}）。
-     *
-     * <p>语义来源：与 {@link #getType()} 完全相同的 0-JNI 直读（挂载走 {@link StoreView}，
-     * 否则 {@link WorldView}）得到 state → {@link BukkitBridge#materialOfState} → Material，
-     * 再包成只镜像 Material 的最小 {@link BlockData} 壳（{@link BukkitBridge#blockDataOf}）。
-     * <b>不假造方块属性</b>：属性类方法（{@code getAsString}/{@code matches}/…）在该壳里抛
-     * {@link UnsupportedOperationException}，见诚实未实现清单。
-     *
-     * @return 只读最小 BlockData 壳（永不 null）
-     */
+    /** Returns a read-only snapshot of the exact state read from the world. */
     public BlockData getBlockData() {
-        // implemented: state→Material（StoreView/WorldView 直读）+ 最小只读 BlockData 壳
         final int state = StoreView.isAttached()
                 ? StoreView.getState(x, y, z)
                 : WorldView.rawState(x, y, z);
-        return BukkitBridge.blockDataOf(BukkitBridge.materialOfState(state));
+        return BukkitBridge.blockDataOf(state);
     }
 
     // ------------------------------------------------------------------

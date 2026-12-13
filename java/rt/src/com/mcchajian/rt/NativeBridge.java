@@ -268,6 +268,12 @@ public final class NativeBridge {
      */
     public static native String worldBiomeKey(int biomeId);
 
+    /** Canonical namespaced block state, including all properties, from the native registry. */
+    public static native String blockStateString(int stateId);
+
+    /** Ask the host to stop at the next tick boundary and run normal cleanup. */
+    public static native void requestShutdown();
+
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 

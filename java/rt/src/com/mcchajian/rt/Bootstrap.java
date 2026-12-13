@@ -369,23 +369,6 @@ public final class Bootstrap {
             perf[5] = System.nanoTime();
         }
 
-        // ---- 兼容层懒加载：能力注册表（默认全部不激活、零日志）----
-        // 依赖顺序由注册表保证：shadow-layer 先于 fabric-mods；Bukkit 插件与影子层无依赖
-        // （启用 --plugins 时影子树不进 classpath）。未请求的能力不会被 activate()，
-        // 因此其加载器类（PluginLoader / ModLoader / mixin / ASM 使用者）不会被类加载。
-        Bukkit.setServer(bukkitServer);
-        Bukkit.setPluginManager(bukkitPluginManager);
-        capabilityRegistry = new CapabilityRegistry();
-        capabilityRegistry.register(new ShadowLayerCapability());
-        capabilityRegistry.register(new BukkitPluginsCapability(bukkitPluginManager, bukkitServer));
-        capabilityRegistry.register(new FabricModsCapability(), ShadowLayerCapability.ID);
-        capabilityRegistry.register(new AstriumNativeCapability());
-        capabilityRegistry.activateRequested();
-        // 诊断行：有请求或显式 --capabilities / MCCHAJIAN_CAP_REPORT 时打一行；默认 0 行。
-        if (capabilityRegistry.anyRequested() || CapabilityRegistry.reportWanted()) {
-            System.out.println(capabilityRegistry.report());
-        }
-
         // P1（A-5）：default state 诊断行（新增）——必须用**非 DIRT** 材料才验得到 A-5：
         // DIRT 的 minState==defaultState==10，故既有门禁（只测 DIRT）看不见“default 退化为 min”。
         // grass_block 在 blocks.json 中 min=8、default=9：若 defaultState 退化为 minState，
@@ -394,9 +377,6 @@ public final class Bootstrap {
         // 第 7 轮 P1：本行不再经名字表（已删），直接 Material.GRASS_BLOCK →
         // BlockRegistry.stateOfMaterial（ordinal 数组 + default 表直读），仍是 9 而非 8。
         // （--probe 时用 perf[] 分段计数量注册表/Material 首次初始化成本）
-        if (perf != null) {
-            perf[6] = System.nanoTime();
-        }
         try {
             System.out.println("[reg] default grass_block="
                     + BlockRegistry.stateOfMaterial(Material.GRASS_BLOCK));
@@ -404,7 +384,7 @@ public final class Bootstrap {
             System.out.println("[reg] default grass_block=unavailable");
         }
         if (perf != null) {
-            perf[7] = System.nanoTime();
+            perf[6] = System.nanoTime();
         }
 
         // 世界块（P2）：定位 + 校验。失败只打印并跳过探针，绝不打断 G1 主流程。
@@ -454,6 +434,22 @@ public final class Bootstrap {
         // 一律短路（读 0 / 写 false、不触碰内存）。非挂载模式不退役，行为逐字不变。
         if (StoreView.isAttached()) {
             WorldView.retire();
+        }
+        if (perf != null) {
+            perf[7] = System.nanoTime();
+        }
+
+        // Enable add-ons only after both world views have been initialized.
+        Bukkit.setServer(bukkitServer);
+        Bukkit.setPluginManager(bukkitPluginManager);
+        capabilityRegistry = new CapabilityRegistry();
+        capabilityRegistry.register(new ShadowLayerCapability());
+        capabilityRegistry.register(new BukkitPluginsCapability(bukkitPluginManager, bukkitServer));
+        capabilityRegistry.register(new FabricModsCapability(), ShadowLayerCapability.ID);
+        capabilityRegistry.register(new AstriumNativeCapability());
+        capabilityRegistry.activateRequested();
+        if (capabilityRegistry.anyRequested() || CapabilityRegistry.reportWanted()) {
+            System.out.println(capabilityRegistry.report());
         }
         // Forge：RegisterCommandsEvent（mod 订阅者已登记、命令表就绪后派发一次）。
         // 只在游戏总线有订阅者时才触碰命令表 —— 默认运行不创建/不遍历命令表，零开销。
@@ -521,8 +517,8 @@ public final class Bootstrap {
             perf[11] = System.nanoTime();
             System.out.printf(java.util.Locale.ROOT,
                     "[perf] java.segments eventring_bridge=%.2f plugin_load=%.2f"
-                    + " plugin_class=%.2f register=%.2f header=%.2f capabilities=%.2f"
-                    + " registry=%.2f views=%.2f probe=%.2f hold=%.2f tail=%.2f"
+                    + " plugin_class=%.2f register=%.2f header=%.2f registry=%.2f"
+                    + " views=%.2f capabilities=%.2f probe=%.2f hold=%.2f tail=%.2f"
                     + " total=%.2f%n",
                     (perf[1] - perf[0]) / 1e6, (perf[2] - perf[1]) / 1e6,
                     (perf[3] - perf[2]) / 1e6, (perf[4] - perf[3]) / 1e6,

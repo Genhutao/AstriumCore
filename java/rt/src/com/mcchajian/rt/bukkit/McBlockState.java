@@ -105,8 +105,7 @@ public final class McBlockState implements BlockState {
 
     @Override
     public BlockData getBlockData() {
-        // 最小只读 BlockData 壳（只镜像真实 Material；属性方法明确 UOE，见 BukkitBridge）
-        return BukkitBridge.blockDataOf(getType());
+        return BukkitBridge.blockDataOf(stateId);
     }
 
     @Override
