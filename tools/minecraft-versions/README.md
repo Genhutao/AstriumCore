@@ -33,7 +33,24 @@ python -B tools/minecraft-versions/play393.py `
     --mojang-113-server-jar 'J:/MC-chajian/build/tmp/minecraft-versions/references/1.13/server.jar'
 ```
 
-报告的 evidence scope 是 `protocol-393 LOGIN+PLAY wire probe; not official GUI`。现有测试只使用离线 transcript 与构造帧：测试通过不能说明真实 Mojang/Astrium 后端登录通过。PLAY 判据要求 Join Game、teleport confirm、full chunk 的 1.13 方块状态解析、Keep Alive 往返以及发出移动后仍收到后续 Keep Alive；单凭该后续帧不证明服务端接受了坐标移动。正式真实验收需在报告内同时保留两端结果、后端运行版本/构建身份及隔离世界身份，并另外做官方客户端 GUI 验收。
+报告的 evidence scope 是 `protocol-393 LOGIN+PLAY wire probe; not official GUI`。离线测试只使用 transcript 与构造帧，不能证明真实后端登录；双端运行脚本从指定的既有测试后端副本再复制隔离实例，将所有服务绑定到 `127.0.0.1`，启动 Mojang 1.21.11 控制端、Astrium、两个独立 ViaProxy，再并行探测。它保存制品哈希、源目录/世界清单、运行日志与探针 JSON，运行后停止临时进程；源目录保持不变才算安全完成。PLAY 判据要求 Join Game、teleport confirm、full chunk 的 1.13 方块状态解析、Keep Alive 往返以及发出移动后仍收到后续 Keep Alive；单凭该后续帧不证明服务端接受了坐标移动。此线协议验收不替代官方客户端 GUI 验收。
+
+批量自动化双端验收示例（结果目录必须不存在；会完整复制两个指定的后端目录）：
+
+```powershell
+$batch = 'build/tmp/minecraft-versions'
+python -B tools/minecraft-versions/run_play393_dual.py `
+    --mojang-backend-source "$batch/translated-340-02/mojang_control/backend" `
+    --astrium-backend-source "$batch/translated-340-02/astrium/backend" `
+    --mojang-server-jar 'J:/MC-chajian/_testserver/cache/mojang_1.21.11.jar' `
+    --java 'F:/JDK21/jdk-21.0.3+9/bin/java.exe' `
+    --via-jar 'J:/MC-chajian/build/minecraft-versions/translation/v3.5.0/1.21.11/ViaProxy-3.5.0.jar' `
+    --mojang-113-client-jar 'J:/MC-chajian/build/tmp/minecraft-versions/references/1.13/client.jar' `
+    --mojang-113-server-jar 'J:/MC-chajian/build/tmp/minecraft-versions/references/1.13/server.jar' `
+    --output-dir "$batch/translated-393-dual-01"
+```
+
+`run-report.json` 汇总服务构建哈希、源目录与源世界前后摘要、临时副本摘要、端口、进程清理和探针退出码；`probe-report.json` 保存两端逐包验证结果，`logs/` 保存启动日志。终端成功条件为两端 LOGIN/PLAY 探针返回成功且源内容未改变。该脚本运行本地 C++ Astrium 和 Mojang 1.21.11 服务端的副本，**不会运行官方 1.13 服务端/客户端**。
 
 运行离线测试（不连接网络服务端）：
 
