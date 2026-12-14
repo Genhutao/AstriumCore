@@ -64,6 +64,28 @@ final class ModDependencyResolver {
                     + "'（多个 jar 提供: " + jars + "）");
         }
 
+        // 真实 id 和宿主版本优先。多个不同提供者时拒绝猜测，避免顺序决定版本。
+        Map<String, String> aliases = new LinkedHashMap<>();
+        Set<String> ambiguous = new LinkedHashSet<>();
+        for (ModMetadata mod : mods) {
+            for (String name : mod.provides) {
+                if (provided.containsKey(name) || byId.containsKey(name)) continue;
+                String previous = aliases.putIfAbsent(name, mod.id);
+                if (previous != null && !previous.equals(mod.id)) ambiguous.add(name);
+            }
+        }
+        for (ModMetadata mod : mods) {
+            mod.resolvedIds.clear();
+            if (mod.loaderType != ModLoaderType.FABRIC) continue;
+            for (String name : mod.depends.keySet()) {
+                if (ambiguous.contains(name)) {
+                    resolution.failures.putIfAbsent(mod.id, "依赖别名 '" + name + "' 有多个提供者");
+                } else if (aliases.containsKey(name)) {
+                    mod.resolvedIds.put(name, aliases.get(name));
+                }
+            }
+        }
+
         // 1) 每个 mod 自身的 loaderVersion（Forge/NeoForge）与直接依赖
         for (ModMetadata mod : mods) {
             if (resolution.failures.containsKey(mod.id)) {
@@ -88,8 +110,9 @@ final class ModDependencyResolver {
                 if (resolution.failures.containsKey(mod.id)) {
                     continue;
                 }
-                for (String depId : mod.depends.keySet()) {
-                    if (mod.optionalDeps.contains(depId)) {
+                for (String requested : mod.depends.keySet()) {
+                    String depId = mod.dependencyId(requested);
+                    if (mod.optionalDeps.contains(requested)) {
                         continue;
                     }
                     if (resolution.failures.containsKey(depId)) {
@@ -119,8 +142,9 @@ final class ModDependencyResolver {
             if (!inDegree.containsKey(mod.id)) {
                 inDegree.put(mod.id, Integer.valueOf(0));
             }
-            for (String depId : mod.depends.keySet()) {
-                if (mod.optionalDeps.contains(depId)) {
+            for (String requested : mod.depends.keySet()) {
+                String depId = mod.dependencyId(requested);
+                if (mod.optionalDeps.contains(requested)) {
                     continue;
                 }
                 if (resolution.failures.containsKey(depId)) {
@@ -190,8 +214,9 @@ final class ModDependencyResolver {
                     if (resolution.failures.containsKey(mod.id)) {
                         continue;
                     }
-                    for (String depId : mod.depends.keySet()) {
-                        if (mod.optionalDeps.contains(depId)) {
+                    for (String requested : mod.depends.keySet()) {
+                        String depId = mod.dependencyId(requested);
+                        if (mod.optionalDeps.contains(requested)) {
                             continue;
                         }
                         if (resolution.failures.containsKey(depId)) {
@@ -237,7 +262,7 @@ final class ModDependencyResolver {
             String depId = entry.getKey();
             boolean optional = mod.optionalDeps.contains(depId);
             String providedVersion = provided.get(depId);
-            ModMetadata depMod = byId.get(depId);
+            ModMetadata depMod = byId.get(mod.dependencyId(depId));
             if (providedVersion == null && depMod == null) {
                 if (optional) {
                     resolution.notes.add(mod.id + ": 可选依赖 '" + depId + "' 缺失（mandatory=false，继续）");
@@ -301,7 +326,8 @@ final class ModDependencyResolver {
         stack.add(current);
         ModMetadata mod = byId.get(current);
         if (mod != null) {
-            for (String depId : mod.depends.keySet()) {
+            for (String requested : mod.depends.keySet()) {
+                String depId = mod.dependencyId(requested);
                 if (!allowed.contains(depId)) {
                     continue;
                 }

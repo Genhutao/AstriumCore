@@ -64,6 +64,18 @@ ChunkRecordSource read_chunk_record_source(const char* path, int cx, int cz,
 using BlockVisitor = void (*)(void* ctx, int x, int y, int z, std::uint32_t block_index,
                               const char* const* keys, const char* const* vals,
                               std::uint32_t n_props);
+// 内部视图仅在当前段回调期间有效。每次 parse_palette 重新构造，
+// 借用 64 位布局原有的对齐空隙存放解析结果，避免另开缓存或跨段保留指针。
+struct PaletteEntry {
+    std::uint32_t block_index = 0xFFFFFFFFU;
+    std::uint32_t cached_state = 0xFFFFFFFFU;
+    const char* const* keys = nullptr;
+    const char* const* vals = nullptr;
+    std::uint32_t n_props = 0;
+};
+using PaletteVisitor = void (*)(void*, int, int, int, PaletteEntry&);
+int visit_palette_chunk(const char* region_dir, int cx, int cz, PaletteVisitor visit, void* ctx,
+                        mc_anvil_stats* out, const flat::Preset* flat_preset, bool* can_finish_flat);
 // Discard cached region images following a successful atomic rewrite.
 void invalidate_region_cache();
 int visit_chunk(const char* region_dir, int cx, int cz, BlockVisitor visit, void* ctx,

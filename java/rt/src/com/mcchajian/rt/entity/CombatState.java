@@ -41,19 +41,19 @@ public final class CombatState {
     // 布局常量（与 combat.h 逐字节一致；改动必须 abi+1 并同步两侧）
     // ==================================================================
 
-    /** sidecar 相对实体池基址的偏移：64 槽 × 48 B（冻结槽布局字节数）。 */
-    static final int SIDECAR_OFFSET = 64 * 48;
+    /** sidecar 相对实体池基址的偏移：512 槽 × 48 B。 */
+    static final int SIDECAR_OFFSET = 512 * 48;
     /** sidecar 头字节数。 */
     static final int HEADER_BYTES = 128;
     /** 每槽战斗 SoA 字节数。 */
     static final int SLOT_STRIDE = 80;
     /** 与实体池一致的槽数。 */
-    static final int CAPACITY = 64;
+    static final int CAPACITY = 512;
 
     /** magic：小端字节 "COMBATM1"（与 combat.h {@code MC_COMBAT_MAGIC} 一致）。 */
     static final long MAGIC = 0x314D5441424D4F43L;
     /** 布局版本（与 combat.h {@code MC_COMBAT_ABI} 一致）。 */
-    static final long ABI = 1L;
+    static final long ABI = 2L;
 
     // 头部偏移
     private static final int H_MAGIC = 0;

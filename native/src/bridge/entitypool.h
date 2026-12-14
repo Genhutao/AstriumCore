@@ -12,6 +12,10 @@
 #pragma once
 #include <cstdint>
 
+/* 实体池槽数（玩家/僵尸等非掉落物实体）。原 64 槽是人为存储上限；现扩到 512，
+ * 与战斗/ext 侧车、Java 运行时和玩家注册表同步，不再以 64 截断正常实体数量。 */
+#define MC_ENTITY_POOL_CAPACITY ((uint32_t)512u)
+
 #ifdef __cplusplus
 extern "C" {
 #endif

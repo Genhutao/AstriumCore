@@ -23,3 +23,7 @@ reference/
 
 # 世界 fixture（大文件，按需再生成）
 fixtures/*/region/
+
+# Python 缓存
+__pycache__/
+*.pyc

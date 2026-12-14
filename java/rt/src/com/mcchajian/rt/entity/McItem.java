@@ -44,12 +44,12 @@ public class McItem implements Item {
     //
     // 布局（进程内稳定；宿主在 JVM_Create 前把侧车基址写进环境变量
     // MCCHAJIAN_ITEMDROP，十进制）：
-    //   sidecar + 0       header（128 B；magic 内存字节 "ITEMDROP"、abi=2）
+    //   sidecar + 0       header（128 B；magic 内存字节 "ITEMDROP"、abi=3）
     //   sidecar + 128     core[128]  × 48 B —— **与冻结实体池槽逐字节同布局**
     //                     (+0 id / +4 type / +8 x / +16 y / +24 z / +32 health /
     //                      +40 dead / +44 reserved)
     //   sidecar + 6272    extra[128] × 64 B（itemId/count/pickupDelay/age/速度/NBT…）
-    //   sidecar + 14464   nbt[128][1024]（stride 从 header 读；B2 存组件补丁字节）
+    //   sidecar + nbt_offset nbt[4096][4096]（stride/offset 从 header 读；存组件补丁字节）
     //
     // 为什么掉落物不占冻结实体池的 64 槽：掉落物数量经常 >64，塞进池会静默丢失；
     // 详见 itemdrop.h 文件头（"新表"方案）。本类的 {@code ITEM_BASE} 指向 **core[0]**，
@@ -59,7 +59,7 @@ public class McItem implements Item {
 
     /** 侧车 magic（内存字节 "ITEMDROP"；版本号在紧随其后的 abi 字段）。 */
     private static final long ITEMDROP_MAGIC = 0x504F52444D455449L;
-    private static final long ITEMDROP_ABI = 2L;
+    private static final long ITEMDROP_ABI = 3L;
     /** 每个 core 槽的字节数（与 entity-pool-v1 的冻结槽布局一致）。 */
     private static final int SLOT_BYTES = 48;
     /** core 槽内偏移（与冻结池槽一致）。 */
@@ -117,20 +117,12 @@ public class McItem implements Item {
     private static final int ITEM_CAPACITY;
     private static final int EXTRA_STRIDE;
     /**
-     * nbt 槽步长（从 header 读；C++ ITEMDROP ABI v2 当前为 1024 B/槽）。
+     * nbt 槽步长（从 header 读；C++ ITEMDROP ABI v3 当前为 4096 B/槽）。
      *
-     * <p>注意：Java 写侧车 nbt 列时必须用**这个步长**（不是 128），否则 slot&gt;0 的
+     * <p>注意：Java 写侧车 nbt 列时必须用**这个步长**，否则 slot&gt;0 的
      * 补丁会写进别的槽的 nbt 区。
      */
     private static final int NBT_STRIDE;
-    /**
-     * Java 生产端接受的最大组件补丁字节数（任务契约 ≤128 B）。
-     *
-     * <p>超限**显式失败**（{@link IllegalArgumentException}），绝不截断 —— 截断后的
-     * 补丁会让客户端/拾取端解码出错或悄悄丢组件。C++ 侧车单槽物理上限是
-     * {@link #NBT_STRIDE}，这里取更保守的 128 B。
-     */
-    private static final int MAX_PATCH_BYTES = 128;
     /** 基址/布局校验失败的原因（成功时为 {@code null}）。 */
     private static final String ITEM_BASE_ERROR;
 
@@ -430,7 +422,7 @@ public class McItem implements Item {
                     + material);
         }
         final int count = Math.max(1, stack.getAmount());
-        // B2：先在**认领槽之前**编码组件补丁。编码失败（超 128 B / 组件不支持）时
+        // 先在**认领槽之前**编码组件补丁。编码失败（超 NBT_STRIDE / 组件不支持）时
         // 直接抛出，不占槽、不分配 id —— 绝不生成"看起来掉了但组件已被悄悄丢弃"的实体。
         final byte[] componentPatch = encodeSidecarPatch(stack);
         final int slot = claimSlot();
@@ -480,7 +472,7 @@ public class McItem implements Item {
      *
      * @param stack 物品栈（不能为空）
      * @return 补丁字节；无任何组件时返回 {@code null}（侧车 nbt_len=0，与改动前逐字节一致）
-     * @throws IllegalArgumentException 补丁超过 {@link #MAX_PATCH_BYTES}（显式失败，绝不截断）
+     * @throws IllegalArgumentException 补丁超过 {@link #NBT_STRIDE}（显式失败，绝不截断）
      * @throws UnsupportedOperationException 物品带有本运行时编码器不支持的组件（显式失败）
      */
     private static byte[] encodeSidecarPatch(final ItemStack stack) {
@@ -499,9 +491,9 @@ public class McItem implements Item {
                     && java.util.Arrays.equals(patch, ItemComponentCodec.EMPTY_PATCH))) {
             return null;
         }
-        if (patch.length > MAX_PATCH_BYTES) {
+        if (patch.length > NBT_STRIDE) {
             throw new IllegalArgumentException("掉落物组件补丁 " + patch.length + " B 超过上限 "
-                    + MAX_PATCH_BYTES + " B（拒绝截断：截断会让组件解码失败/静默丢组件）");
+                    + NBT_STRIDE + " B（拒绝截断：截断会让组件解码失败/静默丢组件）");
         }
         return patch;
     }
@@ -934,7 +926,7 @@ public class McItem implements Item {
     //   · itemId / count / pickupDelay / age / 速度 / flags 都在 C++ 侧车 extra 槽，
     //     Java 只做 0 JNI 直读直写；物理/合并/超时/拾取判定都在 C++（itemdrop.cpp）。
     //   · 物品组件（DataComponentPatch）**已实现（B2）**：C++ 侧车 nbt 列存的是补丁
-    //     字节本体（单槽 1024 B 上限，Java 生产端保守限 128 B）；网络层 0x61 Set
+    //     字节本体（单槽 4096 B 上限）；网络层 0x61 Set
     //     Entity Data 直接携带它，拾取 upcall 传回 Java 后由
     //     ItemComponentCodec.decodePatch 还原子组件。没有组件时 nbt_len=0（线缆 0,0）。
     // ==================================================================
@@ -1003,7 +995,7 @@ public class McItem implements Item {
      * 再写 item_id/count，最后写 nbt 并发布 nbt_len。
      *
      * @throws IllegalArgumentException 物品栈为空 / Material 无网络物品 id /
-     *         组件补丁超过 {@link #MAX_PATCH_BYTES}（显式失败，不截断）
+     *         组件补丁超过 {@link #NBT_STRIDE}（显式失败，不截断）
      */
     @Override
     public void setItemStack(final ItemStack stack) {

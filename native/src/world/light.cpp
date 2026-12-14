@@ -34,6 +34,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -415,6 +417,130 @@ struct light_arrays {
     bool neighbor_read_failed = false;
 };
 
+// 仅缓存纯光照传播结果。每次仍重新读取完整邻域，不能依赖写入通知或哈希判定命中。
+namespace relight {
+constexpr int kColumns = kDomW * kDomW;
+constexpr int kMaxUnique = 192;
+using Column = std::array<std::uint8_t, kDomH>;
+using Indices = std::array<std::uint8_t, kColumns>;
+struct Entry {
+    int cx, cz;
+    std::array<std::int16_t, kColumns> floors;
+    Indices inputs, sky, block;
+    std::array<Column, kMaxUnique> columns;
+
+    bool matches(const light_arrays& b) const noexcept {
+        if (floors != b.source_floor) return false;
+        for (int i = 0; i < kColumns; ++i) {
+            if (std::memcmp(columns[inputs[i]].data(), b.profiles.data() + i * kDomH, kDomH)) return false;
+        }
+        return true;
+    }
+
+    void restore(light_arrays& b) const noexcept {
+        for (int i = 0; i < kColumns; ++i) {
+            std::memcpy(b.sky.data() + i * kDomH, columns[sky[i]].data(), kDomH);
+            std::memcpy(b.block.data() + i * kDomH, columns[block[i]].data(), kDomH);
+        }
+    }
+
+    // 三层独立编码，共享容量上限。字典满时丢弃候选，绝不截断光照结果。
+    bool encode(const light_arrays& b) noexcept {
+        floors = b.source_floor;
+        int used = 0;
+        const auto pack = [&](const std::uint8_t* data, Indices& out) {
+            const int first = used;
+            // 小字典直接比较；大字典用临时桶缩小候选范围，冲突仍逐字节验证。
+            constexpr int threshold = 8;
+            std::array<std::uint8_t, 256> heads{};
+            std::array<std::uint8_t, kMaxUnique> links;
+            static_assert(kMaxUnique < 256 && kDomH % 32 == 0);
+            const auto bucket = [](const std::uint8_t* p) {
+                std::uint64_t a = 0, b0 = 0, c = 0, d = 0;
+                constexpr std::uint64_t prime = 0x9e3779b185ebca87ULL;
+                for (int n = 0; n < kDomH; n += 32) {
+                    std::uint64_t v[4];
+                    std::memcpy(v, p + n, sizeof(v));
+                    a = (a ^ v[0]) * prime;
+                    b0 = (b0 ^ v[1]) * prime;
+                    c = (c ^ v[2]) * prime;
+                    d = (d ^ v[3]) * prime;
+                }
+                const auto mix = ((a * prime + b0) * prime + c) * prime + d;
+                return static_cast<std::uint8_t>(((mix ^ (mix >> 32)) * prime) >> 56);
+            };
+            const auto insert = [&](int j, std::uint8_t h) {
+                links[j] = heads[h];
+                heads[h] = static_cast<std::uint8_t>(j + 1);
+            };
+            for (int i = 0; i < kColumns; ++i, data += kDomH) {
+                if (i && !std::memcmp(columns[out[i - 1]].data(), data, kDomH)) {
+                    out[i] = out[i - 1];
+                    continue;
+                }
+                int j = first;
+                std::uint8_t h = 0;
+                if (used - first < threshold) {
+                    while (j < used && std::memcmp(columns[j].data(), data, kDomH)) ++j;
+                } else {
+                    h = bucket(data);
+                    auto id = heads[h];
+                    while (id && std::memcmp(columns[id - 1].data(), data, kDomH)) id = links[id - 1];
+                    j = id ? id - 1 : used;
+                }
+                if (j == used) {
+                    if (used == kMaxUnique) return false;
+                    std::memcpy(columns[used++].data(), data, kDomH);
+                    if (used - first == threshold) {
+                        for (int k = first; k < used; ++k) insert(k, bucket(columns[k].data()));
+                    } else if (used - first > threshold) {
+                        insert(j, h);
+                    }
+                }
+                out[i] = static_cast<std::uint8_t>(j);
+            }
+            return true;
+        };
+        return pack(b.profiles.data(), inputs) && pack(b.sky.data(), sky) && pack(b.block.data(), block);
+    }
+};
+
+// 进程共享有界 FIFO，不随工作线程数增加；争用时直接重算，不等待其他域。
+struct Cache {
+    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    std::array<std::unique_ptr<Entry>, 48> slots{};
+    std::size_t next = 0;
+};
+static_assert(sizeof(Cache) + 49 * sizeof(Entry) <= 4u * 1024u * 1024u);
+Cache cache;
+struct Release {
+    ~Release() { cache.busy.clear(std::memory_order_release); }
+};
+
+bool restore(light_arrays& b, int cx, int cz) noexcept {
+    if (b.neighbor_read_failed || cache.busy.test_and_set(std::memory_order_acquire)) return false;
+    Release release;
+    for (const auto& slot : cache.slots) {
+        if (slot && slot->cx == cx && slot->cz == cz && slot->matches(b)) {
+            slot->restore(b);
+            return true;
+        }
+    }
+    return false;
+}
+
+void remember(const light_arrays& b, int cx, int cz) noexcept {
+    if (b.neighbor_read_failed || cache.busy.test_and_set(std::memory_order_acquire)) return;
+    Release release;
+    std::unique_ptr<Entry> entry(new (std::nothrow) Entry);
+    if (!entry || !entry->encode(b)) return;
+    entry->cx = cx;
+    entry->cz = cz;
+    cache.slots[cache.next] = std::move(entry);
+    cache.next = (cache.next + 1) % cache.slots.size();
+}
+} // namespace relight
+
 void resize_arrays(light_arrays& buf) {
     if (buf.profiles.size() != static_cast<std::size_t>(kDomCells)) {
         buf.profiles.resize(kDomCells);
@@ -515,11 +641,50 @@ constexpr int distance_to_chunk(int col) noexcept {
     return std::max({kHalo - col, col - (kHalo + kChunkWidth - 1), 0});
 }
 
+// 直射天光已经达到 15，不可能被邻居再提高。只遍历它与非直射区域的交界；
+// 先初始化世界顶层，防止部分透光的顶格覆盖从相邻列传入的更亮结果。
+void seed_sky_frontier(light_arrays& b, std::vector<std::uint32_t>& queue) {
+    const auto* floors = b.source_floor.data();
+    const auto* profiles = b.profiles.data();
+    auto* sky = b.sky.data();
+    for (int c = 0; c < kDomW * kDomW; ++c) {
+        if (floors[c] != kDomH) continue;
+        const int top = (c + 1) * kDomH - 1;
+        sky[top] = static_cast<std::uint8_t>(sky_from_above(profiles[top]));
+        if (sky[top] > 1) queue.push_back(static_cast<std::uint32_t>(top));
+    }
+    const auto emit = [&](int from, int to, optical::Direction dir) {
+        const int level = spread_light(profiles[from], profiles[to], dir, 15, sky[to]);
+        if (level <= 0) return;
+        sky[to] = static_cast<std::uint8_t>(level);
+        if (level > 1) queue.push_back(static_cast<std::uint32_t>(to));
+    };
+    for (int z = 0; z < kDomW; ++z) {
+        for (int x = 0; x < kDomW; ++x) {
+            const int c = z * kDomW + x;
+            const int lo = floors[c];
+            if (lo < 0 || lo == kDomH) continue;
+            const int base = c * kDomH;
+            const auto side = [&](int offset, optical::Direction dir) {
+                const int hi = floors[c + offset];
+                for (int y = lo; y < hi; ++y) {
+                    emit(base + y, base + y + offset * kDomH, dir);
+                }
+            };
+            if (x > 0) side(-1, optical::West);
+            if (x + 1 < kDomW) side(1, optical::East);
+            if (z > 0) side(-kDomW, optical::North);
+            if (z + 1 < kDomW) side(kDomW, optical::South);
+            if (lo > 0) emit(base + lo, base + lo - 1, optical::Down);
+        }
+    }
+}
+
 // Fill the same domain for full calculations and cached incremental updates.
 // A positive path spends at least one level per horizontal step, so a column
 // more than 14 horizontal steps from the target cannot contribute to it.
 int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk, void* ctx,
-                int cx, int cz, const mc_chunk_store* store = nullptr) {
+                int cx, int cz, const mc_chunk_store* store = nullptr, bool frontier = false) {
     if (section_ptr == nullptr || has_chunk == nullptr) {
         return MC_LIGHT_ERR_ARG;
     }
@@ -636,9 +801,16 @@ int fill_domain(light_arrays& b, section_fn section_ptr, has_chunk_fn has_chunk,
             std::memset(sky + col + lo, 15, kDomH - lo);
         }
     }
+    if (frontier && relight::restore(b, cx, cz)) return MC_LIGHT_OK;
     bfs_propagate(profiles, block, queue);
 
     queue.clear();
+    if (frontier) {
+        seed_sky_frontier(b, queue);
+        bfs_propagate(profiles, sky, queue);
+        relight::remember(b, cx, cz);
+        return MC_LIGHT_OK;
+    }
     const auto* floors = b.source_floor.data();
     for (int dz = 0; dz < kDomW; ++dz) {
         for (int dx = 0; dx < kDomW; ++dx) {
@@ -849,7 +1021,11 @@ int mc_light_domain_build(mc_light_domain* d, struct mc_chunk_store* store, int 
     d->valid = false;
     d->cx = cx;
     d->cz = cz;
-    const int rc = fill_domain(d->a, &store_section, &store_has, store, cx, cz, store);
+    static const bool lite = [] {
+        const char* value = std::getenv("ASTRIUM_LITE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const int rc = fill_domain(d->a, &store_section, &store_has, store, cx, cz, store, lite);
     if (rc != MC_LIGHT_OK) {
         return rc;
     }

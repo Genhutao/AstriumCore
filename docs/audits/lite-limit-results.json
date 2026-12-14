@@ -1,0 +1,1144 @@
+[
+  {
+    "tier": "1024/4/20/0/20",
+    "run": "run-8jv74epa",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.2844,
+      "p95": 17.7353,
+      "p99": 26.1216,
+      "p100": 46.0326
+    },
+    "over50": 0,
+    "tps": 20.0,
+    "peak_rss_mib": 182.43,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 1024,
+      "cores": 4,
+      "peak_commit_mib": 198.86,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 0,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 23352,
+      "duration_s": 18.7,
+      "rss_mib": {
+        "p50": 173.78906,
+        "p95": 180.0,
+        "p99": 180.0625,
+        "p100": 180.0625
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 246,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0067,
+        "p95": 0.0208,
+        "p99": 0.0491,
+        "p100": 0.0699
+      },
+      "blocks": {
+        "p50": 1.711,
+        "p95": 5.1089,
+        "p99": 6.6014,
+        "p100": 8.5118
+      },
+      "flush": {
+        "p50": 3.6233,
+        "p95": 8.9,
+        "p99": 12.5191,
+        "p100": 16.555
+      },
+      "plugins": {
+        "p50": 0.1218,
+        "p95": 0.3997,
+        "p99": 0.6241,
+        "p100": 0.7158
+      },
+      "java": {
+        "p50": 0.0386,
+        "p95": 0.0786,
+        "p99": 0.1429,
+        "p100": 0.6872
+      },
+      "net": {
+        "p50": 3.8123,
+        "p95": 7.3114,
+        "p99": 11.06,
+        "p100": 45.266
+      },
+      "tail": {
+        "p50": 0.0011,
+        "p95": 0.0234,
+        "p99": 0.1923,
+        "p100": 0.4654
+      }
+    },
+    "private_peak_mib": 191.47,
+    "intervals_over_50ms": 90,
+    "max_interval_ms": 63.6603
+  },
+  {
+    "tier": "1024/4/20/12/20",
+    "run": "run-anpg9a9c",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.0346,
+      "p95": 17.8081,
+      "p99": 26.2127,
+      "p100": 51.0654
+    },
+    "over50": 1,
+    "tps": 19.998,
+    "peak_rss_mib": 172.76,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 1024,
+      "cores": 4,
+      "peak_commit_mib": 194.21,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 4800,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 24167,
+      "duration_s": 18.88,
+      "rss_mib": {
+        "p50": 167.0625,
+        "p95": 172.75391,
+        "p99": 172.76172,
+        "p100": 172.76172
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 242,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0067,
+        "p95": 0.0279,
+        "p99": 0.0779,
+        "p100": 0.1216
+      },
+      "blocks": {
+        "p50": 1.7459,
+        "p95": 5.2198,
+        "p99": 6.0799,
+        "p100": 8.0779
+      },
+      "flush": {
+        "p50": 3.3875,
+        "p95": 9.1438,
+        "p99": 12.6065,
+        "p100": 19.4245
+      },
+      "plugins": {
+        "p50": 0.1222,
+        "p95": 0.3082,
+        "p99": 0.4907,
+        "p100": 1.0969
+      },
+      "java": {
+        "p50": 0.0367,
+        "p95": 0.0814,
+        "p99": 0.108,
+        "p100": 0.3452
+      },
+      "net": {
+        "p50": 3.8005,
+        "p95": 6.5237,
+        "p99": 10.1698,
+        "p100": 50.5858
+      },
+      "tail": {
+        "p50": 0.001,
+        "p95": 0.0111,
+        "p99": 0.1513,
+        "p100": 0.1829
+      }
+    },
+    "private_peak_mib": 179.26,
+    "intervals_over_50ms": 91,
+    "max_interval_ms": 64.0731
+  },
+  {
+    "tier": "1024/4/20/20/20",
+    "run": "run-h4fkaxp_",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.6326,
+      "p95": 19.0765,
+      "p99": 27.5588,
+      "p100": 40.037
+    },
+    "over50": 0,
+    "tps": 19.997,
+    "peak_rss_mib": 176.55,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 1024,
+      "cores": 4,
+      "peak_commit_mib": 194.31,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 8000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 24665,
+      "duration_s": 18.86,
+      "rss_mib": {
+        "p50": 167.12891,
+        "p95": 172.40625,
+        "p99": 172.41406,
+        "p100": 172.41406
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 248,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0066,
+        "p95": 0.0209,
+        "p99": 0.0685,
+        "p100": 0.2124
+      },
+      "blocks": {
+        "p50": 1.8082,
+        "p95": 5.1606,
+        "p99": 6.4162,
+        "p100": 7.4888
+      },
+      "flush": {
+        "p50": 3.7642,
+        "p95": 10.2213,
+        "p99": 12.5405,
+        "p100": 17.4238
+      },
+      "plugins": {
+        "p50": 0.1213,
+        "p95": 0.3636,
+        "p99": 0.6014,
+        "p100": 0.9771
+      },
+      "java": {
+        "p50": 0.0366,
+        "p95": 0.0787,
+        "p99": 0.129,
+        "p100": 0.2852
+      },
+      "net": {
+        "p50": 4.0524,
+        "p95": 6.8086,
+        "p99": 11.5252,
+        "p100": 38.9608
+      },
+      "tail": {
+        "p50": 0.0011,
+        "p95": 0.0079,
+        "p99": 0.1526,
+        "p100": 0.2933
+      }
+    },
+    "private_peak_mib": 188.23,
+    "intervals_over_50ms": 90,
+    "max_interval_ms": 63.4086
+  },
+  {
+    "tier": "1024/4/20/24/20",
+    "run": "run-t1rv6dx_",
+    "exitcode": 1,
+    "failure": "RuntimeError: Load mismatch: [mixed] frames=0 updates=0 aged=0 hash=cbf29ce484222325 errors=402 samples=400",
+    "build": "check3"
+  },
+  {
+    "tier": "1024/4/20/21/20",
+    "run": "run-ojmls98i",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.7738,
+      "p95": 20.2752,
+      "p99": 32.124,
+      "p100": 48.2217
+    },
+    "over50": 0,
+    "tps": 20.002,
+    "peak_rss_mib": 176.9,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 1024,
+      "cores": 4,
+      "peak_commit_mib": 195.89,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 8400,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 24254,
+      "duration_s": 18.92,
+      "rss_mib": {
+        "p50": 168.3125,
+        "p95": 173.21875,
+        "p99": 173.21875,
+        "p100": 173.21875
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 249,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0066,
+        "p95": 0.0204,
+        "p99": 0.0514,
+        "p100": 0.1025
+      },
+      "blocks": {
+        "p50": 1.692,
+        "p95": 5.0461,
+        "p99": 6.2033,
+        "p100": 9.2378
+      },
+      "flush": {
+        "p50": 3.9467,
+        "p95": 10.3329,
+        "p99": 15.5978,
+        "p100": 19.9495
+      },
+      "plugins": {
+        "p50": 0.1251,
+        "p95": 0.3244,
+        "p99": 0.5863,
+        "p100": 0.8906
+      },
+      "java": {
+        "p50": 0.0393,
+        "p95": 0.0806,
+        "p99": 0.1529,
+        "p100": 0.8848
+      },
+      "net": {
+        "p50": 3.8629,
+        "p95": 8.2366,
+        "p99": 12.5908,
+        "p100": 47.2431
+      },
+      "tail": {
+        "p50": 0.0011,
+        "p95": 0.0031,
+        "p99": 0.1543,
+        "p100": 0.2173
+      }
+    },
+    "private_peak_mib": 189.26,
+    "intervals_over_50ms": 89,
+    "max_interval_ms": 63.6
+  },
+  {
+    "tier": "1024/4/20/22/20",
+    "run": "run-cn3uvcoh",
+    "exitcode": 1,
+    "failure": "RuntimeError: Load mismatch: [mixed] frames=0 updates=0 aged=0 hash=cbf29ce484222325 errors=400 samples=400",
+    "build": "check3"
+  },
+  {
+    "tier": "768/4/20/20/20",
+    "run": "run-__ttkym4",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.6583,
+      "p95": 21.0979,
+      "p99": 32.663,
+      "p100": 41.3034
+    },
+    "over50": 0,
+    "tps": 19.996,
+    "peak_rss_mib": 180.75,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 768,
+      "cores": 4,
+      "peak_commit_mib": 196.16,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 8000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 26441,
+      "duration_s": 18.91,
+      "rss_mib": {
+        "p50": 169.30859,
+        "p95": 175.5625,
+        "p99": 175.57812,
+        "p100": 175.57812
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 245,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0066,
+        "p95": 0.0233,
+        "p99": 0.0795,
+        "p100": 0.2318
+      },
+      "blocks": {
+        "p50": 1.8939,
+        "p95": 5.2274,
+        "p99": 7.0012,
+        "p100": 11.5176
+      },
+      "flush": {
+        "p50": 3.6776,
+        "p95": 11.8742,
+        "p99": 15.534,
+        "p100": 20.2453
+      },
+      "plugins": {
+        "p50": 0.1225,
+        "p95": 0.3615,
+        "p99": 0.6367,
+        "p100": 1.3652
+      },
+      "java": {
+        "p50": 0.0378,
+        "p95": 0.0856,
+        "p99": 0.1459,
+        "p100": 0.3186
+      },
+      "net": {
+        "p50": 3.8653,
+        "p95": 7.7415,
+        "p99": 11.732,
+        "p100": 35.0052
+      },
+      "tail": {
+        "p50": 0.0011,
+        "p95": 0.0031,
+        "p99": 0.16,
+        "p100": 0.3502
+      }
+    },
+    "private_peak_mib": 188.83,
+    "intervals_over_50ms": 92,
+    "max_interval_ms": 63.3383
+  },
+  {
+    "tier": "512/4/20/20/20",
+    "run": "run-7qlwntqf",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.5022,
+      "p95": 18.7728,
+      "p99": 30.2912,
+      "p100": 36.2773
+    },
+    "over50": 0,
+    "tps": 19.996,
+    "peak_rss_mib": 175.6,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 512,
+      "cores": 4,
+      "peak_commit_mib": 195.65,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 8000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 27663,
+      "duration_s": 18.91,
+      "rss_mib": {
+        "p50": 170.05859,
+        "p95": 175.53516,
+        "p99": 175.59766,
+        "p100": 175.59766
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 242,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0065,
+        "p95": 0.0199,
+        "p99": 0.0467,
+        "p100": 0.0893
+      },
+      "blocks": {
+        "p50": 1.7936,
+        "p95": 5.2872,
+        "p99": 7.4725,
+        "p100": 9.174
+      },
+      "flush": {
+        "p50": 3.5921,
+        "p95": 10.2136,
+        "p99": 14.2583,
+        "p100": 16.66
+      },
+      "plugins": {
+        "p50": 0.1237,
+        "p95": 0.3295,
+        "p99": 0.5369,
+        "p100": 0.6933
+      },
+      "java": {
+        "p50": 0.0383,
+        "p95": 0.078,
+        "p99": 0.1138,
+        "p100": 0.276
+      },
+      "net": {
+        "p50": 3.8713,
+        "p95": 7.3775,
+        "p99": 12.7819,
+        "p100": 35.4958
+      },
+      "tail": {
+        "p50": 0.0012,
+        "p95": 0.0034,
+        "p99": 0.1315,
+        "p100": 0.199
+      }
+    },
+    "private_peak_mib": 181.46,
+    "intervals_over_50ms": 90,
+    "max_interval_ms": 63.9591
+  },
+  {
+    "tier": "256/4/20/20/20",
+    "run": "run-hcnfdu0c",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.5636,
+      "p95": 19.2422,
+      "p99": 26.3775,
+      "p100": 38.4273
+    },
+    "over50": 0,
+    "tps": 19.998,
+    "peak_rss_mib": 175.23,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 256,
+      "cores": 4,
+      "peak_commit_mib": 196.78,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 8000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 24500,
+      "duration_s": 18.84,
+      "rss_mib": {
+        "p50": 169.25391,
+        "p95": 173.85547,
+        "p99": 173.88281,
+        "p100": 173.88281
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 249,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0066,
+        "p95": 0.0204,
+        "p99": 0.0497,
+        "p100": 0.0683
+      },
+      "blocks": {
+        "p50": 1.8651,
+        "p95": 5.0072,
+        "p99": 5.9854,
+        "p100": 7.9975
+      },
+      "flush": {
+        "p50": 3.7444,
+        "p95": 10.5685,
+        "p99": 14.3598,
+        "p100": 18.7735
+      },
+      "plugins": {
+        "p50": 0.1226,
+        "p95": 0.3165,
+        "p99": 0.536,
+        "p100": 2.0072
+      },
+      "java": {
+        "p50": 0.0372,
+        "p95": 0.0708,
+        "p99": 0.1401,
+        "p100": 0.3178
+      },
+      "net": {
+        "p50": 3.8605,
+        "p95": 7.0143,
+        "p99": 11.2047,
+        "p100": 36.2666
+      },
+      "tail": {
+        "p50": 0.0011,
+        "p95": 0.0028,
+        "p99": 0.1792,
+        "p100": 0.3365
+      }
+    },
+    "private_peak_mib": 188.24,
+    "intervals_over_50ms": 91,
+    "max_interval_ms": 63.4669
+  },
+  {
+    "tier": "768/2/20/20/20",
+    "run": "run-2uyizla4",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.6526,
+      "p95": 16.9547,
+      "p99": 22.5395,
+      "p100": 43.0118
+    },
+    "over50": 0,
+    "tps": 19.998,
+    "peak_rss_mib": 177.24,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 768,
+      "cores": 2,
+      "peak_commit_mib": 189.98,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 8000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 24017,
+      "duration_s": 18.88,
+      "rss_mib": {
+        "p50": 164.09766,
+        "p95": 164.19922,
+        "p99": 167.875,
+        "p100": 167.875
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 241,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0066,
+        "p95": 0.0246,
+        "p99": 0.1179,
+        "p100": 0.3173
+      },
+      "blocks": {
+        "p50": 1.9277,
+        "p95": 5.0604,
+        "p99": 6.4934,
+        "p100": 7.6421
+      },
+      "flush": {
+        "p50": 3.66,
+        "p95": 9.3968,
+        "p99": 12.4051,
+        "p100": 16.0374
+      },
+      "plugins": {
+        "p50": 0.1221,
+        "p95": 0.2982,
+        "p99": 0.6015,
+        "p100": 1.3411
+      },
+      "java": {
+        "p50": 0.0372,
+        "p95": 0.0916,
+        "p99": 0.156,
+        "p100": 0.2587
+      },
+      "net": {
+        "p50": 3.8701,
+        "p95": 6.2488,
+        "p99": 8.4663,
+        "p100": 42.64
+      },
+      "tail": {
+        "p50": 0.0011,
+        "p95": 0.0293,
+        "p99": 0.1347,
+        "p100": 0.2201
+      }
+    },
+    "private_peak_mib": 188.66,
+    "intervals_over_50ms": 91,
+    "max_interval_ms": 64.6139
+  },
+  {
+    "tier": "1024/4/20/20/300",
+    "run": "run-qsxu5wrg",
+    "exitcode": 0,
+    "frames": 6000,
+    "work_ms": {
+      "p50": 9.7107,
+      "p95": 20.6957,
+      "p99": 29.4281,
+      "p100": 57.2122
+    },
+    "over50": 1,
+    "tps": 19.999,
+    "peak_rss_mib": 187.55,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 1024,
+      "cores": 4,
+      "peak_commit_mib": 200.22,
+      "lite": true
+    },
+    "state_hash": "2140dbf75af69cf1",
+    "writes": 4859100,
+    "evals": 9178620,
+    "aged_samples": 767872,
+    "entity_health_updates": 120000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 369714,
+      "duration_s": 298.97,
+      "rss_mib": {
+        "p50": 169.08203,
+        "p95": 169.17578,
+        "p99": 169.63281,
+        "p100": 180.40234
+      }
+    },
+    "blocks": 71992,
+    "stream": "b5adfcf044bf50b021a178b39a6dd364b151368ea0ffa45a3560d729066cc2e0",
+    "min_moves": 3525,
+    "build": "check3",
+    "binary_sha256": {
+      "mcchajian_host.exe": "f8ac3a62495c0eab1131cb5a2aa76819623dcec3cf589370f5123c00c3997753",
+      "mcchajian_bridge.dll": "fd4fdd1d6285c888b51c6654a273b4ff18257c70df6c50e92741029ad3b4fe74",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0066,
+        "p95": 0.0214,
+        "p99": 0.076,
+        "p100": 0.5394
+      },
+      "blocks": {
+        "p50": 1.7976,
+        "p95": 5.2208,
+        "p99": 7.0593,
+        "p100": 11.1894
+      },
+      "flush": {
+        "p50": 3.7253,
+        "p95": 10.4933,
+        "p99": 15.397,
+        "p100": 24.9012
+      },
+      "plugins": {
+        "p50": 0.1257,
+        "p95": 0.3703,
+        "p99": 0.6724,
+        "p100": 1.738
+      },
+      "java": {
+        "p50": 0.0157,
+        "p95": 0.039,
+        "p99": 0.0647,
+        "p100": 0.2807
+      },
+      "net": {
+        "p50": 3.8704,
+        "p95": 8.1731,
+        "p99": 12.1996,
+        "p100": 38.0819
+      },
+      "tail": {
+        "p50": 0.0012,
+        "p95": 0.0406,
+        "p99": 0.1735,
+        "p100": 0.9208
+      }
+    },
+    "private_peak_mib": 199.03,
+    "intervals_over_50ms": 1332,
+    "max_interval_ms": 65.3867
+  },
+  {
+    "tier": "1024/4/20/20/20",
+    "run": "run-3r4wf_5g",
+    "exitcode": 0,
+    "frames": 400,
+    "work_ms": {
+      "p50": 9.4183,
+      "p95": 20.1772,
+      "p99": 28.0208,
+      "p100": 37.3215
+    },
+    "over50": 0,
+    "tps": 19.988,
+    "peak_rss_mib": 178.1,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 1024,
+      "cores": 4,
+      "peak_commit_mib": 196.7,
+      "lite": true
+    },
+    "state_hash": "7ea6a67cf389ff71",
+    "writes": 323100,
+    "evals": 610620,
+    "aged_samples": 51072,
+    "entity_health_updates": 8000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 25804,
+      "duration_s": 18.88,
+      "rss_mib": {
+        "p50": 168.85938,
+        "p95": 174.25,
+        "p99": 174.32031,
+        "p100": 174.32031
+      }
+    },
+    "blocks": 4792,
+    "stream": "464d3437e6326ca63785754a18d6f7f0934408146d12e85dbbdf3da84bfb08ad",
+    "min_moves": 249,
+    "build": "check4",
+    "binary_sha256": {
+      "mcchajian_host.exe": "96ec1d93354a559ac5f18c8dde709d089d7f279663a9aa70acd19bd3a82fa940",
+      "mcchajian_bridge.dll": "54166e86a39f1648bf8b4a93c38b96a3a3b12a6490560c4e1fc9ac64c71f8246",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0065,
+        "p95": 0.0266,
+        "p99": 0.0596,
+        "p100": 0.3772
+      },
+      "blocks": {
+        "p50": 1.7526,
+        "p95": 4.3693,
+        "p99": 5.7544,
+        "p100": 6.4346
+      },
+      "flush": {
+        "p50": 3.727,
+        "p95": 10.1078,
+        "p99": 13.8488,
+        "p100": 17.9509
+      },
+      "plugins": {
+        "p50": 0.1236,
+        "p95": 0.3032,
+        "p99": 0.4845,
+        "p100": 0.992
+      },
+      "java": {
+        "p50": 0.0394,
+        "p95": 0.0769,
+        "p99": 0.1248,
+        "p100": 0.31
+      },
+      "net": {
+        "p50": 3.8446,
+        "p95": 7.7627,
+        "p99": 12.4119,
+        "p100": 36.2673
+      },
+      "tail": {
+        "p50": 0.0012,
+        "p95": 0.0268,
+        "p99": 0.1737,
+        "p100": 0.4014
+      }
+    },
+    "private_peak_mib": 189.36,
+    "intervals_over_50ms": 88,
+    "max_interval_ms": 63.5969
+  },
+  {
+    "tier": "768/4/20/20/60",
+    "run": "run-zj1j0769",
+    "exitcode": 0,
+    "frames": 1200,
+    "work_ms": {
+      "p50": 9.5418,
+      "p95": 18.676,
+      "p99": 28.9996,
+      "p100": 53.5825
+    },
+    "over50": 1,
+    "tps": 20.003,
+    "peak_rss_mib": 187.11,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 768,
+      "cores": 4,
+      "peak_commit_mib": 200.76,
+      "lite": true
+    },
+    "state_hash": "c8abf205ed433ff1",
+    "writes": 971100,
+    "evals": 1834620,
+    "aged_samples": 153472,
+    "entity_health_updates": 24000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 70976,
+      "duration_s": 58.69,
+      "rss_mib": {
+        "p50": 173.69141,
+        "p95": 173.71094,
+        "p99": 178.45703,
+        "p100": 178.45703
+      }
+    },
+    "blocks": 14392,
+    "stream": "d4040476d700ba5b398bbc1cf960659fc4102b8f76c35c5016c1f66444d69e7c",
+    "min_moves": 719,
+    "build": "check4",
+    "binary_sha256": {
+      "mcchajian_host.exe": "96ec1d93354a559ac5f18c8dde709d089d7f279663a9aa70acd19bd3a82fa940",
+      "mcchajian_bridge.dll": "54166e86a39f1648bf8b4a93c38b96a3a3b12a6490560c4e1fc9ac64c71f8246",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0065,
+        "p95": 0.0212,
+        "p99": 0.0821,
+        "p100": 0.5327
+      },
+      "blocks": {
+        "p50": 1.6676,
+        "p95": 4.6202,
+        "p99": 6.7709,
+        "p100": 9.3183
+      },
+      "flush": {
+        "p50": 3.7223,
+        "p95": 9.7369,
+        "p99": 14.1918,
+        "p100": 21.0463
+      },
+      "plugins": {
+        "p50": 0.1248,
+        "p95": 0.3146,
+        "p99": 0.567,
+        "p100": 1.2317
+      },
+      "java": {
+        "p50": 0.0216,
+        "p95": 0.0585,
+        "p99": 0.0977,
+        "p100": 0.3147
+      },
+      "net": {
+        "p50": 3.8551,
+        "p95": 8.0803,
+        "p99": 12.1078,
+        "p100": 52.2292
+      },
+      "tail": {
+        "p50": 0.0012,
+        "p95": 0.0188,
+        "p99": 0.1798,
+        "p100": 0.386
+      }
+    },
+    "private_peak_mib": 197.47,
+    "intervals_over_50ms": 262,
+    "max_interval_ms": 63.8533
+  },
+  {
+    "tier": "1024/4/20/20/300",
+    "run": "run-dv_a5sng",
+    "exitcode": 0,
+    "frames": 6000,
+    "work_ms": {
+      "p50": 9.9052,
+      "p95": 19.5738,
+      "p99": 28.3235,
+      "p100": 56.271
+    },
+    "over50": 1,
+    "tps": 20.0,
+    "peak_rss_mib": 181.96,
+    "limits": {
+      "exitcode": 0,
+      "memory_limit_mib": 1024,
+      "cores": 4,
+      "peak_commit_mib": 199.77,
+      "lite": true
+    },
+    "state_hash": "2140dbf75af69cf1",
+    "writes": 4859100,
+    "evals": 9178620,
+    "aged_samples": 767872,
+    "entity_health_updates": 120000,
+    "steady_io": {
+      "read_B": 0,
+      "write_B": 367382,
+      "duration_s": 298.95,
+      "rss_mib": {
+        "p50": 172.16406,
+        "p95": 172.23047,
+        "p99": 172.375,
+        "p100": 177.05078
+      }
+    },
+    "blocks": 71992,
+    "stream": "b5adfcf044bf50b021a178b39a6dd364b151368ea0ffa45a3560d729066cc2e0",
+    "min_moves": 3546,
+    "build": "check4",
+    "binary_sha256": {
+      "mcchajian_host.exe": "96ec1d93354a559ac5f18c8dde709d089d7f279663a9aa70acd19bd3a82fa940",
+      "mcchajian_bridge.dll": "54166e86a39f1648bf8b4a93c38b96a3a3b12a6490560c4e1fc9ac64c71f8246",
+      "mixed_tick.dll": "66521ce0b43ba5cfda3e608945394d4630e599e5baa42943980b2508a74f8ee6"
+    },
+    "phase_ms": {
+      "store": {
+        "p50": 0.0066,
+        "p95": 0.0218,
+        "p99": 0.0739,
+        "p100": 0.5674
+      },
+      "blocks": {
+        "p50": 1.7962,
+        "p95": 5.0808,
+        "p99": 6.7193,
+        "p100": 13.1887
+      },
+      "flush": {
+        "p50": 3.8726,
+        "p95": 10.4816,
+        "p99": 15.608,
+        "p100": 24.2803
+      },
+      "plugins": {
+        "p50": 0.1226,
+        "p95": 0.364,
+        "p99": 0.6347,
+        "p100": 4.0099
+      },
+      "java": {
+        "p50": 0.0159,
+        "p95": 0.0406,
+        "p99": 0.0673,
+        "p100": 1.5345
+      },
+      "net": {
+        "p50": 4.0965,
+        "p95": 7.5274,
+        "p99": 11.2315,
+        "p100": 49.0125
+      },
+      "tail": {
+        "p50": 0.0011,
+        "p95": 0.0171,
+        "p99": 0.1752,
+        "p100": 0.826
+      }
+    },
+    "private_peak_mib": 190.31,
+    "intervals_over_50ms": 1317,
+    "max_interval_ms": 66.574
+  }
+]

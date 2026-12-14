@@ -46,7 +46,7 @@ namespace mc::net {
 // Java 版用户名限制：1..16 字符，字符集 [A-Za-z0-9_]
 inline constexpr std::size_t kMaxPlayerNameLength = 16;
 // 玩家注册表上限（与实体池一致）
-inline constexpr std::size_t kMaxRegisteredPlayers = 64;
+inline constexpr std::size_t kMaxRegisteredPlayers = 512;
 // Login Start 里 Name 字段允许的线缆（UTF-8 字节）长度上限。
 // 故意略大于 16，让 17 字符这类"结构合法但名字非法"的输入走名字校验分支，
 // 从而能回带具体原因的 Login Disconnect；再长的直接按格式错误处理。

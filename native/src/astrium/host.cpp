@@ -138,11 +138,11 @@ constexpr std::size_t kIdMaxLen         = 63;
 constexpr std::size_t kMaxEventRecords  = 4096;                  // 单次 pump 上限（防环异常）
 
 // v1.2：玩家事件队列 / 实体池上限
-//  - 实体池容量冻结为 64（entity-pool-v1 §2.1），这里给出编译期数组上界；
+//  - 实体池容量由 bridge 实体模块定义（当前 512），这里给出编译期数组上界；
 //    运行期仍以 mc_entity_pool_capacity() 为准（多出来的槽只记日志、不越界访问）。
 //  - 玩家名 63 字节 + NUL（与 AstriumPlayerEvent.name 一致）。
-constexpr std::size_t kMaxEntitySlots   = 64;
-constexpr std::size_t kMaxPlayers       = 64;
+constexpr std::size_t kMaxEntitySlots   = 512;
+constexpr std::size_t kMaxPlayers       = 512;
 constexpr std::size_t kMaxPendingPlayer = 256; // join/leave 待派发队列（网络线程 -> tick 线程）
 constexpr std::size_t kPlayerNameBytes  = 64;
 constexpr std::int32_t kNoPoolSlot      = -1;
@@ -422,7 +422,8 @@ std::vector<std::string> scan_plugin_files(const std::string& dir) {
     }
     while (dirent* entry = ::readdir(dh)) {
         const std::string name = entry->d_name;
-        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".dll") == 0) {
+        // POSIX 使用本机共享库后缀，同时兼容历史上命名为 .dll 的 ELF 插件。
+        if (name.ends_with(".so") || (name.size() > 4 && name.ends_with(".dll"))) {
             names.push_back(name);
         }
     }

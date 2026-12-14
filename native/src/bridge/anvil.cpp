@@ -603,12 +603,8 @@ extern "C" int mc_anvil_probe(const char* path, mc_anvil_stats* out) {
 namespace {
 
 // palette 项视图（第19轮：改为竞技场/复用缓冲承载，见文件末尾“流式定向解析”一节）。
-struct pal_view {
-    std::uint32_t block_index = 0xFFFFFFFFU;
-    const char* const* keys = nullptr;
-    const char* const* vals = nullptr;
-    std::uint32_t n_props = 0;
-};
+using pal_view = mc::anvil::PaletteEntry;
+static_assert(sizeof(void*) != 8 || sizeof(pal_view) == 32);
 
 // ------------------------------------------------------------------ region 文件缓存（P13-1 / 第19轮）
 //  问题1：anvil_visit_chunk 逐区块调用，原先每次 fopen/fread 整个 .mca（938 KiB）；
@@ -628,8 +624,22 @@ struct pal_view {
 // While retained, world loading reuses its first result for the epoch, including
 // a missing region. Packet side data checks the saved file on every lookup.
 // Both readers share a region image if they observe the same file stamp.
-constexpr std::size_t kRegionCacheCapacity = 8;
-constexpr std::size_t kRegionCacheBytes = 32U * 1024U * 1024U;
+struct region_cache_budget {
+    bool lite;
+    std::size_t paths;
+    std::size_t bytes;
+};
+
+const region_cache_budget& region_budget() noexcept {
+    // 只在首次使用时读取开关。超出预算的区块复用带版本校验的按记录读取路径。
+    static const auto budget = [] {
+        const char* lite = std::getenv("ASTRIUM_LITE");
+        return lite && std::strcmp(lite, "1") == 0
+            ? region_cache_budget{true, 4, 4U * 1024U * 1024U}
+            : region_cache_budget{false, 8, 32U * 1024U * 1024U};
+    }();
+    return budget;
+}
 
 // 装载代次判定：无在飞访问、且静默 ≥ 该间隔 → 视为新一次装载。
 constexpr std::int64_t kQuietGapNs = 2 * 1000 * 1000; // 2 ms
@@ -655,6 +665,13 @@ struct region_cache_entry {
 std::mutex& region_cache_mutex() {
     static std::mutex cache_mutex;
     return cache_mutex;
+}
+
+// 只串行化刷新和失效，避免多个整文件缓冲并存；命中不必等待其他区域读盘。
+// 同时持锁时始终先取刷新锁，再取 LRU 锁。
+std::mutex& region_refresh_mutex() {
+    static std::mutex refresh_mutex;
+    return refresh_mutex;
 }
 
 std::vector<region_cache_entry>& region_cache() {
@@ -863,6 +880,7 @@ struct region_cache_view {
     const char* error = nullptr;
     bool oversized = false;
     bool unchanged = false;
+    region_file_version oversized_version{};
 };
 
 // ---- 装载代次（第19轮）-----------------------------------------------------
@@ -914,8 +932,8 @@ region_cache_view refresh_region_file(const char* path, region_cache_entry& entr
         return {entry.bytes, nullptr};
     }
     entry.bytes.reset();
-    if (bypass_oversized && before.exists && before.reusable && before.version.size > kRegionCacheBytes) {
-        return {nullptr, nullptr, true};
+    if (bypass_oversized && before.exists && before.reusable && before.version.size > region_budget().bytes) {
+        return {nullptr, nullptr, true, false, before.version};
     }
     if (!before.exists) {
         return {nullptr, before.error};
@@ -941,6 +959,71 @@ region_cache_view refresh_region_file(const char* path, region_cache_entry& entr
     return {std::move(bytes), nullptr};
 }
 
+// 大区域按记录读取。只缓存已校验过的压缩载荷，文件身份、版本和槽位共同定位。
+// 与整文件共用预算和互斥量，命中返回只读租约，读盘和解压都不持锁。
+struct compressed_record {
+    region_file_version version;
+    std::size_t slot;
+    mc::anvil::RegionFileLease payload;
+};
+struct record_cache {
+    std::vector<compressed_record> entries;
+    std::size_t bytes = 0;
+    std::uint64_t generation = 0;
+
+    void trim(std::size_t budget) {
+        while (bytes > budget || entries.size() > 64) {
+            bytes -= entries.front().payload->capacity();
+            entries.erase(entries.begin());
+        }
+    }
+};
+record_cache& records() {
+    static record_cache cache;
+    return cache;
+}
+
+mc::anvil::RegionFileLease lookup_record(const region_file_version& version, std::size_t slot,
+                                          std::uint64_t& generation) {
+    std::lock_guard guard(region_cache_mutex());
+    auto& cache = records();
+    generation = cache.generation;
+    auto& entries = cache.entries;
+    const auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
+        return e.slot == slot && e.version == version;
+    });
+    if (it == entries.end()) return {};
+    std::rotate(it, it + 1, entries.end());
+    return entries.back().payload;
+}
+
+mc::anvil::RegionFileLease remember_record(const region_file_version& version, std::size_t slot,
+                                            std::uint64_t generation, std::vector<std::uint8_t>& data) {
+    constexpr std::size_t limit = 256U * 1024U;
+    if (data.empty() || data.capacity() > limit) return {};
+    std::lock_guard guard(region_cache_mutex());
+    auto& cache = records();
+    if (cache.generation != generation) return {};
+    const auto used = retained_bytes(region_cache());
+    if (used >= region_budget().bytes) return {};
+    const auto budget = std::min(limit, region_budget().bytes - used);
+    if (data.capacity() > budget) return {};
+    for (const auto& e : cache.entries) {
+        if (e.slot == slot && e.version == version) return e.payload;
+    }
+    // 缓存分配失败不影响本次解码。移动载荷后即使插入失败也要保留租约。
+    mc::anvil::RegionFileLease payload;
+    try {
+        payload = std::make_shared<const std::vector<std::uint8_t>>(std::move(data));
+        cache.entries.push_back({version, slot, payload});
+        cache.bytes += payload->capacity();
+        cache.trim(budget);
+    } catch (const std::bad_alloc&) {
+        return payload;
+    }
+    return payload;
+}
+
 region_cache_view region_cache_get(const char* path, const region_epoch_guard* load,
                                    bool bounded_record = false,
                                    const region_file_version* known = nullptr) {
@@ -950,32 +1033,43 @@ region_cache_view region_cache_get(const char* path, const region_epoch_guard* l
     if (load == nullptr) {
         packet_stamp = stat_region_file(path);
         if (!packet_stamp.exists) return {nullptr, packet_stamp.error};
-        if (bounded_record && packet_stamp.reusable && packet_stamp.version.size > kRegionCacheBytes) {
+        if (bounded_record && packet_stamp.reusable && packet_stamp.version.size > region_budget().bytes) {
             return {nullptr, nullptr, true, known != nullptr && *known == packet_stamp.version};
         }
     }
-    std::lock_guard<std::mutex> lk(region_cache_mutex());
     auto& cache = region_cache();
-    auto entry = std::find_if(cache.begin(), cache.end(), [path](const auto& candidate) {
-        return candidate.path == path;
-    });
-    if (entry != cache.end()) {
-        // Keep the hot working set rather than clearing all paths on overflow.
-        if (entry + 1 != cache.end()) std::rotate(entry, entry + 1, cache.end());
-        auto& recent = cache.back();
-        if (load != nullptr && recent.epoch_probed && recent.probed_epoch == load->epoch) {
-            return {recent.epoch_bytes, nullptr};
+    std::unique_lock refresh(region_refresh_mutex(), std::defer_lock);
+    std::unique_lock lk(region_cache_mutex());
+    bool found = false;
+    for (;;) {
+        auto entry = std::find_if(cache.begin(), cache.end(), [path](const auto& candidate) {
+            return candidate.path == path;
+        });
+        found = entry != cache.end();
+        if (found) {
+            if (entry + 1 != cache.end()) std::rotate(entry, entry + 1, cache.end());
+            auto& recent = cache.back();
+            if (load != nullptr && recent.epoch_probed && recent.probed_epoch == load->epoch) {
+                return {recent.epoch_bytes, nullptr};
+            }
+            if (load == nullptr && packet_stamp.reusable && recent.bytes != nullptr &&
+                recent.version == packet_stamp.version) {
+                return {recent.bytes, nullptr};
+            }
         }
-        if (load == nullptr && packet_stamp.reusable && recent.bytes != nullptr &&
-            recent.version == packet_stamp.version) {
-            return {recent.bytes, nullptr};
-        }
+        if (refresh.owns_lock()) break;
+        // 等待刷新时必须释放 LRU 锁；重新查找，复用其他线程刚发布的镜像。
+        lk.unlock();
+        refresh.lock();
+        lk.lock();
     }
 
     region_cache_entry new_entry;
-    const bool found = entry != cache.end();
     auto& target = found ? cache.back() : new_entry;
+    // 只有新路径读入局部对象时才放开 LRU 锁；已有条目原位刷新，不另存旧镜像。
+    if (!found) lk.unlock();
     auto view = refresh_region_file(path, target, bounded_record || load != nullptr);
+    if (!found) lk.lock();
     if (view.oversized) {
         if (found) cache.pop_back();
         return view;
@@ -985,7 +1079,7 @@ region_cache_view region_cache_get(const char* path, const region_epoch_guard* l
         target.probed_epoch = load->epoch;
         target.epoch_probed = true;
     }
-    if (retained_bytes(target) > kRegionCacheBytes) {
+    if (retained_bytes(target) > region_budget().bytes) {
         // Serve this read without caching the oversized image or displacing
         // the other paths. The caller already owns its immutable lease.
         if (found) cache.pop_back();
@@ -996,10 +1090,11 @@ region_cache_view region_cache_get(const char* path, const region_epoch_guard* l
         cache.push_back(std::move(new_entry));
     }
     auto retained = retained_bytes(cache);
-    while (cache.size() > kRegionCacheCapacity || retained > kRegionCacheBytes) {
+    while (cache.size() > region_budget().paths || retained > region_budget().bytes) {
         retained -= retained_bytes(cache.front());
         cache.erase(cache.begin());
     }
+    if (region_budget().lite) records().trim(region_budget().bytes - retained);
     return view;
 }
 
@@ -1062,6 +1157,7 @@ struct chunk_arena {
     std::uint8_t* nbt_buf = nullptr;
     std::size_t   nbt_cap = 0;
     std::size_t   nbt_len = 0;
+    unsigned      small_reads = 0;
     str_arena     strs;
     std::vector<pal_view>      pal;
     std::vector<const char*>   pkeys;
@@ -1086,7 +1182,23 @@ struct chunk_arena {
         }
     }
 
-    // 确保解压缓冲容量（只增不减；malloc/realloc 只在线程首次/遇到更大区块时发生）。
+    // Lite 连续读取小区块后才归还大缓冲，避免大区块密集时逐次分配。
+    // 在 Reader 与回调视图都结束后执行。失败路径也不长期保留超大缓冲。
+    void finish_read(bool success) noexcept {
+        constexpr std::size_t small = 256U * 1024U;
+        if (nbt_cap <= 2 * small) return;
+        if (success && nbt_len > small) {
+            small_reads = 0;
+            return;
+        }
+        if (success && ++small_reads < 8) return;
+        std::free(nbt_buf);
+        nbt_buf = nullptr;
+        nbt_cap = nbt_len = 0;
+        small_reads = 0;
+    }
+
+    // 当前解压过程只扩容，不移动已发布的方块段。
     bool ensure_nbt(std::size_t cap) {
         if (cap <= nbt_cap) {
             return true;
@@ -1577,13 +1689,19 @@ mc::anvil::ChunkRecordSource mc::anvil::read_chunk_record_source(const char* pat
 }
 
 void mc::anvil::invalidate_region_cache() {
+    // 等待在途刷新完成，清空之后不得再发布失效前读取的镜像。
+    std::lock_guard refresh(region_refresh_mutex());
     std::lock_guard guard(region_cache_mutex());
     region_cache().clear();
+    auto& cache = records();
+    ++cache.generation;
+    cache.entries.clear();
+    cache.bytes = 0;
 }
 
-int mc::anvil::visit_chunk(const char* region_dir, int cx, int cz,
-                          BlockVisitor visit, void* ctx, mc_anvil_stats* out,
-                          const flat::Preset* flat_preset, bool* can_finish_flat) {
+int mc::anvil::visit_palette_chunk(const char* region_dir, int cx, int cz,
+                                  PaletteVisitor visit, void* ctx, mc_anvil_stats* out,
+                                  const flat::Preset* flat_preset, bool* can_finish_flat) {
     mc_anvil_stats local{};
     if (out == nullptr) out = &local;
     *out = mc_anvil_stats{};
@@ -1622,14 +1740,24 @@ int mc::anvil::visit_chunk(const char* region_dir, int cx, int cz,
     std::vector<std::uint8_t> record;
     const std::uint8_t* payload = nullptr;  // Includes the compression byte.
     std::size_t length = 0;
+    mc::anvil::RegionFileLease compressed;
     if (cached.oversized) {
-        if (const auto* error = read_region_chunk_record(path.c_str(), loc_index, record)) {
-            set_error_msg(out, error);
-            return 1;
+        std::uint64_t generation = 0;
+        if (region_budget().lite) {
+            compressed = lookup_record(cached.oversized_version, loc_index, generation);
         }
-        if (record.empty()) return 0;
-        payload = record.data();
-        length = record.size();
+        if (!compressed) {
+            region_file_version actual{};
+            if (const auto* error = read_region_chunk_record(path.c_str(), loc_index, record, &actual)) {
+                set_error_msg(out, error);
+                return 1;
+            }
+            if (record.empty()) return 0;
+            if (region_budget().lite) compressed = remember_record(actual, loc_index, generation, record);
+        }
+        const auto& bytes = compressed ? *compressed : record;
+        payload = bytes.data();
+        length = bytes.size();
     } else {
         if (!cached.bytes) return 0;
         const auto& file = *cached.bytes;
@@ -1655,8 +1783,22 @@ int mc::anvil::visit_chunk(const char* region_dir, int cx, int cz,
         payload = file.data() + offset + 4U;
     }
 
-    // 第19轮：解压/解析全部走每线程竞技场（稳态 0 堆分配）。
-    chunk_arena& arena = chunk_arena_tls();
+    // 回调内嵌套读取时隔离临时缓冲，避免覆盖或释放外层仍在使用的视图。
+    static thread_local bool in_use = false;
+    std::unique_ptr<chunk_arena> nested;
+    if (in_use) nested = std::make_unique<chunk_arena>();
+    chunk_arena& arena = nested ? *nested : chunk_arena_tls();
+    struct ArenaRead {
+        chunk_arena& arena;
+        bool outermost;
+        bool success = false;
+        ~ArenaRead() {
+            if (!outermost) return;
+            if (region_budget().lite) arena.finish_read(success);
+            in_use = false;
+        }
+    } read_scope{arena, !nested};
+    in_use = true;
     std::string derr;
     if (!decompress_chunk_into(payload + 1U, length - 1U, payload[0], arena, derr)) {
         set_error_msg(out, derr.empty() ? "decompress failed" : derr.c_str());
@@ -1800,7 +1942,7 @@ int mc::anvil::visit_chunk(const char* region_dir, int cx, int cz,
         const std::uint32_t bits = ceil_log2_bits(palette_count);
         const std::uint32_t per_long = 64U / bits;
         const std::uint64_t mask = (std::uint64_t{1} << bits) - 1U;
-        const std::vector<pal_view>& pal = arena.pal;
+        auto& pal = arena.pal;
 
         auto value_at = [&](std::size_t idx) -> std::size_t {
             if (!has_data) {
@@ -1837,16 +1979,27 @@ int mc::anvil::visit_chunk(const char* region_dir, int cx, int cz,
                           base_x + static_cast<int>(lx2),
                           base_y + static_cast<int>(ly),
                           base_z + static_cast<int>(lz2),
-                          pal[pv].block_index,
-                          pal[pv].keys,
-                          pal[pv].vals,
-                          pal[pv].n_props);
+                          pal[pv]);
                 }
             }
         }
     }
+    read_scope.success = true;
     ++out->chunks_read;
     return 0;
+}
+
+int mc::anvil::visit_chunk(const char* region_dir, int cx, int cz,
+                          BlockVisitor visit, void* ctx, mc_anvil_stats* out,
+                          const flat::Preset* flat_preset, bool* can_finish_flat) {
+    // 保留原始逐格属性接口，包括空回调时的错误处理和回调顺序。
+    struct Adapter { BlockVisitor fn; void* user; } adapter{visit, ctx};
+    const PaletteVisitor forward = [](void* data, int x, int y, int z, PaletteEntry& entry) {
+        const auto& a = *static_cast<Adapter*>(data);
+        a.fn(a.user, x, y, z, entry.block_index, entry.keys, entry.vals, entry.n_props);
+    };
+    return visit_palette_chunk(region_dir, cx, cz, visit ? forward : nullptr, &adapter,
+                               out, flat_preset, can_finish_flat);
 }
 
 extern "C" int anvil_visit_chunk(const char* region_dir, int cx, int cz,

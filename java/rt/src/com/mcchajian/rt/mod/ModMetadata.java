@@ -47,6 +47,14 @@ final class ModMetadata {
 
     /** 依赖：modId -> 版本约束列表（空串表示不约束版本）。 */
     final Map<String, List<String>> depends = new LinkedHashMap<String, List<String>>();
+    /** Fabric 别名只用于依赖解析，保留原始声明及每条版本约束。 */
+    final Set<String> provides = new LinkedHashSet<>();
+    final Map<String, String> resolvedIds = new LinkedHashMap<>();
+
+    String dependencyId(String requested) {
+        return resolvedIds.getOrDefault(requested, requested);
+    }
+
     /** Forge 非强制依赖（mandatory=false）：缺失只告警。 */
     final Set<String> optionalDeps = new LinkedHashSet<String>();
 

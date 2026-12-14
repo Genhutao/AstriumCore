@@ -38,7 +38,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -562,8 +564,12 @@ struct BenchResult {
 
 BenchResult run_bench(std::uint32_t iterations) {
     ItemDropBlock& b = g_itemdrop_block;
-    ItemDropBlock saved;
-    std::memcpy(&saved, &b, sizeof(saved));
+    // 扩容后的整块侧车约 16 MiB；基准快照放堆上，避免默认线程栈溢出。
+    std::unique_ptr<ItemDropBlock> saved(new (std::nothrow) ItemDropBlock);
+    if (!saved) {
+        return BenchResult{};
+    }
+    std::memcpy(saved.get(), &b, sizeof(ItemDropBlock));
 
     mc_chunk_store* s = current_store();
     BenchResult result;
@@ -661,7 +667,7 @@ BenchResult run_bench(std::uint32_t iterations) {
     result.tick100_merge_us = measure_ticks(100, 3);
 
     /* 还原：基准不污染运行期状态/计数器。 */
-    std::memcpy(&b, &saved, sizeof(b));
+    std::memcpy(&b, saved.get(), sizeof(ItemDropBlock));
     return result;
 }
 
@@ -898,6 +904,22 @@ int mc_itemdrop_pickup_with_events(int player_slot, uint32_t player_entity_id, d
         if (mc_entity_position(player_slot, &px, &py, &pz) == 0) {
             return MC_ITEMDROP_BAD_PARAM; /* 无效/空实体槽：不猜玩家位置 */
         }
+        return mc_itemdrop_pickup_at(px, py, pz, player_entity_id, range, events, event_count);
+    } catch (...) {
+        return MC_ITEMDROP_NO_JNI;
+    }
+}
+
+} // extern "C"
+
+int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entity_id,
+                          double range, mc_itemdrop_pickup_event* events, uint32_t* event_count) {
+    if (event_count) *event_count = 0;
+    if (!player_entity_id || !(range > 0.0) || !std::isfinite(range) ||
+        !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+        return MC_ITEMDROP_BAD_PARAM;
+    }
+    try {
         ItemDropBlock& b = g_itemdrop_block;
         const double range_sq = range * range;
         int added_total = 0;
@@ -958,6 +980,8 @@ int mc_itemdrop_pickup_with_events(int player_slot, uint32_t player_entity_id, d
         return MC_ITEMDROP_NO_JNI; /* C ABI 边界：绝不外泄异常 */
     }
 }
+
+extern "C" {
 
 /* ============================================================================
  *  每槽访问器（网络层 / Java / 自测）
@@ -1020,7 +1044,7 @@ int mc_itemdrop_set_thrower(int slot, uint32_t thrower_entity_id) {
     return MC_ITEMDROP_OK;
 }
 
-/* 可选 NBT / DataComponent 原始字节（≤ 128 B/实体；超长明确拒绝，绝不截断）。 */
+/* 可选 NBT / DataComponent 原始字节（上限 MC_ITEMDROP_NBT_STRIDE；超长明确拒绝，绝不截断）。 */
 int mc_itemdrop_set_nbt(int slot, const void* data, int len) {
     mc_itemdrop_core* c = mcchajian::bridge::hot::itemdrop_live_core(slot);
     if (c == nullptr) {

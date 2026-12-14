@@ -4848,8 +4848,9 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     //     网络 id / AddEntity 追踪，客户端也画不出来 → 明确跳过（0x69 只表达玩家→玩家）。
     // ==================================================================
 
-    /** ext 侧车相对实体池基址偏移（combat.h MC_EXT_SIDECAR_OFFSET）。 */
-    private static final long EXT_SIDECAR_OFFSET = 64L * 48L + 128L + 64L * 80L;
+    /** ext 侧车相对实体池基址偏移（combat.h MC_EXT_SIDECAR_OFFSET；实体池 512 槽）。 */
+    private static final long EXT_SIDECAR_OFFSET =
+            512L * 48L + 128L + 512L * 80L;
     /** 头 = 128 B（magic/seq…）+ 128 B（1,024 位活跃位图）= 256 B（combat.h）。 */
     private static final int EXT_HEADER_BYTES = 256;
     private static final int EXT_EFFECT_CAPACITY = 1024;

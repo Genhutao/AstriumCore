@@ -29,6 +29,7 @@
 #include <mutex>
 
 #include "blockupdates.h"
+#include "blockupdates_internal.h"
 #include "mcchajian/registry/api.h"
 #include "mcchajian/registry/state.h"
 #include "store.h"
@@ -162,6 +163,8 @@ struct FacingDesc {  // 中继器/比较器/观察者：只用于"红石线连�
 };
 
 constexpr uint32_t kMaxButtons = 16;
+constexpr uint32_t kButtonSlots = kMaxButtons * 2;
+static_assert(kMaxButtons <= UINT8_MAX && (kButtonSlots & (kButtonSlots - 1)) == 0);
 constexpr uint32_t kMaxSources = 32;
 
 struct World {
@@ -174,6 +177,8 @@ struct World {
     TorchWallDesc wall_torch;
     FaceDesc lever;
     FaceDesc buttons[kMaxButtons];
+    // 安装期构建，之后只读；0 表示空槽，其余为按钮下标 + 1，负载最多一半。
+    uint8_t button_slots[kButtonSlots] = {};
     uint32_t button_count = 0;
     uint32_t powered_block = 0;  // redstone_block（PoweredBlock）
     FacingDesc repeater;
@@ -235,8 +240,12 @@ bool is_lever(uint32_t s) { return is_block(s, g.lever.block); }
 bool is_powered_block(uint32_t s) { return s != 0u && block_of(s) == g.powered_block; }
 
 const FaceDesc* button_of(uint32_t s) {
-    for (uint32_t i = 0; i < g.button_count; ++i) {
-        if (block_of(s) == g.buttons[i].block) return &g.buttons[i];
+    const uint32_t block = block_of(s);
+    uint32_t slot = block & (kButtonSlots - 1u);
+    while (const uint8_t entry = g.button_slots[slot]) {
+        const FaceDesc& button = g.buttons[entry - 1u];
+        if (button.block == block) return &button;
+        slot = (slot + 1u) & (kButtonSlots - 1u);
     }
     return nullptr;
 }
@@ -685,14 +694,21 @@ uint32_t rule_lamp(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t 
         now = static_cast<int64_t>(mc_world_updates_current_tick(&has_tick));
         if (!has_tick) return cur_state;  // 规则只在 tick 内被调用；防御
         lamp_pending_prune(now);
-        if (!lamp_pending_contains(x, y, z)) {
-            if (lamp_pending_add(x, y, z, now + 4)) {
-                ++g.stats.lamp_off_sched;
-                (void)mc_world_updates_schedule_at(x, y, z, now + 4,
-                                                   MC_REDSTONE_KIND_LAMP_OFF_CHECK);
+        if (lamp_pending_contains(x, y, z) ||
+            mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_LAMP_OFF_CHECK)) {
+            ++g.stats.lamp_off_dedup;
+        } else if (lamp_pending_add(x, y, z, now + 4)) {
+            ++g.stats.lamp_off_sched;
+            if (mc_world_updates_schedule_at(x, y, z, now + 4,
+                                             MC_REDSTONE_KIND_LAMP_OFF_CHECK) < 0) {
+                // 排程堆满时不留占位，下一次邻居变化仍可重试。
+                lamp_pending_remove(x, y, z);
             }
         } else {
-            ++g.stats.lamp_off_dedup;
+            // 64 槽记录表满：延迟堆本身已经去重，仍排入任务；不因记录表满丢灯。
+            ++g.stats.lamp_off_sched;
+            (void)mc_world_updates_schedule_at(x, y, z, now + 4,
+                                               MC_REDSTONE_KIND_LAMP_OFF_CHECK);
         }
     }
     return cur_state;
@@ -883,6 +899,9 @@ void collect_buttons(void) {
         if (!init_face(name, &d)) continue;
         if (d.block != b) continue;
         g.buttons[g.button_count++] = d;
+        uint32_t slot = b & (kButtonSlots - 1u);
+        while (g.button_slots[slot] != 0u) slot = (slot + 1u) & (kButtonSlots - 1u);
+        g.button_slots[slot] = static_cast<uint8_t>(g.button_count);
     }
 }
 

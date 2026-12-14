@@ -180,6 +180,9 @@ private:
 // 非法值（非数字 / 超出 0..65535）忽略并继续下一来源。
 std::uint16_t resolve_port(int argc, char** argv, std::uint16_t fallback = kDefaultPort);
 
+// 内部广播：只接收由 packet_append 生成的完整连续帧，仍按连接压缩、加密。
+void play_broadcast_block_frames(const WriteBuffer& frames);
+
 // P1-05：Java → C++ PLAY 发包的唯一接线点。
 //   payload 不含包 ID / 长度前缀（由本函数加帧）。
 //   target: 0 = 广播给所有 PLAY 连接；>0 = 只发给 PlaySlot::entity_id == target 的连接。

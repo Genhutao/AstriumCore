@@ -3,6 +3,8 @@
 //  规格/设计边界见 blockupdates.h 顶部注释。
 // ============================================================================
 #include "blockupdates.h"
+#include "blockupdates_internal.h"
+#include "wire_replay.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -73,6 +75,7 @@ struct VisitSlot {
 // ---------------------------------------------------------------------------
 struct EngineState {
     bool ready;
+    bool dedup_wire;
 
     // FIFO 环形队列
     uint32_t capacity;
@@ -234,11 +237,14 @@ enum class EnqueueResult { kEnqueued, kDuplicate, kFull };
 
 EnqueueResult enqueue_pending(int32_t x, int32_t y, int32_t z, uint32_t cause_old,
                               uint32_t cause_new, uint32_t kind) {
-    if (set_contains(x, y, z)) return EnqueueResult::kDuplicate;
-    if (queue_len() >= g.capacity) return EnqueueResult::kFull;
+    // 常规入队由 set_insert 一次探测完成去重；满队仍须区分重复与丢弃。
+    if (queue_len() >= g.capacity) {
+        return set_contains(x, y, z) ? EnqueueResult::kDuplicate : EnqueueResult::kFull;
+    }
     // 插入前控制负载：used + tomb + 1 <= 3/4 * size；不满足则重建。
     const uint64_t load = static_cast<uint64_t>(g.set_used) + g.set_tomb + 1u;
     if (load * 4u > static_cast<uint64_t>(g.set_size) * 3u) {
+        if (set_contains(x, y, z)) return EnqueueResult::kDuplicate;
         set_rebuild_from_queue();
     }
     const int inserted = set_insert(x, y, z);
@@ -530,6 +536,24 @@ void release_all() {
 // ===========================================================================
 //  公开 C 接口
 // ===========================================================================
+// 只在宿主完成内置规则安装后启用。丢过更新时不能假设邻居已全部处理。
+void mc::world::enable_wire_dedup() noexcept {
+    g.dedup_wire = g.ready && g.rule_count == 4u;
+}
+
+bool mc::world::can_skip_wire_replay() noexcept {
+    return g.dedup_wire && g.stats.dropped == 0u;
+}
+
+bool mc::world::has_scheduled_tick(int x, int y, int z, std::uint32_t kind) noexcept {
+    if (!g.ready) return false;
+    for (uint32_t i = 0; i < g.heap_len; ++i) {
+        const SchedEntry& entry = g.heap[i];
+        if (entry.kind == kind && entry.x == x && entry.y == y && entry.z == z) return true;
+    }
+    return false;
+}
+
 extern "C" {
 
 int mc_world_updates_init(uint32_t capacity) {
@@ -665,6 +689,7 @@ void mc_world_updates_stats(mc_world_update_stats* out) {
 }
 
 void mc_world_updates_set_rule(mc_update_rule rule, void* rule_ctx) {
+    g.dedup_wire = false;
     // 单规则语义 = 规则表只剩这一条（保持旧调用方的逐字节行为）。
     g.rule_count = 0u;
     if (rule != nullptr) {
@@ -677,6 +702,7 @@ void mc_world_updates_set_rule(mc_update_rule rule, void* rule_ctx) {
 int mc_world_updates_add_rule(mc_update_rule rule, void* rule_ctx) {
     if (!g.ready || rule == nullptr) return -1;
     if (g.rule_count >= MC_WORLD_UPDATES_MAX_RULES) return -1;
+    g.dedup_wire = false;
     const uint32_t slot = g.rule_count;
     g.rules[slot] = rule;
     g.rule_ctxs[slot] = rule_ctx;
@@ -756,6 +782,7 @@ int mc_world_updates_install_torch_support_rule(struct mc_chunk_store* store) {
     if (mc_reg_find_block("torch") < 0) {
         return -1; // 注册表没有 torch：绝不安装一条恒等假规则
     }
+    g.dedup_wire = false;
     g.rule_ctxs[0] = store;
     g.rules[0] = &mc_wu_torch_support_rule;
     g.rule_count = 1u;

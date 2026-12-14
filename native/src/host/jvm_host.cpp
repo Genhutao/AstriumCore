@@ -2,6 +2,7 @@
 //  JVM 宿主封装实现。所有失败都通过返回值/错误串上报，不向 JNI 边界抛异常。
 // ============================================================================
 #include "jvm_host.h"
+#include "lite.h"
 
 #include <cstddef>
 #include <cstdio>
@@ -2328,6 +2329,23 @@ bool JvmHost::create(const std::string& classpath, const CdsOptions& cds, std::s
     option_strings.reserve(3);
     option_strings.push_back("-Djava.class.path=" + classpath);
     option_strings.push_back("-Xmx256m");
+    if (astrium::lite::enabled()) {
+        // 限制非堆增长；存在用户 JVM 选项时不强加收集器和内存参数，避免互斥选项冲突。
+        const auto configured = [](const char* key) {
+            const char* value = std::getenv(key);
+            return value && *value;
+        };
+        if (!configured("JAVA_TOOL_OPTIONS") && !configured("_JAVA_OPTIONS")) {
+            option_strings.emplace_back("-Xms32m");
+            option_strings.emplace_back("-XX:+UseSerialGC");
+            option_strings.emplace_back("-XX:MaxMetaspaceSize=128m");
+            option_strings.emplace_back("-XX:ReservedCodeCacheSize=64m");
+            option_strings.emplace_back("-XX:MaxDirectMemorySize=64m");
+            std::printf("[lite] heap_mib=32..256 metaspace_mib=128 code_mib=64 direct_mib=64 gc=Serial\n");
+        } else {
+            std::printf("[lite] external JVM options: additional JVM limits skipped\n");
+        }
+    }
     option_strings.push_back("-Dmcchajian.plugin.class=com.mcchajian.demo.DemoPlugin");
     // 宿主权威：ShadowMemory 只做 RegisterNatives 探针，不在 Java 侧加载库。
     option_strings.push_back("-Dmcchajian.shadow.native.bound=true");

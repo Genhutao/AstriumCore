@@ -14,6 +14,16 @@
 //  绕过它们的补丁（不替换全局 operator new/delete，不钩 IAT）。
 // ============================================================================
 #include "threadpool.h"
+#include <cstdlib>
+#include <cstring>
+
+#include <algorithm>
+#include <bit>
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__)
+#include <sched.h>
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -99,6 +109,20 @@ extern "C" int mc_threadpool_start(int n) {
     if (n <= 0) {
         const unsigned hw = std::thread::hardware_concurrency();
         n = (hw == 0U) ? 4 : static_cast<int>(hw);
+        // Lite 按进程实际允许使用的核心分配工作线程，给 tick 和 JVM 留出余量。
+        const auto* lite = std::getenv("ASTRIUM_LITE");
+        if (lite && std::strcmp(lite, "1") == 0) {
+#if defined(_WIN32)
+            DWORD_PTR mask = 0, system_mask = 0;
+            if (GetProcessAffinityMask(GetCurrentProcess(), &mask, &system_mask) && mask) {
+                n = std::popcount(mask);
+            }
+#elif defined(__linux__)
+            cpu_set_t mask{};
+            if (sched_getaffinity(0, sizeof(mask), &mask) == 0) n = CPU_COUNT(&mask);
+#endif
+            n = std::clamp(n / 2, 1, 4);
+        }
     }
     if (n < 1) {
         n = 1;

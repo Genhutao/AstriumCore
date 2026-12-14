@@ -42,7 +42,7 @@
 
 namespace {
 
-constexpr std::uint32_t kCapacity = 64;
+constexpr std::uint32_t kCapacity = MC_ENTITY_POOL_CAPACITY;
 
 } // namespace
 

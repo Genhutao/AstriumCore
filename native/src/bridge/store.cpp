@@ -272,27 +272,25 @@ struct load_ctx {
 };
 
 // 每个方块回调：把非 air 状态写入对应段（段按需分配）。
-void visit_block(void* user, int x, int y, int z, std::uint32_t block_index,
-                 const char* const* keys, const char* const* vals,
-                 std::uint32_t n_props) {
+void visit_block(void* user, int x, int y, int z, mc::anvil::PaletteEntry& entry) {
     auto* ctx = static_cast<load_ctx*>(user);
     if (ctx == nullptr) {
         return;
     }
 
-    std::uint32_t state = 0;
+    const auto block_index = entry.block_index;
     if (block_index == kInvalidBlock) {
         if (ctx->unresolved != nullptr) {
             ++(*ctx->unresolved);
         }
         return; // 名字未命中 -> 按 air 处理
     }
-    state = mc_reg_state_of(block_index, keys, vals, n_props);
-    if (state == 0) {
-        const std::uint32_t def = mc_reg_block_default_state(block_index);
-        if (def != 0) {
-            state = def;
-        }
+    // 未知名字仍按格计数。已知项首次使用才解析，空气和默认值也能复用。
+    auto state = entry.cached_state;
+    if (state == 0xFFFFFFFFU) {
+        state = mc_reg_state_of(block_index, entry.keys, entry.vals, entry.n_props);
+        if (state == 0) state = mc_reg_block_default_state(block_index);
+        entry.cached_state = state;
     }
     if (state == 0 || state > 0xFFFFU) {
         return; // air（或不可表示）不写入
@@ -333,7 +331,7 @@ int decode_chunk(const char* region_dir, int cx, int cz, load_ctx& ctx, mc_anvil
     int rc;
     try {
         bool can_finish = false;
-        rc = mc::anvil::visit_chunk(region_dir, cx, cz, &visit_block, &ctx, &st, preset, &can_finish);
+        rc = mc::anvil::visit_palette_chunk(region_dir, cx, cz, &visit_block, &ctx, &st, preset, &can_finish);
         const bool present = st.chunks_read != 0;
         const bool finish = rc == 0 && ctx.chunk == nullptr && preset != nullptr &&
             (present ? can_finish : allow_missing && preset->structures_disabled);
@@ -1218,7 +1216,12 @@ extern "C" std::uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s) {
     // R3（P0）：drain 是 tick 边界 -> 推进 v2 视图代际并回收已过宽限期的退役段。
     // 读者（Java StoreView）的乐观读以该代际为"结构变更门闩"：指针表变更必伴随 epoch++。
     mc_store_view_epoch_bump();
-    cmd_ring_block* r = cmd_ring_get_or_init();
+    // Lite 空轮询不创建共享环。生产者必须先取得已发布的地址，未发布时无记录可消费。
+    static const bool lite = [] {
+        const char* value = std::getenv("ASTRIUM_LITE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    cmd_ring_block* r = lite ? g_cmd_ring.load(std::memory_order_acquire) : cmd_ring_get_or_init();
     if (r == nullptr) {
         return 0;
     }

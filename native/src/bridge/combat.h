@@ -41,6 +41,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "entitypool.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,12 +49,12 @@ extern "C" {
 
 /* ---------------------------------------------------------------- 版本 / 几何 */
 #define MC_COMBAT_MAGIC        ((uint64_t)0x314D5441424D4F43ull) /* 小端字节 "COMBATM1" */
-#define MC_COMBAT_ABI          ((uint64_t)1ull)
-#define MC_COMBAT_CAPACITY     ((uint32_t)64u)   /* 与实体池容量一致（契约冻结） */
+#define MC_COMBAT_ABI          ((uint64_t)2ull)
+#define MC_COMBAT_CAPACITY     MC_ENTITY_POOL_CAPACITY /* 与实体池容量一致 */
 #define MC_COMBAT_SLOT_STRIDE  ((uint32_t)80u)   /* 每槽 SoA 字节数 */
 #define MC_COMBAT_HEADER_BYTES ((uint32_t)128u)  /* sidecar 头（8 字节对齐） */
-/* 侧车相对实体池基址的偏移 = 64 槽 × 48 B（冻结槽布局的字节数） */
-#define MC_COMBAT_SIDECAR_OFFSET ((uint32_t)(64u * 48u))
+/* 侧车相对实体池基址的偏移 = entity 容量 × 48 B */
+#define MC_COMBAT_SIDECAR_OFFSET ((uint32_t)(MC_ENTITY_POOL_CAPACITY * 48u))
 
 /* 默认无敌帧（tick）；每次有效伤害把 hurt_until_tick 推到 now + 该值。 */
 #define MC_COMBAT_HURT_TICKS ((uint32_t)10u)
@@ -109,7 +110,7 @@ typedef struct mc_combat_slot {
 /* ---------------------------------------------------------------- 整块 sidecar */
 typedef struct mc_combat_state {
     mc_combat_header header;
-    mc_combat_slot   slots[64];
+    mc_combat_slot   slots[MC_COMBAT_CAPACITY];
 } mc_combat_state;
 
 /* ============================================================================
@@ -147,7 +148,7 @@ typedef struct mc_combat_state {
  * ========================================================================== */
 #define MC_EXT_MAGIC             ((uint64_t)0x3153545845534D43ull) /* 小端字节 "CMSEXTS1" */
 #define MC_EXT_ABI               ((uint64_t)1ull)
-#define MC_EXT_SIDECAR_OFFSET    ((uint32_t)(64u * 48u + 128u + 64u * 80u)) /* 8,320 */
+#define MC_EXT_SIDECAR_OFFSET    ((uint32_t)(MC_ENTITY_POOL_CAPACITY * 48u + 128u + MC_ENTITY_POOL_CAPACITY * 80u))
 /* 效果槽容量 = 1,024（性能守门要求覆盖"1,000 活跃效果"量级）。
  * **每 tick 绝不线性遍历 1,024 槽**：头部带 1,024 位活跃位图（+128 起 128 B），
  * C++ tick 只遍历置位项（O(活跃)）；无活跃位时一次 16×u64 判断即返回。 */
@@ -220,7 +221,8 @@ static_assert(offsetof(mc_combat_slot, velocity_x) == 24, "offset freeze");
 static_assert(offsetof(mc_combat_slot, last_hurt_by_id) == 56, "offset freeze");
 static_assert(offsetof(mc_combat_slot, invulnerable) == 60, "offset freeze");
 static_assert(offsetof(mc_combat_slot, drop_count) == 64, "offset freeze");
-static_assert(sizeof(mc_combat_state) == 128 + 64 * 80, "combat state must be 5248 B");
+static_assert(sizeof(mc_combat_state) == 128 + MC_COMBAT_CAPACITY * 80,
+              "combat state must be header + capacity * 80");
 static_assert(sizeof(mc_effect_slot) == 32, "effect slot must be 32 B");
 static_assert(offsetof(mc_effect_slot, entity_id) == 0, "effect offset freeze");
 static_assert(offsetof(mc_effect_slot, effect_id) == 4, "effect offset freeze");
@@ -241,7 +243,8 @@ static_assert(sizeof(mc_ext_state) == 256 + MC_EFFECT_CAPACITY * 32 + 64 * 24,
 static_assert(offsetof(mc_ext_state, effects) == 256, "ext effects offset freeze");
 static_assert(offsetof(mc_ext_state, passengers) == 256 + MC_EFFECT_CAPACITY * 32,
               "ext passengers offset freeze");
-static_assert(MC_EXT_SIDECAR_OFFSET == 64u * 48u + 128u + 64u * 80u,
+static_assert(MC_EXT_SIDECAR_OFFSET ==
+                  MC_ENTITY_POOL_CAPACITY * 48u + 128u + MC_ENTITY_POOL_CAPACITY * 80u,
               "ext sidecar must follow combat sidecar");
 #endif /* __cplusplus */
 
@@ -341,9 +344,9 @@ struct EntitySlot {
 };
 
 struct EntityPoolBlock {
-    EntitySlot      slots[64];   /* 前 3072 B：冻结池 */
-    mc_combat_state combat;      /* 紧随其后：战斗侧车（+3072） */
-    mc_ext_state    ext;         /* 紧随其后：效果/乘客侧车（+8320） */
+    EntitySlot      slots[MC_ENTITY_POOL_CAPACITY];   /* 池：capacity * 48 B */
+    mc_combat_state combat;      /* 紧随其后：战斗侧车 */
+    mc_ext_state    ext;         /* 紧随其后：效果/乘客侧车 */
 };
 
 extern EntityPoolBlock g_entity_pool_block;  /* 唯一定义在 entitypool.cpp */
@@ -358,18 +361,19 @@ static_assert(offsetof(EntitySlot, health) == 32, "health 必须在 +32");
 static_assert(offsetof(EntitySlot, dead) == 40, "dead 必须在 +40");
 static_assert(offsetof(EntitySlot, reserved) == 44, "reserved 必须在 +44");
 static_assert(offsetof(EntityPoolBlock, slots) == 0, "池必须在块首（基址不变）");
-static_assert(offsetof(EntityPoolBlock, combat) == 64 * 48,
-              "战斗侧车必须紧接在 3,072 B 池之后");
-static_assert(offsetof(EntityPoolBlock, ext) == 64 * 48 + 128 + 64 * 80,
-              "ext 侧车必须紧接战斗侧车（+8,320）");
-static_assert(sizeof(EntityPoolBlock) == 64 * 48 + sizeof(mc_combat_state) +
+static_assert(offsetof(EntityPoolBlock, combat) == MC_ENTITY_POOL_CAPACITY * 48,
+              "战斗侧车必须紧接在实体池之后");
+static_assert(offsetof(EntityPoolBlock, ext) == MC_EXT_SIDECAR_OFFSET,
+              "ext 侧车必须紧接战斗侧车");
+static_assert(sizeof(EntityPoolBlock) == MC_ENTITY_POOL_CAPACITY * 48 +
+                                               sizeof(mc_combat_state) +
                                                sizeof(mc_ext_state),
               "块 = 池 + 战斗侧车 + ext 侧车");
 
 /* ---------------------------------------------------------------- 内联访问器 */
 /* 有效槽：越界或空槽（id == 0）一律 nullptr。与旧 slot_of() 逐条等价。 */
 __forceinline EntitySlot* entity_slot(int slot) noexcept {
-    if (static_cast<std::uint32_t>(slot) >= 64u) {
+    if (static_cast<std::uint32_t>(slot) >= MC_COMBAT_CAPACITY) {
         return nullptr;
     }
     EntitySlot* s = &g_entity_pool_block.slots[slot];
@@ -520,8 +524,8 @@ __forceinline int combat_attack(mc_bridge* b, int attacker_slot, int target_slot
     mc_combat_state* st = combat_state();
     mc_combat_header* h = &st->header;
 
-    if (static_cast<std::uint32_t>(attacker_slot) >= 64u
-            || static_cast<std::uint32_t>(target_slot) >= 64u
+    if (static_cast<std::uint32_t>(attacker_slot) >= MC_COMBAT_CAPACITY
+            || static_cast<std::uint32_t>(target_slot) >= MC_COMBAT_CAPACITY
             || attacker_slot == target_slot) {
         h->last_result = static_cast<std::int32_t>(MC_COMBAT_INVALID);
         return MC_COMBAT_INVALID;
@@ -626,7 +630,7 @@ __forceinline int claim_request(int target_slot, double amount, int* out_attacke
     h->request_ack = seq;
     (void)target_slot;
     (void)amount;
-    if (attacker < 0 || static_cast<std::uint32_t>(attacker) >= 64u) {
+    if (attacker < 0 || static_cast<std::uint32_t>(attacker) >= MC_COMBAT_CAPACITY) {
         return 0;
     }
     if (entity_id(attacker) == 0u) {

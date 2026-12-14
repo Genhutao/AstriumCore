@@ -23,6 +23,7 @@
 #include "../world/worldtime.h"
 #include "../world/worldsave.h"   // N6：level.dat 退出写回（时间/天气持久化）
 #include "../world/leveldat.h"    // P0：出生点（Data.SpawnX/Y/Z）读取
+#include "../world/wire_replay.h"
 #include "../world/blockupdates.h"  // P1-13：方块刻引擎（接线 + 内置最小规则）
 #include "../world/redstone.h"      // G2：最小可用红石体系（规则/交互/延迟刻/探针）
 #include "../world/light.h"         // P1-13：光照域缓存/增量重算（启动探针用）
@@ -46,6 +47,7 @@
 #include "legacy340_session.h"
 #include "modern778_preview.h"
 #include "jvm_host.h"
+#include "lite.h"
 #include "threadpool.h"
 #include "worldload.h"
 #include "../astrium/host.h"   // 第21轮：Astrium 原生插件加载器（纯 C ABI）
@@ -183,6 +185,12 @@ bool is_asm_dependency(const std::string& entry) {
     return name.rfind("asm-", 0) == 0;
 }
 
+#if defined(_WIN32)
+constexpr char kClassPathSeparator = ';';
+#else
+constexpr char kClassPathSeparator = ':';
+#endif
+
 // 运行时 classpath：默认目录 + 依赖 jar（排除 paper-api，避免真实 API 盖掉我们的生成壳）
 // 兼容层懒加载：影子类树只在请求影子能力时加入；ASM 3 jar 只在请求模组能力时加入。
 std::string build_classpath(const std::string& base, const CapabilityRequests& caps) {
@@ -198,7 +206,7 @@ std::string build_classpath(const std::string& base, const CapabilityRequests& c
         FILE* shadow_probe = std::fopen(probe.c_str(), "rb");
         if (shadow_probe != nullptr) {
             std::fclose(shadow_probe);
-            cp.push_back(';');
+            cp.push_back(kClassPathSeparator);
             cp.append(shadow_dir);
             std::fprintf(stderr, "[host] classpath += shadow tree %s\n", shadow_dir.c_str());
         } else if (shadow_env != nullptr) {
@@ -213,7 +221,7 @@ std::string build_classpath(const std::string& base, const CapabilityRequests& c
     while (std::fgets(buf, sizeof(buf), f) != nullptr) raw.append(buf);
     std::fclose(f);
 
-    // 去掉引号与换行，按 ';' 切分
+    // 去掉引号与换行，按本机 Java 类路径分隔符切分
     std::string cleaned;
     for (char ch : raw) {
         if (ch == '"' || ch == '\r' || ch == '\n') continue;
@@ -222,7 +230,7 @@ std::string build_classpath(const std::string& base, const CapabilityRequests& c
     std::size_t start = 0;
     int added = 0;
     while (start < cleaned.size()) {
-        const std::size_t semi = cleaned.find(';', start);
+        const std::size_t semi = cleaned.find(kClassPathSeparator, start);
         const std::string entry = cleaned.substr(start, semi == std::string::npos ? std::string::npos : semi - start);
         start = (semi == std::string::npos) ? cleaned.size() : semi + 1;
         if (entry.empty()) continue;
@@ -232,7 +240,7 @@ std::string build_classpath(const std::string& base, const CapabilityRequests& c
         const std::string name = (slash == std::string::npos) ? entry : entry.substr(slash + 1);
         // 排除 paper-api 主 jar（它包含真实 org.bukkit.*，会盖掉生成壳）
         if (name.rfind("paper-api", 0) == 0) continue;
-        cp.push_back(';');
+        cp.push_back(kClassPathSeparator);
         cp.append(entry);
         ++added;
     }
@@ -298,7 +306,7 @@ struct Options {
     // B1：共享内存尺寸接口（布局清单 + 自动推导）
     bool shm_report = false;        // --shm-report：打印布局清单与尺寸预算
     unsigned players_hint = 0;      // --players：预期玩家数（推导环/实体容量）
-    unsigned shm_max_mb = 2048;     // --shm-max-mb：共享内存总预算上限
+    unsigned shm_max_mb = astrium::lite::enabled() ? 256u : 2048u;     // --shm-max-mb：共享内存总预算上限
     // 稳态基准：同一进程内重复装载 N 轮，扣掉进程启动地板后看真实并行度
     unsigned bench_rounds = 1;      // --bench-rounds N（默认 1 = 旧行为）
     // P1：插件目录（C++ 扫 jar + plugin.yml）
@@ -358,7 +366,7 @@ struct Options {
     // 一致性/ns/op/线程约束）。默认关闭 → 默认 43 行输出逐字不变。
     bool world_probe = false;
     bool blockentities = false;
-    std::string classpath = "java/rt/build/classes;java/demo/build/classes";
+    std::string classpath = std::string("java/rt/build/classes") + kClassPathSeparator + "java/demo/build/classes";
     // 显式 --classes 覆盖：此时 classpath 与构建期 CDS 归档无关，跳过 CDS 规划。
     bool classpath_explicit = false;
     // 第21轮：Astrium 原生插件（纯 C ABI，0 JVM）
@@ -706,6 +714,7 @@ CapabilityRequests resolve_capability_requests(const Options& opt) {
 struct HostWorldTickWiring {
     struct mc_chunk_store* store = nullptr;
     bool engine_ready = false;
+    bool dedup_wire = false;
     bool engine_diag = false; // MCCHAJIAN_BLOCKUPDATES_PROFILE
     bool light_diag = false;  // MCCHAJIAN_LIGHTPROP_PROFILE
 };
@@ -724,20 +733,36 @@ struct HoldTickSample {
     std::int64_t work_ns;
 };
 
-void write_hold_tick_samples(const char* path, const HoldTickSample* samples, std::size_t size) {
+// 仅显式请求时分配；与整 tick 样本按同一下标记录，退出循环后统一写盘。
+struct HoldPhases {
+    std::int64_t store, blocks, flush, plugins, java, net;
+};
+
+void write_hold_tick_samples(const char* path, const HoldTickSample* samples, std::size_t size,
+                             const HoldPhases* phases) {
     std::FILE* file = std::fopen(path, "w");
     if (file == nullptr) {
         std::fprintf(stderr, "[tick-samples] cannot open %s\n", path);
         return;
     }
-    std::fputs("tick,start_ns,deadline_ns,work_ns\n", file);
+    std::fputs("tick,start_ns,deadline_ns,work_ns", file);
+    if (phases) std::fputs(",store_ns,blocks_ns,flush_ns,plugins_ns,java_ns,net_ns,tail_ns", file);
+    std::fputc('\n', file);
     for (std::size_t i = 0; i < size; ++i) {
         const auto& sample = samples[i];
-        std::fprintf(file, "%llu,%lld,%lld,%lld\n",
+        std::fprintf(file, "%llu,%lld,%lld,%lld",
                      static_cast<unsigned long long>(sample.tick),
                      static_cast<long long>(sample.start_ns),
                      static_cast<long long>(sample.deadline_ns),
                      static_cast<long long>(sample.work_ns));
+        if (phases) {
+            const auto& p = phases[i];
+            const auto tail = sample.work_ns - p.store - p.blocks - p.flush - p.plugins - p.java - p.net;
+            for (auto ns : {p.store, p.blocks, p.flush, p.plugins, p.java, p.net, tail}) {
+                std::fprintf(file, ",%lld", static_cast<long long>(ns));
+            }
+        }
+        std::fputc('\n', file);
     }
     if (std::fclose(file) != 0) {
         std::fprintf(stderr, "[tick-samples] write failed for %s\n", path);
@@ -915,7 +940,18 @@ void host_bu_observer(void* obs_ctx, int x, int y, int z, uint32_t old_state,
         return;
     }
     mc::net::play_broadcast_block_update(x, y, z, new_state);       // 0x08
-    mc::net::play_light_mark_change(x, y, z, old_state, new_state); // -> 0x2C 重发
+    if (g_tick_wiring.dedup_wire) {
+        static const int wire = mc_reg_find_block("redstone_wire");
+        static const int lamp = mc_reg_find_block("redstone_lamp");
+        const auto block = mc_reg_block_of_state(old_state);
+        if (((wire >= 0 && block == static_cast<uint32_t>(wire)) ||
+             (lamp >= 0 && block == static_cast<uint32_t>(lamp))) &&
+            mc_reg_block_of_state(new_state) == block) {
+            mc::net::play_light_mark_engine_redstone(x, y, z, old_state, new_state);
+            return;
+        }
+    }
+    mc::net::play_light_mark_change(x, y, z, old_state, new_state);
 }
 
 uint32_t host_blockupdates_tick(std::uint64_t tick_index) {
@@ -964,7 +1000,7 @@ int host_world_tick_wiring_init(struct mc_chunk_store* store) {
     if (store == nullptr) {
         return 0; // 默认无 store：不初始化引擎，0 输出差异
     }
-    if (mc_world_updates_init(4096u) != 0) {
+    if (mc_world_updates_init(65536u) != 0) {
         std::fprintf(stderr, "[host] blockupdates init failed (capacity/oom)\n");
         return -1;
     }
@@ -977,7 +1013,7 @@ int host_world_tick_wiring_init(struct mc_chunk_store* store) {
     } else {
         // 清掉启动期可能滞留的条目（store 装载/测试写入不参与 tick 循环语义）。
         mc_world_updates_shutdown();
-        if (mc_world_updates_init(4096u) != 0 ||
+        if (mc_world_updates_init(65536u) != 0 ||
             mc_world_updates_install_torch_support_rule(store) != 0) {
             g_tick_wiring.engine_ready = false;
             return -1;
@@ -992,6 +1028,13 @@ int host_world_tick_wiring_init(struct mc_chunk_store* store) {
         std::fprintf(stderr,
                      "[host] redstone: install failed (registry missing component or "
                      "state mapping selftest) -> redstone rules NOT installed\n");
+    } else if (rule_ok && astrium::lite::enabled()) {
+        // 独立实验开关，默认保留原来的下一 tick 重放。
+        const char* value = std::getenv("ASTRIUM_LITE_WIRE_DEDUP");
+        if (value && std::strcmp(value, "1") == 0) {
+            mc::world::enable_wire_dedup();
+            g_tick_wiring.dedup_wire = mc::world::can_skip_wire_replay();
+        }
     }
     return 0;
 }
@@ -1248,7 +1291,7 @@ void run_world_tick_probe(struct mc_chunk_store* store) {
             (void)mc_store_set(store, px, gy, pz, support_old);
             (void)mc_store_commit(store);
             mc_world_updates_shutdown();
-            (void)mc_world_updates_init(4096u);
+            (void)mc_world_updates_init(65536u);
             (void)mc_world_updates_install_torch_support_rule(store);
             mc::net::play_light_cache_invalidate();
         } else {
@@ -1473,6 +1516,10 @@ int main(int argc, char** argv) {
         if (!pool_started) {
             pool_threads = mc_threadpool_start(opt.threads);
             pool_started = true;
+            // 仅低内存模式报告实际启动数，显式 --threads 和共享预算仍由命令行优先。
+            if (astrium::lite::enabled()) {
+                std::printf("[lite] workers=%d shared_limit_mib=%u\n", pool_threads, opt.shm_max_mb);
+            }
         }
         return pool_threads;
     };
@@ -2754,12 +2801,18 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[tick-samples] cannot allocate sample buffer\n");
             }
         }
+        std::unique_ptr<HoldPhases[]> phases;
+        if (samples && host_env_on("MCCHAJIAN_HOLD_PHASES")) {
+            phases.reset(new (std::nothrow) HoldPhases[sample_capacity]{});
+            if (!phases) std::fprintf(stderr, "[tick-samples] cannot allocate phases\n");
+        }
         std::size_t sample_count = 0;
         const auto hold_start = hold_next;
         using HoldClock = std::chrono::steady_clock;
         while (HoldClock::now() < deadline && !mcchajian::host::shutdown_requested()) {
             const auto tick_start = (profile_hold || samples) ? HoldClock::now() : HoldClock::time_point{};
             const auto sampled_tick = hold_index;
+            const bool timed = phases && sample_count < sample_capacity;
             try {
             // 与主循环同一顺序：先 drain Java 直写通知环（产生 EV_BLOCK2）+ commit，
             // 再 begin_tick（产出本 tick 事件），最后 onTick 消费并派发给插件。
@@ -2771,11 +2824,14 @@ int main(int argc, char** argv) {
                     mc::net::play_light_cache_invalidate();         // P1-13：同上
                 }
             }
+            const auto blocks_start = timed ? HoldClock::now() : HoldClock::time_point{};
             // P1-13：hold 窗口 = 真实服务端行为窗口，方块刻/光照传播同样逐 tick 驱动。
             if (g_tick_wiring.engine_ready) {
                 (void)host_blockupdates_tick(hold_index);
             }
+            const auto flush_start = timed ? HoldClock::now() : HoldClock::time_point{};
             host_light_flush(hold_index);
+            const auto plugins_start = timed ? HoldClock::now() : HoldClock::time_point{};
             mc_bridge_begin_tick(bridge, hold_index);
             mc_worldtime_tick(&world_time);
             // 第21轮：原生插件在 hold 期间同样按 tick 派发（未启用时 0 输出差异）。
@@ -2787,18 +2843,26 @@ int main(int argc, char** argv) {
                 (void) astrium_host_pump_block_events();
             }
             ++events_pushed;
-            const auto java_start = profile_hold ? HoldClock::now() : HoldClock::time_point{};
+            const auto java_start = (profile_hold || timed) ? HoldClock::now() : HoldClock::time_point{};
             std::string hold_error;
             if (!jvm.tick(hold_index, hold_error)) {
                 jvm.describe_and_clear_exception();
                 std::fprintf(stderr, "[host] hold tick failed: %s\n", hold_error.c_str());
                 break;
             }
-            const auto net_start = profile_hold ? HoldClock::now() : HoldClock::time_point{};
+            const auto net_start = (profile_hold || timed) ? HoldClock::now() : HoldClock::time_point{};
             if (g_net != nullptr) { g_net->tick_world(&world_time); }
-            if (profile_hold) {
+            if (profile_hold || timed) {
                 const auto end = HoldClock::now();
-                if (end - tick_start >= std::chrono::milliseconds(45)) {
+                if (timed) {
+                    const auto ns = [](auto dt) {
+                        return std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count();
+                    };
+                    phases[sample_count] = {ns(blocks_start - tick_start), ns(flush_start - blocks_start),
+                        ns(plugins_start - flush_start), ns(java_start - plugins_start),
+                        ns(net_start - java_start), ns(end - net_start)};
+                }
+                if (profile_hold && end - tick_start >= std::chrono::milliseconds(45)) {
                     using Ms = std::chrono::duration<double, std::milli>;
                     std::fprintf(stderr, "[hold-tick] tick=%llu prepare_ms=%.3f java_ms=%.3f net_ms=%.3f\n",
                                  static_cast<unsigned long long>(hold_index),
@@ -2850,7 +2914,7 @@ int main(int argc, char** argv) {
             }
         }
         if (samples) {
-            write_hold_tick_samples(sample_path, samples.get(), sample_count);
+            write_hold_tick_samples(sample_path, samples.get(), sample_count, phases.get());
         }
     }
     // #5：正常退出同样走统一清理顺序（先网络、再插件/JVM、最后解绑 + destroy bridge）。

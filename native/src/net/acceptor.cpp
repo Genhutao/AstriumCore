@@ -38,6 +38,7 @@
 #endif
 
 #include "acceptor.h"
+#include "relative_move_batch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -5569,6 +5570,14 @@ constexpr double kPlayTrackRangeBlocks = 64.0;
 /** 每实体前 N 个追踪包逐条打证据行（之后限流，避免刷屏）。 */
 constexpr std::uint64_t kPlayTrackLogPacketCount = 5;
 
+bool lite_move_batch_enabled(std::size_t peers) noexcept {
+    static const bool lite = [] {
+        const char* value = std::getenv("ASTRIUM_LITE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return lite && peers >= 3 && peers <= mc::net::RelativeMoveBatch::limit;
+}
+
 /** 追踪统计（单写者 = 宿主 tick 线程；用于周期诊断/带宽证据，不进默认输出）。 */
 struct EntityTrackingStats {
     std::uint64_t rel_move = 0;      // 0x33
@@ -5710,7 +5719,28 @@ void entity_tracking_net_tick() {
     }
     std::uint64_t tick_bytes = 0;
     std::uint64_t tick_packets = 0;
-    for (const PlaySlotPtr& subject : slots) {
+    const bool batch_moves = lite_move_batch_enabled(slots.size());
+    RelativeMoveBatch moves;
+    const auto flush_moves = [&] {
+        tick_bytes += moves.flush([&](std::size_t i, RelativeMoveBatch::Bytes bytes) {
+            return play_slot_send(slots[i], bytes.data(), bytes.size());
+        }, [&](std::size_t i, RelativeMoveBatch::Position pos) {
+            auto& player = *slots[i];
+            player.track_base_x = pos.x;
+            player.track_base_y = pos.y;
+            player.track_base_z = pos.z;
+            ++player.track_packets;
+            ++g_entity_track_stats.rel_move;
+            ++tick_packets;
+        });
+    };
+    // 特殊帧与首批诊断帧仍立即发送，先提交排在它们前面的普通位移。
+    const auto send_now = [&](const PlaySlotPtr& subject, const WriteBuffer& frame) {
+        flush_moves();
+        return track_fanout(slots, subject, false, frame, &tick_bytes);
+    };
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+        const PlaySlotPtr& subject = slots[index];
         if (!subject || subject->entity_id <= 0 || !subject->track_init) {
             continue;  // 基线未建立（不可达：注册时已 init）→ 本 tick 不发（绝不发相对位移）
         }
@@ -5741,8 +5771,7 @@ void entity_tracking_net_tick() {
                 mc::net::append_play_sync_entity_position(
                     frame, subject->entity_id, position.x, position.y, position.z, 0.0,
                     0.0, 0.0, position.yaw, position.pitch, position.on_ground);
-                const std::uint64_t recipients = track_fanout(slots, subject, false, frame,
-                                                              &tick_bytes);
+                const std::uint64_t recipients = send_now(subject, frame);
                 if (recipients > 0) {
                     subject->track_base_x = position.x;
                     subject->track_base_y = position.y;
@@ -5779,8 +5808,7 @@ void entity_tracking_net_tick() {
                 mc::net::append_play_sync_entity_position(
                     frame, subject->entity_id, position.x, position.y, position.z, 0.0,
                     0.0, 0.0, position.yaw, position.pitch, position.on_ground);
-                const std::uint64_t recipients = track_fanout(slots, subject, false, frame,
-                                                              &tick_bytes);
+                const std::uint64_t recipients = send_now(subject, frame);
                 if (recipients > 0) {
                     subject->track_base_x = position.x;
                     subject->track_base_y = position.y;
@@ -5816,8 +5844,23 @@ void entity_tracking_net_tick() {
                     mc::net::append_play_entity_look(frame, subject->entity_id, yaw_packed,
                                                      pitch_packed, position.on_ground);
                 }
-                const std::uint64_t recipients = track_fanout(slots, subject, false, frame,
-                                                              &tick_bytes);
+                bool queued = false;
+                if (batch_moves && position_changed && !rotation_changed &&
+                    subject->track_packets >= kPlayTrackLogPacketCount) {
+                    const RelativeMoveBatch::Position subject_position{position.x, position.y, position.z};
+                    const auto origin = play_slot_position(subject);
+                    queued = moves.append(
+                        index, slots.size(), subject_position,
+                        RelativeMoveBatch::Bytes{frame.data(), frame.size()},
+                        [&](std::size_t peer) {
+                            if (!slots[peer] || slots[peer]->entity_id <= 0 || slots[peer] == subject) return false;
+                            const auto observer = play_slot_position(slots[peer]);
+                            return RelativeMoveBatch::in_range(
+                                {origin.x, origin.y, origin.z}, {observer.x, observer.y, observer.z},
+                                kPlayTrackRangeBlocks);
+                        });
+                }
+                const std::uint64_t recipients = queued ? 0 : send_now(subject, frame);
                 if (recipients > 0) {
                     if (position_changed) {  // flag3：只有真的发了位置才推进 base
                         subject->track_base_x = position.x;
@@ -5864,8 +5907,7 @@ void entity_tracking_net_tick() {
         if (track_angle_differs(head_packed, subject->track_last_head)) {
             mc::net::WriteBuffer frame;
             mc::net::append_play_entity_head_rotation(frame, subject->entity_id, head_packed);
-            const std::uint64_t recipients = track_fanout(slots, subject, false, frame,
-                                                           &tick_bytes);
+            const std::uint64_t recipients = send_now(subject, frame);
             if (recipients > 0) {
                 subject->track_last_head = head_packed;
                 ++subject->track_packets;
@@ -5884,6 +5926,7 @@ void entity_tracking_net_tick() {
         }
     }
 
+    flush_moves();
     g_entity_track_stats.frame_bytes += tick_bytes;
     ++g_entity_track_stats.log_ticks;
     // 周期诊断（只在"有追踪流量"时输出；无 PLAY 连接时上方早退，默认输出逐字不变）。
@@ -7199,10 +7242,14 @@ void itemdrop_net_tick() {
     }
 
     const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+    static const bool lite_pickup = [] {
+        const char* value = std::getenv("ASTRIUM_LITE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
     const bool any_known = !g_known_item_entities.empty();
     if (batch.empty() && !any_known && mc_itemdrop_active_count() == 0) {
         // 无掉落物：不做 tick/拾取/扫描（默认运行/无破坏时零额外成本）。
-        if (!slots.empty()) {
+        if (!lite_pickup && !slots.empty()) {
             itemdrop_net_sync_players(slots);  // 玩家池槽仍需懒创建（首 tick 一次）
         }
         return;
@@ -7212,23 +7259,34 @@ void itemdrop_net_tick() {
     (void)mc_itemdrop_tick(store, 0.05);
 
     // ---- 3) 玩家实体池同步 + 拾取（真实进 Java 背包）----
-    itemdrop_net_sync_players(slots);
+    // Lite 先采集全员坐标再回调 Java，维持拾取顺序，避免每个玩家重复占用实体池。
+    std::array<mc::net::PlayPosition, mc::net::kMaxRegisteredPlayers> positions;
+    const bool snapshot = lite_pickup && slots.size() <= positions.size();
+    if (snapshot) {
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i]) positions[i] = play_slot_position(slots[i]);
+        }
+    } else {
+        itemdrop_net_sync_players(slots);
+    }
     if (!slots.empty()) {
-        for (const PlaySlotPtr& slot : slots) {
-            if (!slot) {
-                continue;
-            }
-            const auto found = g_player_pool_slots.find(slot->entity_id);
-            if (found == g_player_pool_slots.end()) {
-                continue;
-            }
-            // 审计 P0：拾取身份 = 该连接的 PlaySlot::entity_id（显式传入）。
-            // 注意不能用池槽内的 wire id：那是 itemdrop 自己 spawn 的独立实体 id。
+        for (std::size_t index = 0; index < slots.size(); ++index) {
+            const PlaySlotPtr& slot = slots[index];
+            if (!slot || slot->entity_id <= 0) continue;
             mc_itemdrop_pickup_event events[MC_ITEMDROP_CAPACITY];
             std::uint32_t event_count;
-            const int picked = mc_itemdrop_pickup_with_events(
-                found->second, static_cast<std::uint32_t>(slot->entity_id),
-                kItemDropPickupRange, events, &event_count);
+            const auto id = static_cast<std::uint32_t>(slot->entity_id);
+            int picked;
+            if (snapshot) {
+                const auto& pos = positions[index];
+                picked = mc_itemdrop_pickup_at(pos.x, pos.y, pos.z, id,
+                                               kItemDropPickupRange, events, &event_count);
+            } else {
+                const auto found = g_player_pool_slots.find(slot->entity_id);
+                if (found == g_player_pool_slots.end()) continue;
+                picked = mc_itemdrop_pickup_with_events(found->second, id,
+                                                        kItemDropPickupRange, events, &event_count);
+            }
             if (picked > 0) {
                 WriteBuffer frame;
                 for (std::uint32_t i = 0; i < event_count; ++i) {
@@ -14146,6 +14204,64 @@ bool play_command_bridge_probe(std::string* why) {
 //  线程：任意线程可调用（快照 + 每槽 write_mutex）。
 //  返回：实际写出成功的连接数。
 // ---------------------------------------------------------------------------
+void play_broadcast_block_frames(const WriteBuffer& frames) {
+    // 不绕过每条连接的写锁、关闭检查和逐帧压缩。
+    (void)broadcast_play_world_frame(frames);
+}
+
+// 仅在一次光照广播内复用压缩后的完整帧。每次 deflate 完成后流都会重置，
+// 不共享连接缓冲、握手状态或密文。调用期间 frame 不变，按原顺序逐连接加锁。
+static std::uint64_t broadcast_large_light(const std::vector<PlaySlotPtr>& slots,
+                                           const WriteBuffer& frame) {
+    std::vector<std::uint8_t> encoded;
+    PacketCompressor::Stats delta{};
+    std::int32_t threshold = -1, level = -1;
+    std::uint64_t sent = 0;
+    for (const auto& slot : slots) {
+        if (!slot) continue;
+        std::lock_guard<std::mutex> guard(slot->write_mutex);
+        if (slot->closed) continue;
+        const auto socket = to_socket(slot->socket_handle);
+        auto* codec = slot->codec.get();
+        if (!codec || codec->encrypted || !codec->compression_enabled() ||
+            codec->compressor.supporting_present() ||
+            (!encoded.empty() && (codec->compressor.threshold() != threshold ||
+                                  codec->compressor.level() != level))) {
+            sent += send_codec_frame(socket, codec, frame.data(), frame.size());
+            continue;
+        }
+        auto& compressor = codec->compressor;
+        auto& stats = compressor.stats();
+        if (encoded.empty()) {
+            const auto before = stats;
+            std::string err;
+            if (!compressor.encode(frame.data(), frame.size(), encoded, err)) {
+                encoded.clear();
+                log_net("net codec: encode failed: %s", err.c_str());
+                continue;
+            }
+            threshold = compressor.threshold();
+            level = compressor.level();
+            delta.frames = stats.frames - before.frames;
+            delta.compressed_frames = stats.compressed_frames - before.compressed_frames;
+            delta.raw_bytes = stats.raw_bytes - before.raw_bytes;
+            delta.wire_bytes = stats.wire_bytes - before.wire_bytes;
+            delta.compressed_raw_bytes = stats.compressed_raw_bytes - before.compressed_raw_bytes;
+            delta.compressed_wire_bytes = stats.compressed_wire_bytes - before.compressed_wire_bytes;
+        } else {
+            // 每条连接仍然统计实际字节和帧数，zlib 时间只记在实际执行压缩的一端。
+            stats.frames += delta.frames;
+            stats.compressed_frames += delta.compressed_frames;
+            stats.raw_bytes += delta.raw_bytes;
+            stats.wire_bytes += delta.wire_bytes;
+            stats.compressed_raw_bytes += delta.compressed_raw_bytes;
+            stats.compressed_wire_bytes += delta.compressed_wire_bytes;
+        }
+        sent += send_all(socket, encoded.data(), encoded.size());
+    }
+    return sent;
+}
+
 std::uint64_t play_send_encoded_packet(std::int32_t target_entity_id,
                                        std::int32_t packet_id,
                                        const std::uint8_t* payload,
@@ -14172,6 +14288,13 @@ std::uint64_t play_send_encoded_packet(std::int32_t target_entity_id,
     }
     // 广播仍需全员快照（包含发送者自己）。
     const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+    if (packet_id == 0x2F && payload_len >= kLargeFrameFastLevelBytes && slots.size() > 1) {
+        static const bool lite = [] {
+            const char* value = std::getenv("ASTRIUM_LITE");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (lite) return broadcast_large_light(slots, frame);
+    }
     std::uint64_t sent = 0;
     for (const PlaySlotPtr& slot : slots) {
         if (play_slot_send_frame(slot, frame)) {

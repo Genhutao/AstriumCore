@@ -29,6 +29,7 @@
 #include "blockentity.h"
 #include "store.h"
 #include "itemdrop.h"
+#include "wire_replay.h"
 #include "blockupdates.h"  // P1-13：方块变更 -> tick 线程 notify 方块刻引擎
 #include "redstone.h"      // G2：右键交互（拉杆/按钮）+ 交互写回广播
 #include "acceptor.h"      // P1-13：play_send_encoded_packet / play_slots_count
@@ -4786,6 +4787,7 @@ struct LightPendingChange {
     std::uint32_t old_state = 0;
     std::uint32_t new_state = 0;
     bool update_light = true;
+    bool notify_neighbors = true;
 };
 
 struct LightPendingRing {
@@ -4853,6 +4855,33 @@ LightCacheSlot* light_slot_resolve(LightPropRuntime& rt, int cx, int cz,
     victim->domain_current = false;
     victim->has_baseline = false;
     return victim;
+}
+
+// Lite 仅回收可从 store 重算的域，保留全部发送基线及原有坐标淘汰顺序。
+// 单个域的三个 44×44×384 数组约占 2.13 MiB。tick 线程独占这些指针。
+mc_light_domain* acquire_light_domain(LightPropRuntime& rt) {
+    static const bool lite = [] {
+        const char* value = std::getenv("ASTRIUM_LITE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (lite) {
+        constexpr int kLiteDomains = 4;
+        int allocated = 0;
+        LightCacheSlot* oldest = nullptr;
+        for (auto& candidate : rt.slots) {
+            if (candidate.dom == nullptr) continue;
+            ++allocated;
+            if (oldest == nullptr || candidate.domain_current < oldest->domain_current ||
+                (candidate.domain_current == oldest->domain_current && candidate.last_tick < oldest->last_tick)) {
+                oldest = &candidate;
+            }
+        }
+        if (allocated >= kLiteDomains) {
+            oldest->domain_current = false;
+            return std::exchange(oldest->dom, nullptr);
+        }
+    }
+    return mc_light_domain_create();
 }
 
 template <typename Visit>
@@ -4923,8 +4952,8 @@ std::uint32_t light_changed_sections(mc_light_chunk* before, mc_light_chunk* aft
 
 } // namespace
 
-void play_light_mark_change(int x, int y, int z, std::uint32_t old_state,
-                            std::uint32_t new_state, bool update_light) noexcept {
+static void queue_light_change(int x, int y, int z, std::uint32_t old_state,
+                               std::uint32_t new_state, bool update_light, bool notify_neighbors) noexcept {
     if (old_state != new_state) {
         mark_changed_saved_light(mc_store_current(), x, z);
     }
@@ -4941,6 +4970,18 @@ void play_light_mark_change(int x, int y, int z, std::uint32_t old_state,
     rec.old_state = old_state;
     rec.new_state = new_state;
     rec.update_light = update_light;
+    rec.notify_neighbors = notify_neighbors;
+}
+
+void play_light_mark_change(int x, int y, int z, std::uint32_t old_state,
+                            std::uint32_t new_state, bool update_light) noexcept {
+    queue_light_change(x, y, z, old_state, new_state, update_light, true);
+}
+
+void play_light_mark_engine_redstone(int x, int y, int z, std::uint32_t old_state,
+                                    std::uint32_t new_state) noexcept {
+    // 引擎已传播红石线或灯的变化。光照仍照常更新，刷新时再检查是否需要回退。
+    queue_light_change(x, y, z, old_state, new_state, true, false);
 }
 
 void play_light_cache_invalidate() noexcept {
@@ -5016,7 +5057,9 @@ struct BlockUpdateRing {
     std::size_t count = 0;
     std::uint64_t dropped_total = 0;
     std::uint64_t next_seq = 0;
-    BlockUpdatePending items[kBlockUpdatePendingMax];
+    // 写入端持有 mutex；发送端持有 flush_mutex，直到整批发送完才允许再次换页。
+    unsigned writing = 0;
+    BlockUpdatePending pages[2][kBlockUpdatePendingMax];
 };
 
 BlockUpdateRing& block_update_ring() noexcept {
@@ -5045,7 +5088,7 @@ void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id) no
         ++ring.dropped_total;  // 满：丢弃 + 计数（flush 时明确日志）
         return;
     }
-    BlockUpdatePending& rec = ring.items[ring.count++];
+    BlockUpdatePending& rec = ring.pages[ring.writing][ring.count++];
     rec.x = x;
     rec.y = y;
     rec.z = z;
@@ -5059,7 +5102,7 @@ void play_block_updates_flush() noexcept {
     std::unique_lock flush_guard(flush_mutex, std::try_to_lock);
     if (!flush_guard.owns_lock()) return;
     BlockUpdateRing& ring = block_update_ring();
-    static thread_local BlockUpdatePending batch[kBlockUpdatePendingMax];
+    BlockUpdatePending* batch = nullptr;
     std::size_t n = 0;
     std::uint64_t dropped = 0;
     {
@@ -5069,7 +5112,8 @@ void play_block_updates_flush() noexcept {
             n = kBlockUpdatePendingMax;  // 不可达（登记时已封顶）
         }
         if (n > 0) {
-            std::memcpy(batch, ring.items, n * sizeof(batch[0]));
+            batch = ring.pages[ring.writing];
+            ring.writing ^= 1u;
             ring.count = 0;
         }
         dropped = ring.dropped_total;
@@ -5103,11 +5147,35 @@ void play_block_updates_flush() noexcept {
                   }
                   return a.seq < b.seq;
               });
+    // flush_guard 覆盖排序、去重和发送；tick 与兜底线程共用一份临时表。
     // 去重 scratch：stamp/state 按 localPos 索引（generation 免每次清零）。
-    static thread_local std::uint32_t stamp[kSectionLocalMax];
-    static thread_local std::uint32_t state_at[kSectionLocalMax];
-    static thread_local std::uint16_t pos_at[kSectionLocalMax];
-    static thread_local std::uint32_t generation = 0;
+    static std::uint32_t stamp[kSectionLocalMax];
+    static std::uint32_t state_at[kSectionLocalMax];
+    static std::uint16_t pos_at[kSectionLocalMax];
+    static std::uint32_t generation = 0;
+    // Lite 在本轮 flush 内拼接完整帧；复用 flush_guard 保护的缓冲，不跨 tick 延迟。
+    static const bool coalesce = [] {
+        const char* value = std::getenv("ASTRIUM_LITE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    static WriteBuffer frames;
+    const auto send_batch = [] {
+        if (!frames.empty()) {
+            play_broadcast_block_frames(frames);
+            frames.clear();
+        }
+    };
+    const auto emit = [&](std::int32_t id, const WriteBuffer& payload) {
+        constexpr std::size_t limit = 16 * 1024;
+        // 包长度与包 ID 各最多五字节。大包走原路径，绝不切分单帧。
+        const auto bound = payload.size() + 10;
+        if (coalesce && frames.size() + bound > limit) send_batch();
+        if (!coalesce || bound > limit) {
+            (void)play_send_encoded_packet(0, id, payload.data(), payload.size());
+        } else {
+            packet_append(frames, id, payload.data(), payload.size());
+        }
+    };
     std::size_t i = 0;
     while (i < n) {
         const int sx = batch[i].x >> 4;
@@ -5145,8 +5213,7 @@ void play_block_updates_flush() noexcept {
             payload.append_i64(pack_block_pos(batch[i].x, batch[i].y, batch[i].z));
             payload.append_varint(
                 static_cast<std::int32_t>(current_state(pos_at[0]) & 0x7FFFFFFFU));
-            (void)play_send_encoded_packet(0, kPlayClientboundBlockUpdate, payload.data(),
-                                           payload.size());
+            emit(kPlayClientboundBlockUpdate, payload);
         } else {
             // >=2 条：Section Blocks Update(0x52) = i64(SectionPos) + VarInt(count)
             //          + count × VarLong(stateId << 12 | localPos)。
@@ -5159,11 +5226,11 @@ void play_block_updates_flush() noexcept {
                     static_cast<std::uint64_t>(pos_at[r] & 0xFFFU);
                 payload.append_varlong(static_cast<std::int64_t>(packed));
             }
-            (void)play_send_encoded_packet(0, kPlayClientboundSectionBlocksUpdate,
-                                           payload.data(), payload.size());
+            emit(kPlayClientboundSectionBlocksUpdate, payload);
         }
         i = j;
     }
+    if (coalesce) send_batch();
 }
 
 void play_block_updates_flush_if_stale() noexcept {
@@ -5224,8 +5291,10 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
     std::size_t light_count = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const LightPendingChange& change = batch[i];
-        (void)mc_world_updates_notify(change.x, change.y, change.z,
-                                      change.old_state, change.new_state);
+        if (change.notify_neighbors || !mc::world::can_skip_wire_replay()) {
+            (void)mc_world_updates_notify(change.x, change.y, change.z,
+                                          change.old_state, change.new_state);
+        }
         if (changes_light(change)) {
             if (light_count != i) batch[light_count] = change;
             ++light_count;
@@ -5331,6 +5400,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
     };
     std::uint64_t sent_total = 0;
     std::uint64_t encode_ns_last = 0;
+    std::uint64_t rebuild_ns = 0, send_ns = 0;
     for (std::int32_t k = 0; k < job_count; ++k) {
         const Job& job = jobs[k];
         if (!mc_store_has_chunk(store, job.cx, job.cz)) {
@@ -5338,7 +5408,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
         }
         auto& slot = *light_slot_resolve(rt, job.cx, job.cz, tick_index);
         if (slot.dom == nullptr) {
-            slot.dom = mc_light_domain_create();
+            slot.dom = acquire_light_domain(rt);
         }
         if (slot.published == nullptr) {
             slot.published = mc_light_create();
@@ -5361,7 +5431,9 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
             }
         }
         if (!applied) {
+            const auto start = diag ? std::chrono::steady_clock::now() : t0;
             slot.domain_current = mc_light_domain_build(slot.dom, store, job.cx, job.cz) == MC_LIGHT_OK;
+            if (diag) rebuild_ns += elapsed_ns(start);
             if (!slot.domain_current) {
                 ++rt.stats.failed;
                 continue;
@@ -5401,8 +5473,10 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
             ++rt.stats.failed;
             continue;
         }
+        const auto send_start = diag ? std::chrono::steady_clock::now() : t0;
         const std::uint64_t sent =
             play_send_encoded_packet(0, kLightUpdateId, rt.encode_buf.data(), len);
+        if (diag) send_ns += elapsed_ns(send_start);
         if (sent != 0) {
             std::swap(slot.published, rt.lc);
             slot.has_baseline = true;
@@ -5421,7 +5495,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
         std::fprintf(stderr,
                      "[lightprop] tick=%llu changes=%zu chunks=%lld inc=%llu full=%llu "
                      "neighbor=%llu apply_us=%.2f encode_us=%.2f total_us=%.3f sent=%llu "
-                     "failed=%llu payload_bytes=%llu export_us=%.2f diff_us=%.2f\n",
+                     "failed=%llu payload_bytes=%llu export_us=%.2f diff_us=%.2f rebuild_us=%.2f send_us=%.2f\n",
                      static_cast<unsigned long long>(tick_index), n,
                      static_cast<long long>(job_count),
                      static_cast<unsigned long long>(rt.stats.incremental),
@@ -5434,7 +5508,9 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
                      static_cast<unsigned long long>(rt.stats.failed),
                      static_cast<unsigned long long>(payload_bytes),
                      static_cast<double>(export_ns_total) / 1000.0,
-                     static_cast<double>(diff_ns_total) / 1000.0);
+                     static_cast<double>(diff_ns_total) / 1000.0,
+                     static_cast<double>(rebuild_ns) / 1000.0,
+                     static_cast<double>(send_ns) / 1000.0);
     }
 }
 

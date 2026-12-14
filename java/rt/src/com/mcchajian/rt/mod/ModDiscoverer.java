@@ -353,6 +353,13 @@ final class ModDiscoverer {
         parseFabricEntrypoints(root.get("entrypoints"), meta);
         parseFabricMixins(root.get("mixins"), meta, zip);
         parseFabricDepends(root.get("depends"), meta);
+        if (root.get("provides") != null) {
+            for (Object raw : Json.asArray(root.get("provides"), "provides", FABRIC_METADATA)) {
+                String alias = Json.asString(raw, "provides[]", FABRIC_METADATA);
+                if (alias.isBlank()) throw new ModException("fabric.mod.json: provides[] 不能为空");
+                meta.provides.add(alias);
+            }
+        }
         for (String key : root.keySet()) {
             switch (key) {
                 case "schemaVersion":

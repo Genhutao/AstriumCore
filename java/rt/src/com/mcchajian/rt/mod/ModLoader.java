@@ -665,7 +665,8 @@ public final class ModLoader {
                     nestedParents.add(id);
                 }
             }
-            for (String dep : mod.depends.keySet()) {
+            for (String requested : mod.depends.keySet()) {
+                String dep = mod.dependencyId(requested);
                 if (edges.containsKey(dep)) {
                     connectFabricMods(edges, id, dep);
                 }
@@ -1297,8 +1298,9 @@ public final class ModLoader {
                 if (meta == null) {
                     continue;
                 }
-                for (String depId : meta.depends.keySet()) {
-                    if (meta.optionalDeps.contains(depId)) {
+                for (String requested : meta.depends.keySet()) {
+                    String depId = meta.dependencyId(requested);
+                    if (meta.optionalDeps.contains(requested)) {
                         continue;
                     }
                     if (FAILURES.containsKey(depId)) {

@@ -1,0 +1,760 @@
+{
+  "minecraft": "1.21.11",
+  "loader": "fabric",
+  "root_failed": {
+    "artifacts": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "bigglobe": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "biomesoplenty": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "biomeswevegone": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "computercraft": "依赖版本不满足: 'fabricloader' 需要 >=0.18.3，实际 0.16.9",
+    "crittersandcompanions": "依赖版本不满足: 'fabricloader' 需要 >=0.19.3，实际 0.16.9",
+    "decocraft": "依赖版本不满足: 'fabricloader' 需要 >=0.18.2，实际 0.16.9",
+    "farmersdelight": "依赖版本不满足: 'fabricloader' 需要 >=0.19，实际 0.16.9",
+    "fishofthieves": "依赖版本不满足: 'fabricloader' 需要 >=0.18，实际 0.16.9",
+    "friendsandfoes": "依赖版本不满足: 'fabricloader' 需要 >=0.19.0，实际 0.16.9",
+    "frostiful": "依赖版本不满足: 'fabricloader' 需要 >=0.18.4，实际 0.16.9",
+    "graveyard": "依赖版本不满足: 'fabricloader' 需要 >=0.19.5，实际 0.16.9",
+    "magic_vibe_decorations": "依赖版本不满足: 'fabricloader' 需要 >=0.18.4，实际 0.16.9",
+    "moderner_beta": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "prefab": "依赖版本不满足: 'fabricloader' 需要 >=0.19.3，实际 0.16.9",
+    "repurposed_structures": "依赖版本不满足: 'fabricloader' 需要 >=0.18.2，实际 0.16.9",
+    "roadweaver": "依赖版本不满足: 'fabricloader' 需要 >=0.16.14，实际 0.16.9",
+    "roguelike": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "streamsreflowing": "依赖版本不满足: 'fabricloader' 需要 >=0.16.10，实际 0.16.9"
+  },
+  "api_version_checks": [
+    [
+      "aBAd8A8F",
+      "0.141.7+1.21.11",
+      ">=0.17.3",
+      [
+        "fabric"
+      ]
+    ],
+    [
+      "RDb9rvBm",
+      "0.139.4+1.21.11",
+      ">=0.17.3",
+      [
+        "fabric"
+      ]
+    ]
+  ],
+  "artifacts": {
+    "1eAoo2KR": {
+      "slug": "1eAoo2KR",
+      "root": false,
+      "version": "pHWDw3Vc",
+      "url": "https://cdn.modrinth.com/data/1eAoo2KR/versions/pHWDw3Vc/yet_another_config_lib_v3-3.8.2%2B1.21.11-fabric.jar",
+      "sha512": "392db7d471030cca27483ecf58c626a14cd73d71a18afe6d4173c6b030948b8a925b36e708d4cc2c897dfa3f20a7f23b999fc18aa6d36c156da29037601153ac",
+      "file": "1eAoo2KR-yet_another_config_lib_v3-3.8.2+1.21.11-fabric.jar",
+      "bytes": 1126948,
+      "classes": 354,
+      "data": 0,
+      "mod": "yet_another_config_lib_v3",
+      "depends": {
+        "fabricloader": ">=0.17.0",
+        "minecraft": "~1.21.11",
+        "java": ">=17",
+        "fabric-api": ">=0.140.0+1.21.11"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "6jk8Pote": {
+      "slug": "roadweaver",
+      "root": true,
+      "version": "7Z1QvgqG",
+      "url": "https://cdn.modrinth.com/data/6jk8Pote/versions/7Z1QvgqG/roadweaver-fabric-2.2.0-1.21.11.jar",
+      "sha512": "abbc8dc2eb5d752c503cd776a33e7e54b3a82bf3da0c807294a6bf5a5c286099826f7df26069fa9ebd464fae03b42cccc37b3699ab21b4531a10ed855c96244f",
+      "file": "6jk8Pote-roadweaver-fabric-2.2.0-1.21.11.jar",
+      "bytes": 5507349,
+      "classes": 1371,
+      "data": 90,
+      "mod": "roadweaver",
+      "depends": {
+        "fabricloader": ">=0.16.14",
+        "minecraft": "~1.21.11",
+        "java": ">=21",
+        "fabric-api": "*",
+        "cloth-config2": "*"
+      },
+      "deps": []
+    },
+    "7vxePowz": {
+      "slug": "farmers-delight-refabricated",
+      "root": true,
+      "version": "z70iEKnH",
+      "url": "https://cdn.modrinth.com/data/7vxePowz/versions/z70iEKnH/FarmersDelight-1.21.11-3.6.16%2Brefabricated.jar",
+      "sha512": "c77773c0eadaeeda971264f3a1d8cd7475fe8f00853d9280c50d3e1aef2886fff3f0426b068589b240f0767e2d7f1794a9eff93077065ede7c1006ee418acbdf",
+      "file": "7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar",
+      "bytes": 3342279,
+      "classes": 390,
+      "data": 1018,
+      "mod": "farmersdelight",
+      "depends": {
+        "fabricloader": ">=0.19",
+        "fabric-api": "*",
+        "minecraft": "1.21.11"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "8BmcQJ2H": {
+      "slug": "8BmcQJ2H",
+      "root": false,
+      "version": "OUCukQHN",
+      "url": "https://cdn.modrinth.com/data/8BmcQJ2H/versions/OUCukQHN/geckolib-fabric-1.21.11-5.4.6.jar",
+      "sha512": "7ea16133148f5d53231650721024d621f5235c0620265d735b7171d6181e8bacab8b4363b1337ab5eea55d2fd3c442601ed440606ded0b945fc010d9e05562aa",
+      "file": "8BmcQJ2H-geckolib-fabric-1.21.11-5.4.6.jar",
+      "bytes": 821698,
+      "classes": 430,
+      "data": 0,
+      "mod": "geckolib",
+      "depends": {
+        "fabricloader": ">=0.18",
+        "fabric-api": ">=0.139.4+1.21.11",
+        "java": ">=17",
+        "minecraft": ">=1.21.11"
+      },
+      "deps": []
+    },
+    "9TbXlAut": {
+      "slug": "9TbXlAut",
+      "root": false,
+      "version": "JXIL16Ku",
+      "url": "https://cdn.modrinth.com/data/9TbXlAut/versions/JXIL16Ku/thermoo-9.1.0.jar",
+      "sha512": "697882cbeab4d05375507872819b9a1806c98a3e4f187f69d31482acf8ba5a60b5e29d9718ab0cbc65cadac3a739e2366918084511b9de2d0b018cfb52422c20",
+      "file": "9TbXlAut-thermoo-9.1.0.jar",
+      "bytes": 284886,
+      "classes": 168,
+      "data": 12,
+      "mod": "thermoo",
+      "depends": {
+        "fabricloader": ">=0.17.2",
+        "fabric-api": ">=0.141.3",
+        "minecraft": ">=1.21.11",
+        "java": ">=21",
+        "cardinal-components-base": ">=7.3.0",
+        "cardinal-components-entity": ">=7.3.0"
+      },
+      "deps": [
+        "K01OU20C",
+        "P7dR8mSH"
+      ]
+    },
+    "9s6osm5g": {
+      "slug": "9s6osm5g",
+      "root": false,
+      "version": "xuX40TN5",
+      "url": "https://cdn.modrinth.com/data/9s6osm5g/versions/xuX40TN5/cloth-config-21.11.153-fabric.jar",
+      "sha512": "8f455489d4b71069e998568cf4e1450116f4360a4eb481cd89117f629c6883164886cf63ca08ac4fc929dd13d1112152755a6216d4a1498ee6406ef102093e51",
+      "file": "9s6osm5g-cloth-config-21.11.153-fabric.jar",
+      "bytes": 1148427,
+      "classes": 625,
+      "data": 0,
+      "mod": "cloth-config",
+      "depends": {
+        "fabricloader": ">=0.14.0",
+        "minecraft": ">=1.21.9-"
+      },
+      "deps": []
+    },
+    "Ae6qoBj3": {
+      "slug": "frostiful",
+      "root": true,
+      "version": "NNfGXP1O",
+      "url": "https://cdn.modrinth.com/data/Ae6qoBj3/versions/NNfGXP1O/frostiful-2.4.0%2B1.21.11.jar",
+      "sha512": "4416451aa42bb121506b2316635da92a58aadf23a3b5704ac07f343a571750cbf7c03c6b46680648feff22065f7b47779f3f243669daaab061def01d5f900066",
+      "file": "Ae6qoBj3-frostiful-2.4.0+1.21.11.jar",
+      "bytes": 2502637,
+      "classes": 250,
+      "data": 561,
+      "mod": "frostiful",
+      "depends": {
+        "fabricloader": ">=0.18.4",
+        "fabric-api": ">=0.140.2",
+        "minecraft": ">=1.21.11",
+        "thermoo": ">=9.1.0",
+        "java": ">=21",
+        "cloth-config": ">=21.11.153",
+        "cardinal-components-base": ">=7.3.0"
+      },
+      "deps": [
+        "9TbXlAut",
+        "9s6osm5g",
+        "P7dR8mSH",
+        "K01OU20C"
+      ]
+    },
+    "BzOTnuqM": {
+      "slug": "fish-of-thieves",
+      "root": true,
+      "version": "2GkQ5FAf",
+      "url": "https://cdn.modrinth.com/data/BzOTnuqM/versions/2GkQ5FAf/fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar",
+      "sha512": "19f940b251b1e11905402c3064cbac28af0ca0d569c1a5c211df6b21b04104c590f27816c22c5a68df7232983cc75ae8416f34193ae498e0a02f67fae328bdfe",
+      "file": "BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar",
+      "bytes": 2025953,
+      "classes": 455,
+      "data": 802,
+      "mod": "fishofthieves",
+      "depends": {
+        "fabricloader": ">=0.18",
+        "fabric": ">=0.139",
+        "yet_another_config_lib_v3": ">=3.8",
+        "minecraft": "~1.21.11"
+      },
+      "deps": [
+        "P7dR8mSH",
+        "1eAoo2KR"
+      ]
+    },
+    "DhOXUfnP": {
+      "slug": "DhOXUfnP",
+      "root": false,
+      "version": "FS5RnDZM",
+      "url": "https://cdn.modrinth.com/data/DhOXUfnP/versions/FS5RnDZM/villagertradingplus-fabric-mc1.21.11-1.1.0.jar",
+      "sha512": "1d64e51e5bdcad446bcc08827b6928108dc780b2f40eebf67e7f1c76c165d384581c81ef0371da0e6c18bccb5cfa6072ec7843f97328dcde12321f521ae65481",
+      "file": "DhOXUfnP-villagertradingplus-fabric-mc1.21.11-1.1.0.jar",
+      "bytes": 259793,
+      "classes": 104,
+      "data": 22,
+      "mod": "villagertradingplus",
+      "depends": {
+        "fabricloader": ">=0.16.0",
+        "fabric-api": ">=0.141.6",
+        "minecraft": ">=1.21.11 <1.21.12",
+        "java": ">=21"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "HXF82T3G": {
+      "slug": "biomes-o-plenty",
+      "root": true,
+      "version": "wfaWqpie",
+      "url": "https://cdn.modrinth.com/data/HXF82T3G/versions/wfaWqpie/BiomesOPlenty-fabric-1.21.11-21.11.0.31.jar",
+      "sha512": "d7cb092eaf51a8c3e96d1a03c4e5a6c33a1e577d7e046259a8f8995d7d54133b0042a87a9aa475150792177136e7267854706329fdcfe21995ad6c14ce23f100",
+      "file": "HXF82T3G-BiomesOPlenty-fabric-1.21.11-21.11.0.31.jar",
+      "bytes": 23041447,
+      "classes": 304,
+      "data": 2254,
+      "mod": "biomesoplenty",
+      "depends": {
+        "fabricloader": "*",
+        "fabric": "*",
+        "minecraft": "1.21.11",
+        "java": ">=17",
+        "glitchcore": ">=21.11.0.3",
+        "terrablender": ">=21.11.0.0"
+      },
+      "deps": [
+        "P7dR8mSH",
+        "kkmrDlKT",
+        "s3dmwKy5"
+      ]
+    },
+    "IZJSgKZe": {
+      "slug": "decocraft",
+      "root": true,
+      "version": "SXWQx0NH",
+      "url": "https://cdn.modrinth.com/data/IZJSgKZe/versions/SXWQx0NH/decocraft-3.0.9-1.21.11-fabric.jar",
+      "sha512": "ce9b496e55edbc43217c4854733a8b2347ac2041577a69867345566ca74282a40872a1d7b3afa19ad55d0cb0ed7e36ea6350c509f9adcd07160c64148ebb88a8",
+      "file": "IZJSgKZe-decocraft-3.0.9-1.21.11-fabric.jar",
+      "bytes": 94422371,
+      "classes": 274,
+      "data": 3535,
+      "mod": "decocraft",
+      "depends": {
+        "fabricloader": ">=0.18.2",
+        "minecraft": "~1.21.11",
+        "java": ">=21",
+        "fabric-api": "*"
+      },
+      "deps": []
+    },
+    "K01OU20C": {
+      "slug": "K01OU20C",
+      "root": false,
+      "version": "HZMLTuxY",
+      "url": "https://cdn.modrinth.com/data/K01OU20C/versions/HZMLTuxY/cardinal-components-api-7.3.2.jar",
+      "sha512": "8a97604b1d34bc66231f4b10e4394325297e55340cf0abce49e63fea5be9a5983907f7cfa22464b5a643f95eaaae7b1c258e8c95119d526fbe7289a99e9c94d6",
+      "file": "K01OU20C-cardinal-components-api-7.3.2.jar",
+      "bytes": 234906,
+      "classes": 0,
+      "data": 0,
+      "mod": "cardinal-components",
+      "depends": {},
+      "deps": []
+    },
+    "MFpvbNGE": {
+      "slug": "roguelikedungeons",
+      "root": true,
+      "version": "rmaTSsbI",
+      "url": "https://cdn.modrinth.com/data/MFpvbNGE/versions/rmaTSsbI/roguelike-dungeons-fabric-2.1.2%2Bmc1.21.11.jar",
+      "sha512": "99d987c0a2d2ce2f3ff49069f3e15b5cfa06a4be8dfa29c87f6b31bee614050f69437b948ecd92ae361b4e400668d8b644397890d3b7a3071d53c1c006ac48a0",
+      "file": "MFpvbNGE-roguelike-dungeons-fabric-2.1.2+mc1.21.11.jar",
+      "bytes": 719459,
+      "classes": 366,
+      "data": 21,
+      "mod": "roguelike",
+      "depends": {
+        "fabricloader": ">=0.14.22",
+        "minecraft": "~1.21",
+        "java": ">=21",
+        "fabric-api": "*"
+      },
+      "deps": []
+    },
+    "MPAgKQOE": {
+      "slug": "magic-vibe-decorations",
+      "root": true,
+      "version": "gVtrxNPu",
+      "url": "https://cdn.modrinth.com/data/MPAgKQOE/versions/gVtrxNPu/magic-vibe-decorations-2.3.3-fabric-1.21.11.jar",
+      "sha512": "126affd38845a511f1b4863b3a1029a098cd9847b1d13656499789eec876c66d1fb2b955a2c274bf42f18b212c5666d7c32d8555a1042a419306561a67965693",
+      "file": "MPAgKQOE-magic-vibe-decorations-2.3.3-fabric-1.21.11.jar",
+      "bytes": 1591498,
+      "classes": 210,
+      "data": 363,
+      "mod": "magic_vibe_decorations",
+      "depends": {
+        "fabricloader": ">=0.18.4",
+        "fabric": "*",
+        "minecraft": [
+          "~1.21.11"
+        ],
+        "java": ">=21"
+      },
+      "deps": []
+    },
+    "NTi7d3Xc": {
+      "slug": "oh-the-biomes-weve-gone",
+      "root": true,
+      "version": "6ReWHHMp",
+      "url": "https://cdn.modrinth.com/data/NTi7d3Xc/versions/6ReWHHMp/Oh-The-Biomes-Weve-Gone-Fabric-4.4.3.jar",
+      "sha512": "7f3ddbbbd8f81ebb7d226370facbac372ecab522f8d0b61ddbcbfb092ab64b84ff183aca904356b43477522cd2a5be9896e5390c506c62e60017cb4d549d94bd",
+      "file": "NTi7d3Xc-Oh-The-Biomes-Weve-Gone-Fabric-4.4.3.jar",
+      "bytes": 20682554,
+      "classes": 278,
+      "data": 4624,
+      "mod": "biomeswevegone",
+      "depends": {
+        "fabric": "*",
+        "minecraft": ">=1.21.11",
+        "terrablender": ">=21.11.0.0",
+        "corgilib": ">=9.0.0.0",
+        "ohthetreesyoullgrow": ">=9.1.2",
+        "geckolib": ">=5.4.4"
+      },
+      "deps": [
+        "P7dR8mSH",
+        "ziOp6EO8",
+        "g8NOG5OR",
+        "8BmcQJ2H",
+        "kkmrDlKT"
+      ]
+    },
+    "P0Mu4wcQ": {
+      "slug": "artifacts",
+      "root": true,
+      "version": "IBW1Pi9s",
+      "url": "https://cdn.modrinth.com/data/P0Mu4wcQ/versions/IBW1Pi9s/artifacts-fabric-14.0.3.jar",
+      "sha512": "d95c3ae4eb2a5039484352a74bf75126217a2f5ce5aa5905545473ef025ea914abebb57319342583439d0f2d5191470289d15ff7395d300f0efd7a72ee6ed3a0",
+      "file": "P0Mu4wcQ-artifacts-fabric-14.0.3.jar",
+      "bytes": 1433030,
+      "classes": 273,
+      "data": 275,
+      "mod": "artifacts",
+      "depends": {
+        "fabric": "*",
+        "minecraft": "1.21.11"
+      },
+      "deps": []
+    },
+    "P7dR8mSH": {
+      "slug": "P7dR8mSH",
+      "root": false,
+      "version": "aBAd8A8F",
+      "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/aBAd8A8F/fabric-api-0.141.7%2B1.21.11.jar",
+      "sha512": "23758d496268e905b228311dd61fe1c5409323f5ae703d618bce47f50553d1bd882aec218a831079ebf98702646a5f1e12a2c50746a6a1e04c0ddccd8f267487",
+      "file": "P7dR8mSH-fabric-api-0.141.7+1.21.11.jar",
+      "bytes": 2426111,
+      "classes": 0,
+      "data": 0,
+      "mod": "fabric-api",
+      "depends": {
+        "fabricloader": ">=0.17.3",
+        "java": ">=21",
+        "minecraft": ">=1.21.11- <1.21.12-"
+      },
+      "deps": []
+    },
+    "POQ2i9zu": {
+      "slug": "friends-and-foes",
+      "root": true,
+      "version": "KSWgiiiU",
+      "url": "https://cdn.modrinth.com/data/POQ2i9zu/versions/KSWgiiiU/friendsandfoes-fabric-5.0.7%2Bmc1.21.11.jar",
+      "sha512": "594ef65e4a17af82e49d068187b4d6e86363427f41d26aae2ae4e9dc3b729e330727d25e425318eaa3d66e840d225d1fd575001b44b0c9ad5c38f862fba72377",
+      "file": "POQ2i9zu-friendsandfoes-fabric-5.0.7+mc1.21.11.jar",
+      "bytes": 4406822,
+      "classes": 375,
+      "data": 369,
+      "mod": "friendsandfoes",
+      "depends": {
+        "minecraft": ">=1.21.11",
+        "fabricloader": ">=0.19.0",
+        "fabric-api": "*"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "QivVPB8W": {
+      "slug": "the-graveyard-fabric",
+      "root": true,
+      "version": "6QPfcUMY",
+      "url": "https://cdn.modrinth.com/data/QivVPB8W/versions/6QPfcUMY/graveyard-FABRIC-4.0.0%2Bmc1.21.11.jar",
+      "sha512": "481667df2c2b633b9aad5c949f9a428e29f9fa6cc52a2b4037b4693f762fa8ba86bf86521cdf416d28f8903e89caa55e54673d2a80588566b48dc651fb8d0a94",
+      "file": "QivVPB8W-graveyard-FABRIC-4.0.0+mc1.21.11.jar",
+      "bytes": 11113998,
+      "classes": 369,
+      "data": 948,
+      "mod": "graveyard",
+      "depends": {
+        "fabricloader": ">=0.19.5",
+        "fabric-api": ">=0.141.6",
+        "villagertradingplus": ">=1.1.0 <2",
+        "minecraft": "1.21.11",
+        "geckolib": ">=5.4.5 <6",
+        "java": ">=21"
+      },
+      "deps": [
+        "P7dR8mSH",
+        "DhOXUfnP",
+        "8BmcQJ2H"
+      ]
+    },
+    "Yd4wb5wZ": {
+      "slug": "critters-and-companions",
+      "root": true,
+      "version": "2GC4nKnt",
+      "url": "https://cdn.modrinth.com/data/Yd4wb5wZ/versions/2GC4nKnt/crittersandcompanions-fabric-1.21.11-2.7.0.jar",
+      "sha512": "3adf5a7392a3da4a4ca78e04283b04ef0fbe87c6a591ea6a110942bfd8b6c7c006e6e723baf2270b94dc07892900aaf69e9f1db40bc91470f4830ecc85d5202c",
+      "file": "Yd4wb5wZ-crittersandcompanions-fabric-1.21.11-2.7.0.jar",
+      "bytes": 2144757,
+      "classes": 221,
+      "data": 126,
+      "mod": "crittersandcompanions",
+      "depends": {
+        "fabricloader": ">=0.19.3",
+        "minecraft": "=1.21.11",
+        "java": ">=21",
+        "architectury": ">=19.0.1",
+        "fabric-api": "*",
+        "geckolib": ">=5.4.5",
+        "yet_another_config_lib_v3": ">=3.8.2"
+      },
+      "deps": [
+        "lhGA9TYQ",
+        "8BmcQJ2H",
+        "1eAoo2KR",
+        "P7dR8mSH"
+      ]
+    },
+    "codAaoxh": {
+      "slug": "codAaoxh",
+      "root": false,
+      "version": "kKsXUOXh",
+      "url": "https://cdn.modrinth.com/data/codAaoxh/versions/kKsXUOXh/midnightlib-fabric-1.10.0%2B1.21.11.jar",
+      "sha512": "3dfe09d3db18650514422cd70afed14ae97207e37ea9e82a61d6b12ed9fc2c4eeebc0aef010b9dd4b42e4941a71fc2c18a2f3e7fdc6113b3881ad6534762df4f",
+      "file": "codAaoxh-midnightlib-fabric-1.10.0+1.21.11.jar",
+      "bytes": 64891,
+      "classes": 25,
+      "data": 0,
+      "mod": "midnightlib",
+      "depends": {
+        "fabric-resource-loader-v0": "*",
+        "minecraft": "1.21.11"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "g8NOG5OR": {
+      "slug": "g8NOG5OR",
+      "root": false,
+      "version": "HCBmuNcP",
+      "url": "https://cdn.modrinth.com/data/g8NOG5OR/versions/HCBmuNcP/Oh-The-Trees-Youll-Grow-fabric-1.21.11-9.1.3.jar",
+      "sha512": "2a386e96e60b389d184ba10fd937d797c0e1e6d6e86850c5f140eeaac7a8f9c08d9c759e22eab233c9d53f3fb35c76e8ce6fa50a5177c0ba488a1c7c76d0c6a1",
+      "file": "g8NOG5OR-Oh-The-Trees-Youll-Grow-fabric-1.21.11-9.1.3.jar",
+      "bytes": 171754,
+      "classes": 39,
+      "data": 32,
+      "mod": "ohthetreesyoullgrow",
+      "depends": {
+        "fabricloader": ">=0.15",
+        "fabric": "*",
+        "minecraft": ">=1.21.11",
+        "java": ">=21"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "gu7yAYhd": {
+      "slug": "cc-tweaked",
+      "root": true,
+      "version": "IikPYYtH",
+      "url": "https://cdn.modrinth.com/data/gu7yAYhd/versions/IikPYYtH/cc-tweaked-1.21.11-fabric-1.117.1.jar",
+      "sha512": "ff0a4fbbb45607c9bcdf1661064eda237a3b0813de0b76cb39111f843120f218c054d68f5d12e8083fc920a2c1751925631953465d408bc22ec2f7f41a6b0866",
+      "file": "gu7yAYhd-cc-tweaked-1.21.11-fabric-1.117.1.jar",
+      "bytes": 3029992,
+      "classes": 845,
+      "data": 467,
+      "mod": "computercraft",
+      "depends": {
+        "fabricloader": ">=0.18.3",
+        "fabric-api": ">=0.140.0",
+        "minecraft": "=1.21.11"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "kkmrDlKT": {
+      "slug": "kkmrDlKT",
+      "root": false,
+      "version": "chxo508B",
+      "url": "https://cdn.modrinth.com/data/kkmrDlKT/versions/chxo508B/TerraBlender-fabric-1.21.11-21.11.0.0.jar",
+      "sha512": "05bed03e80351e7795cfbe1a9375e54a8a326552379737d8e5dcd400c4a36fefdf57f18468b95121556576d1ef549aa397a638114acd30eab69342d86b576814",
+      "file": "kkmrDlKT-TerraBlender-fabric-1.21.11-21.11.0.0.jar",
+      "bytes": 341308,
+      "classes": 67,
+      "data": 9,
+      "mod": "terrablender",
+      "depends": {
+        "fabricloader": "*",
+        "fabric": "*",
+        "minecraft": "1.21.x",
+        "java": ">=17"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "lhGA9TYQ": {
+      "slug": "lhGA9TYQ",
+      "root": false,
+      "version": "uNdfrcQ8",
+      "url": "https://cdn.modrinth.com/data/lhGA9TYQ/versions/uNdfrcQ8/architectury-19.0.1-fabric.jar",
+      "sha512": "7ca532844a0ed3d35e8515e13d1e84f8eadfceaae93281b79ad6b4dac253f4634e3dfcc7592f9543871dec117e1a3092c196ba5eae33735162de223be19dc4ad",
+      "file": "lhGA9TYQ-architectury-19.0.1-fabric.jar",
+      "bytes": 568474,
+      "classes": 396,
+      "data": 0,
+      "mod": "architectury",
+      "depends": {
+        "minecraft": "~1.21.11",
+        "fabricloader": ">=0.15.4",
+        "fabric-api": ">=0.127.0"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "muf0XoRe": {
+      "slug": "repurposed-structures-fabric",
+      "root": true,
+      "version": "LgshXq1u",
+      "url": "https://cdn.modrinth.com/data/muf0XoRe/versions/LgshXq1u/repurposed_structures-7.6.2%2B1.21.11-fabric.jar",
+      "sha512": "b535e4247dfb71dec709ff021c2a40fad10c34c22a2950ee24b772d1841188f27f671050de88048684871cdfba84855ca7f65374768ba3b36ab8863c9b0697bc",
+      "file": "muf0XoRe-repurposed_structures-7.6.2+1.21.11-fabric.jar",
+      "bytes": 8200263,
+      "classes": 239,
+      "data": 6194,
+      "mod": "repurposed_structures",
+      "depends": {
+        "fabricloader": ">=0.18.2",
+        "minecraft": ">=1.21.11",
+        "java": ">=21",
+        "fabric-api": "*",
+        "midnightlib": ">=1.5.7"
+      },
+      "deps": [
+        "codAaoxh",
+        "P7dR8mSH"
+      ]
+    },
+    "oLS8HdJ1": {
+      "slug": "streams-reflowing",
+      "root": true,
+      "version": "6X9H20pC",
+      "url": "https://cdn.modrinth.com/data/oLS8HdJ1/versions/6X9H20pC/StreamsReflowing-1.21.11-fabric-2.17.5.jar",
+      "sha512": "6b64564734f03dd0fa8c736551d6393ab7febda74300d0c201c4d60068c37969698d0a36464557364100cdbc9feb0b61c3ad03d4edd31fc59541de0e5f2a1a65",
+      "file": "oLS8HdJ1-StreamsReflowing-1.21.11-fabric-2.17.5.jar",
+      "bytes": 3518626,
+      "classes": 420,
+      "data": 193,
+      "mod": "streamsreflowing",
+      "depends": {
+        "fabricloader": ">=0.16.10",
+        "fabric-api": "*",
+        "minecraft": "1.21.11",
+        "java": ">=21"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "pTJ1ZloG": {
+      "slug": "prefab",
+      "root": true,
+      "version": "EqyN2dE5",
+      "url": "https://cdn.modrinth.com/data/pTJ1ZloG/versions/EqyN2dE5/prefab-fabric-6.3.0.jar",
+      "sha512": "84a1c0daaaef390c58db5b9aeb570f707c28f42a1fec97ae4e22e82c4eb006297a31bd67dc2f95cc1a7338081bf564be2843ac12d4d461594fc7cf5735fdfd8c",
+      "file": "pTJ1ZloG-prefab-fabric-6.3.0.jar",
+      "bytes": 9233260,
+      "classes": 200,
+      "data": 248,
+      "mod": "prefab",
+      "depends": {
+        "fabricloader": ">=0.19.3",
+        "fabric-api": "*",
+        "minecraft": "~1.21.11",
+        "java": ">=21"
+      },
+      "deps": [
+        "9s6osm5g"
+      ]
+    },
+    "s3dmwKy5": {
+      "slug": "s3dmwKy5",
+      "root": false,
+      "version": "CO7NeLTt",
+      "url": "https://cdn.modrinth.com/data/s3dmwKy5/versions/CO7NeLTt/GlitchCore-fabric-1.21.11-21.11.0.4.jar",
+      "sha512": "b0ea73e94647e5038a0a21f23357226a8767379e93a81c16bbfd8f87dead3ddeb768fc13bd557e94bb8f5e9b5c7e494fdc4f05d504227ba70af0ea4e6dd51187",
+      "file": "s3dmwKy5-GlitchCore-fabric-1.21.11-21.11.0.4.jar",
+      "bytes": 342702,
+      "classes": 89,
+      "data": 0,
+      "mod": "glitchcore",
+      "depends": {
+        "fabricloader": "*",
+        "fabric": "*",
+        "minecraft": "1.21.11",
+        "java": ">=21"
+      },
+      "deps": []
+    },
+    "xkrdwmh2": {
+      "slug": "moderner-beta",
+      "root": true,
+      "version": "MnWspXQ6",
+      "url": "https://cdn.modrinth.com/data/xkrdwmh2/versions/MnWspXQ6/moderner-beta-fabric-4.1.10%2B1.21.11.jar",
+      "sha512": "6b42eeb7438f73185c966261451d644e9a99cfb1cf466acbb850cbf2495a434b7e30b77e7e5437c6d8c874d0fb375f746c57da6fa5567a46c51dff918ee56b6b",
+      "file": "xkrdwmh2-moderner-beta-fabric-4.1.10+1.21.11.jar",
+      "bytes": 2336971,
+      "classes": 526,
+      "data": 466,
+      "mod": "moderner_beta",
+      "depends": {
+        "fabricloader": ">=0.16.0",
+        "fabric-api": "*",
+        "minecraft": ">=1.21.11 <1.21.12"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "xsng1aJf": {
+      "slug": "big-globe",
+      "root": true,
+      "version": "p8duBO44",
+      "url": "https://cdn.modrinth.com/data/xsng1aJf/versions/p8duBO44/Big%20Globe-5.3.2-MC1.21.11.jar",
+      "sha512": "2d1f6c03adb277f854b5410a2feddb6d06d9e5caf3c373e806173653aadd4321b104cce082f4432b0d60e27f0255f24b5ef82045529ff14a30992e3fb51e46e4",
+      "file": "xsng1aJf-Big Globe-5.3.2-MC1.21.11.jar",
+      "bytes": 7177425,
+      "classes": 2044,
+      "data": 2220,
+      "mod": "bigglobe",
+      "depends": {
+        "fabricloader": ">=0.14.9",
+        "fabric-api": "*",
+        "minecraft": [
+          "1.21.11"
+        ],
+        "java": ">=21"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    },
+    "ziOp6EO8": {
+      "slug": "ziOp6EO8",
+      "root": false,
+      "version": "E2KsH5sN",
+      "url": "https://cdn.modrinth.com/data/ziOp6EO8/versions/E2KsH5sN/Corgilib-Fabric-1.21.11-9.0.0.1.jar",
+      "sha512": "fdc4e231c458035e88a9a12b73b4809bbf6f7ee74bb3205b5cdc6e20bbb82edfcf3c64b527488278991426363ebb170066ae1a2e03495b67461614d6cd671e9e",
+      "file": "ziOp6EO8-Corgilib-Fabric-1.21.11-9.0.0.1.jar",
+      "bytes": 685864,
+      "classes": 149,
+      "data": 0,
+      "mod": "corgilib",
+      "depends": {
+        "fabricloader": ">=0.18",
+        "fabric": "*",
+        "minecraft": ">=1.21.11",
+        "java": ">=21"
+      },
+      "deps": [
+        "P7dR8mSH"
+      ]
+    }
+  },
+  "before_provides_fix": {
+    "artifacts": "缺少依赖 'fabric' [*]（mods 目录中没有该 id，运行时也不提供）",
+    "bigglobe": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "biomesoplenty": "缺少依赖 'fabric' [*]（mods 目录中没有该 id，运行时也不提供）",
+    "biomeswevegone": "缺少依赖 'fabric' [*]（mods 目录中没有该 id，运行时也不提供）",
+    "computercraft": "依赖版本不满足: 'fabricloader' 需要 >=0.18.3，实际 0.16.9",
+    "crittersandcompanions": "依赖版本不满足: 'fabricloader' 需要 >=0.19.3，实际 0.16.9",
+    "decocraft": "依赖版本不满足: 'fabricloader' 需要 >=0.18.2，实际 0.16.9",
+    "farmersdelight": "依赖版本不满足: 'fabricloader' 需要 >=0.19，实际 0.16.9",
+    "fishofthieves": "依赖版本不满足: 'fabricloader' 需要 >=0.18，实际 0.16.9",
+    "friendsandfoes": "依赖版本不满足: 'fabricloader' 需要 >=0.19.0，实际 0.16.9",
+    "frostiful": "依赖版本不满足: 'fabricloader' 需要 >=0.18.4，实际 0.16.9",
+    "graveyard": "依赖版本不满足: 'fabricloader' 需要 >=0.19.5，实际 0.16.9",
+    "magic_vibe_decorations": "依赖版本不满足: 'fabricloader' 需要 >=0.18.4，实际 0.16.9",
+    "moderner_beta": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "prefab": "依赖版本不满足: 'fabricloader' 需要 >=0.19.3，实际 0.16.9",
+    "repurposed_structures": "依赖版本不满足: 'fabricloader' 需要 >=0.18.2，实际 0.16.9",
+    "roadweaver": "依赖版本不满足: 'fabricloader' 需要 >=0.16.14，实际 0.16.9",
+    "roguelike": "依赖的 mod 'fabric-api' 加载失败: 依赖版本不满足: 'fabricloader' 需要 >=0.17.3，实际 0.16.9",
+    "streamsreflowing": "依赖版本不满足: 'fabricloader' 需要 >=0.16.10，实际 0.16.9"
+  },
+  "loaded_non_roots": [
+    "builderb0y_autocodec",
+    "cardinal-components",
+    "cc_tweaked_cobalt",
+    "cloth-basic-math",
+    "cloth-config",
+    "com_electronwill_night-config_core",
+    "com_electronwill_night-config_toml",
+    "com_moulberry_mixinconstraints",
+    "com_twelvemonkeys_common_common-image",
+    "com_twelvemonkeys_common_common-io",
+    "com_twelvemonkeys_common_common-lang",
+    "com_twelvemonkeys_imageio_imageio-core",
+    "com_twelvemonkeys_imageio_imageio-metadata",
+    "com_twelvemonkeys_imageio_imageio-webp",
+    "io_netty_netty-codec-socks",
+    "io_netty_netty-handler-proxy",
+    "mm_kilt",
+    "net_jodah_typetools",
+    "org_quiltmc_parsers_gson",
+    "org_quiltmc_parsers_json"
+  ]
+}

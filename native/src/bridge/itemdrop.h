@@ -17,7 +17,7 @@
 //  "实体池加 item 类型槽（复用 48B 布局**或新表**）" —— 本模块选"新表"：
 //
 //      * 池（64 × 48 B，冻结）           = 玩家/僵尸等"有 48 B 状态就够"的实体；
-//      * ITEMDROP 表（128 槽，本模块）    = 掉落物实体（含 48 B 核心 + 64 B 扩展）。
+//      * ITEMDROP 表（4096 槽，本模块）   = 掉落物实体（含 48 B 核心 + 64 B 扩展）。
 //
 //  但 item **仍然是实体**：`mc_entity_type_item` 是它的类型分类（网络层
 //  Add Entity 的 type=71 / Bukkit EntityType.ITEM），且它的 wire entity_id 从
@@ -54,17 +54,17 @@
 //                             语义，**不参与拾取判定**；1.21.11 的 playerTouch 只看
 //                             pickup_delay/target，见文件末"明确简化"）
 //
-//      nbt 池：128 × 1024 B（每槽 1024 B 上限；超长 → 明确返回 -1，绝不截断）
+//      nbt 池：4096 × 4096 B（每槽 4096 B 上限；超长 → 明确返回 -1，绝不截断）
 //              （B2：存的是掉落物 ItemStack 的 **DataComponentPatch 字节本体**；
 //               网络层 Set Entity Data 0x61 直接追加它，Java 侧解码还原子物品组件）
 //
 //  3) 侧车整块（唯一实例在 itemdrop.cpp，alignas(64)）：
 //
 //        +0      header（128 B）
-//        +128    core[capacity]     （128 × 48 = 6,144 B）
-//        +6272   extra[capacity]    （128 × 64 = 8,192 B）
-//        +14464  nbt[capacity][1024] （131,072 B）
-//        合计 = 128 + 6144 + 8192 + 131,072 = 146,176 B
+//        +128    core[capacity]     （4096 × 48 = 196,608 B）
+//        +196736 extra[capacity]    （4096 × 64 = 262,144 B）
+//        +458880 nbt[capacity][4096]（16,777,216 B）
+//        合计 = 128 + 196,608 + 262,144 + 16,777,216 = 17,236,096 B
 //
 //  4) Java 定位：宿主在 **JVM 创建之前**经 `_putenv_s("MCCHAJIAN_ITEMDROP", base)`
 //     导出本块基址（十进制，与 MCCHAJIAN_ENTITY_POOL / MCCHAJIAN_CMD_RING 同风格），
@@ -91,14 +91,14 @@ extern "C" {
 
 /* ---------------------------------------------------------------- 版本 / 几何 */
 /* magic 内存字节序 = "ITEMDROP"（8 字符）；9 字符的 "ITEMDROP1" 放不进 u64，
- * 故**版本号由紧随其后的 abi 字段承担**：magic+abi 合起来即 "ITEMDROP v2"（v2 = B2：nbt stride 1024）。 */
+ * 故**版本号由紧随其后的 abi 字段承担**：magic+abi 合起来即 "ITEMDROP v3"（v3 = 4096 槽 / 4096 B nbt）。 */
 #define MC_ITEMDROP_MAGIC        ((uint64_t)0x504F52444D455449ull) /* "ITEMDROP" */
-#define MC_ITEMDROP_ABI          ((uint64_t)2ull) /* B2：nbt stride 128→1024 */
-#define MC_ITEMDROP_CAPACITY     ((uint32_t)128u)
+#define MC_ITEMDROP_ABI          ((uint64_t)3ull) /* v3：容量 128→4096，nbt stride 1024→4096 */
+#define MC_ITEMDROP_CAPACITY     ((uint32_t)4096u)
 #define MC_ITEMDROP_HEADER_BYTES ((uint32_t)128u)
 #define MC_ITEMDROP_CORE_STRIDE  ((uint32_t)48u) /* 与冻结池槽同布局 */
 #define MC_ITEMDROP_EXTRA_STRIDE ((uint32_t)64u)
-#define MC_ITEMDROP_NBT_STRIDE   ((uint32_t)1024u) /* B2：完整 DataComponentPatch 字节 */
+#define MC_ITEMDROP_NBT_STRIDE   ((uint32_t)4096u) /* 完整 DataComponentPatch 字节 */
 #define MC_ITEMDROP_CORE_OFFSET  ((uint32_t)128u)
 #define MC_ITEMDROP_EXTRA_OFFSET                                               \
     (MC_ITEMDROP_CORE_OFFSET + MC_ITEMDROP_CAPACITY * MC_ITEMDROP_CORE_STRIDE)
@@ -133,7 +133,7 @@ enum {
     MC_ITEMDROP_FULL         = -1, /* 表满（capacity 个存活实体） */
     MC_ITEMDROP_BAD_PARAM    = -2, /* item_id<=0 / count<=0 / 非有限坐标 / NaN dt */
     MC_ITEMDROP_NO_JNI       = -3, /* 拾取需要 Java 背包，但 JVM/类不可用 */
-    MC_ITEMDROP_NBT_TOO_LONG = -4, /* NBT 超过每槽 1024 B 上限（绝不截断） */
+    MC_ITEMDROP_NBT_TOO_LONG = -4, /* NBT 超过每槽 4096 B 上限（绝不截断） */
     MC_ITEMDROP_NO_SLOT      = -5  /* 无效槽号 / 空槽 */
 };
 
@@ -291,7 +291,7 @@ int mc_itemdrop_set_velocity(int slot, double vx, double vy, double vz);
  * 只影响 Owner 语义（getOwner/THROWN_ITEM_PICKED_UP_BY_PLAYER），**不影响拾取延迟/优先级**
  * （1.21.11 ItemEntity.playerTouch 不读 thrower）。 */
 int mc_itemdrop_set_thrower(int slot, uint32_t thrower_entity_id);
-/* 可选 NBT/DataComponent 原始字节：len > 128 → MC_ITEMDROP_NBT_TOO_LONG（不截断）。 */
+/* 可选 NBT/DataComponent 原始字节：len > MC_ITEMDROP_NBT_STRIDE → MC_ITEMDROP_NBT_TOO_LONG（不截断）。 */
 int mc_itemdrop_set_nbt(int slot, const void* data, int len);
 /* 读 NBT：返回字节数（0 = 无），*out 指向侧车里的只读副本（永不 nullptr 当 len>0）。 */
 int mc_itemdrop_nbt(int slot, const uint8_t** out);
@@ -323,6 +323,10 @@ double mc_itemdrop_bench(uint32_t iterations, double* out_tick100_falling_us,
 #endif
 
 #ifdef __cplusplus
+// 仅供 tick 线程使用。位置来自本帧网络快照，背包仍按连接的实体 ID 路由。
+int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entity_id,
+                          double range, mc_itemdrop_pickup_event* events, uint32_t* event_count);
+
 /* 容器事务使用：每项描述一个实体，所有实体共享生成坐标。 */
 struct mc_itemdrop_batch_entry {
     int item_id;
@@ -374,7 +378,10 @@ static_assert(offsetof(mc_itemdrop_extra, flags) == 52, "flags 偏移冻结");
 static_assert(offsetof(mc_itemdrop_extra, fire_ticks) == 56, "fire_ticks 偏移冻结");
 static_assert(offsetof(mc_itemdrop_extra, thrower_entity_id) == 60,
               "thrower_entity_id 必须占用原 reserved +60（stride 64 与 Java 既有偏移不变）");
-static_assert(MC_ITEMDROP_EXTRA_OFFSET == 128 + 128 * 48, "extra 紧跟 core");
+static_assert(MC_ITEMDROP_EXTRA_OFFSET ==
+                  MC_ITEMDROP_CORE_OFFSET +
+                      MC_ITEMDROP_CAPACITY * MC_ITEMDROP_CORE_STRIDE,
+              "extra 紧跟 core");
 static_assert(MC_ITEMDROP_NBT_OFFSET ==
                   MC_ITEMDROP_EXTRA_OFFSET + MC_ITEMDROP_CAPACITY * MC_ITEMDROP_EXTRA_STRIDE,
               "nbt 池紧跟 extra");
@@ -394,9 +401,11 @@ static_assert(MC_ITEMDROP_BYTES ==
  *        未加 /O2 也不影响每 tick 的热路径。
  *    这与 combat.h 的 hot 段（P23-opt）同一手法：同一份语义，Debug/Release 一致。
  * ========================================================================== */
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <atomic>
+#include <bit>
 #include <cmath>
 
 #include "entitypool.h"              /* mc_entity_type_item（类型分类常量） */
@@ -699,7 +708,7 @@ __forceinline void itemdrop_step_slot(mc_chunk_store* s, std::uint32_t slot) noe
 /** 合并扫描：同 item_id + **同 DataComponentPatch 字节** + 距离 <= 0.5 格 +
  *  合计 <= 64 → 并入较小槽，另一槽消失。
  *  （B2：不同组件补丁的物品不能合并，否则自定义名/附魔会被并成白板物品。）
- *  复杂度 O(k²)（k = 存活数，capacity 128 → 最坏 8128 对）；每 merge_interval tick 扫一次。 */
+ *  复杂度：首轮线性合并；其后按分组/坐标位图筛选候选，O(k + 候选对 * 组冲突)，每 merge_interval tick 扫一次。 */
 __forceinline bool itemdrop_same_components(std::uint32_t i, std::uint32_t j) noexcept {
     ItemDropBlock& b = g_itemdrop_block;
     const std::uint32_t len_i = b.extra[i].nbt_len;
@@ -716,38 +725,93 @@ __forceinline bool itemdrop_same_components(std::uint32_t i, std::uint32_t j) no
 __forceinline void itemdrop_merge_pass() noexcept {
     ItemDropBlock& b = g_itemdrop_block;
     const double max_d2 = MC_ITEMDROP_MERGE_RADIUS * MC_ITEMDROP_MERGE_RADIUS;
-    for (std::uint32_t i = 0; i < kItemDropCapacity; ++i) {
-        mc_itemdrop_core* ci = itemdrop_live_core(static_cast<int>(i));
-        if (ci == nullptr) {
-            continue;
+    const auto merge = [&](unsigned i, unsigned j) noexcept {
+        auto& ei = b.extra[i];
+        const auto& ej = b.extra[j];
+        if (ej.item_id != ei.item_id || static_cast<std::int64_t>(ei.count) + ej.count >
+                MC_ITEMDROP_MAX_STACK) return false;
+        const auto& ci = b.core[i];
+        const auto& cj = b.core[j];
+        const double dx = cj.x - ci.x, dy = cj.y - ci.y, dz = cj.z - ci.z;
+        if (dx * dx + dy * dy + dz * dz > max_d2 || !itemdrop_same_components(i, j)) return false;
+        ei.count += ej.count;
+        itemdrop_release_slot(static_cast<int>(j));
+        std::atomic_ref<std::uint64_t>(b.header.merged_total).fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    };
+    // 连续可堆叠的前缀直接合并；首次不匹配即停止，不能越过较小槽提前消费后面的物品。
+    constexpr int max_count = static_cast<int>(MC_ITEMDROP_MAX_STACK);
+    unsigned first = kItemDropCapacity;
+    unsigned i0 = 0;
+    for (; i0 < kItemDropCapacity; ++i0) {
+        if (!itemdrop_live_core(static_cast<int>(i0)) || b.extra[i0].count >= max_count) continue;
+        if (first == kItemDropCapacity) {
+            first = i0;
+        } else if (!merge(first, i0)) {
+            break;
+        } else if (b.extra[first].count == max_count) {
+            first = kItemDropCapacity;
         }
-        mc_itemdrop_extra& ei = b.extra[i];
-        for (std::uint32_t j = i + 1u; j < kItemDropCapacity; ++j) {
-            mc_itemdrop_core* cj = itemdrop_live_core(static_cast<int>(j));
-            if (cj == nullptr) {
-                continue;
+    }
+    if (i0 == kItemDropCapacity) return;
+    // 只在本轮合并构造候选位图，不改变共享内存；相邻整数格覆盖半径，取模冲突只会增加候选。
+    static_assert(kItemDropCapacity % 64u == 0u && kItemDropCapacity <= 4096u);
+    constexpr std::uint32_t kWords = kItemDropCapacity / 64u;
+    struct Mask { std::uint64_t bits[kWords]; };
+    struct Key { std::uint8_t item, x, y, z; };
+    struct Workspace {
+        Mask groups[64], xs[32], ys[32], zs[32], live;
+        std::array<Key, kItemDropCapacity> keys;
+    };
+    static thread_local Workspace ws{};
+    std::memset(&ws, 0, sizeof(ws));
+    for (std::uint32_t i = first; i < kItemDropCapacity; ++i) {
+        const auto* c = itemdrop_live_core(static_cast<int>(i));
+        if (!c) continue;
+        const auto& e = b.extra[i];
+        if (e.count >= max_count) continue;
+        const auto len = e.nbt_len;
+        const auto tail = len && len <= MC_ITEMDROP_NBT_STRIDE ? b.nbt[i][len - 1] : 0u;
+        const auto group = (static_cast<std::uint32_t>(e.item_id) ^ len ^ tail) & 63u;
+        const auto cell = [](double v) {
+            // 取整安全界限须为 32 的倍数，界外折回桶 0 时相邻的桶 31/0 仍互相覆盖。
+            return static_cast<std::uint8_t>(v > -2147482976.0 && v < 2147482976.0
+                ? itemdrop_ifloor(v) & 31 : 0);
+        };
+        const Key k{static_cast<std::uint8_t>(group), cell(c->x), cell(c->y), cell(c->z)};
+        ws.keys[i] = k;
+        const std::uint64_t bit = std::uint64_t{1} << (i & 63u);
+        const auto w = i >> 6;
+        ws.live.bits[w] |= bit;
+        ws.groups[k.item].bits[w] |= bit;
+        ws.xs[k.x].bits[w] |= bit;
+        ws.ys[k.y].bits[w] |= bit;
+        ws.zs[k.z].bits[w] |= bit;
+    }
+    for (std::uint32_t block = 0; block < kWords; ++block) {
+        while (ws.live.bits[block]) {
+            const auto i = block * 64u + std::countr_zero(ws.live.bits[block]);
+            ws.live.bits[block] &= ws.live.bits[block] - 1u;
+            const auto k = ws.keys[i];
+            const auto& ei = b.extra[i];
+            for (std::uint32_t w = block; w < kWords; ++w) {
+                const auto nearby = [&](const Mask* masks, unsigned cell) {
+                    return masks[(cell - 1) & 31].bits[w] | masks[cell].bits[w] |
+                           masks[(cell + 1) & 31].bits[w];
+                };
+                auto candidates = ws.live.bits[w] & ws.groups[k.item].bits[w] &
+                                  nearby(ws.xs, k.x) & nearby(ws.ys, k.y) &
+                                  nearby(ws.zs, k.z);
+                // 低位先取，维持旧算法的 i、j 升序。已合并槽必须同时从后续轮次移除。
+                while (candidates) {
+                    const auto j = w * 64u + std::countr_zero(candidates);
+                    candidates &= candidates - 1;
+                    if (!merge(i, j)) continue;
+                    ws.live.bits[w] &= ~(std::uint64_t{1} << (j & 63u));
+                    if (ei.count == max_count) break;
+                }
+                if (ei.count == max_count) break;
             }
-            mc_itemdrop_extra& ej = b.extra[j];
-            if (ej.item_id != ei.item_id) {
-                continue;
-            }
-            if (!itemdrop_same_components(i, j)) {
-                continue;
-            }
-            const std::int64_t sum = static_cast<std::int64_t>(ei.count) + ej.count;
-            if (sum > static_cast<std::int64_t>(MC_ITEMDROP_MAX_STACK)) {
-                continue;
-            }
-            const double dx = cj->x - ci->x;
-            const double dy = cj->y - ci->y;
-            const double dz = cj->z - ci->z;
-            if (dx * dx + dy * dy + dz * dz > max_d2) {
-                continue;
-            }
-            ei.count += ej.count;
-            itemdrop_release_slot(static_cast<int>(j));
-            std::atomic_ref<std::uint64_t>(b.header.merged_total)
-                .fetch_add(1u, std::memory_order_relaxed);
         }
     }
 }
