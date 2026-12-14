@@ -33,6 +33,7 @@
 #include "blockupdates.h"  // P1-13：方块变更 -> tick 线程 notify 方块刻引擎
 #include "redstone.h"      // G2：右键交互（拉杆/按钮）+ 交互写回广播
 #include "acceptor.h"      // P1-13：play_send_encoded_packet / play_slots_count
+#include "../bridge/threadpool.h" // 整域并行重建（仅在 tick 线程等待）
 #include "../world/worldsave.h"  // P0：方块变更 -> 脏区块登记（停服/World.save() 落盘）
 
 // ---------------------------------------------------------------------------
@@ -4827,27 +4828,62 @@ LightPropRuntime& light_runtime() {
     return rt;
 }
 
+// 整域重建任务：每个 job 对应独立缓存槽与 thread_local 光照工作区；tick 线程
+// 提交后等待全部完成，期间不推进世界写入，结束后按原 job 顺序导出/发送。
+struct ParallelLightBuild {
+    mc_chunk_store* store = nullptr;
+    LightCacheSlot* slots[kLightJobsMax]{};
+    int cx[kLightJobsMax]{};
+    int cz[kLightJobsMax]{};
+    std::uint8_t ready[kLightJobsMax]{};
+    std::uint64_t ns[kLightJobsMax]{};
+    int count = 0;
+};
+
+void parallel_light_build_one(void* raw, int index) {
+    auto& task = *static_cast<ParallelLightBuild*>(raw);
+    if (index < 0 || index >= task.count || task.slots[index] == nullptr) return;
+    const auto start = std::chrono::steady_clock::now();
+    const int rc = mc_light_domain_build(task.slots[index]->dom, task.store,
+                                         task.cx[index], task.cz[index]);
+    task.ns[index] = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    task.ready[index] = (rc == MC_LIGHT_OK) ? 1u : 0u;
+}
+
 // Preserve published light when rebuilding the same live domain after a stale
 // old_state or multi-block change. A different coordinate starts without a baseline.
 LightCacheSlot* light_slot_resolve(LightPropRuntime& rt, int cx, int cz,
-                                   std::uint64_t tick_index) {
+                                   std::uint64_t tick_index,
+                                   const LightCacheSlot* const* exclude = nullptr,
+                                   int exclude_count = 0) {
+    const auto excluded = [&](const LightCacheSlot* candidate) {
+        if (exclude == nullptr) return false;
+        for (int i = 0; i < exclude_count; ++i) {
+            if (exclude[i] == candidate) return true;
+        }
+        return false;
+    };
     LightCacheSlot* victim = nullptr;
     for (LightCacheSlot& slot : rt.slots) {
         if (slot.used && slot.cx == cx && slot.cz == cz) {
             slot.last_tick = tick_index;
             return &slot;
         }
-        if (!slot.used && victim == nullptr) {
+        if (!slot.used && victim == nullptr && !excluded(&slot)) {
             victim = &slot;
         }
     }
     if (victim == nullptr) {
         for (LightCacheSlot& slot : rt.slots) {
+            if (excluded(&slot)) continue;
             if (victim == nullptr || slot.last_tick < victim->last_tick) {
                 victim = &slot;
             }
         }
     }
+    if (victim == nullptr) return nullptr;
     victim->used = true;
     victim->cx = cx;
     victim->cz = cz;
@@ -4859,7 +4895,16 @@ LightCacheSlot* light_slot_resolve(LightPropRuntime& rt, int cx, int cz,
 
 // Lite 仅回收可从 store 重算的域，保留全部发送基线及原有坐标淘汰顺序。
 // 单个域的三个 44×44×384 数组约占 2.13 MiB。tick 线程独占这些指针。
-mc_light_domain* acquire_light_domain(LightPropRuntime& rt) {
+mc_light_domain* acquire_light_domain(LightPropRuntime& rt,
+                                      const LightCacheSlot* const* exclude = nullptr,
+                                      int exclude_count = 0) {
+    const auto excluded = [&](const LightCacheSlot* candidate) {
+        if (exclude == nullptr) return false;
+        for (int i = 0; i < exclude_count; ++i) {
+            if (exclude[i] == candidate) return true;
+        }
+        return false;
+    };
     static const bool lite = [] {
         const char* value = std::getenv("ASTRIUM_LITE");
         return value && std::strcmp(value, "1") == 0;
@@ -4871,12 +4916,13 @@ mc_light_domain* acquire_light_domain(LightPropRuntime& rt) {
         for (auto& candidate : rt.slots) {
             if (candidate.dom == nullptr) continue;
             ++allocated;
+            if (excluded(&candidate)) continue;
             if (oldest == nullptr || candidate.domain_current < oldest->domain_current ||
                 (candidate.domain_current == oldest->domain_current && candidate.last_tick < oldest->last_tick)) {
                 oldest = &candidate;
             }
         }
-        if (allocated >= kLiteDomains) {
+        if (allocated >= kLiteDomains && oldest != nullptr) {
             oldest->domain_current = false;
             return std::exchange(oldest->dom, nullptr);
         }
@@ -5401,18 +5447,154 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
     std::uint64_t sent_total = 0;
     std::uint64_t encode_ns_last = 0;
     std::uint64_t rebuild_ns = 0, send_ns = 0;
-    for (std::int32_t k = 0; k < job_count; ++k) {
+    // 整域并行的安全条件：仅当本次 flush 前所有缓存槽都空闲（冷启动）时，前 16 个
+    // 域按旧串行顺序分配为 slots[0..n-1]，并行构建不会改变槽驱逐、基线或 delta 帧；
+    // 后续任务及热缓存 tick 仍走原逐任务路径，保证逐字节包序列与旧行为一致。
+    bool cold_light_cache = true;
+    for (const auto& slot : rt.slots) {
+        if (slot.used) { cold_light_cache = false; break; }
+    }
+    const std::int32_t parallel_end = cold_light_cache
+        ? std::min<std::int32_t>(job_count, kLightCacheSlots) : 0;
+    const bool lite_light = [] {
+        const char* value = std::getenv("ASTRIUM_LITE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const std::int32_t kLightBatchMax = lite_light ? 4 : kLightCacheSlots;
+    for (std::int32_t base = 0; base < parallel_end; base += kLightBatchMax) {
+        const std::int32_t end = std::min(parallel_end, base + kLightBatchMax);
+        LightCacheSlot* batch_slots[kLightCacheSlots]{}; // 下标 < kLightBatchMax <= 16
+        bool batch_skip[kLightCacheSlots]{};
+        int batch_pos[kLightCacheSlots];
+        for (int i = 0; i < kLightCacheSlots; ++i) batch_pos[i] = -1;
+        ParallelLightBuild build_task;
+        build_task.store = store;
+        for (std::int32_t k = base; k < end; ++k) {
+            const Job& job = jobs[k];
+            const int bi = k - base;
+            if (!mc_store_has_chunk(store, job.cx, job.cz)) {
+                batch_skip[bi] = true;
+                continue;
+            }
+            LightCacheSlot* resolved = light_slot_resolve(rt, job.cx, job.cz, tick_index,
+                                                          batch_slots, kLightCacheSlots);
+            if (resolved == nullptr) {
+                ++rt.stats.failed;
+                batch_skip[bi] = true;
+                continue;
+            }
+            auto& slot = *resolved;
+            if (slot.dom == nullptr) {
+                slot.dom = acquire_light_domain(rt, batch_slots, kLightCacheSlots);
+            }
+            if (slot.published == nullptr) slot.published = mc_light_create();
+            if (slot.dom == nullptr || slot.published == nullptr) {
+                slot.domain_current = false;
+                ++rt.stats.failed;
+                batch_skip[bi] = true;
+                continue;
+            }
+            batch_slots[bi] = &slot;
+            if (!(slot.domain_current && job.count == 1 && !job.neighbor)) {
+                const int pos = build_task.count++;
+                batch_pos[bi] = pos;
+                build_task.slots[pos] = &slot;
+                build_task.cx[pos] = job.cx;
+                build_task.cz[pos] = job.cz;
+            }
+        }
+        if (build_task.count > 0) {
+            mc_threadpool_parallel_for(build_task.count, &parallel_light_build_one, &build_task);
+        }
+        for (std::int32_t k = base; k < end; ++k) {
+            const Job& job = jobs[k];
+            const int bi = k - base;
+            if (batch_skip[bi]) continue;
+            auto& slot = *batch_slots[bi];
+            bool applied = false;
+            if (slot.domain_current && job.count == 1 && !job.neighbor) {
+                const LightPendingChange& rec = batch[job.first];
+                std::uint64_t apply_ns = 0;
+                const int rc = mc_light_domain_apply_change(slot.dom, store, rec.x, rec.y, rec.z,
+                                                            rec.old_state, rec.new_state, &apply_ns);
+                if (rc == MC_LIGHT_OK) {
+                    applied = true;
+                    ++rt.stats.incremental;
+                    rt.stats.last_apply_ns = apply_ns;
+                }
+            }
+            if (!applied) {
+                const int pos = batch_pos[bi];
+                bool ok = false;
+                if (pos >= 0 && build_task.ready[pos] != 0u) {
+                    ok = true;
+                    if (diag) rebuild_ns += build_task.ns[pos];
+                } else {
+                    // 任务异常/提交失败或旧槽不可增量时，由 tick 线程补建，保证结果正确。
+                    const auto start = diag ? std::chrono::steady_clock::now() : t0;
+                    ok = mc_light_domain_build(slot.dom, store, job.cx, job.cz) == MC_LIGHT_OK;
+                    if (diag) rebuild_ns += elapsed_ns(start);
+                }
+                slot.domain_current = ok;
+                if (!ok) {
+                    ++rt.stats.failed;
+                    continue;
+                }
+                ++rt.stats.full_rebuilds;
+                if (job.neighbor) ++rt.stats.neighbor_rebuilds;
+            }
+            const auto export_start = std::chrono::steady_clock::now();
+            const int erc = mc_light_domain_export(slot.dom, rt.lc);
+            export_ns_total += elapsed_ns(export_start);
+            if (erc != MC_LIGHT_OK) {
+                ++rt.stats.failed;
+                continue;
+            }
+            std::uint32_t sky_sections = kAllLightSections;
+            std::uint32_t block_sections = kAllLightSections;
+            if (slot.has_baseline) {
+                const auto diff_start = std::chrono::steady_clock::now();
+                sky_sections = light_changed_sections(slot.published, rt.lc, mc_light_sky);
+                block_sections = light_changed_sections(slot.published, rt.lc, mc_light_block);
+                diff_ns_total += elapsed_ns(diff_start);
+                if ((sky_sections | block_sections) == 0u) continue;
+            }
+            // With no known baseline (first mutation or LRU miss), include both
+            // entire light layers so the client can clear stale data from any 0x2C.
+            std::size_t len = 0;
+            const auto enc0 = std::chrono::steady_clock::now();
+            const int crc = mc_net_encode_light_update(rt.lc, job.cx, job.cz, sky_sections,
+                                                      block_sections, rt.encode_buf.data(),
+                                                      rt.encode_buf.size(), &len);
+            encode_ns_last = elapsed_ns(enc0);
+            if (crc != MC_CHUNK_ENCODE_OK) {
+                ++rt.stats.failed;
+                continue;
+            }
+            const auto send_start = diag ? std::chrono::steady_clock::now() : t0;
+            const std::uint64_t sent =
+                play_send_encoded_packet(0, kLightUpdateId, rt.encode_buf.data(), len);
+            if (diag) send_ns += elapsed_ns(send_start);
+            if (sent != 0) {
+                std::swap(slot.published, rt.lc);
+                slot.has_baseline = true;
+            }
+            payload_bytes += len;
+            sent_total += sent;
+            ++rt.stats.chunks_flushed;
+            rt.stats.sent_conns += sent;
+        }
+    }
+
+    // 冷启动前 16 个域之外的尾部任务，以及任何热缓存 tick：保留原逐任务路径。
+    for (std::int32_t k = parallel_end; k < job_count; ++k) {
         const Job& job = jobs[k];
         if (!mc_store_has_chunk(store, job.cx, job.cz)) {
             continue;
         }
         auto& slot = *light_slot_resolve(rt, job.cx, job.cz, tick_index);
-        if (slot.dom == nullptr) {
-            slot.dom = acquire_light_domain(rt);
-        }
-        if (slot.published == nullptr) {
-            slot.published = mc_light_create();
-        }
+        if (slot.dom == nullptr) slot.dom = acquire_light_domain(rt);
+        if (slot.published == nullptr) slot.published = mc_light_create();
         if (slot.dom == nullptr || slot.published == nullptr) {
             slot.domain_current = false;
             ++rt.stats.failed;
@@ -5439,9 +5621,7 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
                 continue;
             }
             ++rt.stats.full_rebuilds;
-            if (job.neighbor) {
-                ++rt.stats.neighbor_rebuilds;
-            }
+            if (job.neighbor) ++rt.stats.neighbor_rebuilds;
         }
         const auto export_start = std::chrono::steady_clock::now();
         const int erc = mc_light_domain_export(slot.dom, rt.lc);
@@ -5457,12 +5637,8 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
             sky_sections = light_changed_sections(slot.published, rt.lc, mc_light_sky);
             block_sections = light_changed_sections(slot.published, rt.lc, mc_light_block);
             diff_ns_total += elapsed_ns(diff_start);
-            if ((sky_sections | block_sections) == 0u) {
-                continue;
-            }
+            if ((sky_sections | block_sections) == 0u) continue;
         }
-        // With no known baseline (first mutation or LRU miss), include both
-        // entire light layers so the client can clear stale data from any 0x2C.
         std::size_t len = 0;
         const auto enc0 = std::chrono::steady_clock::now();
         const int crc = mc_net_encode_light_update(rt.lc, job.cx, job.cz, sky_sections,

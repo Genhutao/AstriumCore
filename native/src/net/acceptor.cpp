@@ -759,6 +759,11 @@ std::string packet_id_text(std::int32_t id) {
 //  closed 标记在 write_mutex 内置位/检查，close 前先置位，因此绝不会把数据写到
 //  已关闭（可能已被系统复用）的句柄上。
 // ---------------------------------------------------------------------------
+struct OutboundFrame {
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    bool already_encoded = false;
+};
+
 struct PlaySlot {
     std::uintptr_t socket_handle = kInvalidSocketHandle;
     std::int32_t entity_id = 0;            // Join Game 的 entity_id（广播 Teleport 用）
@@ -790,8 +795,9 @@ struct PlaySlot {
     std::int8_t track_last_head = 0;
     std::uint64_t track_ticks = 0;         // 参与追踪的 tick 数（诊断）
     std::uint64_t track_packets = 0;       // 本实体发出的追踪包数（诊断）
-    std::mutex write_mutex;                // 保护 socket 写、closed 与 codec 加密流
-    bool closed = false;
+    std::mutex write_mutex;                // 保护 socket 写、codec 加密流与直接写路径
+    std::atomic<bool> closed{false};
+    std::atomic<bool> write_failed{false};
     // Allocated only on receipt of a valid minecraft:register. Guarded by write_mutex.
     std::unique_ptr<std::unordered_set<std::string>> plugin_channels;
     std::size_t plugin_channel_bytes = 0;
@@ -827,6 +833,17 @@ struct PlaySlot {
     // P2-01：本连接的网络编解码状态（压缩 + 加密）。PLAY 前由 owner 线程创建，
     // 广播方经 write_mutex 串行使用；与 owner 线程共享同一个 shared_ptr。
     std::shared_ptr<NetCodec> codec;
+    // 出站队列：tick/广播线程只入队，writer 线程独占压缩、加密与 socket 写。
+    // outbox_mutex 永不跨 socket 写持有，避免慢客户端阻塞 tick。
+    std::mutex outbox_mutex;
+    std::condition_variable outbox_cv;
+    std::deque<OutboundFrame> outbox;
+    std::size_t outbox_bytes = 0;
+    bool writer_queued = false;
+    // 创建时从 codec 捕获的不可变量，供共享光照压缩路径无锁选择编码组。
+    bool shared_compress_ok = false;
+    std::int32_t codec_threshold = -1;
+    std::int32_t codec_level = -1;
 };
 using PlaySlotPtr = std::shared_ptr<PlaySlot>;
 
@@ -849,27 +866,147 @@ std::unordered_map<std::int32_t, PlaySlotPtr>& play_slot_index() {
 // play_slots_mutex() 维护）。0 连接时消息发送可以完全跳过 payload 拷贝/组帧。
 std::atomic<std::size_t> g_play_slot_count{0};
 
-// 写一帧到目标玩家的 socket（跨线程安全）。目标已关闭返回 false，不视为致命错误。
-// P2-01：压缩/加密变换必须在 write_mutex 内完成（CFB8 是有状态流，顺序即正确性）。
-bool play_slot_send(const PlaySlotPtr& slot, const std::uint8_t* data, std::size_t length) {
-    if (!slot || data == nullptr || length == 0) {
-        return true;  // 空帧无需发送
+// 每连接有界出站队列：生产者只入队，writer 线程独占“压缩→加密→socket 写”。
+// 同一连接的写仍按入队顺序逐个执行；write_mutex 只在 writer/直接写路径持有，
+// 入队路径不等待 socket，因此慢客户端不会阻塞 tick。
+constexpr std::size_t kPlayOutboxMaxBytes = 64u * 1024u * 1024u;
+std::mutex g_play_writer_mutex;
+std::condition_variable g_play_writer_cv;
+std::deque<PlaySlotPtr> g_play_writer_ready;
+std::once_flag g_play_writer_once;
+
+void play_writer_loop() {
+    for (;;) {
+        PlaySlotPtr slot;
+        {
+            std::unique_lock<std::mutex> lock(g_play_writer_mutex);
+            g_play_writer_cv.wait(lock, [] { return !g_play_writer_ready.empty(); });
+            slot = std::move(g_play_writer_ready.front());
+            g_play_writer_ready.pop_front();
+        }
+        for (;;) {
+            OutboundFrame frame;
+            {
+                std::lock_guard<std::mutex> guard(slot->outbox_mutex);
+                if (slot->outbox.empty()) {
+                    slot->writer_queued = false;
+                    slot->outbox_cv.notify_all();
+                    break;
+                }
+                frame = std::move(slot->outbox.front());
+                slot->outbox.pop_front();
+                if (frame.bytes) slot->outbox_bytes -= frame.bytes->size();
+            }
+            if (!frame.bytes || frame.bytes->empty()) continue;
+            std::lock_guard<std::mutex> guard(slot->write_mutex);
+            if (slot->write_failed.load(std::memory_order_acquire)) continue;
+            const auto socket = to_socket(slot->socket_handle);
+            const bool ok = frame.already_encoded
+                                ? send_all(socket, frame.bytes->data(), frame.bytes->size())
+                                : send_codec_frame(socket, slot->codec.get(),
+                                                   frame.bytes->data(), frame.bytes->size());
+            if (!ok) {
+                slot->write_failed.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> out_guard(slot->outbox_mutex);
+                slot->outbox.clear();
+                slot->outbox_bytes = 0;
+                slot->writer_queued = false;
+                slot->outbox_cv.notify_all();
+                break;
+            }
+        }
     }
-    std::lock_guard<std::mutex> guard(slot->write_mutex);
-    if (slot->closed) {
+}
+
+void play_writer_start() {
+    std::call_once(g_play_writer_once, [] {
+        unsigned count = 2;
+        if (const char* raw = std::getenv("MCCHAJIAN_NET_WRITERS")) {
+            const int v = std::atoi(raw);
+            if (v >= 1 && v <= 16) count = static_cast<unsigned>(v);
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            std::thread(play_writer_loop).detach();
+        }
+    });
+}
+
+void play_writer_schedule(const PlaySlotPtr& slot) {
+    play_writer_start();
+    {
+        std::lock_guard<std::mutex> lock(g_play_writer_mutex);
+        g_play_writer_ready.push_back(slot);
+    }
+    g_play_writer_cv.notify_one();
+}
+
+// 调用方持有 slot->outbox_mutex。
+bool play_slot_append_locked(const PlaySlotPtr& slot, const std::uint8_t* data,
+                             std::size_t length, bool already_encoded,
+                             std::shared_ptr<const std::vector<std::uint8_t>> pre,
+                             bool& schedule) {
+    if (slot->closed.load(std::memory_order_acquire) ||
+        slot->write_failed.load(std::memory_order_acquire)) {
         return false;
     }
-    return send_codec_frame(to_socket(slot->socket_handle), slot->codec.get(), data, length);
+    const std::size_t bytes = pre ? pre->size() : length;
+    if (slot->outbox_bytes + bytes > kPlayOutboxMaxBytes) {
+        return false;
+    }
+    if (!pre) {
+        pre = std::make_shared<const std::vector<std::uint8_t>>(data, data + length);
+    }
+    slot->outbox.push_back(OutboundFrame{std::move(pre), already_encoded});
+    slot->outbox_bytes += bytes;
+    if (!slot->writer_queued) {
+        slot->writer_queued = true;
+        schedule = true;
+    }
+    return true;
+}
+
+bool play_slot_append(const PlaySlotPtr& slot, const std::uint8_t* data,
+                      std::size_t length, bool already_encoded = false,
+                      std::shared_ptr<const std::vector<std::uint8_t>> pre = nullptr) {
+    if (!slot) return false;
+    if (!pre && (data == nullptr || length == 0)) return true;
+    bool schedule = false;
+    bool ok;
+    {
+        std::lock_guard<std::mutex> guard(slot->outbox_mutex);
+        ok = play_slot_append_locked(slot, data, length, already_encoded, std::move(pre), schedule);
+    }
+    if (ok && schedule) play_writer_schedule(slot);
+    return ok;
+}
+
+// 写一帧到目标玩家的 socket（跨线程安全）。目标已关闭返回 false；成功仅表示已入队。
+// P2-01：压缩/加密变换由 writer 线程在 write_mutex 内完成（CFB8 是有状态流，顺序即正确性）。
+bool play_slot_send(const PlaySlotPtr& slot, const std::uint8_t* data, std::size_t length) {
+    return play_slot_append(slot, data, length);
 }
 bool play_slot_send_frame(const PlaySlotPtr& slot, const WriteBuffer& frame) {
     return play_slot_send(slot, frame.data(), frame.size());
+}
+bool play_slot_send_encoded(const PlaySlotPtr& slot,
+                            std::shared_ptr<const std::vector<std::uint8_t>> bytes) {
+    return play_slot_append(slot, nullptr, 0, true, std::move(bytes));
 }
 void play_slot_mark_closed(const PlaySlotPtr& slot) {
     if (!slot) {
         return;
     }
-    std::lock_guard<std::mutex> guard(slot->write_mutex);
-    slot->closed = true;
+    slot->closed.store(true, std::memory_order_release);
+    { std::lock_guard<std::mutex> guard(slot->outbox_mutex); }
+    slot->outbox_cv.notify_all();
+}
+// 断线前等待本连接已入队帧发送完（有界超时，慢客户端不能无限拖住连接线程）。
+bool play_slot_drain(const PlaySlotPtr& slot, int timeout_ms = 2000) {
+    if (!slot) return true;
+    std::unique_lock<std::mutex> lock(slot->outbox_mutex);
+    return slot->outbox_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+        return slot->outbox.empty() && !slot->writer_queued;
+    });
 }
 
 // 槽的"最后已知位置"（跨连接读）。owner 线程每帧广播前写入；新玩家进服时读取
@@ -2340,20 +2477,23 @@ std::uint64_t send_play_player_chat_to(const PlaySlotPtr& slot,
     }
     const std::string default_line = sender_name + ": " + message;
     const bool changed = (line != default_line);
-    std::lock_guard<std::mutex> guard(slot->write_mutex);
-    if (slot->closed) {
-        return 0;
+    bool schedule = false;
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> guard(slot->outbox_mutex);
+        if (slot->closed.load(std::memory_order_acquire) ||
+            slot->write_failed.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        WriteBuffer frame;
+        mc::net::append_play_player_chat(frame, slot->next_chat_index, sender_uuid,
+                                         sender_name, message, timestamp_ms, salt,
+                                         changed ? &line : nullptr);
+        queued = play_slot_append_locked(slot, frame.data(), frame.size(), false, nullptr, schedule);
+        if (queued) ++slot->next_chat_index;
     }
-    WriteBuffer frame;
-    mc::net::append_play_player_chat(frame, slot->next_chat_index, sender_uuid,
-                                     sender_name, message, timestamp_ms, salt,
-                                     changed ? &line : nullptr);
-    if (!send_codec_frame(to_socket(slot->socket_handle), slot->codec.get(), frame.data(),
-                          frame.size())) {
-        return 0;
-    }
-    ++slot->next_chat_index;
-    return 1;
+    if (queued && schedule) play_writer_schedule(slot);
+    return queued ? 1 : 0;
 }
 
 /** 统一文本广播（Player Chat 版）：只发给 mask 置位的接收者（bit i ↔ slots[i]）。 */
@@ -14120,8 +14260,7 @@ bool play_plugin_send(std::int32_t entity_id, const std::string& channel,
     WriteBuffer frame;
     frame.reserve(size + channel.size() + 9);
     append_custom_payload_frame(frame, channel, bytes, size);
-    return send_codec_frame(to_socket(slot->socket_handle), slot->codec.get(),
-                            frame.data(), frame.size());
+    return play_slot_append(slot, frame.data(), frame.size(), false);
 }
 
 bool play_plugin_messages_pending() noexcept {
@@ -14213,51 +14352,38 @@ void play_broadcast_block_frames(const WriteBuffer& frames) {
 // 不共享连接缓冲、握手状态或密文。调用期间 frame 不变，按原顺序逐连接加锁。
 static std::uint64_t broadcast_large_light(const std::vector<PlaySlotPtr>& slots,
                                            const WriteBuffer& frame) {
-    std::vector<std::uint8_t> encoded;
-    PacketCompressor::Stats delta{};
-    std::int32_t threshold = -1, level = -1;
+    // 共享压缩结果只依赖 threshold/level，用独立压缩器在 tick 线程编码一次；
+    // 每个连接的加密/发送由 writer 线程按 outbox 顺序完成。未加密且配置相同的连接
+    // 共用同一份已压缩字节；其它连接回退为原始帧（writer 按各自 codec 编码）。
+    std::map<std::pair<std::int32_t, std::int32_t>,
+             std::shared_ptr<const std::vector<std::uint8_t>>> groups;
     std::uint64_t sent = 0;
     for (const auto& slot : slots) {
-        if (!slot) continue;
-        std::lock_guard<std::mutex> guard(slot->write_mutex);
-        if (slot->closed) continue;
-        const auto socket = to_socket(slot->socket_handle);
-        auto* codec = slot->codec.get();
-        if (!codec || codec->encrypted || !codec->compression_enabled() ||
-            codec->compressor.supporting_present() ||
-            (!encoded.empty() && (codec->compressor.threshold() != threshold ||
-                                  codec->compressor.level() != level))) {
-            sent += send_codec_frame(socket, codec, frame.data(), frame.size());
+        if (!slot || slot->closed.load(std::memory_order_acquire) ||
+            slot->write_failed.load(std::memory_order_acquire)) {
             continue;
         }
-        auto& compressor = codec->compressor;
-        auto& stats = compressor.stats();
-        if (encoded.empty()) {
-            const auto before = stats;
+        if (!slot->shared_compress_ok) {
+            if (play_slot_send_frame(slot, frame)) ++sent;
+            continue;
+        }
+        const auto key = std::make_pair(slot->codec_threshold, slot->codec_level);
+        auto found = groups.find(key);
+        if (found == groups.end()) {
+            PacketCompressor compressor;
+            compressor.set_threshold(key.first);
+            compressor.set_level(key.second);
+            std::vector<std::uint8_t> encoded;
             std::string err;
             if (!compressor.encode(frame.data(), frame.size(), encoded, err)) {
-                encoded.clear();
                 log_net("net codec: encode failed: %s", err.c_str());
+                if (play_slot_send_frame(slot, frame)) ++sent;
                 continue;
             }
-            threshold = compressor.threshold();
-            level = compressor.level();
-            delta.frames = stats.frames - before.frames;
-            delta.compressed_frames = stats.compressed_frames - before.compressed_frames;
-            delta.raw_bytes = stats.raw_bytes - before.raw_bytes;
-            delta.wire_bytes = stats.wire_bytes - before.wire_bytes;
-            delta.compressed_raw_bytes = stats.compressed_raw_bytes - before.compressed_raw_bytes;
-            delta.compressed_wire_bytes = stats.compressed_wire_bytes - before.compressed_wire_bytes;
-        } else {
-            // 每条连接仍然统计实际字节和帧数，zlib 时间只记在实际执行压缩的一端。
-            stats.frames += delta.frames;
-            stats.compressed_frames += delta.compressed_frames;
-            stats.raw_bytes += delta.raw_bytes;
-            stats.wire_bytes += delta.wire_bytes;
-            stats.compressed_raw_bytes += delta.compressed_raw_bytes;
-            stats.compressed_wire_bytes += delta.compressed_wire_bytes;
+            auto shared = std::make_shared<const std::vector<std::uint8_t>>(std::move(encoded));
+            found = groups.emplace(key, std::move(shared)).first;
         }
-        sent += send_all(socket, encoded.data(), encoded.size());
+        if (play_slot_send_encoded(slot, found->second)) ++sent;
     }
     return sent;
 }
@@ -15459,6 +15585,12 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     slot->entity_id = play_session.entity_id;
                     slot->conn_index = index;
                     slot->codec = codec;  // P2-01：广播写 socket 走同一压缩/加密流
+                    if (codec && !codec->encrypted && codec->compression_enabled() &&
+                        !codec->compressor.supporting_present()) {
+                        slot->shared_compress_ok = true;
+                        slot->codec_threshold = codec->compressor.threshold();
+                        slot->codec_level = codec->compressor.level();
+                    }
                     std::memcpy(slot->uuid, player_uuid, sizeof(slot->uuid));
                     slot->name = conn_player_name;
                     // fix-gm-reconn-give：Tab/Player Info 的 gamemode 必须与 Join Game 实际
@@ -15975,6 +16107,10 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             --active_clients_;
         }
         idle_cv_.notify_all();
+    }
+    if (play_runtime.slot) {
+        // 先把断线前已入队的帧写完再关闭 socket；超时则放弃，避免慢客户端挂死连接线程。
+        (void)play_slot_drain(play_runtime.slot);
     }
     shutdown_socket(client);
     close_socket(client);
