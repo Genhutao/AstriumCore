@@ -5630,22 +5630,51 @@ void entity_pool_write_position(int slot, double x, double y, double z) {
     std::memcpy(target + 24, &z, sizeof(z));
 }
 
-/** tick 线程：为每个在线玩家维护一个实体池槽（拾取 API 需要池内真实坐标）。 */
+/** tick 线程：为每个在线玩家维护一个实体池槽（拾取 API 需要池内真实坐标）。
+ * 优先复用 Java McPlayer 已登记的槽（host_player_slot），避免同一玩家占两个池槽；
+ * 只有宿主映射尚未就绪时才临时新建，并在离线时由本层回收。 */
+std::unordered_set<std::int32_t> g_player_pool_owned;  // 本层新建、需本层回收的槽
+
+/** host 注入的 "entity_id → Java McPlayer 实体池槽" 查询（未注入 = nullptr）。 */
+using HostPlayerSlotProvider = int (*)(int entity_id);
+HostPlayerSlotProvider g_host_player_slot_provider = nullptr;
+
+int host_player_slot(std::int32_t entity_id) {
+    const HostPlayerSlotProvider provider = g_host_player_slot_provider;
+    return (provider != nullptr) ? provider(entity_id) : -1;
+}
+
 void itemdrop_net_sync_players(const std::vector<PlaySlotPtr>& slots) {
     for (const PlaySlotPtr& slot : slots) {
         if (!slot || slot->entity_id <= 0) {
             continue;
         }
         const mc::net::PlayPosition position = play_slot_position(slot);
+        const int host_slot = host_player_slot(slot->entity_id);
         auto found = g_player_pool_slots.find(slot->entity_id);
+        if (host_slot >= 0) {
+            // Java 侧槽是权威：位置由 player_registry_on_move 同步，这里只登记映射
+            // 供默认（非 Lite）拾取路径使用；绝不重复 spawn。
+            if (found == g_player_pool_slots.end() ||
+                found->second != host_slot) {
+                if (found != g_player_pool_slots.end() &&
+                    g_player_pool_owned.erase(slot->entity_id) != 0) {
+                    mc_entity_despawn(found->second);
+                }
+                g_player_pool_slots[slot->entity_id] = host_slot;
+            }
+            entity_pool_write_position(host_slot, position.x, position.y, position.z);
+            continue;
+        }
         if (found == g_player_pool_slots.end()) {
             const int pool_slot = mc_entity_spawn(
                 static_cast<std::uint32_t>(mc_entity_type_player), position.x,
                 position.y, position.z, 20.0);
             if (pool_slot >= 0) {
                 g_player_pool_slots.emplace(slot->entity_id, pool_slot);
-                log_net_hot("play itemdrop: player entity_id=%d -> entity pool slot=%d "
-                        "pos=(%.2f,%.2f,%.2f) (拾取用；不发 Add Entity)",
+                g_player_pool_owned.insert(slot->entity_id);
+                log_net_hot("play itemdrop: player entity_id=%d -> temporary entity pool slot=%d "
+                        "pos=(%.2f,%.2f,%.2f) (host mapping not ready; pickup only)",
                         slot->entity_id, pool_slot, position.x, position.y,
                         position.z);
             } else if (!g_itemdrop_pool_logged) {
@@ -5658,7 +5687,7 @@ void itemdrop_net_sync_players(const std::vector<PlaySlotPtr>& slots) {
                                        position.z);
         }
     }
-    // 离线玩家：回收池槽（槽可复用）
+    // 离线玩家：只回收本层创建的槽；Java 槽由 player_registry_on_leave 负责。
     for (auto it = g_player_pool_slots.begin(); it != g_player_pool_slots.end();) {
         bool online = false;
         for (const PlaySlotPtr& slot : slots) {
@@ -5670,7 +5699,9 @@ void itemdrop_net_sync_players(const std::vector<PlaySlotPtr>& slots) {
         if (online) {
             ++it;
         } else {
-            mc_entity_despawn(it->second);
+            if (g_player_pool_owned.erase(it->first) != 0) {
+                mc_entity_despawn(it->second);
+            }
             it = g_player_pool_slots.erase(it);
         }
     }
@@ -6143,15 +6174,6 @@ struct PendingEntityAttack {
 
 std::mutex g_combat_attack_mutex;
 std::vector<PendingEntityAttack> g_combat_attack_queue;
-
-/** host 注入的 "entity_id → Java McPlayer 实体池槽" 查询（未注入 = nullptr）。 */
-using HostPlayerSlotProvider = int (*)(int entity_id);
-HostPlayerSlotProvider g_host_player_slot_provider = nullptr;
-
-int host_player_slot(std::int32_t entity_id) {
-    const HostPlayerSlotProvider provider = g_host_player_slot_provider;
-    return (provider != nullptr) ? provider(entity_id) : -1;
-}
 
 /** 空手攻击伤害（vanilla Player default attack damage = 1.0；武器未建模）。 */
 constexpr float kPlayerAttackDamage = 1.0F;
@@ -7400,13 +7422,19 @@ void itemdrop_net_tick() {
 
     // ---- 3) 玩家实体池同步 + 拾取（真实进 Java 背包）----
     // Lite 先采集全员坐标再回调 Java，维持拾取顺序，避免每个玩家重复占用实体池。
-    std::array<mc::net::PlayPosition, mc::net::kMaxRegisteredPlayers> positions;
-    const bool snapshot = lite_pickup && slots.size() <= positions.size();
+    std::vector<mc::net::PlayPosition> positions;
+    bool snapshot = lite_pickup;
     if (snapshot) {
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            if (slots[i]) positions[i] = play_slot_position(slots[i]);
+        try {
+            positions.resize(slots.size());
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i]) positions[i] = play_slot_position(slots[i]);
+            }
+        } catch (...) {
+            snapshot = false;  // 分配失败回退到实体池槽坐标路径
         }
-    } else {
+    }
+    if (!snapshot) {
         itemdrop_net_sync_players(slots);
     }
     if (!slots.empty()) {
@@ -7456,13 +7484,15 @@ void itemdrop_net_tick() {
         }
     }
 
-    // ---- 4) 读全部存活掉落物（一次遍历，供 reconcile/首屏快照复用）----
+    // ---- 4) 读全部存活掉落物（只遍历活跃位图，供 reconcile/首屏快照复用）----
     static std::vector<mc_itemdrop_view> views;  // tick 线程复用（避免每 tick 分配）
     views.clear();
-    const std::uint32_t capacity = mc_itemdrop_capacity();
-    for (std::uint32_t i = 0; i < capacity; ++i) {
+    static thread_local std::array<std::int32_t, MC_ITEMDROP_CAPACITY> active_slots{};
+    const std::uint32_t active_count =
+        mc_itemdrop_active_slots(active_slots.data(), MC_ITEMDROP_CAPACITY);
+    for (std::uint32_t n = 0; n < active_count; ++n) {
         mc_itemdrop_view view{};
-        if (mc_itemdrop_view_at(static_cast<int>(i), &view) != 0) {
+        if (mc_itemdrop_view_at(active_slots[n], &view) != 0) {
             views.push_back(view);
         }
     }
@@ -16111,8 +16141,15 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
     if (play_runtime.slot) {
         // 先把断线前已入队的帧写完再关闭 socket；超时则放弃，避免慢客户端挂死连接线程。
         (void)play_slot_drain(play_runtime.slot);
+        // shutdown 先唤醒可能阻塞在 send 的 writer，再拿 write_mutex 保证 close 时
+        // 没有 writer 仍在使用该句柄（句柄可能被系统复用）。
+        shutdown_socket(client);
+        {
+            std::lock_guard<std::mutex> guard(play_runtime.slot->write_mutex);
+        }
+    } else {
+        shutdown_socket(client);
     }
-    shutdown_socket(client);
     close_socket(client);
     log_net("close conn=%llu", static_cast<unsigned long long>(index));
 }
@@ -16407,8 +16444,9 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                 return true;
             }
             if (registered == -2) {
-                log_net("login rejected: player registry full (max=%zu)", kMaxRegisteredPlayers);
-                append_login_disconnect(out, "服务器已满（在线玩家上限 64）");
+                log_net("login rejected: player registry allocation failed (online=%d)",
+                        mc_net_player_count());
+                append_login_disconnect(out, "服务器暂时无法接收更多玩家（内存不足）");
                 close_after = true;
                 return true;
             }

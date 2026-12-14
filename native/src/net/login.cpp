@@ -13,6 +13,8 @@
 #include "login.h"
 
 #include <array>
+#include <new>
+#include <vector>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -159,8 +161,9 @@ struct PlayerEntry {
 
 struct PlayerRegistry {
     std::mutex mutex;
-    std::array<PlayerEntry, kMaxRegisteredPlayers> entries{};
-    std::size_t count = 0;  // 受 mutex 保护
+    // 按需增长，无固定注册上限；实际并发由 --max-players / server.properties
+    // max-players（可为 -1 不限）与实体池容量共同约束。
+    std::vector<PlayerEntry> entries;
 };
 
 PlayerRegistry& player_registry() {
@@ -364,21 +367,23 @@ int mc_net_player_register_limited(const char* name, const std::uint8_t uuid[16]
     }
     PlayerRegistry& registry = player_registry();
     std::lock_guard<std::mutex> guard(registry.mutex);
-    for (std::size_t i = 0; i < registry.count; ++i) {
+    for (std::size_t i = 0; i < registry.entries.size(); ++i) {
         if (registry.entries[i].name == name) {
             return -1;  // 重名（进程内在线的同名玩家）
         }
     }
-    if (max_players >= 0 && registry.count >= static_cast<std::size_t>(max_players)) {
+    if (max_players >= 0 &&
+        registry.entries.size() >= static_cast<std::size_t>(max_players)) {
         return -4;
     }
-    if (registry.count >= kMaxRegisteredPlayers) {
-        return -2;  // 满
+    try {
+        PlayerEntry entry;
+        entry.name = name;
+        std::memcpy(entry.uuid, uuid, 16U);
+        registry.entries.push_back(std::move(entry));
+    } catch (...) {
+        return -2;  // 仅内存分配失败
     }
-    PlayerEntry& entry = registry.entries[registry.count];
-    entry.name = name;
-    std::memcpy(entry.uuid, uuid, 16U);
-    ++registry.count;
     return 0;
 }
 
@@ -388,16 +393,11 @@ int mc_net_player_unregister(const char* name) {
     }
     PlayerRegistry& registry = player_registry();
     std::lock_guard<std::mutex> guard(registry.mutex);
-    for (std::size_t i = 0; i < registry.count; ++i) {
+    for (std::size_t i = 0; i < registry.entries.size(); ++i) {
         if (registry.entries[i].name != name) {
             continue;
         }
-        // 后位前移，保持数组紧凑（上限 64，O(n) 可接受）
-        for (std::size_t j = i + 1U; j < registry.count; ++j) {
-            registry.entries[j - 1U] = std::move(registry.entries[j]);
-        }
-        registry.entries[registry.count - 1U] = PlayerEntry{};
-        --registry.count;
+        registry.entries.erase(registry.entries.begin() + static_cast<std::ptrdiff_t>(i));
         return 0;
     }
     return -1;
@@ -406,7 +406,7 @@ int mc_net_player_unregister(const char* name) {
 int mc_net_player_count(void) {
     PlayerRegistry& registry = player_registry();
     std::lock_guard<std::mutex> guard(registry.mutex);
-    return static_cast<int>(registry.count);
+    return static_cast<int>(registry.entries.size());
 }
 
 }  // namespace mc::net

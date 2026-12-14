@@ -36,6 +36,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <bit>
 
 #include "combat.h"
 #include "itemdrop.h"
@@ -214,6 +216,30 @@ int mc_itemdrop_view_at(int slot, mc_itemdrop_view* out) {
 
 int mc_itemdrop_active_count(void) {
     return mcchajian::bridge::hot::itemdrop_active_count_impl();
+}
+
+uint32_t mc_itemdrop_active_slots(int32_t* out, uint32_t cap) {
+    uint32_t written = 0;
+    for (uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+        uint64_t bits = std::atomic_ref<uint64_t>(
+                               mcchajian::bridge::hot::g_itemdrop_block.active[w])
+                            .load(std::memory_order_acquire);
+        while (bits != 0u) {
+            const uint32_t i = w * 64u + std::countr_zero(bits);
+            bits &= bits - 1u;
+            if (mcchajian::bridge::hot::itemdrop_live_core(static_cast<int>(i)) == nullptr) {
+                continue;
+            }
+            if (out != nullptr) {
+                if (written >= cap) {
+                    return written;
+                }
+                out[written] = static_cast<int32_t>(i);
+            }
+            ++written;
+        }
+    }
+    return written;
 }
 
 } // extern "C"

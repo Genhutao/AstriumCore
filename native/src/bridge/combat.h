@@ -42,6 +42,7 @@
 
 #include <stdint.h>
 #include "entitypool.h"
+#include "layout.gen.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,12 +50,12 @@ extern "C" {
 
 /* ---------------------------------------------------------------- 版本 / 几何 */
 #define MC_COMBAT_MAGIC        ((uint64_t)0x314D5441424D4F43ull) /* 小端字节 "COMBATM1" */
-#define MC_COMBAT_ABI          ((uint64_t)2ull)
-#define MC_COMBAT_CAPACITY     MC_ENTITY_POOL_CAPACITY /* 与实体池容量一致 */
-#define MC_COMBAT_SLOT_STRIDE  ((uint32_t)80u)   /* 每槽 SoA 字节数 */
-#define MC_COMBAT_HEADER_BYTES ((uint32_t)128u)  /* sidecar 头（8 字节对齐） */
+#define MC_COMBAT_ABI          MC_LAYOUT_COMBAT_ABI
+#define MC_COMBAT_CAPACITY     MC_LAYOUT_COMBAT_CAPACITY
+#define MC_COMBAT_SLOT_STRIDE  MC_LAYOUT_COMBAT_SLOT_STRIDE /* 每槽 SoA 字节数 */
+#define MC_COMBAT_HEADER_BYTES MC_LAYOUT_COMBAT_SIDECAR_HEADER_BYTES /* sidecar 头（8 字节对齐） */
 /* 侧车相对实体池基址的偏移 = entity 容量 × 48 B */
-#define MC_COMBAT_SIDECAR_OFFSET ((uint32_t)(MC_ENTITY_POOL_CAPACITY * 48u))
+#define MC_COMBAT_SIDECAR_OFFSET MC_LAYOUT_COMBAT_SIDECAR_OFFSET
 
 /* 默认无敌帧（tick）；每次有效伤害把 hurt_until_tick 推到 now + 该值。 */
 #define MC_COMBAT_HURT_TICKS ((uint32_t)10u)
@@ -147,18 +148,18 @@ typedef struct mc_combat_state {
  *      见 McPlayer 覆写注释），因此 0x69 只表达玩家→玩家骑乘。
  * ========================================================================== */
 #define MC_EXT_MAGIC             ((uint64_t)0x3153545845534D43ull) /* 小端字节 "CMSEXTS1" */
-#define MC_EXT_ABI               ((uint64_t)1ull)
-#define MC_EXT_SIDECAR_OFFSET    ((uint32_t)(MC_ENTITY_POOL_CAPACITY * 48u + 128u + MC_ENTITY_POOL_CAPACITY * 80u))
+#define MC_EXT_ABI               MC_LAYOUT_COMBAT_EXT_ABI
+#define MC_EXT_SIDECAR_OFFSET    MC_LAYOUT_COMBAT_EXT_SIDECAR_OFFSET
 /* 效果槽容量 = 1,024（性能守门要求覆盖"1,000 活跃效果"量级）。
  * **每 tick 绝不线性遍历 1,024 槽**：头部带 1,024 位活跃位图（+128 起 128 B），
  * C++ tick 只遍历置位项（O(活跃)）；无活跃位时一次 16×u64 判断即返回。 */
-#define MC_EFFECT_CAPACITY       ((uint32_t)1024u)
-#define MC_EFFECT_SLOT_STRIDE    ((uint32_t)32u)
+#define MC_EFFECT_CAPACITY       MC_LAYOUT_COMBAT_EFFECT_CAPACITY
+#define MC_EFFECT_SLOT_STRIDE    MC_LAYOUT_COMBAT_EFFECT_STRIDE
 #define MC_EFFECT_BITMAP_OFFSET  ((uint32_t)128u)
 #define MC_EFFECT_BITMAP_BYTES   ((uint32_t)(MC_EFFECT_CAPACITY / 8u)) /* 128 B */
-#define MC_EXT_HEADER_BYTES      ((uint32_t)256u) /* 128 B 头 + 128 B 位图 */
-#define MC_PASSENGER_CAPACITY    ((uint32_t)64u)
-#define MC_PASSENGER_SLOT_STRIDE ((uint32_t)24u)
+#define MC_EXT_HEADER_BYTES      MC_LAYOUT_COMBAT_EXT_HEADER_BYTES /* 128 B 头 + 128 B 位图 */
+#define MC_PASSENGER_CAPACITY    MC_LAYOUT_COMBAT_PASSENGER_CAPACITY
+#define MC_PASSENGER_SLOT_STRIDE MC_LAYOUT_COMBAT_PASSENGER_STRIDE
 #define MC_PASSENGER_MAX         ((uint32_t)4u) /* 每载体最多 4 个乘客（数组线缆） */
 
 /* 效果槽（32 B；0 = 空槽由 entity_id==0 && active==0 共同判定） */

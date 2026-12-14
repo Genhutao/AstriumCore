@@ -40,7 +40,7 @@ import com.mcchajian.rt.inventory.ItemRegistryIds;
 public class McItem implements Item {
 
     // ==================================================================
-    // C++ 掉落物侧车布局（native/src/bridge/itemdrop.h；契约 ITEMDROP v2）
+    // C++ 掉落物侧车布局（native/src/bridge/itemdrop.h；契约 ITEMDROP v4）
     //
     // 布局（进程内稳定；宿主在 JVM_Create 前把侧车基址写进环境变量
     // MCCHAJIAN_ITEMDROP，十进制）：
@@ -59,7 +59,7 @@ public class McItem implements Item {
 
     /** 侧车 magic（内存字节 "ITEMDROP"；版本号在紧随其后的 abi 字段）。 */
     private static final long ITEMDROP_MAGIC = 0x504F52444D455449L;
-    private static final long ITEMDROP_ABI = 3L;
+    private static final long ITEMDROP_ABI = com.mcchajian.rt.Layout.ITEMDROP_ABI;
     /** 每个 core 槽的字节数（与 entity-pool-v1 的冻结槽布局一致）。 */
     private static final int SLOT_BYTES = 48;
     /** core 槽内偏移（与冻结池槽一致）。 */
@@ -113,6 +113,8 @@ public class McItem implements Item {
     /** extra[0] / nbt[0][0] 基址。 */
     private static final long ITEM_EXTRA_BASE;
     private static final long ITEM_NBT_BASE;
+    /** 活跃位图基址（NBT 区之后，4096 位 = 512 B；header 给出 nbt offset/stride）。 */
+    private static final long ITEM_ACTIVE_BASE;
     /** 容量 / 扩展槽步长（从 header 读，避免 Java 侧再硬编码一份真值）。 */
     private static final int ITEM_CAPACITY;
     private static final int EXTRA_STRIDE;
@@ -169,6 +171,12 @@ public class McItem implements Item {
                         error = "ITEMDROP 侧车 header 布局非法（capacity=" + capacity
                                 + " extra_stride=" + extraStride + " nbt_stride=" + nbtStride
                                 + "）";
+                    } else if (capacity != com.mcchajian.rt.Layout.ITEMDROP_CAPACITY
+                            || nbtStride != com.mcchajian.rt.Layout.ITEMDROP_NBT_STRIDE
+                            || extraStride != com.mcchajian.rt.Layout.ITEMDROP_EXTRA_STRIDE) {
+                        error = "ITEMDROP 侧车布局与生成的 Layout 不一致（capacity=" + capacity
+                                + " nbt_stride=" + nbtStride + " extra_stride=" + extraStride
+                                + "）；请重新运行 tools/layout/gen_layout.py 并重建两端";
                     } else {
                         coreBase = base + 128L;
                         extraBase = base + UnsafeAccess.getLong(base + OFF_H_EXTRA_OFFSET);
@@ -181,6 +189,7 @@ public class McItem implements Item {
         ITEM_BASE = coreBase;
         ITEM_EXTRA_BASE = extraBase;
         ITEM_NBT_BASE = nbtBase;
+        ITEM_ACTIVE_BASE = nbtBase + (long) capacity * nbtStride;
         ITEM_CAPACITY = capacity;
         EXTRA_STRIDE = extraStride;
         NBT_STRIDE = nbtStride;
@@ -550,6 +559,7 @@ public class McItem implements Item {
                 continue;
             }
             if (AtomicInt.casInt(address, 0, CLAIM_SENTINEL)) {
+                setActiveBit(i);
                 return i;
             }
         }
@@ -586,6 +596,37 @@ public class McItem implements Item {
         UnsafeAccess.putLong(core + OFF_HEALTH, 0L);
         UnsafeAccess.putInt(core + OFF_DEAD, 1);
         AtomicInt.putVolatile(core + OFF_ID, 0); // 最后归 0：C++/Java 读者见 0 = 空槽
+        clearActiveBit(slot);
+    }
+
+    /** 置活跃位（64 位字 CAS 循环；与 C++ 的 fetch_or 等价）。 */
+    private static void setActiveBit(final int slot) {
+        final long address = ITEM_ACTIVE_BASE + (long) (slot >>> 6) * 8L;
+        final long bit = 1L << (slot & 63);
+        for (;;) {
+            final long cur = UnsafeAccess.getLongVolatile(address);
+            if ((cur & bit) != 0L) {
+                return;
+            }
+            if (AtomicLong.casLong(address, cur, cur | bit)) {
+                return;
+            }
+        }
+    }
+
+    /** 清活跃位（仅在槽 id 已归 0 后调用；漏清只会让 tick 多做一次空槽检查）。 */
+    private static void clearActiveBit(final int slot) {
+        final long address = ITEM_ACTIVE_BASE + (long) (slot >>> 6) * 8L;
+        final long bit = 1L << (slot & 63);
+        for (;;) {
+            final long cur = UnsafeAccess.getLongVolatile(address);
+            if ((cur & bit) == 0L) {
+                return;
+            }
+            if (AtomicLong.casLong(address, cur, cur & ~bit)) {
+                return;
+            }
+        }
     }
 
     private static long coreAddress(final int slot) {
@@ -686,6 +727,42 @@ public class McItem implements Item {
             }
         }
     }
+    /** Unsafe 的 64 位 CAS（活跃位图与 C++ 共享，必须原子 RMW）。 */
+    private static final class AtomicLong {
+        private static final Object UNSAFE;
+        private static final java.lang.invoke.MethodHandle CAS;
+
+        static {
+            Object unsafe = null;
+            java.lang.invoke.MethodHandle cas = null;
+            try {
+                final Class<?> uc = Class.forName("sun.misc.Unsafe");
+                final java.lang.reflect.Field f = uc.getDeclaredField("theUnsafe");
+                f.setAccessible(true);
+                unsafe = f.get(null);
+                cas = java.lang.invoke.MethodHandles.lookup()
+                        .unreflect(uc.getMethod("compareAndSwapLong", Object.class, long.class,
+                                long.class, long.class)).bindTo(unsafe);
+            } catch (Throwable t) {
+                unsafe = null;
+            }
+            UNSAFE = unsafe;
+            CAS = cas;
+        }
+
+        static boolean casLong(final long address, final long expect, final long update) {
+            if (UNSAFE == null) {
+                throw new IllegalStateException("sun.misc.Unsafe.compareAndSwapLong 不可用："
+                        + "掉落物活跃位图无法与 C++ 同步");
+            }
+            try {
+                return (boolean) CAS.invokeExact((Object) null, address, expect, update);
+            } catch (Throwable t) {
+                throw new IllegalStateException("Unsafe.compareAndSwapLong 失败", t);
+            }
+        }
+    }
+
     /** 侧车 core[0] 基址；不可用时抛清晰异常（只在真正需要读槽的路径上调用）。 */
     private static long requirePoolBase() {
         if (ITEM_BASE == 0L) {

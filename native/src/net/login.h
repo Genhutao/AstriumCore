@@ -31,6 +31,7 @@
 //        任何越界/截断/坏 UTF-8 都返回错误而不是读越界内存或崩溃。
 // ============================================================================
 #pragma once
+#include "../bridge/layout.gen.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,7 +47,6 @@ namespace mc::net {
 // Java 版用户名限制：1..16 字符，字符集 [A-Za-z0-9_]
 inline constexpr std::size_t kMaxPlayerNameLength = 16;
 // 玩家注册表上限（与实体池一致）
-inline constexpr std::size_t kMaxRegisteredPlayers = 512;
 // Login Start 里 Name 字段允许的线缆（UTF-8 字节）长度上限。
 // 故意略大于 16，让 17 字符这类"结构合法但名字非法"的输入走名字校验分支，
 // 从而能回带具体原因的 Login Disconnect；再长的直接按格式错误处理。
@@ -119,7 +119,7 @@ bool login_encryption_response_parse(const PacketView& packet, LoginEncryptionRe
 // ---------------------------------------------------------------------------
 //  玩家注册表（进程内、线程安全）
 // ---------------------------------------------------------------------------
-// 返回 0 = ok；-1 = 重名；-2 = 满（kMaxRegisteredPlayers）；-3 = 非法（nullptr /
+// 返回 0 = ok；-1 = 重名；-2 = 注册表分配失败（内存不足）；-3 = 非法（nullptr /
 // 名字非法 / uuid 为 nullptr）。注册成功后名字与 UUID 被拷贝保存。
 int mc_net_player_register(const char* name, const std::uint8_t uuid[16]);
 

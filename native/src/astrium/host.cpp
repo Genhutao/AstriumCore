@@ -129,6 +129,10 @@ struct AstriumPlugin {
     std::size_t sub_count = 0;
 };
 
+// host 内 jvm_host.cpp 维护的 "网络 entity_id → Java McPlayer 实体池槽" 映射。
+// 玩家槽身份统一到 Java 侧槽，避免同一玩家在实体池占两份槽。
+int mc_host_player_pool_slot(int entity_id);
+
 namespace {
 
 constexpr std::size_t kMaxKind          = ASTRIUM_EV_KIND_COUNT; // 6
@@ -141,9 +145,9 @@ constexpr std::size_t kMaxEventRecords  = 4096;                  // 单次 pump 
 //  - 实体池容量由 bridge 实体模块定义（当前 512），这里给出编译期数组上界；
 //    运行期仍以 mc_entity_pool_capacity() 为准（多出来的槽只记日志、不越界访问）。
 //  - 玩家名 63 字节 + NUL（与 AstriumPlayerEvent.name 一致）。
-constexpr std::size_t kMaxEntitySlots   = 512;
-constexpr std::size_t kMaxPlayers       = 512;
-constexpr std::size_t kMaxPendingPlayer = 256; // join/leave 待派发队列（网络线程 -> tick 线程）
+constexpr std::size_t kMaxEntitySlots   = MC_ENTITY_POOL_CAPACITY;
+// 玩家注册/宿主玩家表不再设固定上限：在线数与待派发队列按需增长，实际并发由
+// --max-players / server.properties max-players 控制，实体池槽位是最终资源约束。
 constexpr std::size_t kPlayerNameBytes  = 64;
 constexpr std::int32_t kNoPoolSlot      = -1;
 constexpr std::uint32_t kNoPoolUid      = 0;
@@ -173,6 +177,7 @@ struct PlayerRecord {
     bool          position_pending = false;
     std::int32_t  pool_slot = kNoPoolSlot;         // 实体池槽号；-1 = 未入池
     std::uint32_t pool_uid  = kNoPoolUid;          // 入池时的槽 id（槽复用检测）
+    bool          pool_slot_owned = false;         // true = 本层新建；false = 复用 Java McPlayer 槽
 };
 
 // 跨线程待派发的 join/leave 事件（网络连接线程入队，tick 线程消费）。
@@ -193,11 +198,9 @@ struct ShadowSlotBinding {
 
 struct PlayerTable {
     std::mutex          mutex;                     // 保护下面全部字段（网络线程 / tick 线程）
-    PlayerRecord        online[kMaxPlayers];
-    std::size_t         online_count = 0;
-    PendingPlayerEvent  pending[kMaxPendingPlayer];
-    std::size_t         pending_count = 0;
-    std::uint64_t       dropped = 0;               // 队列满丢弃数（不静默：日志 + last_error）
+    std::vector<PlayerRecord>       online;        // 按需增长，无固定上限
+    std::vector<PendingPlayerEvent> pending;       // join/leave 待派发队列（按需增长）
+    std::uint64_t       dropped = 0;               // 内存不足等异常丢弃数（不静默）
     std::uint64_t       joins = 0;
     std::uint64_t       leaves = 0;
     bool                warned_no_position = false;
@@ -538,23 +541,19 @@ EntityPoolSlotView* entity_pool_slots(std::uint32_t* capacity_out) {
 }
 
 std::size_t find_player_locked(const PlayerTable& table, std::int32_t player_id) {
-    for (std::size_t i = 0; i < table.online_count; ++i) {
+    for (std::size_t i = 0; i < table.online.size(); ++i) {
         if (table.online[i].player_id == player_id) {
             return i;
         }
     }
-    return kMaxPlayers; // 不存在
+    return table.online.size(); // 不存在
 }
 
 void erase_player_locked(PlayerTable& table, std::size_t index) {
-    if (index >= table.online_count) {
+    if (index >= table.online.size()) {
         return;
     }
-    for (std::size_t i = index + 1; i < table.online_count; ++i) {
-        table.online[i - 1] = table.online[i];
-    }
-    table.online[table.online_count - 1] = PlayerRecord{};
-    --table.online_count;
+    table.online.erase(table.online.begin() + static_cast<std::ptrdiff_t>(index));
 }
 
 // ---- 影子层坐标读回（Entity.getX/getY/getZ 同一 JNI 入口 + 同一 curated handler）----
@@ -723,43 +722,43 @@ void entity_sync_impl() {
 void push_pending(bool leave, std::int32_t entity_id, const char* name) {
     std::lock_guard<std::mutex> guard(g_state.players.mutex);
     PlayerTable& table = g_state.players;
-    if (table.pending_count >= kMaxPendingPlayer) {
+    try {
+        PendingPlayerEvent pending{};
+        pending.player_id = entity_id;
+        pending.is_leave  = leave ? 1 : 0;
+        copy_player_name(pending.name, name);
+        table.pending.push_back(pending);
+    } catch (...) {
+        // 仅内存分配失败才会到这里；计数并明确报错，不静默丢。
         ++table.dropped;
-        set_last_error("player event queue full; dropped=" + std::to_string(table.dropped) +
-                       "（网络线程不阻塞；tick 线程来不及消费）");
-        return;
+        set_last_error("player event queue allocation failed; dropped=" +
+                       std::to_string(table.dropped));
     }
-    PendingPlayerEvent& pending = table.pending[table.pending_count++];
-    pending = PendingPlayerEvent{};
-    pending.player_id = entity_id;
-    pending.is_leave  = leave ? 1 : 0;
-    copy_player_name(pending.name, name);
 }
 
 // ---- 玩家事件：消费者侧（tick 线程） --------------------------------------
 void player_sync_impl() {
-    AstriumPlayerEvent join_events[kMaxPlayers];
-    std::size_t join_count = 0;
-    AstriumPlayerEvent leave_events[kMaxPlayers];
-    std::size_t leave_count = 0;
+    std::vector<AstriumPlayerEvent> join_events;
+    std::vector<AstriumPlayerEvent> leave_events;
 
     {
         std::lock_guard<std::mutex> guard(g_state.players.mutex);
         PlayerTable& table = g_state.players;
+        join_events.reserve(table.pending.size());
+        leave_events.reserve(table.pending.size());
 
         // 1) 应用 join/leave 队列（顺序 = 网络层调用顺序）
-        for (std::size_t i = 0; i < table.pending_count; ++i) {
-            const PendingPlayerEvent& pending = table.pending[i];
+        for (std::size_t i = 0; i < table.pending.size(); ++i) {
+            const PendingPlayerEvent pending = table.pending[i];
             const std::size_t existing = find_player_locked(table, pending.player_id);
             if (pending.is_leave != 0) {
-                if (existing < kMaxPlayers) {
+                if (existing < table.online.size()) {
                     const PlayerRecord& record = table.online[existing];
-                    if (leave_count < kMaxPlayers) {
-                        AstriumPlayerEvent& event = leave_events[leave_count++];
-                        event.player_id = record.player_id;
-                        copy_player_name(event.name, record.name);
-                    }
-                    if (record.pool_slot >= 0) {
+                    AstriumPlayerEvent event{};
+                    event.player_id = record.player_id;
+                    copy_player_name(event.name, record.name);
+                    leave_events.push_back(event);
+                    if (record.pool_slot >= 0 && record.pool_slot_owned) {
                         mc_entity_despawn(record.pool_slot);
                     }
                     erase_player_locked(table, existing);
@@ -768,24 +767,18 @@ void player_sync_impl() {
                 continue;
             }
             // join：同 id 已在线的（重连/重复上报）先按 leave 处理，再重新登记。
-            if (existing < kMaxPlayers) {
+            if (existing < table.online.size()) {
                 const PlayerRecord& record = table.online[existing];
-                if (leave_count < kMaxPlayers) {
-                    AstriumPlayerEvent& event = leave_events[leave_count++];
-                    event.player_id = record.player_id;
-                    copy_player_name(event.name, record.name);
-                }
-                if (record.pool_slot >= 0) {
+                AstriumPlayerEvent event{};
+                event.player_id = record.player_id;
+                copy_player_name(event.name, record.name);
+                leave_events.push_back(event);
+                if (record.pool_slot >= 0 && record.pool_slot_owned) {
                     mc_entity_despawn(record.pool_slot);
                 }
                 erase_player_locked(table, existing);
             }
-            if (table.online_count >= kMaxPlayers) {
-                ++table.dropped;
-                continue;
-            }
-            PlayerRecord& record = table.online[table.online_count++];
-            record = PlayerRecord{};
+            PlayerRecord record{};
             record.player_id = pending.player_id;
             copy_player_name(record.name, pending.name);
             if (pending.has_position != 0) {
@@ -794,17 +787,24 @@ void player_sync_impl() {
                 record.z = pending.z;
                 record.has_position = true;
             }
-            ++table.joins;
-            if (join_count < kMaxPlayers) {
-                AstriumPlayerEvent& event = join_events[join_count++];
-                event.player_id = record.player_id;
-                copy_player_name(event.name, record.name);
+            try {
+                table.online.push_back(record);
+            } catch (...) {
+                ++table.dropped;
+                set_last_error("player table allocation failed; dropped=" +
+                               std::to_string(table.dropped));
+                continue;
             }
+            ++table.joins;
+            AstriumPlayerEvent event{};
+            event.player_id = record.player_id;
+            copy_player_name(event.name, record.name);
+            join_events.push_back(event);
         }
-        table.pending_count = 0;
+        table.pending.clear();
 
         // 2) 在线玩家 -> 实体池（仅已收到真实位置的玩家；不编造 0,0,0）
-        for (std::size_t i = 0; i < table.online_count; ++i) {
+        for (std::size_t i = 0; i < table.online.size(); ++i) {
             PlayerRecord& record = table.online[i];
             if (record.position_pending) {
                 record.x = record.pending_x;
@@ -822,13 +822,23 @@ void player_sync_impl() {
                 }
                 continue;
             }
-            if (record.pool_slot < 0) {
+            // 优先复用 Java McPlayer 已登记的槽；只有绑定尚未就绪时才临时新建。
+            const int java_slot = mc_host_player_pool_slot(record.player_id);
+            if (java_slot >= 0) {
+                if (record.pool_slot >= 0 && record.pool_slot_owned &&
+                    record.pool_slot != java_slot) {
+                    mc_entity_despawn(record.pool_slot);
+                }
+                record.pool_slot = java_slot;
+                record.pool_slot_owned = false;
+            } else if (record.pool_slot < 0) {
                 const int slot = mc_entity_spawn(0U /* type PLAYER */, record.x, record.y,
                                                  record.z, record.health);
                 if (slot < 0) {
                     continue; // 池满：明确失败，不伪造坐标（下一 tick 再试）
                 }
                 record.pool_slot = slot;
+                record.pool_slot_owned = true;
             }
             std::uint32_t capacity = 0;
             EntityPoolSlotView* pool = entity_pool_slots(&capacity);
@@ -843,17 +853,21 @@ void player_sync_impl() {
                 continue;
             }
             record.pool_uid = view.id;
-            view.type   = 0U; // PLAYER（契约冻结）
-            view.x      = record.x;
-            view.y      = record.y;
-            view.z      = record.z;
-            view.health = record.health;
-            view.dead   = (record.health > 0.0) ? 0U : 1U;
+            if (record.pool_slot_owned) {
+                // 仅本层创建的槽由本层写；复用 Java 槽时位置/血量由 player_registry
+                // onMove / 战斗结算写入，这里不重复写、避免覆盖回滚或伤害结果。
+                view.type   = 0U; // PLAYER（契约冻结）
+                view.x      = record.x;
+                view.y      = record.y;
+                view.z      = record.z;
+                view.health = record.health;
+                view.dead   = (record.health > 0.0) ? 0U : 1U;
+            }
         }
     }
 
     // 3) 解锁后派发（插件回调里可以安全地再调 player_count/player_at 等查询 API）
-    for (std::size_t i = 0; i < leave_count; ++i) {
+    for (std::size_t i = 0; i < leave_events.size(); ++i) {
         const int subs = astrium_host_dispatch(ASTRIUM_EV_PLAYER_LEAVE, &leave_events[i]);
         if (subs > 0 && g_state.verbose) {
             std::printf("[astrium-plugin] player ev kind=leave id=%d name=\"%s\" subs=%d\n",
@@ -861,7 +875,7 @@ void player_sync_impl() {
             std::fflush(stdout);
         }
     }
-    for (std::size_t i = 0; i < join_count; ++i) {
+    for (std::size_t i = 0; i < join_events.size(); ++i) {
         const int subs = astrium_host_dispatch(ASTRIUM_EV_PLAYER_JOIN, &join_events[i]);
         if (subs > 0 && g_state.verbose) {
             std::printf("[astrium-plugin] player ev kind=join id=%d name=\"%s\" subs=%d\n",
@@ -948,19 +962,15 @@ void reset_players_and_shadow() {
     {
         std::lock_guard<std::mutex> guard(g_state.players.mutex);
         PlayerTable& table = g_state.players;
-        for (std::size_t i = 0; i < table.online_count; ++i) {
+        for (std::size_t i = 0; i < table.online.size(); ++i) {
             if (table.online[i].pool_slot >= 0) {
-                mc_entity_despawn(table.online[i].pool_slot);
+                if (table.online[i].pool_slot_owned) {
+                    mc_entity_despawn(table.online[i].pool_slot);
+                }
             }
         }
-        for (std::size_t i = 0; i < kMaxPlayers; ++i) {
-            table.online[i] = PlayerRecord{};
-        }
-        for (std::size_t i = 0; i < kMaxPendingPlayer; ++i) {
-            table.pending[i] = PendingPlayerEvent{};
-        }
-        table.online_count = 0;
-        table.pending_count = 0;
+        table.online.clear();
+        table.pending.clear();
         table.dropped = 0;
         table.joins = 0;
         table.leaves = 0;
@@ -1039,7 +1049,7 @@ int ASTRIUM_CALL entity_shadow_position_of(AstriumHost*, uint32_t slot, double* 
 
 uint32_t ASTRIUM_CALL entity_player_count_num(AstriumHost*) {
     std::lock_guard<std::mutex> guard(g_state.players.mutex);
-    return static_cast<uint32_t>(g_state.players.online_count);
+    return static_cast<uint32_t>(g_state.players.online.size());
 }
 
 int ASTRIUM_CALL entity_player_at_index(AstriumHost*, uint32_t index, AstriumPlayerState* out) {
@@ -1047,7 +1057,7 @@ int ASTRIUM_CALL entity_player_at_index(AstriumHost*, uint32_t index, AstriumPla
         return 0;
     }
     std::lock_guard<std::mutex> guard(g_state.players.mutex);
-    if (index >= g_state.players.online_count) {
+    if (index >= g_state.players.online.size()) {
         return 0;
     }
     const PlayerRecord& record = g_state.players.online[index];
@@ -1682,10 +1692,10 @@ void astrium_host_player_move(int32_t entity_id, double x, double y, double z) {
     }
     std::lock_guard<std::mutex> guard(g_state.players.mutex);
     const std::size_t index = find_player_locked(g_state.players, entity_id);
-    if (index >= kMaxPlayers) {
+    if (index >= g_state.players.online.size()) {
         // join 还没被 tick 线程消费（同连接线程按 join -> move 顺序调用）：
         // 把位置挂到待派发 join 上，由 player_sync 在登记玩家时取用。
-        for (std::size_t i = 0; i < g_state.players.pending_count; ++i) {
+        for (std::size_t i = 0; i < g_state.players.pending.size(); ++i) {
             PendingPlayerEvent& pending = g_state.players.pending[i];
             if (pending.player_id == entity_id && pending.is_leave == 0) {
                 pending.has_position = 1;

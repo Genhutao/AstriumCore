@@ -5454,8 +5454,66 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
     for (const auto& slot : rt.slots) {
         if (slot.used) { cold_light_cache = false; break; }
     }
+    // 热缓存：先用与 light_slot_resolve 完全一致的影子元数据模拟旧串行分配；只有
+    // 全部 job 分配到互不相同的槽（无同 tick 复用/驱逐冲突）时才整批并行，否则
+    // 退回原逐任务路径。这样并行不改变槽驱逐、published 基线与 delta 帧。
+    bool hot_parallel_distinct = false;
+    if (!cold_light_cache && job_count > 1) {
+        struct ShadowSlot {
+            bool used = false;
+            int cx = 0;
+            int cz = 0;
+            std::uint64_t last_tick = 0;
+        };
+        ShadowSlot shadow[kLightCacheSlots];
+        for (int i = 0; i < kLightCacheSlots; ++i) {
+            shadow[i].used = rt.slots[i].used;
+            shadow[i].cx = rt.slots[i].cx;
+            shadow[i].cz = rt.slots[i].cz;
+            shadow[i].last_tick = rt.slots[i].last_tick;
+        }
+        bool batch_used[kLightCacheSlots] = {};
+        hot_parallel_distinct = true;
+        for (std::int32_t k = 0; k < job_count && hot_parallel_distinct; ++k) {
+            const Job& job = jobs[k];
+            if (!mc_store_has_chunk(store, job.cx, job.cz)) continue;
+            int chosen = -1;
+            for (int i = 0; i < kLightCacheSlots; ++i) {
+                if (shadow[i].used && shadow[i].cx == job.cx && shadow[i].cz == job.cz) {
+                    shadow[i].last_tick = tick_index;
+                    chosen = i;
+                    break;
+                }
+            }
+            if (chosen < 0) {
+                for (int i = 0; i < kLightCacheSlots; ++i) {
+                    if (!shadow[i].used) {
+                        chosen = i;
+                        break;
+                    }
+                }
+                if (chosen < 0) {
+                    for (int i = 0; i < kLightCacheSlots; ++i) {
+                        if (chosen < 0 || shadow[i].last_tick < shadow[chosen].last_tick) {
+                            chosen = i;
+                        }
+                    }
+                }
+                shadow[chosen].used = true;
+                shadow[chosen].cx = job.cx;
+                shadow[chosen].cz = job.cz;
+                shadow[chosen].last_tick = tick_index;
+            }
+            if (batch_used[chosen]) {
+                hot_parallel_distinct = false;
+                break;
+            }
+            batch_used[chosen] = true;
+        }
+    }
     const std::int32_t parallel_end = cold_light_cache
-        ? std::min<std::int32_t>(job_count, kLightCacheSlots) : 0;
+        ? std::min<std::int32_t>(job_count, kLightCacheSlots)
+        : (hot_parallel_distinct ? job_count : 0);
     const bool lite_light = [] {
         const char* value = std::getenv("ASTRIUM_LITE");
         return value && std::strcmp(value, "1") == 0;

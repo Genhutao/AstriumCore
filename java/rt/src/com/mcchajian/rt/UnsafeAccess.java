@@ -166,7 +166,7 @@ public final class UnsafeAccess {
         }
     }
 
-    static long getLongVolatile(long address) {
+    public static long getLongVolatile(long address) {
         ensure();
         try {
             return (long) GET_LONG_VOLATILE.invokeExact((Object) null, address);

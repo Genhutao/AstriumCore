@@ -1,4 +1,4 @@
-"""Native capacity and merge checks for ITEMDROP v3. Uses a fresh process; no world store needed."""
+"""Native capacity and merge checks for ITEMDROP v4. Uses a fresh process; no world store needed."""
 import argparse
 import ctypes as c
 import hashlib
@@ -28,6 +28,8 @@ def main():
     set_nbt = fn('itemdrop_set_nbt', I, I, c.c_void_p, I)
     get_nbt = fn('itemdrop_nbt', I, I, c.POINTER(c.c_void_p))
     dump = fn('itemdrop_dump', I, c.c_char_p, I)
+    active_slots = fn('itemdrop_active_slots', U, c.POINTER(c.c_int32), U)
+    despawn = fn('itemdrop_despawn', I, I)
     assert pool is not None and capacity == 4096, capacity
     # 1) 200 single items at the same point -> 4 slots (64,64,64,8), including slots >127.
     for _ in range(200):
@@ -69,6 +71,18 @@ def main():
     assert c.string_at(out.value, 4096) == data
     assert set_nbt(slot, ptr, 4097) == -4
     assert get_nbt(slot, c.byref(out)) == 4096 and c.string_at(out.value, 4096) == data
+    # 4) Active bitmap enumeration matches count, is ascending, and drops on despawn.
+    slots = (c.c_int32 * 4096)()
+    listed = active_slots(slots, 4096)
+    assert listed == active(), (listed, active())
+    got = [int(slots[i]) for i in range(listed)]
+    assert got == sorted(set(got)), 'active slots not strictly ascending'
+    assert slot in got
+    assert despawn(slot) == 0
+    assert active_slots(slots, 4096) == listed - 1
+    assert slot not in [int(slots[i]) for i in range(listed - 1)]
+    assert active() == listed - 1
+    print('PASS active_slots bitmap roundtrip and despawn clear')
     result = dict(bridge_sha256=hashlib.sha256(args.bridge.read_bytes()).hexdigest(), capacity=capacity,
                   merge200_active=4, merge_after_shift=after, counts_tail=counts[-4:], nbt_max=4096,
                   nbt_overflow_code=-4)

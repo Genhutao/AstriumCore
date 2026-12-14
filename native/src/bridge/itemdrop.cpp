@@ -709,14 +709,24 @@ int mc_itemdrop_batch::reserve(double x, double y, double z,
         }
     }
 
-    // CAS 与普通 spawn/Java 共用哨兵；只扫一次池，已占用的槽跳过 CAS。
-    for (uint32_t slot = 0; slot < MC_ITEMDROP_CAPACITY && size_ < size; ++slot) {
-        std::atomic_ref<uint32_t> id(b.core[slot].id);
-        uint32_t expected = 0u;
-        if (id.load(std::memory_order_relaxed) == 0u &&
-            id.compare_exchange_strong(expected, mcchajian::bridge::hot::kItemDropClaimId,
-                                       std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            slots_[size_++] = static_cast<int>(slot);
+    // CAS 与普通 spawn/Java 共用哨兵；位图整字为空则跳过，否则逐位尝试。
+    for (uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS && size_ < size; ++w) {
+        std::atomic_ref<uint64_t> word(b.active[w]);
+        uint64_t occupied = word.load(std::memory_order_relaxed);
+        while (occupied != ~uint64_t{0} && size_ < size) {
+            const uint32_t bit = std::countr_zero(~occupied);
+            const uint32_t slot = w * 64u + bit;
+            std::atomic_ref<uint32_t> id(b.core[slot].id);
+            uint32_t expected = 0u;
+            if (id.load(std::memory_order_relaxed) == 0u &&
+                id.compare_exchange_strong(expected,
+                                           mcchajian::bridge::hot::kItemDropClaimId,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+                word.fetch_or(uint64_t{1} << bit, std::memory_order_release);
+                slots_[size_++] = static_cast<int>(slot);
+            }
+            occupied |= uint64_t{1} << bit;
         }
     }
     if (size_ != size) {
@@ -923,12 +933,17 @@ int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entit
         ItemDropBlock& b = g_itemdrop_block;
         const double range_sq = range * range;
         int added_total = 0;
-        for (std::uint32_t i = 0; i < MC_ITEMDROP_CAPACITY; ++i) {
-            const int slot = static_cast<int>(i);
-            mc_itemdrop_core* c = mcchajian::bridge::hot::itemdrop_live_core(slot);
-            if (c == nullptr) {
-                continue;
-            }
+        for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+            std::uint64_t bits =
+                std::atomic_ref<std::uint64_t>(b.active[w]).load(std::memory_order_acquire);
+            while (bits != 0u) {
+                const std::uint32_t i = w * 64u + std::countr_zero(bits);
+                bits &= bits - 1u;
+                const int slot = static_cast<int>(i);
+                mc_itemdrop_core* c = mcchajian::bridge::hot::itemdrop_live_core(slot);
+                if (c == nullptr) {
+                    continue;
+                }
             mc_itemdrop_extra& e = b.extra[i];
             if (e.pickup_delay > 0u) {
                 continue;
@@ -972,6 +987,7 @@ int mc_itemdrop_pickup_at(double px, double py, double pz, uint32_t player_entit
                 std::atomic_ref<std::uint64_t>(b.header.picked_total)
                     .fetch_add(1u, std::memory_order_relaxed);
             }
+            }
         }
         std::atomic_ref<std::uint64_t>(b.header.picked_items_total)
             .fetch_add(static_cast<std::uint64_t>(added_total), std::memory_order_relaxed);
@@ -990,14 +1006,21 @@ int mc_itemdrop_slot_of_entity_id(uint32_t entity_id) {
     if (entity_id == 0u) {
         return -1;
     }
-    for (std::uint32_t i = 0; i < MC_ITEMDROP_CAPACITY; ++i) {
-        mc_itemdrop_core* c = mcchajian::bridge::hot::itemdrop_live_core(static_cast<int>(i));
-        if (c == nullptr) {
-            continue;
-        }
-        if (std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_relaxed) ==
-            entity_id) {
-            return static_cast<int>(i);
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+        std::uint64_t bits = std::atomic_ref<std::uint64_t>(g_itemdrop_block.active[w])
+                                 .load(std::memory_order_acquire);
+        while (bits != 0u) {
+            const std::uint32_t i = w * 64u + std::countr_zero(bits);
+            bits &= bits - 1u;
+            mc_itemdrop_core* c =
+                mcchajian::bridge::hot::itemdrop_live_core(static_cast<int>(i));
+            if (c == nullptr) {
+                continue;
+            }
+            if (std::atomic_ref<std::uint32_t>(c->id).load(std::memory_order_relaxed) ==
+                entity_id) {
+                return static_cast<int>(i);
+            }
         }
     }
     return -1;
@@ -1093,28 +1116,34 @@ int mc_itemdrop_dump(char* out, int cap) {
         return 0;
     }
     int written = 0;
-    for (std::uint32_t i = 0; i < MC_ITEMDROP_CAPACITY; ++i) {
-        mc_itemdrop_view view{};
-        if (mc_itemdrop_view_at(static_cast<int>(i), &view) == 0) {
-            continue;
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+        std::uint64_t bits = std::atomic_ref<std::uint64_t>(g_itemdrop_block.active[w])
+                                 .load(std::memory_order_acquire);
+        while (bits != 0u) {
+            const std::uint32_t i = w * 64u + std::countr_zero(bits);
+            bits &= bits - 1u;
+            mc_itemdrop_view view{};
+            if (mc_itemdrop_view_at(static_cast<int>(i), &view) == 0) {
+                continue;
+            }
+            if (written >= cap - 2) {
+                break;
+            }
+            const int n = std::snprintf(out + written,
+                                        static_cast<std::size_t>(cap - written),
+                                        "slot=%d entity_id=%u itemId=%d count=%d "
+                                        "pos=(%.2f,%.2f,%.2f) health=%.1f pickup_delay=%u "
+                                        "age=%u on_ground=%u nbt=%u\n",
+                                        view.slot, view.entity_id, view.item_id, view.count,
+                                        view.x, view.y, view.z, view.health,
+                                        view.pickup_delay, view.age_ticks,
+                                        (view.flags & MC_ITEMDROP_FLAG_ON_GROUND) ? 1u : 0u,
+                                        view.nbt_len);
+            if (n <= 0) {
+                break;
+            }
+            written += n;
         }
-        if (written >= cap - 2) {
-            break;
-        }
-        const int n = std::snprintf(out + written,
-                                    static_cast<std::size_t>(cap - written),
-                                    "slot=%d entity_id=%u itemId=%d count=%d "
-                                    "pos=(%.2f,%.2f,%.2f) health=%.1f pickup_delay=%u "
-                                    "age=%u on_ground=%u nbt=%u\n",
-                                    view.slot, view.entity_id, view.item_id, view.count,
-                                    view.x, view.y, view.z, view.health,
-                                    view.pickup_delay, view.age_ticks,
-                                    (view.flags & MC_ITEMDROP_FLAG_ON_GROUND) ? 1u : 0u,
-                                    view.nbt_len);
-        if (n <= 0) {
-            break;
-        }
-        written += n;
     }
     if (written < cap) {
         out[written] = '\0';
@@ -1352,10 +1381,16 @@ void selftest_async_phase() {
     (void)mc_itemdrop_tick(current_store(), 10.0 * MC_ITEMDROP_TICK_SECONDS);
     mc_itemdrop_view first{};
     int pickup_slot = -1;
-    for (std::uint32_t i = 0; i < MC_ITEMDROP_CAPACITY; ++i) {
-        if (mc_itemdrop_view_at(static_cast<int>(i), &first) != 0) {
-            pickup_slot = static_cast<int>(i);
-            break;
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS && pickup_slot < 0; ++w) {
+        std::uint64_t bits = std::atomic_ref<std::uint64_t>(g_itemdrop_block.active[w])
+                                 .load(std::memory_order_acquire);
+        while (bits != 0u) {
+            const std::uint32_t i = w * 64u + std::countr_zero(bits);
+            bits &= bits - 1u;
+            if (mc_itemdrop_view_at(static_cast<int>(i), &first) != 0) {
+                pickup_slot = static_cast<int>(i);
+                break;
+            }
         }
     }
     if (pickup_slot < 0) {

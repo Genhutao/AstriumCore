@@ -251,7 +251,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     /** 实体池 48 B 槽布局（冻结契约 {@code entity-pool-v1 §2.1}）。 */
-    private static final int POOL_SLOT_BYTES = 48;
+    private static final int POOL_SLOT_BYTES = com.mcchajian.rt.Layout.ENTITY_POOL_SLOT_BYTES;
     private static final int POOL_OFF_X = 8;
     private static final int POOL_OFF_Y = 16;
     private static final int POOL_OFF_Z = 24;
@@ -4850,7 +4850,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     /** ext 侧车相对实体池基址偏移（combat.h MC_EXT_SIDECAR_OFFSET；实体池 512 槽）。 */
     private static final long EXT_SIDECAR_OFFSET =
-            512L * 48L + 128L + 512L * 80L;
+            com.mcchajian.rt.Layout.COMBAT_EXT_SIDECAR_OFFSET;
     /** 头 = 128 B（magic/seq…）+ 128 B（1,024 位活跃位图）= 256 B（combat.h）。 */
     private static final int EXT_HEADER_BYTES = 256;
     private static final int EXT_EFFECT_CAPACITY = 1024;
@@ -4862,7 +4862,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
             EXT_HEADER_BYTES + EXT_EFFECT_CAPACITY * EXT_EFFECT_STRIDE; // 33,024
     /** magic：小端字节 "CMSEXTS1"（与 combat.h MC_EXT_MAGIC 一致）。 */
     private static final long EXT_MAGIC = 0x3153545845534D43L;
-    private static final long EXT_ABI = 1L;
+    private static final long EXT_ABI = com.mcchajian.rt.Layout.COMBAT_EXT_ABI;
 
     // ext 头内偏移
     private static final int EH_MAGIC = 0;

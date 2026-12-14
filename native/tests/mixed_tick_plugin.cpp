@@ -51,6 +51,23 @@ void report_slots() {
     }
     std::printf("[pool-sample] capacity=%u online=%u mapped=%u player_slots=%u other_slots=%u free=%u\n",
                 capacity, online, mapped, players, others, capacity - players - others);
+    if (std::getenv("ASTRIUM_POOL_DEBUG") != nullptr) {
+        for (uint32_t i = 0; i < capacity; ++i) {
+            AstriumEntityState e{};
+            if (!pool->state(host, i, &e)) continue;
+            if (e.type != mc_entity_type_player) continue;
+            bool mapped_here = false;
+            for (uint32_t p = 0; p < online; ++p) {
+                AstriumPlayerState player{};
+                if (pool->player_at(host, p, &player) && player.slot == static_cast<int32_t>(i)) {
+                    mapped_here = true;
+                    break;
+                }
+            }
+            std::printf("[pool-debug] slot=%u entity_id=%u mapped=%d pos=(%.2f,%.2f,%.2f)\n",
+                        i, e.uid, mapped_here ? 1 : 0, e.x, e.y, e.z);
+        }
+    }
 }
 #ifdef ASTRIUM_ROOF_BENCH
 #include "roof_churn.h"

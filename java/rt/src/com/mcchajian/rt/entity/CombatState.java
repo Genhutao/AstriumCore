@@ -42,18 +42,18 @@ public final class CombatState {
     // ==================================================================
 
     /** sidecar 相对实体池基址的偏移：512 槽 × 48 B。 */
-    static final int SIDECAR_OFFSET = 512 * 48;
+    static final int SIDECAR_OFFSET = com.mcchajian.rt.Layout.COMBAT_SIDECAR_OFFSET;
     /** sidecar 头字节数。 */
-    static final int HEADER_BYTES = 128;
+    static final int HEADER_BYTES = com.mcchajian.rt.Layout.COMBAT_HEADER_BYTES;
     /** 每槽战斗 SoA 字节数。 */
-    static final int SLOT_STRIDE = 80;
+    static final int SLOT_STRIDE = com.mcchajian.rt.Layout.COMBAT_SLOT_STRIDE;
     /** 与实体池一致的槽数。 */
-    static final int CAPACITY = 512;
+    static final int CAPACITY = com.mcchajian.rt.Layout.COMBAT_CAPACITY;
 
     /** magic：小端字节 "COMBATM1"（与 combat.h {@code MC_COMBAT_MAGIC} 一致）。 */
     static final long MAGIC = 0x314D5441424D4F43L;
     /** 布局版本（与 combat.h {@code MC_COMBAT_ABI} 一致）。 */
-    static final long ABI = 2L;
+    static final long ABI = com.mcchajian.rt.Layout.COMBAT_ABI;
 
     // 头部偏移
     private static final int H_MAGIC = 0;

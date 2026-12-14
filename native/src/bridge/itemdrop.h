@@ -84,6 +84,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "layout.gen.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -91,21 +92,23 @@ extern "C" {
 
 /* ---------------------------------------------------------------- 版本 / 几何 */
 /* magic 内存字节序 = "ITEMDROP"（8 字符）；9 字符的 "ITEMDROP1" 放不进 u64，
- * 故**版本号由紧随其后的 abi 字段承担**：magic+abi 合起来即 "ITEMDROP v3"（v3 = 4096 槽 / 4096 B nbt）。 */
+ * 故**版本号由紧随其后的 abi 字段承担**：magic+abi 合起来即 "ITEMDROP v4"（v4 = 4096 槽 / 4096 B nbt / 512 B 活跃位图）。 */
 #define MC_ITEMDROP_MAGIC        ((uint64_t)0x504F52444D455449ull) /* "ITEMDROP" */
-#define MC_ITEMDROP_ABI          ((uint64_t)3ull) /* v3：容量 128→4096，nbt stride 1024→4096 */
-#define MC_ITEMDROP_CAPACITY     ((uint32_t)4096u)
-#define MC_ITEMDROP_HEADER_BYTES ((uint32_t)128u)
-#define MC_ITEMDROP_CORE_STRIDE  ((uint32_t)48u) /* 与冻结池槽同布局 */
-#define MC_ITEMDROP_EXTRA_STRIDE ((uint32_t)64u)
-#define MC_ITEMDROP_NBT_STRIDE   ((uint32_t)4096u) /* 完整 DataComponentPatch 字节 */
-#define MC_ITEMDROP_CORE_OFFSET  ((uint32_t)128u)
-#define MC_ITEMDROP_EXTRA_OFFSET                                               \
-    (MC_ITEMDROP_CORE_OFFSET + MC_ITEMDROP_CAPACITY * MC_ITEMDROP_CORE_STRIDE)
-#define MC_ITEMDROP_NBT_OFFSET                                                 \
-    (MC_ITEMDROP_EXTRA_OFFSET + MC_ITEMDROP_CAPACITY * MC_ITEMDROP_EXTRA_STRIDE)
-#define MC_ITEMDROP_BYTES                                                      \
-    (MC_ITEMDROP_NBT_OFFSET + MC_ITEMDROP_CAPACITY * MC_ITEMDROP_NBT_STRIDE)
+#define MC_ITEMDROP_ABI          MC_LAYOUT_ITEMDROP_ABI /* v4：尾部新增 4096 位活跃位图 */
+#define MC_ITEMDROP_CAPACITY     MC_LAYOUT_ITEMDROP_CAPACITY
+#define MC_ITEMDROP_HEADER_BYTES MC_LAYOUT_ITEMDROP_HEADER_BYTES
+#define MC_ITEMDROP_CORE_STRIDE  MC_LAYOUT_ITEMDROP_CORE_STRIDE /* 与冻结池槽同布局 */
+#define MC_ITEMDROP_EXTRA_STRIDE MC_LAYOUT_ITEMDROP_EXTRA_STRIDE
+#define MC_ITEMDROP_NBT_STRIDE   MC_LAYOUT_ITEMDROP_NBT_STRIDE /* 完整 DataComponentPatch 字节 */
+#define MC_ITEMDROP_CORE_OFFSET  MC_LAYOUT_ITEMDROP_CORE_OFFSET
+/* 派生偏移与总字节数来自 layout/sidecar_layout.json（single source of truth）。
+ * 活跃位图：NBT 区之后，4096 位 = 512 B。1 = 槽非空（含“正在分配”哨兵）。
+ * C++ 与 Java 的认领/释放都同步本位图；tick/拾取/诊断用 O(活跃数 + 512B/64) 扫描。 */
+#define MC_ITEMDROP_EXTRA_OFFSET  MC_LAYOUT_ITEMDROP_EXTRA_OFFSET
+#define MC_ITEMDROP_NBT_OFFSET    MC_LAYOUT_ITEMDROP_NBT_OFFSET
+#define MC_ITEMDROP_ACTIVE_OFFSET MC_LAYOUT_ITEMDROP_ACTIVE_OFFSET
+#define MC_ITEMDROP_ACTIVE_WORDS  MC_LAYOUT_ITEMDROP_ACTIVE_WORDS
+#define MC_ITEMDROP_BYTES         MC_LAYOUT_ITEMDROP_BYTES
 
 /* 玩法常量（vanilla 1.21 ItemEntity 同值；改之前先想清楚门禁/自测的期望值）。 */
 #define MC_ITEMDROP_DEFAULT_PICKUP_DELAY ((uint32_t)10u) /* tick：方块破坏 / World.dropItem */
@@ -281,8 +284,12 @@ int mc_itemdrop_slot_of_entity_id(uint32_t entity_id);
 /* 读快照：返回 1 = 有效（槽存活），0 = 空槽/无效。 */
 int mc_itemdrop_view_at(int slot, mc_itemdrop_view* out);
 
-/* 当前存活掉落物实体数（O(capacity) 扫描；诊断/断言用）。 */
+/* 当前存活掉落物实体数（O(512 B 位图)，诊断/断言用）。 */
 int mc_itemdrop_active_count(void);
+
+/* 枚举存活槽号（升序）到 out[0..cap)；返回写入数量。供网络层每 tick 快照
+ * 只遍历活跃槽，避免 O(4096) 全表扫描。out=nullptr 时仅返回数量。 */
+uint32_t mc_itemdrop_active_slots(int32_t* out, uint32_t cap);
 
 /* 每槽可写字段（网络层/Java 用；1 = 成功，负 = 失败）。 */
 int mc_itemdrop_set_pickup_delay(int slot, int delay);
@@ -386,8 +393,8 @@ static_assert(MC_ITEMDROP_NBT_OFFSET ==
                   MC_ITEMDROP_EXTRA_OFFSET + MC_ITEMDROP_CAPACITY * MC_ITEMDROP_EXTRA_STRIDE,
               "nbt 池紧跟 extra");
 static_assert(MC_ITEMDROP_BYTES ==
-                  MC_ITEMDROP_NBT_OFFSET + MC_ITEMDROP_CAPACITY * MC_ITEMDROP_NBT_STRIDE,
-              "整块字节数");
+                  MC_ITEMDROP_ACTIVE_OFFSET + MC_ITEMDROP_ACTIVE_WORDS * 8u,
+              "整块字节数 = 活跃位图尾");
 
 /* ============================================================================
  *  热路径内联（性能第一版即达标，不做事后补票）
@@ -424,6 +431,7 @@ struct ItemDropBlock {
     mc_itemdrop_core   core[kItemDropCapacity];
     mc_itemdrop_extra  extra[kItemDropCapacity];
     std::uint8_t       nbt[kItemDropCapacity][MC_ITEMDROP_NBT_STRIDE];
+    std::uint64_t      active[MC_ITEMDROP_ACTIVE_WORDS];
 };
 
 extern ItemDropBlock g_itemdrop_block; /* 唯一定义在 entitypool.cpp（/O2 TU） */
@@ -434,6 +442,8 @@ static_assert(offsetof(ItemDropBlock, core) == MC_ITEMDROP_CORE_OFFSET, "core �
 static_assert(offsetof(ItemDropBlock, extra) == MC_ITEMDROP_EXTRA_OFFSET,
               "extra 偏移冻结");
 static_assert(offsetof(ItemDropBlock, nbt) == MC_ITEMDROP_NBT_OFFSET, "nbt 偏移冻结");
+static_assert(offsetof(ItemDropBlock, active) == MC_ITEMDROP_ACTIVE_OFFSET,
+              "活跃位图偏移冻结");
 
 __forceinline ItemDropBlock* itemdrop_block() noexcept {
     return &g_itemdrop_block;
@@ -511,15 +521,26 @@ __forceinline std::uint32_t itemdrop_entity_id_counter() noexcept {
     return *reinterpret_cast<std::uint32_t*>(&g_itemdrop_block.header.next_entity_id);
 }
 
-/* CAS 认领一个空槽：0 → 哨兵。返回槽号，-1 = 表满。 */
+/* CAS 认领一个空槽：0 → 哨兵。返回槽号，-1 = 表满。
+ * 命中位图置位位只跳过整字为空的位置；位图是提示，权威仍是核心 id 的 CAS。 */
 __forceinline int itemdrop_claim_slot() noexcept {
-    for (std::uint32_t i = 0; i < kItemDropCapacity; ++i) {
-        std::atomic_ref<std::uint32_t> id(g_itemdrop_block.core[i].id);
-        std::uint32_t expect = 0u;
-        if (id.compare_exchange_strong(expect, kItemDropClaimId,
-                                       std::memory_order_acq_rel,
-                                       std::memory_order_relaxed)) {
-            return static_cast<int>(i);
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+        std::atomic_ref<std::uint64_t> word(g_itemdrop_block.active[w]);
+        std::uint64_t occupied = word.load(std::memory_order_relaxed);
+        while (occupied != ~std::uint64_t{0}) {
+            const std::uint32_t bit = std::countr_zero(~occupied);
+            const std::uint32_t i = w * 64u + bit;
+            std::atomic_ref<std::uint32_t> id(g_itemdrop_block.core[i].id);
+            std::uint32_t expect = 0u;
+            if (id.compare_exchange_strong(expect, kItemDropClaimId,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+                word.fetch_or(std::uint64_t{1} << bit, std::memory_order_release);
+                return static_cast<int>(i);
+            }
+            // 位图漏标（例如旧 Java 版本直写槽）：补位后继续，绝不重复认领。
+            word.fetch_or(std::uint64_t{1} << bit, std::memory_order_relaxed);
+            occupied |= std::uint64_t{1} << bit;
         }
     }
     return -1;
@@ -539,6 +560,9 @@ __forceinline void itemdrop_release_slot(int slot) noexcept {
     c.reserved = 0u;
     g_itemdrop_block.nbt[slot][0] = 0u;
     std::atomic_ref<std::uint32_t>(c.id).store(0u, std::memory_order_release);
+    // id 已归 0 后再清位图；此时其它线程即便看到旧位只能多做一次失败的 CAS。
+    std::atomic_ref<std::uint64_t>(g_itemdrop_block.active[slot >> 6])
+        .fetch_and(~(std::uint64_t{1} << (slot & 63)), std::memory_order_release);
 }
 
 /* ---------------------------------------------------------------- spawn 热路径
@@ -742,18 +766,26 @@ __forceinline void itemdrop_merge_pass() noexcept {
     // 连续可堆叠的前缀直接合并；首次不匹配即停止，不能越过较小槽提前消费后面的物品。
     constexpr int max_count = static_cast<int>(MC_ITEMDROP_MAX_STACK);
     unsigned first = kItemDropCapacity;
-    unsigned i0 = 0;
-    for (; i0 < kItemDropCapacity; ++i0) {
-        if (!itemdrop_live_core(static_cast<int>(i0)) || b.extra[i0].count >= max_count) continue;
-        if (first == kItemDropCapacity) {
-            first = i0;
-        } else if (!merge(first, i0)) {
-            break;
-        } else if (b.extra[first].count == max_count) {
-            first = kItemDropCapacity;
+    bool prefix_done = true;
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS && prefix_done; ++w) {
+        std::uint64_t bits =
+            std::atomic_ref<std::uint64_t>(b.active[w]).load(std::memory_order_acquire);
+        while (bits != 0u) {
+            const unsigned i0 = w * 64u + std::countr_zero(bits);
+            bits &= bits - 1u;
+            if (!itemdrop_live_core(static_cast<int>(i0)) ||
+                b.extra[i0].count >= max_count) continue;
+            if (first == kItemDropCapacity) {
+                first = i0;
+            } else if (!merge(first, i0)) {
+                prefix_done = false;
+                break;
+            } else if (b.extra[first].count == max_count) {
+                first = kItemDropCapacity;
+            }
         }
     }
-    if (i0 == kItemDropCapacity) return;
+    if (prefix_done) return;
     // 只在本轮合并构造候选位图，不改变共享内存；相邻整数格覆盖半径，取模冲突只会增加候选。
     static_assert(kItemDropCapacity % 64u == 0u && kItemDropCapacity <= 4096u);
     constexpr std::uint32_t kWords = kItemDropCapacity / 64u;
@@ -765,7 +797,13 @@ __forceinline void itemdrop_merge_pass() noexcept {
     };
     static thread_local Workspace ws{};
     std::memset(&ws, 0, sizeof(ws));
-    for (std::uint32_t i = first; i < kItemDropCapacity; ++i) {
+    for (std::uint32_t ww = first >> 6; ww < MC_ITEMDROP_ACTIVE_WORDS; ++ww) {
+      std::uint64_t active =
+          std::atomic_ref<std::uint64_t>(b.active[ww]).load(std::memory_order_acquire);
+      if (ww == (first >> 6)) active &= ~((std::uint64_t{1} << (first & 63)) - 1u);
+      while (active != 0u) {
+        const std::uint32_t i = ww * 64u + std::countr_zero(active);
+        active &= active - 1u;
         const auto* c = itemdrop_live_core(static_cast<int>(i));
         if (!c) continue;
         const auto& e = b.extra[i];
@@ -787,6 +825,7 @@ __forceinline void itemdrop_merge_pass() noexcept {
         ws.xs[k.x].bits[w] |= bit;
         ws.ys[k.y].bits[w] |= bit;
         ws.zs[k.z].bits[w] |= bit;
+      }
     }
     for (std::uint32_t block = 0; block < kWords; ++block) {
         while (ws.live.bits[block]) {
@@ -819,8 +858,14 @@ __forceinline void itemdrop_merge_pass() noexcept {
 /** 推进一个逻辑 tick。 */
 __forceinline void itemdrop_tick_once(mc_chunk_store* s) noexcept {
     ItemDropBlock& b = g_itemdrop_block;
-    for (std::uint32_t i = 0; i < kItemDropCapacity; ++i) {
-        itemdrop_step_slot(s, i);
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+        std::uint64_t bits =
+            std::atomic_ref<std::uint64_t>(b.active[w]).load(std::memory_order_acquire);
+        while (bits != 0u) {
+            const std::uint32_t i = w * 64u + std::countr_zero(bits);
+            bits &= bits - 1u;
+            itemdrop_step_slot(s, i);
+        }
     }
     const std::uint64_t now = std::atomic_ref<std::uint64_t>(b.header.tick_total)
                                   .fetch_add(1u, std::memory_order_relaxed) +
@@ -849,10 +894,9 @@ __forceinline std::uint32_t itemdrop_ticks_from_dt(double dt) noexcept {
 
 __forceinline int itemdrop_active_count_impl() noexcept {
     int n = 0;
-    for (std::uint32_t i = 0; i < kItemDropCapacity; ++i) {
-        if (itemdrop_live_core(static_cast<int>(i)) != nullptr) {
-            ++n;
-        }
+    for (std::uint32_t w = 0; w < MC_ITEMDROP_ACTIVE_WORDS; ++w) {
+        n += std::popcount(std::atomic_ref<std::uint64_t>(g_itemdrop_block.active[w])
+                               .load(std::memory_order_acquire));
     }
     return n;
 }

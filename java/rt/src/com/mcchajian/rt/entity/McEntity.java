@@ -91,7 +91,7 @@ public class McEntity implements Entity {
     /** 槽内偏移：dead（u32）。 */
     private static final int OFF_DEAD = 40;
     /** 池容量（native entitypool.h MC_ENTITY_POOL_CAPACITY = 512）——仅用于合法性校验。 */
-    private static final int POOL_CAPACITY = 512;
+    private static final int POOL_CAPACITY = com.mcchajian.rt.Layout.ENTITY_POOL_CAPACITY;
 
     /**
      * 池基址（进程内稳定；0 = 环境变量缺失/非法，此时 {@link #POOL_BASE_ERROR} 说明原因）。

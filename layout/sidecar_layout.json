@@ -1,0 +1,29 @@
+{
+  "entity_pool": {
+    "capacity": 4096,
+    "slot_bytes": 48
+  },
+  "combat": {
+    "abi": 2,
+    "capacity": 4096,
+    "sidecar_header_bytes": 128,
+    "slot_stride": 80,
+    "ext": {
+      "abi": 1,
+      "header_bytes": 256,
+      "effect_capacity": 1024,
+      "effect_stride": 32,
+      "passenger_capacity": 64,
+      "passenger_stride": 24
+    }
+  },
+  "itemdrop": {
+    "abi": 4,
+    "capacity": 4096,
+    "header_bytes": 128,
+    "core_stride": 48,
+    "extra_stride": 64,
+    "nbt_stride": 4096,
+    "active_words": 64
+  }
+}

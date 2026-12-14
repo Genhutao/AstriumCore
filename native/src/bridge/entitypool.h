@@ -11,10 +11,12 @@
 // （`mc_entity_alloc_id()`），保证同一客户端看到的实体 id 全局唯一。
 #pragma once
 #include <cstdint>
+#include "layout.gen.h"
 
-/* 实体池槽数（玩家/僵尸等非掉落物实体）。原 64 槽是人为存储上限；现扩到 512，
- * 与战斗/ext 侧车、Java 运行时和玩家注册表同步，不再以 64 截断正常实体数量。 */
-#define MC_ENTITY_POOL_CAPACITY ((uint32_t)512u)
+/* 实体池槽数（玩家/僵尸等非掉落物实体）。由 layout/sidecar_layout.json 生成：
+ * 默认 4096（可按目标内存/人数改 schema 重新生成并重建两端），不再有 64/512
+ * 固定截断；玩家注册表本身按需增长，仅受 --max-players 与实体池槽位约束。 */
+#define MC_ENTITY_POOL_CAPACITY MC_LAYOUT_ENTITY_POOL_CAPACITY
 
 #ifdef __cplusplus
 extern "C" {
