@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -116,6 +117,7 @@ public final class ShadowGenerator {
          * instance, no fake object).
          */
         final List<String> enumBridges = new ArrayList<String>();
+        boolean enumBridgeAll = false;
         /**
          * extra value slots for carrier classes: {@code <canonicalClass>:<member>} (repeatable).
          * Used for state-carrier classes (e.g. BlockState.stateId) whose state is written by a
@@ -176,6 +178,10 @@ public final class ShadowGenerator {
                 "                          expression>, stmts:<java statements>, singleton:<class>)",
                 "  --dispatch-out <dir>    emit the C++ dispatch table (shadow_dispatch_table.h/.cpp) into <dir>",
                 "  --dispatch-report <file> write the dispatch plan as TSV (id/class/name/desc/kind/handler)",
+                "  --enum-bridge-all       emit every real server enum (class-file ACC_ENUM with enum",
+                "                          constants) as a real Java enum shell; implies --enum-bridge",
+                "                          for each of them (constants, values(), valueOf(), ordinal()",
+                "                          and enum-constant bodies all become real)",
                 "  --enum-bridge <class>   emit <class> as a real enum shell and carry its constants as",
                 "                          ordinals across the dispatch ABI (canonical slash name; repeatable;",
                 "                          requires --classfile-index; the class must also be --include'd)",
@@ -226,6 +232,8 @@ public final class ShadowGenerator {
                 cfg.dispatchReport = Paths.get(need(args, ++i, a));
             } else if (a.equals("--dispatch-out")) {
                 cfg.dispatchOut = Paths.get(need(args, ++i, a));
+            } else if (a.equals("--enum-bridge-all")) {
+                cfg.enumBridgeAll = true;
             } else if (a.equals("--enum-bridge")) {
                 cfg.enumBridges.add(need(args, ++i, a));
             } else if (a.equals("--carrier-slot")) {
@@ -822,7 +830,7 @@ public final class ShadowGenerator {
                     // entry keeps an explicit category so diagnostics do not report it as absent.
                     info.javaNative = true;
                     info.handlerSymbol = JAVA_NATIVE_HANDLER;
-                    info.javaBody = resolveJavaNativeBody(javaRule, sourceNameOf, m, c);
+                    info.javaBody = resolveJavaNativeBody(javaRule, sourceNameOf, set, sourceNs, m, c);
                     if (info.javaBody == null) {
                         info.javaBody = "throw new UnsupportedOperationException("
                                 + javaStringLiteral("shadow: java_native rule could not be resolved for "
@@ -883,18 +891,37 @@ public final class ShadowGenerator {
      * </ul>
      */
     private static String resolveJavaNativeBody(String rule, Map<String, String> sourceNameOf,
-            MethodMapping m, ClassMapping c) {
+            MappingSet set, int ns, MethodMapping m, ClassMapping c) {
         int colon = rule.indexOf(':');
         String kind = rule.substring(0, colon);
         String rest = rule.substring(colon + 1).trim();
         if ("expr".equals(kind)) {
-            return "return " + rest + ";";
+            // Bare getter call (`expr:getX()`) names the generated field accessor of this
+            // shadow class in the *rule's* (named/primary) namespace.  Re-resolve it against
+            // the emitted namespace: mapped methods are renamed (`method_*`) and field
+            // accessors follow the target field name (`getField_*`), so the primary name would
+            // not exist in the emitted tree.  Non-call expressions (`this`) stay verbatim.
+            java.util.regex.Matcher gm = java.util.regex.Pattern
+                    .compile("^([A-Za-z_$][A-Za-z0-9_$]*)\\(\\)$").matcher(rest);
+            if (gm.matches()) {
+                String target = resolveSelfCall(set, ns, c, m, gm.group(1), 0);
+                if (target == null) {
+                    return null;
+                }
+                return "return " + target + "();";
+            }
+            String rewritten = rewriteSelfCalls(set, ns, c, m, rest);
+            return rewritten == null ? null : "return " + rewritten + ";";
         }
         if ("stmts".equals(kind) || "algo".equals(kind)) {
             // `algo:` is the same generated-body shape as `stmts:`; the prefix marks a
             // hand-verified algorithm replica (e.g. the real Mth.sin table lookup) whose parity
             // against the real server class is asserted by test/dispatch/mth-expected.tsv.
-            return rest;
+            // Both forms may call this class's field accessors / methods by their *primary*
+            // names (e.g. `stmts:setDisplay(...)`); rewrite those calls into the emitted
+            // namespace, dropping the rule (null) if a call cannot be resolved so the method
+            // keeps its honest dispatch/UOE body instead of a body that cannot compile.
+            return rewriteSelfCalls(set, ns, c, m, rest);
         }
         if ("singleton".equals(kind)) {
             String target = normalizeClassArg(rest);
@@ -906,6 +933,230 @@ public final class ShadowGenerator {
             return "return " + source + ".shadowSingleton();";
         }
         return null;
+    }
+
+    private static final Set<String> JAVA_CALL_KEYWORDS = new HashSet<String>(java.util.Arrays.asList(
+            "if", "for", "while", "switch", "catch", "synchronized", "return", "new", "throw",
+            "try", "do", "else", "super", "this", "assert", "instanceof"));
+
+    /**
+     * Rewrite calls in a copied {@code java_native} body that target <em>this</em> class
+     * (bare {@code setX(...)} / {@code getX()}) into the emitted namespace.  Calls through a
+     * receiver ({@code java.lang.Math.sin(...)}, {@code Optional.of(...)}) and keywords are
+     * left untouched.  Returns null when a bare call cannot be resolved (the rule is skipped).
+     */
+    private static String rewriteSelfCalls(MappingSet set, int ns, ClassMapping c,
+            MethodMapping self, String body) {
+        StringBuilder out = new StringBuilder(body.length() + 16);
+        int i = 0;
+        int n = body.length();
+        while (i < n) {
+            char ch = body.charAt(i);
+            if (ch == '"' || ch == '\'') {
+                int j = i + 1;
+                while (j < n) {
+                    if (body.charAt(j) == '\\') {
+                        j += 2;
+                        continue;
+                    }
+                    if (body.charAt(j) == ch) {
+                        j++;
+                        break;
+                    }
+                    j++;
+                }
+                out.append(body, i, Math.min(j, n));
+                i = j;
+                continue;
+            }
+            if (Character.isJavaIdentifierStart(ch)) {
+                int j = i + 1;
+                while (j < n && Character.isJavaIdentifierPart(body.charAt(j))) {
+                    j++;
+                }
+                String ident = body.substring(i, j);
+                // previous non-space character: a receiver dot / method ref means "not self"
+                int p = out.length() - 1;
+                while (p >= 0 && Character.isWhitespace(out.charAt(p))) {
+                    p--;
+                }
+                char prev = p >= 0 ? out.charAt(p) : '\0';
+                boolean receiverCall = prev == '.' || prev == ':';
+                int k = j;
+                while (k < n && Character.isWhitespace(body.charAt(k))) {
+                    k++;
+                }
+                boolean isCall = k < n && body.charAt(k) == '(' && !receiverCall
+                        && !JAVA_CALL_KEYWORDS.contains(ident);
+                if (isCall) {
+                    // previous word being `new` (e.g. `new Foo(...)`) is a constructor, not self
+                    int w = p;
+                    while (w >= 0 && Character.isJavaIdentifierPart(out.charAt(w))) {
+                        w--;
+                    }
+                    String prevWord = out.substring(w + 1, p + 1);
+                    if ("new".equals(prevWord)) {
+                        isCall = false;
+                    }
+                }
+                if (!isCall) {
+                    out.append(ident);
+                    i = j;
+                    continue;
+                }
+                int arity = countArgs(body, k);
+                String target = resolveSelfCall(set, ns, c, self, ident, arity);
+                if (target == null) {
+                    return null;
+                }
+                out.append(target);
+                i = j;
+                continue;
+            }
+            out.append(ch);
+            i++;
+        }
+        return out.toString();
+    }
+
+    /** Count top-level comma separated arguments of the call whose '(' is at {@code open}. */
+    private static int countArgs(String body, int open) {
+        int depth = 0;
+        int args = 0;
+        boolean any = false;
+        for (int i = open; i < body.length(); i++) {
+            char ch = body.charAt(i);
+            if (ch == '"' || ch == '\'') {
+                int j = i + 1;
+                while (j < body.length()) {
+                    if (body.charAt(j) == '\\') {
+                        j += 2;
+                        continue;
+                    }
+                    if (body.charAt(j) == ch) {
+                        break;
+                    }
+                    j++;
+                }
+                any = true;
+                i = j;
+                continue;
+            }
+            if (ch == '(') {
+                depth++;
+                if (depth == 1) {
+                    // nothing yet
+                } else {
+                    any = true;
+                }
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0) {
+                    return any ? args + 1 : 0;
+                }
+            } else if (ch == ',' && depth == 1) {
+                args++;
+                any = true;
+            } else if (!Character.isWhitespace(ch) && depth >= 1) {
+                any = true;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Resolve a primary-namespace self call ({@code getX()} / {@code setX(...)}) on class
+     * {@code c} to the emitted-namespace name.  Field accessors win: the curated
+     * {@code java_native} field-store/field-read rules were derived from real bytecode that
+     * reads/writes a field, and in the emitted namespace the accessor is named after the
+     * <em>emitted</em> field name (e.g. {@code setDisplay} -> {@code setField_12345}) while
+     * the mapped method has its own intermediary name.  Methods are the fallback (excluding
+     * the method being generated, which would otherwise recurse into itself).
+     */
+    private static String resolveSelfCall(MappingSet set, int ns, ClassMapping c,
+            MethodMapping self, String primaryName, int arity) {
+        String accessor = resolveFieldAccessor(set, ns, c, primaryName);
+        if (accessor != null) {
+            return accessor;
+        }
+        Set<String> methods = new LinkedHashSet<String>();
+        collectTargetMethods(set, ns, c, primaryName, arity, self, methods, new HashSet<String>());
+        if (methods.size() == 1) {
+            return methods.iterator().next();
+        }
+        return null;
+    }
+
+    private static String accessorName(String prefix, FieldMapping f, int ns) {
+        String fn = f.name(ns);
+        if (fn == null || fn.isEmpty()) {
+            return null;
+        }
+        return prefix + capitalize(sanitizeIdent(fn));
+    }
+
+    private static String resolveFieldAccessor(MappingSet set, int ns, ClassMapping c,
+            String primaryAccessor) {
+        String prefix;
+        if (primaryAccessor.startsWith("get") && primaryAccessor.length() > 3) {
+            prefix = "get";
+        } else if (primaryAccessor.startsWith("set") && primaryAccessor.length() > 3) {
+            prefix = "set";
+        } else {
+            return null;
+        }
+        Set<String> names = new LinkedHashSet<String>();
+        collectFieldAccessors(set, ns, c, prefix, primaryAccessor, names, new HashSet<String>());
+        return names.size() == 1 ? names.iterator().next() : null;
+    }
+
+    private static void collectFieldAccessors(MappingSet set, int ns, ClassMapping c,
+            String prefix, String primaryAccessor, Set<String> out, Set<String> visited) {
+        if (c == null || !visited.add(c.canonicalName)) {
+            return;
+        }
+        for (FieldMapping f : c.fields) {
+            if (primaryAccessor.equals(accessorName(prefix, f, set.primaryNs))) {
+                String target = accessorName(prefix, f, ns);
+                if (target != null) {
+                    out.add(target);
+                }
+            }
+        }
+        if (c.superName != null) {
+            collectFieldAccessors(set, ns, set.byPrimaryName(c.superName), prefix, primaryAccessor,
+                    out, visited);
+        }
+        for (String im : c.interfaces) {
+            collectFieldAccessors(set, ns, set.byPrimaryName(im), prefix, primaryAccessor, out, visited);
+        }
+    }
+
+    private static void collectTargetMethods(MappingSet set, int ns, ClassMapping c,
+            String primaryName, int arity, MethodMapping self, Set<String> out, Set<String> visited) {
+        if (c == null || !visited.add(c.canonicalName)) {
+            return;
+        }
+        for (MethodMapping mm : c.methods) {
+            if (mm == self || mm.synthetic) {
+                continue;
+            }
+            if (!primaryName.equals(mm.primaryName()) || paramCount(set, mm) != arity) {
+                continue;
+            }
+            String target = mm.name(ns);
+            if (target != null && isValidIdent(target)) {
+                out.add(sanitizeIdent(target));
+            }
+        }
+        if (c.superName != null) {
+            collectTargetMethods(set, ns, set.byPrimaryName(c.superName), primaryName, arity, self,
+                    out, visited);
+        }
+        for (String im : c.interfaces) {
+            collectTargetMethods(set, ns, set.byPrimaryName(im), primaryName, arity, self, out,
+                    visited);
+        }
     }
 
     /** Java entry-point suffix for a dispatch: helper + arity (+ enum receiver marker). */
@@ -1821,6 +2072,25 @@ public final class ShadowGenerator {
             }
             ENUM_BRIDGED.add(canonical);
         }
+        if (cfg.enumBridgeAll) {
+            int autoBridged = 0;
+            for (ClassMapping c : generatedClasses) {
+                if (!c.isEnum() || ENUM_BRIDGED.contains(c.canonicalName)) {
+                    continue;
+                }
+                // Anonymous enum-constant body classes are also ACC_ENUM in the class file, but
+                // they declare no constants of their own; only real enums (which own at least one
+                // ACC_ENUM constant field) become Java enum shells.  Their constant-body
+                // subclasses are pruned in the block below because their superclass is bridged.
+                if (enumConstantFields(c).isEmpty()) {
+                    continue;
+                }
+                ENUM_BRIDGED.add(c.canonicalName);
+                autoBridged++;
+            }
+            System.out.println("[gen] --enum-bridge-all: auto-bridged " + autoBridged
+                    + " real server enum(s)");
+        }
         for (String raw : cfg.carrierSlots) {
             int sep = raw.lastIndexOf(':');
             if (sep <= 0 || sep + 1 >= raw.length()) {
@@ -2710,7 +2980,7 @@ public final class ShadowGenerator {
 
         String targetName = topClass.name(ns);
         String pkg = packageOf(targetName);
-        String simple = MappingSet.safeSimpleName(simpleName(targetName));
+        String simple = emittedSimpleName(targetName);
         Path dir = pkg.isEmpty() ? root : root.resolve(pkg.replace('/', '/'));
         Files.createDirectories(dir);
         Path file = dir.resolve(safeFileName(simple) + ".java");
@@ -2741,14 +3011,13 @@ public final class ShadowGenerator {
             Map<String, Set<String>> ownSignatures, Map<String, Map<String, String>> accessorPlan,
             boolean emitHierarchy, LayoutModel layout, Map<String, MethodDispatch> methodDispatch) {
         String targetName = c.name(ns);
-        String parentTarget = parentNameInNs(set, c, ns);
-        String simple;
-        if (nested && parentTarget != null && targetName.startsWith(parentTarget + "$")) {
-            simple = targetName.substring(parentTarget.length() + 1);
-        } else {
-            simple = simpleName(targetName);
-        }
-        simple = MappingSet.safeSimpleName(simple);
+        String simple = emittedSimpleName(targetName);
+        // Fully qualified emitted source name for self-references (static factory return type,
+        // `new`, singleton).  The short name is unsafe inside a nested class whose superclass
+        // chain declares a member type with the same simple name (e.g. an anonymous `_1` in an
+        // ancestor): javac then resolves the short name to the inherited member type instead of
+        // the class itself and rejects `shadowOf` as an incompatible static-method hide.
+        String selfSourceName = MappingSet.safeSourceName(targetName);
         String pad = padding(indent);
         Map<String, String> classAccessorPlan = accessorPlan.get(c.canonicalName);
         if (c.deprecated) {
@@ -2771,6 +3040,11 @@ public final class ShadowGenerator {
         sb.append(isInterface ? "interface " : (enumShell ? "enum " : "class ")).append(simple);
         if (!enumShell) {
             sb.append(hierarchyClause(set, c, ns, isInterface, generated, stats, emitHierarchy));
+        } else {
+            // A real Java enum implicitly extends java.lang.Enum and cannot extend ShadowBase;
+            // keep the generated interfaces it implements (e.g. StringRepresentable) so mods
+            // assigning/casting the enum to those interfaces keep working.
+            sb.append(enumImplementsClause(set, c, ns, generated, stats, emitHierarchy));
         }
         sb.append(" {\n");
 
@@ -2791,9 +3065,9 @@ public final class ShadowGenerator {
             sb.append(pad).append("     * Restore an enum constant from its ordinal (the dispatch ABI\n");
             sb.append(pad).append("     * carries bridged enum values as int ordinals in both directions).\n");
             sb.append(pad).append("     */\n");
-            sb.append(pad).append("    public static ").append(simple)
+            sb.append(pad).append("    public static ").append(selfSourceName)
                     .append(" shadowFromOrdinal(int ordinal) {\n");
-            sb.append(pad).append("        ").append(simple).append("[] values = values();\n");
+            sb.append(pad).append("        ").append(selfSourceName).append("[] values = values();\n");
             sb.append(pad).append("        if (ordinal < 0 || ordinal >= values.length) {\n");
             sb.append(pad).append("            throw new IllegalArgumentException(\"shadow: \" + ordinal\n");
             sb.append(pad).append("                    + \" is not a ").append(c.canonicalName)
@@ -2825,8 +3099,8 @@ public final class ShadowGenerator {
             sb.append(pad).append("        super(existingPtr);\n");
             sb.append(pad).append("    }\n\n");
             sb.append(pad).append("    /** Wrap a C++ shadow object carried by a native dispatch (0 -> null). */\n");
-            sb.append(pad).append("    public static ").append(simple).append(" shadowOf(long ptr) {\n");
-            sb.append(pad).append("        return ptr == 0L ? null : new ").append(simple).append("(ptr);\n");
+            sb.append(pad).append("    public static ").append(selfSourceName).append(" shadowOf(long ptr) {\n");
+            sb.append(pad).append("        return ptr == 0L ? null : new ").append(selfSourceName).append("(ptr);\n");
             sb.append(pad).append("    }\n\n");
             if (SINGLETON_TARGETS.contains(c.canonicalName)) {
                 // A java_native `singleton:` rule points at this class: the shadow layer models
@@ -2841,11 +3115,11 @@ public final class ShadowGenerator {
                 sb.append(pad).append("     * exactly one host world, so this is the same object for every caller).\n");
                 sb.append(pad).append("     * Do not call shadowRelease() on it.\n");
                 sb.append(pad).append("     */\n");
-                sb.append(pad).append("    private static ").append(simple).append(" __shadowSingleton;\n\n");
-                sb.append(pad).append("    public static ").append(simple).append(" shadowSingleton() {\n");
-                sb.append(pad).append("        ").append(simple).append(" instance = __shadowSingleton;\n");
+                sb.append(pad).append("    private static ").append(selfSourceName).append(" __shadowSingleton;\n\n");
+                sb.append(pad).append("    public static ").append(selfSourceName).append(" shadowSingleton() {\n");
+                sb.append(pad).append("        ").append(selfSourceName).append(" instance = __shadowSingleton;\n");
                 sb.append(pad).append("        if (instance == null) {\n");
-                sb.append(pad).append("            instance = new ").append(simple).append("();\n");
+                sb.append(pad).append("            instance = new ").append(selfSourceName).append("();\n");
                 sb.append(pad).append("            __shadowSingleton = instance;\n");
                 sb.append(pad).append("        }\n");
                 sb.append(pad).append("        return instance;\n");
@@ -2911,7 +3185,11 @@ public final class ShadowGenerator {
                 stats.fields++;
                 continue;
             }
-            sb.append(pad).append("    private ");
+            // Fabric mods compiled against intermediary bytecode access mapped fields directly
+            // (`getstatic`/`putstatic`/`getfield`/`putfield` on `field_*`); emitting them
+            // `private` makes the JVM throw IllegalAccessError.  Widen every mapped field to
+            // `public` (static and instance); no `final` so mod writes are not rejected either.
+            sb.append(pad).append("    public ");
             if (f.isStatic) {
                 sb.append("static ");
             }
@@ -2968,6 +3246,9 @@ public final class ShadowGenerator {
             List<String> params = set.methodParamTexts(m, ns);
             if (isInterface && isObjectMethod(mname, params)) {
                 continue; // a default method must not override java.lang.Object members
+            }
+            if (enumShell && isEnumBuiltinMethod(m, params)) {
+                continue; // java.lang.Enum already provides values() and valueOf(String)
             }
             boolean varargs = set.methodVarargs(m);
             if (ret == null || ret.isEmpty()) {
@@ -3308,6 +3589,22 @@ public final class ShadowGenerator {
         return sb.toString();
     }
 
+    /** Interfaces of a bridged enum shell (real Java enums cannot extend ShadowBase). */
+    private static String enumImplementsClause(MappingSet set, ClassMapping c, int ns,
+            Set<String> generated, Stats stats, boolean emitHierarchy) {
+        List<String> implementsList = new ArrayList<String>();
+        if (emitHierarchy) {
+            for (String iface : c.interfaces) {
+                ClassMapping im = set.byPrimaryName(iface);
+                if (im != null && generated.contains(im.canonicalName) && im.name(ns) != null) {
+                    implementsList.add(sourceNameOf(im, ns));
+                    stats.hierarchy++;
+                }
+            }
+        }
+        return implementsList.isEmpty() ? "" : " implements " + String.join(", ", implementsList);
+    }
+
     private static String sourceNameOf(ClassMapping c, int ns) {
         String n = c.name(ns);
         return n == null ? "java.lang.Object" : MappingSet.safeSourceName(n);
@@ -3328,6 +3625,15 @@ public final class ShadowGenerator {
     }
 
     // ------------------------------------------------------------------ method bodies
+
+    /** Mapped methods that a real Java enum shell already inherits/declares itself. */
+    private static boolean isEnumBuiltinMethod(MethodMapping m, List<String> params) {
+        String pn = m.primaryName();
+        if ("values".equals(pn)) {
+            return params.isEmpty();
+        }
+        return "valueOf".equals(pn) && params.size() == 1 && "java.lang.String".equals(params.get(0));
+    }
 
     private static boolean isObjectMethod(String name, List<String> params) {
         if (name.equals("toString") || name.equals("hashCode")) {
@@ -4842,6 +5148,17 @@ public final class ShadowGenerator {
         }
         int i = slashName.lastIndexOf('/');
         return i < 0 ? slashName : slashName.substring(i + 1);
+    }
+
+    /**
+     * Emitted simple name of a target class.  Mirrors {@link MappingSet#safeSourceName} so a
+     * declaration and every reference agree, including chained anonymous classes whose
+     * sanitized names would otherwise repeat an enclosing class name (JLS 8.1 forbids that).
+     */
+    private static String emittedSimpleName(String targetName) {
+        String clsPart = simpleName(targetName);
+        String[] chain = MappingSet.safeClassNameChain(clsPart);
+        return chain[chain.length - 1];
     }
 
     private static String safeLabel(String label) {

@@ -475,6 +475,43 @@ public final class MappingSet {
     }
 
     /**
+     * Sanitized simple names of every segment of a binary class name's class part
+     * (e.g. {@code class_3222$1$1} -> {@code [class_3222, _1, _1_1]}).
+     *
+     * <p>JLS&nbsp;8.1 forbids a member class from having the same simple name as any enclosing
+     * class.  Real Fabric intermediary anonymous classes can chain like {@code $1$1}, whose
+     * sanitized segments would both be {@code _1}; javac then rejects the file (and, worse,
+     * stops entering the top-level classes listed after it).  Disambiguate deterministically
+     * by appending {@code _1}, {@code _2}, ... to any segment that repeats an enclosing
+     * segment.  Declarations and every type reference go through this same helper so the
+     * emitted names always agree.
+     */
+    public static String[] safeClassNameChain(String clsPart) {
+        String[] segments = clsPart.split("\\$");
+        String[] out = new String[segments.length];
+        for (int i = 0; i < segments.length; i++) {
+            String base = safeSimpleName(segments[i]);
+            String cand = base;
+            int n = 1;
+            while (containsName(out, i, cand)) {
+                cand = base + "_" + n;
+                n++;
+            }
+            out[i] = cand;
+        }
+        return out;
+    }
+
+    private static boolean containsName(String[] names, int count, String name) {
+        for (int i = 0; i < count; i++) {
+            if (names[i].equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Source style fully qualified name of a slash/binary class name, sanitizing nested
      * segment names consistently with the class declarations the generator emits.
      */
@@ -485,16 +522,16 @@ public final class MappingSet {
         int pkgEnd = slashName.lastIndexOf('/');
         String pkg = pkgEnd < 0 ? "" : slashName.substring(0, pkgEnd).replace('/', '.');
         String clsPart = pkgEnd < 0 ? slashName : slashName.substring(pkgEnd + 1);
-        String[] segments = clsPart.split("\\$");
+        String[] chain = safeClassNameChain(clsPart);
         StringBuilder sb = new StringBuilder();
         if (!pkg.isEmpty()) {
             sb.append(pkg).append('.');
         }
-        for (int i = 0; i < segments.length; i++) {
+        for (int i = 0; i < chain.length; i++) {
             if (i > 0) {
                 sb.append('.');
             }
-            sb.append(safeSimpleName(segments[i]));
+            sb.append(chain[i]);
         }
         return sb.toString();
     }
