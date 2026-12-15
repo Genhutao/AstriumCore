@@ -53,6 +53,7 @@ MERGE_REPORT="$MAP_DIR/merge-report.json"
 TOOLS="$ROOT/tools/server-bench/fabric-mapping"
 GEN_SRC="$ROOT/tools/codegen/gen-nms/src/gen_nms"
 DISPATCH_SPEC="$ROOT/tools/codegen/gen-nms/dispatch/curated-methods.txt"
+CTOR_TOOL="$ROOT/tools/codegen/gen-nms/ctor_plan.py"
 
 say() { printf '\n== %s ==\n' "$*"; }
 need() { [ -e "$1" ] || { echo "missing input: $1" >&2; exit 2; }; }
@@ -72,6 +73,11 @@ if [ "${REBUILD_MAPPING:-0}" = "1" ] || [ ! -f "$MERGED_TINY" ] || [ ! -f "$MERG
 else
   echo "reusing $MERGED_TINY (set REBUILD_MAPPING=1 to regenerate)"
 fi
+
+# ------------------------------------------------------------------ [1b] ctor plan
+say "[1b/6] real parameterized constructor plan from server jar bytecode"
+"$PY" "$(winpath "$CTOR_TOOL")" "$(winpath "$SERVER_JAR")" "$(winpath "$MERGED_TINY")" \
+  "$(winpath "$OUT_ROOT/ctor-plan.tsv")" | tee "$OUT_ROOT/ctor-plan.log"
 
 # ------------------------------------------------------------------ [2] generator
 say "[2/6] compile gen-nms generator"
@@ -93,6 +99,7 @@ mkdir -p "$OUT_ROOT/source-intermediary"
   --carrier-slot net/minecraft/world/level/block/state/BlockState:stateId \
   --carrier-slot net/minecraft/world/level/block/Block:blockIndex \
   --dispatch-spec "$(winpath "$DISPATCH_SPEC")" \
+  --ctor-plan "$(winpath "$OUT_ROOT/ctor-plan.tsv")" \
   --dispatch-out "$OUT_ROOT_W/cpp" > "$OUT_ROOT/generate.log" 2>&1
 grep -v 'shadow cell width conflict' "$OUT_ROOT/generate.log" \
   | grep -E 'mapping classes|enum bridges|pruned enum|carrier slots|dispatch table|dispatch spec|namespace intermediary|shadow layout|done'

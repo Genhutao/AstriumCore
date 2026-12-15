@@ -104,3 +104,19 @@ python -B tools/server-bench/redstone_round2_probe.py
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
 ```
 重型模组命令与环境（树/表/宿主/日志路径）见 `2026-12-15-heavy-init-round2.md` §2。
+
+## 6. 后续更新（2026-12-15 23:00）：重型模组第三轮 + worldplay 审查修复
+
+- **重型模组第三轮**（`2026-12-15-heavy-init-round3.md`）：真实带参构造器生成（4,569 个 / 3,947 类）+
+  生成器静态 Codec/StreamCodec 初始化 + 186 条新 `java_native` + 重型运行 classpath 补全真实库
+  （netty/guava/gson/slf4j/brigadier/fastutil）。结果：**strict 根 init 0/19 → 2/19**
+  （`roadweaver`、`decocraft`）；`geckolib` 依赖 strict 初始化成功；large **95 loaded / 63 init / 32 failed**
+  （基线 51/44）；mixin 118。17/19 根仍未初始化（10 UOE/reference-param、5 静态注册表/常量 null、
+  1 缺类、1 AutoCodec ClassCast），仍不可宣称"可玩"。
+- **worldplay 独立审查修复**（commit `b4b6098` + `3268419`）：lava、火耗材、叶 distance、重力叠层、
+  作物 farmland 支撑、无限水源、非碰撞方块替换、树苗泥土支撑 + `sky_bright` 光照近似；
+  生产默认每段 3 采样 + watch 关闭。`worldsim_probe.py` **21/21 PASS**、`p0_verify.py` 13/13、
+  worldsim 二次只读复核 `review3.py` 7 项符合预期；functional op 41/41、nonop 32/32；
+  redstone_probe 24/24 + oracle golden 72/72/components 59/59（15line 18.70µs / 100elem 122.10µs，
+  对比红石基线 18.20/117.30 仅 +0.50/+4.80µs）；mob_probe 13/13、redstone_round2 50/50。
+  残留：lava 不干涸/水岩浆无 stone-obsidian 反应、水仍 1 tick 铺满、草被石盖不 fade、光照为列近似等（见 worldsim §8.4）。

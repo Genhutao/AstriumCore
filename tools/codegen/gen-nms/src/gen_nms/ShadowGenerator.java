@@ -110,6 +110,8 @@ public final class ShadowGenerator {
          * never read back by the generator.
          */
         Path dispatchReport;
+        /** real parameterized constructor plan TSV (see tools/codegen/gen-nms/ctor_plan.py). */
+        Path ctorPlan;
         /**
          * enum-bridged classes (canonical slash name, repeatable): the Java tree emits a real
          * {@code enum} constant set with ordinals identical to the server enum, and the dispatch
@@ -186,7 +188,9 @@ public final class ShadowGenerator {
                 "                          ordinals across the dispatch ABI (canonical slash name; repeatable;",
                 "                          requires --classfile-index; the class must also be --include'd)",
                 "  --carrier-slot <c>:<m>  add an extra int shadow slot <m> to generated class <c> and emit",
-                "                          shadow<Member>()/shadow<Member>(int) accessors (repeatable)");
+                "                          shadow<Member>()/shadow<Member>(int) accessors (repeatable)",
+                "  --ctor-plan <file>      real parameterized constructor plan TSV from ctor_plan.py",
+                "                          (<intermediary slash class>\\t<param Java types>\\t<field=argN;...>)");
     }
 
     private static Config parseArgs(String[] args) {
@@ -238,6 +242,8 @@ public final class ShadowGenerator {
                 cfg.enumBridges.add(need(args, ++i, a));
             } else if (a.equals("--carrier-slot")) {
                 cfg.carrierSlots.add(need(args, ++i, a));
+            } else if (a.equals("--ctor-plan")) {
+                cfg.ctorPlan = Paths.get(need(args, ++i, a));
             } else if (a.equals("--help") || a.equals("-h")) {
                 throw new UsageException("help requested");
             } else if (a.startsWith("--")) {
@@ -1846,8 +1852,61 @@ public final class ShadowGenerator {
 
     // ------------------------------------------------------------------ main pipeline
 
+    /** One real parameterized constructor generated from the server jar bytecode plan. */
+    private static final class CtorSpec {
+        final String[] paramTypes;
+        final String[] assigns; // "field=argN"
+
+        CtorSpec(String[] paramTypes, String[] assigns) {
+            this.paramTypes = paramTypes;
+            this.assigns = assigns;
+        }
+    }
+
+    /** constructor plan keyed by emitted intermediary slash class name (nested uses '$'). */
+    private static Map<String, List<CtorSpec>> CTOR_PLAN = Collections.emptyMap();
+
+    /**
+     * Load the TSV produced by tools/codegen/gen-nms/ctor_plan.py. Each line:
+     * {@code <inter class>\t<comma-separated Java param types>\t<field=argN;...>}.
+     * The generated body allocates via super(instanceBytes) and performs the direct
+     * parameter stores observed in the real constructor (or same-type inherited
+     * field fallback when the real body only chains super(...)).
+     */
+    private static void loadCtorPlan(Path path) throws IOException {
+        if (!Files.isReadable(path)) {
+            throw new UsageException("--ctor-plan not readable: " + path);
+        }
+        Map<String, List<CtorSpec>> plan = new LinkedHashMap<String, List<CtorSpec>>();
+        int ctors = 0;
+        for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+            if (line.isEmpty() || line.charAt(0) == '#') {
+                continue;
+            }
+            String[] cols = line.split("\t", -1);
+            if (cols.length < 2 || cols[0].isEmpty()) {
+                continue;
+            }
+            String[] types = cols[1].isEmpty() ? new String[0] : cols[1].split(",");
+            String[] assigns = cols.length >= 3 && !cols[2].isEmpty() ? cols[2].split(";") : new String[0];
+            List<CtorSpec> list = plan.get(cols[0]);
+            if (list == null) {
+                list = new ArrayList<CtorSpec>();
+                plan.put(cols[0], list);
+            }
+            list.add(new CtorSpec(types, assigns));
+            ++ctors;
+        }
+        CTOR_PLAN = plan;
+        System.out.println("[gen] ctor plan loaded: " + path + "  classes=" + plan.size()
+                + "  constructors=" + ctors);
+    }
+
     private static void run(Config cfg) throws Exception {
         long t0 = System.currentTimeMillis();
+        if (cfg.ctorPlan != null) {
+            loadCtorPlan(cfg.ctorPlan);
+        }
         // 1. parse + merge mapping files
         MappingSet set = null;
         for (String file : cfg.mappingFiles) {
@@ -3102,6 +3161,37 @@ public final class ShadowGenerator {
             sb.append(pad).append("    public static ").append(selfSourceName).append(" shadowOf(long ptr) {\n");
             sb.append(pad).append("        return ptr == 0L ? null : new ").append(selfSourceName).append("(ptr);\n");
             sb.append(pad).append("    }\n\n");
+            // ---- real parameterized constructors (from server-jar bytecode plan) ----
+            // Body = same allocation as the default ctor + direct parameter->field stores
+            // observed in the real constructor bytecode (or inherited same-type field when
+            // the real body only chains super(...)).  Derived/computed fields are NOT
+            // reproduced; limitations are documented in docs/audits/2026-12-15-heavy-init-round2.md.
+            List<CtorSpec> planCtors = CTOR_PLAN.get(c.name(ns));
+            if (planCtors != null) {
+                for (CtorSpec spec : planCtors) {
+                    sb.append(pad).append("    public ").append(simple).append("(");
+                    for (int ci = 0; ci < spec.paramTypes.length; ci++) {
+                        if (ci > 0) {
+                            sb.append(", ");
+                        }
+                        sb.append(spec.paramTypes[ci]).append(" arg").append(ci);
+                    }
+                    sb.append(") {\n");
+                    sb.append(pad).append("        super(").append(instanceBytes).append(");\n");
+                    for (String assign : spec.assigns) {
+                        if (assign.isEmpty()) {
+                            continue;
+                        }
+                        int eq = assign.indexOf('=');
+                        if (eq <= 0) {
+                            continue;
+                        }
+                        sb.append(pad).append("        this.").append(assign.substring(0, eq))
+                                .append(" = ").append(assign.substring(eq + 1)).append(";\n");
+                    }
+                    sb.append(pad).append("    }\n\n");
+                }
+            }
             if (SINGLETON_TARGETS.contains(c.canonicalName)) {
                 // A java_native `singleton:` rule points at this class: the shadow layer models
                 // exactly one host world, so every caller must observe the same instance (the
@@ -3174,9 +3264,15 @@ public final class ShadowGenerator {
             if (c.deprecated || f.deprecated) {
                 sb.append(pad).append("    ").append("@Deprecated\n");
             }
+            // static Codec / MapCodec / StreamCodec constants: emit a REAL initializer at the
+            // declaration instead of null (generated interfaces make static fields implicitly
+            // final, so reflection seeding is impossible).  Values: Codec.STRING, MapCodec.unit(null),
+            // and a concrete StreamCodec shadow object (class_10185._1); actual data codec shapes /
+            // wire encode-decode are NOT emulated (documented in heavy-init-round2.md).
+            final String codecInit = codecFieldInitializer(type);
             if (isInterface) {
                 sb.append(pad).append("    public static ").append(type).append(' ').append(fname)
-                        .append(" = ").append(defaultValue(type)).append(";\n");
+                        .append(" = ").append(codecInit != null ? codecInit : defaultValue(type)).append(";\n");
                 stats.fields++;
                 continue;
             }
@@ -3193,7 +3289,11 @@ public final class ShadowGenerator {
             if (f.isStatic) {
                 sb.append("static ");
             }
-            sb.append(type).append(' ').append(fname).append(";\n");
+            sb.append(type).append(' ').append(fname);
+            if (f.isStatic && codecInit != null) {
+                sb.append(" = ").append(codecInit);
+            }
+            sb.append(";\n");
             stats.fields++;
             if (!isInterface && !enumShell) {
                 emitFieldAccessors(set, c, f, ns, sb, pad + "    ", type, fname, stats, classAccessorPlan,
@@ -5155,6 +5255,20 @@ public final class ShadowGenerator {
      * declaration and every reference agree, including chained anonymous classes whose
      * sanitized names would otherwise repeat an enclosing class name (JLS 8.1 forbids that).
      */
+    /** Real initializer expression for static codec constants (null = keep default). */
+    private static String codecFieldInitializer(String type) {
+        if ("com.mojang.serialization.Codec".equals(type)) {
+            return "com.mojang.serialization.Codec.STRING";
+        }
+        if ("com.mojang.serialization.MapCodec".equals(type)) {
+            return "com.mojang.serialization.MapCodec.unit(null)";
+        }
+        if ("net.minecraft.class_9139".equals(type)) {
+            return "new net.minecraft.class_10185._1()";
+        }
+        return null;
+    }
+
     private static String emittedSimpleName(String targetName) {
         String clsPart = simpleName(targetName);
         String[] chain = MappingSet.safeClassNameChain(clsPart);

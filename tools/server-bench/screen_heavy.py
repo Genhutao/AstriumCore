@@ -63,8 +63,13 @@ def prepare():
         deps = (ROOT/'tools/codegen/deps-cp.txt').read_text(encoding='utf-8').strip().strip('"')
         lib_root = Path(os.environ.get('ASTRIUM_MC_LIBRARIES', 'J:/MC-chajian/_testserver/libraries'))
         extra = []
-        for group in ('datafixerupper', 'logging', 'authlib'):
-            extra.extend(sorted(str(p) for p in (lib_root/'com/mojang'/group).glob('**/*.jar')))
+        # Real Fabric/Paper server runtime libraries (not just MC's own): netty for
+        # networking, guava/gson/fastutil/slf4j/brigadier for mod+DFU code.  Read-only
+        # discovery from _testserver/libraries; missing groups are skipped.
+        for group in ('com/mojang/datafixerupper', 'com/mojang/logging', 'com/mojang/authlib',
+                      'com/mojang/brigadier', 'io/netty', 'com/google/guava',
+                      'com/google/code/gson', 'org/slf4j', 'it/unimi/dsi/fastutil'):
+            extra.extend(sorted(str(p) for p in (lib_root/group).glob('**/*.jar')))
         if extra:
             deps = deps + ';' + ';'.join(extra)
         (wd/'tools/codegen/deps-cp.txt').write_text(deps, encoding='utf-8')
