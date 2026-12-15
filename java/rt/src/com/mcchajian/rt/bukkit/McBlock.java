@@ -204,6 +204,7 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
             // 同值写不广播（Paper setBlockState 只在真的变化时 sendBlockUpdated），
             // 因此这里不会产生"重复/空包"。
             if (previous != state) {
+                NativeBridge.queueEngineChange(x, y, z, previous, state);
                 broadcastBlockUpdate(x, y, z, state);
             }
             return true;

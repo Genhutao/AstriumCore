@@ -5341,6 +5341,10 @@ void play_light_flush(struct mc_chunk_store* store, std::uint64_t tick_index,
             (void)mc_world_updates_notify(change.x, change.y, change.z,
                                           change.old_state, change.new_state);
         }
+        // Redstone placement/QC/cache notifications for every committed tick-boundary
+        // change (network place/break, /setblock, /fill, plugin setType).
+        mc_redstone_on_world_change(change.x, change.y, change.z,
+                                    change.old_state, change.new_state);
         if (changes_light(change)) {
             if (light_count != i) batch[light_count] = change;
             ++light_count;

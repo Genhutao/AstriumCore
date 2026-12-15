@@ -91,6 +91,7 @@
 #include "../world/bans.h"       // L-P1-04：封禁 / IP 封禁 / 白名单（登录拦截，纯内存查表）
 #include "../world/playerdata.h"  // L-P1-04：玩家存档（进服读 / 退服写）
 #include "../world/worldtime.h"  // 世界时间/天气状态机（宿主单写；本文件只读快照）
+#include "../world/redstone.h"   // 容器内容变化 → 相邻比较器刷新（红石读数）
 
 // 原生玩家事件（v1.2）：网络层在"进 PLAY / 移动被接受 / 断开"三处把真实 entity_id +
 // 玩家名 + 真实坐标上报宿主（astrium_host_player_join/move/leave）。astrium 加载器编译
@@ -1443,6 +1444,11 @@ jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
             log_net_hot("container click commit failed: %s", e.what());
             return JNI_FALSE;
         }
+        // Redstone comparator readout: container content changed -> notify adjacent
+        // comparators (vanilla Level.updateNeighbourForOutputSignal).  This runs on the
+        // connection thread; queue for the tick thread's pump.
+        mc_redstone_queue_container_change(request->position.x, request->position.y,
+                                           request->position.z);
     }
     request->committed = true;
     return JNI_TRUE;
@@ -15108,6 +15114,9 @@ static void play_furnace_tick() {
     if (mc::containers::tick_furnaces(store, changes) <= 0) return;
     const auto slots = play_slots_snapshot_all();
     for (const auto& change : changes) {
+        // Furnace item/timer changes change the analog output; refresh adjacent comparators.
+        mc_redstone_notify_container_change(change.position.x, change.position.y,
+                                            change.position.z);
         if (change.lit_changed) {
             (void)broadcast_play_block_update(change.position.x, change.position.y,
                                               change.position.z, change.block_state);

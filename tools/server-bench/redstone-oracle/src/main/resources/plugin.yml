@@ -1,0 +1,6 @@
+name: RedstoneOracle
+version: '1.0.0'
+main: com.mcchajian.rsoracle.RedstoneOracle
+api-version: '1.21'
+description: Redstone oracle metadata/scene probe
+author: PC

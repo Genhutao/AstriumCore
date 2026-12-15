@@ -99,6 +99,14 @@ public final class NativeBridge {
     public static native void queueBlockUpdate(int x, int y, int z, int state);
 
     /**
+     * Notify the block-update/light/redstone tick pipeline about a Java-side store
+     * write (StoreView fast path or storeSet): queues the old→new change for the next
+     * tick's neighbour notifications and light rebuild.  Called by {@code McBlock}
+     * after a committed {@code /setblock}/{@code /fill}/plugin write.
+     */
+    public static native void queueEngineChange(int x, int y, int z, int oldState, int newState);
+
+    /**
      * {@code ()I} —— P0 持久化：把权威 store 的<b>脏区块</b>落盘
      * （worldsave 事务写回：只写脏区块、其余槽位逐字节保留、.tmp + fsync + rename
      * 原子替换；与停服清理链调用的是同一条路径）。

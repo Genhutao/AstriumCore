@@ -1846,6 +1846,19 @@ void JNICALL mc_jni_queueBlockUpdate(JNIEnv*, jclass, jint x, jint y, jint z, ji
     }
 }
 
+// Java StoreView / command writes (/setblock, /fill, plugin setType) bypass the C++
+// play_store_write_block path; queue the old->new change into the same tick-thread
+// pending ring so neighbour notifications (blockupdates engine), light rebuild and
+// redstone on_world_change all observe the write.  Must run on the tick thread or
+// before the tick drain; play_light_mark_change is ring/mutex protected.
+void JNICALL mc_jni_queueEngineChange(JNIEnv*, jclass, jint x, jint y, jint z,
+                                      jint old_state, jint new_state) {
+    if (old_state >= 0 && old_state <= 0xFFFF && new_state >= 0 && new_state <= 0xFFFF) {
+        mc::net::play_light_mark_change(x, y, z, static_cast<std::uint32_t>(old_state),
+                                        static_cast<std::uint32_t>(new_state));
+    }
+}
+
 void JNICALL mc_jni_setPlayPluginChannels(JNIEnv* env, jclass, jobjectArray channels) {
     MC_JNI_GUARD_BEGIN
     if (channels == nullptr) return;
@@ -2432,6 +2445,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("storeApplySilent"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeApplySilent)},
         {const_cast<char*>("storeRollback"), const_cast<char*>("(IIIII)I"), to_jni_fn(&mc_jni_storeRollback_host)},
         {const_cast<char*>("queueBlockUpdate"), const_cast<char*>("(IIII)V"), to_jni_fn(&mc_jni_queueBlockUpdate)},
+        {const_cast<char*>("queueEngineChange"), const_cast<char*>("(IIIII)V"), to_jni_fn(&mc_jni_queueEngineChange)},
         {const_cast<char*>("entitySpawn"), const_cast<char*>("(IDDDD)I"), to_jni_fn(&mc_jni_entitySpawn)},
         {const_cast<char*>("entityDamage"), const_cast<char*>("(ID)I"), to_jni_fn(&mc_jni_entityDamage)},
         {const_cast<char*>("entitySetHealth"), const_cast<char*>("(ID)V"), to_jni_fn(&mc_jni_entitySetHealth)},

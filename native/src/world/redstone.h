@@ -1,70 +1,59 @@
 // ============================================================================
-//  最小可用红石体系（G2）—— 在既有方块刻引擎（world/blockupdates）之上加"规则"
+//  完整红石体系（G2→2026-12-15）—— 在既有方块刻引擎（world/blockupdates）之上加"规则"
 //
 //  设计原则（铁律：不伪造、数据溯源到权威）：
-//    * 引擎（blockupdates）不重写：只新增多规则槽 + 绝对到期 tick 排刻（纯增量），
-//      本模块把红石行为注册成规则；
-//    * 所有算法/参数来自 paper-1.21.11.jar 反汇编（net.minecraft.world.level
-//      .block.RedStoneWireBlock / redstone.RedstoneWireEvaluator /
-//      DefaultRedstoneWireEvaluator / SignalGetter / RedstoneLampBlock /
-//      LeverBlock / ButtonBlock / RedstoneTorchBlock / PoweredBlock），
-//      并已用真实 Paper 1.21.11 服务端（build/tmp/redstone/oracle_*.py）对拍；
-//    * state id 映射来自 reference/mcdata/blocks.json 生成的注册表（混合进制
-//      编解码，doc: docs/contracts/registry-state-v1.md），安装期做往返自检，
-//      不自洽就**拒绝安装**（绝不安装假规则）。
+//    * 引擎（blockupdates）不重写：本模块把红石行为注册成规则；
+//    * 算法/参数来自 J:/MC-chajian/build/tmp/decompiled（Paper 1.21.11 反编译 NMS）与
+//      真实 Paper 1.21.11 服务端 oracle（tools/server-bench/redstone-oracle/）；
+//    * state id 映射来自注册表（混合进制编解码），安装期做往返自检与元数据摘要校验，
+//      不自洽就**拒绝安装**（绝不安装假规则）；
+//    * 方块元数据（piston 推力反应 / block-entity / 六向 face-sturdy FULL+CENTER）
+//      来自 Paper 运行时探针 build/redstone-oracle/block_meta.txt（tools/server-bench/
+//      redstone-oracle/run_oracle.py meta），嵌入为表并用名字哈希校验顺序。
 //
-//  权威参数（反汇编实测，全部有出处）：
-//    - REDSTONE_MAX_LEVEL = 15，每格衰减 1（Redstone.SIGNAL_MAX / MASK=15；
-//      DefaultRedstoneWireEvaluator.calculateTargetStrength 与
-//      RedstoneWireEvaluator.getIncomingWireSignal 的 max(0, max-1)）；
-//    - 红石线相邻电源 = 15；随后每格 -1；0 停止（15 格传播距离）；
-//    - 红石线功率计算 = max(getBestNeighborSignal(15 短路),
-//      getIncomingWireSignal)，而 getBestNeighborSignal 期间红石线自身不发光
-//      （RedStoneWireBlock.shouldSignal=false）—— 所以"线→线"必须走衰减路径；
-//    - 连接形状 = RedStoneWireBlock.getConnectionState：先按 6 邻域缺失补 SIDE
-//      （上坡返回 UP），再叠加 vanilla 的"拐角补桩"规则（无南北连接 → 东西补
-//      SIDE；无东西连接 → 南北补 SIDE；dot 保持 dot）；
-//    - 红石线发射信号 getSignal：direction==DOWN → 0；UP → power；
-//      水平方向只有该侧连接（SIDE/UP）才给 power（RedStoneWireBlock.getSignal）；
-//    - 红石灯：收到 >=1 信号 → lit=true（立即）；失去信号 → scheduleTick(4)
-//      （RedstoneLampBlock.neighborChanged），4 tick 后 tick() 复核仍无信号才灭；
-//    - 拉杆：powered ? 15 : 0 对全部方向（LeverBlock.getSignal）；
-//      getDirectSignal 只在"连接的朝向"给 15（FaceAttachedHorizontalDirectionalBlock
-//      .getConnectedDirection：floor→UP / ceiling→DOWN / wall→FACING）；
-//    - 按钮：stone_button = 20 tick 复位、木质按钮 = 30 tick（Blocks 静态初始化
-//      new ButtonBlock(BlockSetType.STONE, 20, ...) / (OAK, 30, ...)）；
-//    - 红石火把/墙火把：lit && direction != UP (墙火把是 != FACING) → 15；
-//      getDirectSignal 只有 DOWN 方向给 15（RedstoneTorchBlock / WallTorch）；
-//    - 红石块（PoweredBlock）：getSignal = 15 对全部方向。
+//  已实现（对照反编译逐条）：
+//    - 红石线：15 级衰减、连接形状（含上坡 UP、拐角补桩、trapdoor/hopper 支撑）、
+//      支撑掉落、右键 cross/dot 切换；
+//    - 红石灯：点亮立即 / 熄灭 4 tick 复核；
+//    - 拉杆/按钮：交互切换；按钮 stone=20 / wood=30 tick；失去支撑掉落；
+//    - 红石火把/墙火把：信号源与失去支撑掉落（**不做** lit 反相/烧毁，见下方遗留）；
+//    - 中继器：delay 1..4（=2/4/6/8 tick）、locked（侧向二极管输入）、定向输出、
+//      放置 tick 1、右键循环 delay、短脉冲展宽（DiodeBlock.tick 的补偿排刻）；
+//    - 比较器：compare/subtract、侧输入（非二极管：红石块/线功率/信号源强信号）、
+//      容器读数（mc::containers：chest/trapped_chest/furnace/blast_furnace/smoker，
+//      item 最大堆叠按 items.json 表；双箱/漏斗/发射器等容器未接 → 0，见遗留）、
+//      2 tick 延迟、输出信号缓存（无 BlockEntity 持久化，见遗留）、右键切模式；
+//    - 观察者：朝向检测（缓存 front 状态）→ 2 tick 脉冲（2 tick 高 + 2 tick 低）；
+//    - 活塞/粘性活塞：push 12 上限、不可推方块（obsidian/crying_obsidian/respawn_anchor/
+//      reinforced_deepslate/硬度 -1/block-entity/推力反应 BLOCK/PUSH_ONLY 方向）、
+//      DESTROY 方块破坏、slime/honey 粘连分支、收回（含粘性拉回）、准连接（QC）与
+//      强信号穿导体；**即时结算**（不建 moving_piston 2 tick 动画/移动方块实体）；
+//    - 光照：light_data.gen.h 已是 state 级 emission（lamp lit=15 / redstone torch=7），
+//      由既有 light.cpp/play_light_mark_change 生效（本模块只做探针验证）。
 //
-//  明确否决（**没做**，且绝不假装做了）：
-//    1. 中继器（repeater）：延迟档位 + 锁存/定向语义是一套独立状态机；本模块
-//       只把它当作"连接目标/信号源"参与红石线形状与信号查询（形状照 vanilla
-//       getConnectingSide 的 FACING 判定），但**不实现**它的电平/延迟/锁存。
-//    2. 比较器（comparator）：同上（容器读数、比较/减法模式、侧向输入全不做）。
-//    3. 观察者（observer）：朝向检测 + 2 tick 脉冲 + 需要方块更新事件流，不做；
-//       仅参与红石线 shouldConnectTo 的朝向判定。
-//    4. 活塞/粘性活塞：需要推动方块实体 + 移动中的方块实体/碰撞/动画，属于
-//       "方块实体搬运"的独立子系统，不做。
-//    5. 准连接性（quasi-connectivity）：不做（它只是活塞/投掷器/发射器的输入
-//       语义，活塞本身已否决）。
-//    6. 红石线的完整"爬墙/跨台阶"形状：只实现 vanilla getConnectingSide 的
-//       水平 + 简单上坡（UP 形状）；支撑面用 BlockRegistry SOLID 近似
-//       isFaceSturdy（完整方向性形状遮挡未建模）。
-//    7. 与流体/光照的交互：不做。
-//    8. 拉杆/按钮/火把的"失去支撑掉落"：不做（火把支撑已有 torch 规则；拉杆/
-//       按钮/墙火把的 attach 校验未实现，属已知遗留）。
-//    9. Bukkit PlayerInteractEvent / BlockRedstoneEvent：交互不派发 Bukkit 事件
-//       （事件管道只从 EV_BLOCK2/EV_BLOCK_PLACE 派生，Java 侧改动越出写域）。
-//   10. 红石灯/火把的**服务端光照发射**（state 级 emission）：light.cpp 的
-//       emission 表是 block 级（redstone_lamp emitLight=0），state 级 emission
-//       需要改 light.cpp（越出写域），本模块不做；客户端仍收到 lit=true 的
-//       真实 Block Update(0x08)。
+//  明确遗留（未做/降级，绝不假装做了）：
+//    1. 红石火把 lit 反相 + 8/60tick 烧毁 + 恢复：未实现（torch 只按当前 lit 状态当信号源；
+//       失去支撑会掉落）；常规红石 torch 支路按 lit 静态处理；
+//    2. moving_piston 动画/移动方块实体/活塞音效/BlockPistonExtend|RetractEvent：不做；
+//       活塞移动同一 tick 直接落终态（最终状态与原版一致；动画中间态没有）；
+//       被 DESTROY 的方块直接消失（不产生掉落实体/掉落物）；
+//    3. 比较器输出信号无 BlockEntity 持久化：跨重启/重载后按输入即时重算（缓存表仅在进程内）；
+//       双箱、漏斗、发射器/投掷器、酿造台、唱片机等 analog 源未接（只接 mc::containers 支持的
+//       chest/trapped_chest/furnace/blast_furnace/smoker）；物品展示框 analog 未接；
+//    4. 方向性/状态级 face-sturdy：元数据表按**默认 state** 采样；slab/stairs/trapdoor 等
+//       状态改变时支撑面差异未逐 state 建模（完整方块/hopper/trapdoor 已按默认态精确）；
+//    5. Bukkit 事件：PlayerInteractEvent（右键红石元件）与 BlockRedstoneEvent 未派发
+//       —— 事件管道在 Java 侧（Bootstrap.java）从 EV_BLOCK/EV_BLOCK_PLACE 派生，新增事件
+//       类型需改 Java（不在本任务写域，已记录交接 lead）；不伪造任何 Bukkit 事件；
+//    6. 其它电源：压力板/绊线/阳光传感器/探测铁轨/标靶/避雷针/陷阱箱等仍只作为"线连接形状"
+//       的目标（source 列表），不产生信号（0）；
+//    7. 活塞推方块实体/可移动 BE、移动中的方块（moving_piston）参与碰撞/光照：不做；
+//       拉杆/按钮/墙火把失去支撑的掉落也不产生掉落物。
 //
 //  线程模型：规则/排刻只在 tick 线程（blockupdates 引擎）；玩家右键交互发生在
-//  连接线程 —— 它只做 (a) store 写（apply_silent + 与网络层同一把 store 写锁）、
-//  (b) 压入无锁以外的小环形（本模块内部 mutex），由 tick 线程的
-//  mc_redstone_tick_pump() 消费并排"20 tick 后按钮复位"的绝对到期刻。
+//  连接线程 —— 只做 store 读/状态计算，并通过小环形（mutex）把按钮复位/比较器同 tick
+//  刷新交给 tick 线程的 mc_redstone_tick_pump()。世界变更（含引擎写回）经
+//  mc_redstone_on_world_change 通知本模块（缓存/活塞 QC），由 tick 线程调用。
 // ============================================================================
 #pragma once
 
@@ -79,7 +68,14 @@ struct mc_chunk_store;
 // 延迟刻 kind（引擎只透传，解释权在本模块）。
 enum : uint32_t {
     MC_REDSTONE_KIND_BUTTON_RELEASE = 1u, // 按钮到点复位
-    MC_REDSTONE_KIND_LAMP_OFF_CHECK = 2u  // 红石灯关断复核（vanilla 4 tick 延迟）
+    MC_REDSTONE_KIND_LAMP_OFF_CHECK = 2u, // 红石灯关断复核（vanilla 4 tick 延迟）
+    MC_REDSTONE_KIND_REPEATER_TICK = 3u,  // 中继器延迟刻（delay*2 tick）
+    MC_REDSTONE_KIND_COMPARATOR_TICK = 4u,// 比较器延迟刻（2 tick；交互切模式也同 kind）
+    MC_REDSTONE_KIND_OBSERVER_TICK = 5u,  // 观察者 2 tick 脉冲
+    MC_REDSTONE_KIND_PISTON_CHECK = 6u,   // 活塞 checkIfExtend（放置/QC/相邻更新）
+    MC_REDSTONE_KIND_PISTON_WRITE = 7u,   // 活塞移动计划落盘（兜底排刻；计划表优先）
+    MC_REDSTONE_KIND_LAMP_ON_CHECK = 8u,  // 灯放置后立即响应已存在信号（原版 getStateForPlacement lit）
+    MC_REDSTONE_KIND_HOPPER_CHECK = 9u    // 漏斗放置/被移动后重算 enabled（HopperBlock.onPlace/checkPoweredState）
 };
 
 // 安装红石规则（在 mc_world_updates_init + 火把支撑规则之后调用）。
@@ -93,10 +89,12 @@ int mc_redstone_install(struct mc_chunk_store* store);
 int mc_redstone_is_ready(void);
 
 // 右键交互（连接线程调用）：
-//   拉杆 → powered 取反；按钮 → 若未按下则按下并登记 20 tick 复位。
+//   拉杆 → powered 取反；按钮 → 若未按下则按下并登记 20(stone)/30(wood) tick 复位；
+//   中继器 → delay 1→2→3→4→1；比较器 → mode compare↔subtract（并触发同 tick 刷新）；
+//   红石线（cross/dot）→ 形状切换。
 //   返回 1 = 该坐标是可交互红石元件且已消费本次右键（*out_new = 切换后的 state，
-//   可能等于原 state：按钮已按下时 vanilla 也是"消费但不动作"）；
-//   返回 0 = 不是拉杆/按钮（调用方按原来的"放块"路径处理）。
+//   可能等于原 state：按钮已按下/线形状不可变时 vanilla 也是"消费但不动作"）；
+//   返回 0 = 不是可交互红石元件（调用方按原来的"放块"路径处理）。
 int mc_redstone_interact(struct mc_chunk_store* store, int x, int y, int z,
                          uint32_t* out_new);
 
@@ -114,6 +112,14 @@ typedef struct mc_redstone_stats {
     uint64_t button_releases;   // 按钮复位写回次数
     uint64_t button_presses;    // 交互按下次数
     uint64_t interact_lever;    // 拉杆切换次数
+    uint64_t repeater_writes;   // 中继器状态写回次数（含 locked/powered）
+    uint64_t comparator_writes; // 比较器状态写回次数
+    uint64_t observer_writes;   // 观察者状态写回次数
+    uint64_t piston_extend;     // 活塞伸出次数
+    uint64_t piston_retract;    // 活塞收回次数
+    uint64_t support_drops;     // 失去支撑掉落次数（线/拉杆/按钮/火把等）
+    uint64_t interact_repeater; // 中继器右键调延迟次数
+    uint64_t interact_comparator; // 比较器右键切模式次数
     uint32_t press_pending;     // 尚未被 tick 泵消费的按下登记数
 } mc_redstone_stats;
 void mc_redstone_stats_get(mc_redstone_stats* out);
@@ -132,6 +138,28 @@ void mc_redstone_stats_get(mc_redstone_stats* out);
 //  返回 0 成功；-1 未安装 / store 为空 / 坐标未装载。
 // ---------------------------------------------------------------------------
 int mc_redstone_seed_net_demo(struct mc_chunk_store* store);
+
+// ---------------------------------------------------------------------------
+//  世界变更通知（tick 线程；连接线程的变更由 play_light_flush 批量通知）：
+//  维护观察者 front 缓存、已知活塞表 + QC 重算排入、比较器输出缓存失效。
+//  任何方块状态经权威写路径变化后调用；重复调用/未知坐标安全 no-op。
+// ---------------------------------------------------------------------------
+void mc_redstone_on_world_change(int x, int y, int z, uint32_t old_state,
+                                 uint32_t new_state);
+
+// 容器内容变化通知：复刻 Level.updateNeighbourForOutputSignal —— 对水平四向相邻
+// （或其后方隔着导体的第二格）比较器执行一次 checkTickOnNeighbor（输出/缓存/供电
+// 将变化 → 排 current_tick+2 的 COMPARATOR_TICK）。没有这条通知，箱子/熔炉内容变化
+// 后比较器输出不会刷新（只在下一次方块变化时刷新）。
+//   - mc_redstone_notify_container_change：tick 线程直接调用（熔炉 tick / 探针）。
+//   - mc_redstone_queue_container_change：任意线程登记（连接线程的容器点击 commit）；
+//     由 mc_redstone_tick_pump 在 tick 线程消费后按同一逻辑排刻。
+void mc_redstone_notify_container_change(int x, int y, int z);
+void mc_redstone_queue_container_change(int x, int y, int z);
+
+// 探针辅助：在给定坐标安全写入 state 并通知引擎 + 本模块（探针/测试用，返回 0 成功）。
+int mc_redstone_probe_set(struct mc_chunk_store* store, int x, int y, int z,
+                          uint32_t state);
 
 // 验收探针（宿主 env 门控调用）：在 store 的已装载区块里搭场景跑规则，
 // 打印 [redstone-probe] 行（场景状态 + 性能），并把改过的格子恢复原状。

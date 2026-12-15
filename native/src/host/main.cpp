@@ -939,6 +939,9 @@ void host_bu_observer(void* obs_ctx, int x, int y, int z, uint32_t old_state,
     if (g_tick_wiring.store == nullptr) {
         return;
     }
+    // Redstone placement/QC/cache notifications for engine writes (wire/lamp/torch/
+    // repeater/comparator/observer/piston rules write through this observer).
+    mc_redstone_on_world_change(x, y, z, old_state, new_state);
     mc::net::play_broadcast_block_update(x, y, z, new_state);       // 0x08
     if (g_tick_wiring.dedup_wire) {
         static const int wire = mc_reg_find_block("redstone_wire");
