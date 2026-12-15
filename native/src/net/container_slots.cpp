@@ -384,6 +384,13 @@ void Planner::click(Click click) noexcept {
     }
     const SlotAddress address = menu_address(snapshot_, click.slot);
     if (crafting_result(address)) {
+        if (click.type == ClickType::quick_move && !at(address).stack.empty() &&
+            known(at(address).stack)) {
+            // Shift-clicking the crafting result is the one cursor-free take path.
+            // The menu caller owns recipe accounting (consume one of each grid stack).
+            quick_move(click.slot, address);
+            return;
+        }
         if (!at(address).stack.empty()) rejection_ = Rejection::crafting_result;
         return;
     }

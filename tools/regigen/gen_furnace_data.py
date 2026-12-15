@@ -96,9 +96,9 @@ def main() -> int:
         'struct TagRow { const char* tag; const char* item; };',
         'constexpr TagRow kSmeltTag[] = {',
     ]
-    for tag in smelt_tags:
-        for item in sorted(tag_members[tag]):
-            lines.append(f'    {{"{tag}", "{item}"}},')
+    for tag in sorted(tags):
+        for name in sorted(tags[tag]):
+            lines.append(f'    {{"{tag}", "minecraft:{name}"}},')
     lines += [
         '};',
         '}  // namespace',
@@ -113,13 +113,19 @@ def main() -> int:
         '    return 0;',
         '}',
         '',
-        'int furnace_item_in_smelt_tag(const char* tag, const char* item) {',
+        'int furnace_item_in_tag(const char* tag, const char* item) {',
         '    if (tag == nullptr || item == nullptr) return 0;',
         '    if (tag[0] == \'#\') ++tag;',
+        '    const char* colon = std::strchr(tag, \':\');',
+        '    if (colon != nullptr) tag = colon + 1;',
         '    for (const auto& row : kSmeltTag) {',
         '        if (std::strcmp(row.tag, tag) == 0 && std::strcmp(row.item, item) == 0) return 1;',
         '    }',
         '    return 0;',
+        '}',
+        '',
+        'int furnace_item_in_smelt_tag(const char* tag, const char* item) {',
+        '    return furnace_item_in_tag(tag, item);',
         '}',
         '',
         'const char* furnace_item_name_by_id(int item_id) {',
@@ -140,12 +146,12 @@ def main() -> int:
         '',
         '}  // extern "C"',
         '',
-        f'// stats: fuel_items={len(fuel)} smelt_tag_items={sum(len(v) for v in tag_members.values())}',
+        f'// stats: fuel_items={len(fuel)} tag_rows={sum(len(v) for v in tags.values())} smelt_tag_items={sum(len(v) for v in tag_members.values())}',
         '',
     ]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text('\n'.join(lines), encoding='utf8', newline='\n')
-    print(f'wrote {args.out} fuel_items={len(fuel)} smelt_tag_items={sum(len(v) for v in tag_members.values())}')
+    print(f'wrote {args.out} fuel_items={len(fuel)} tag_rows={sum(len(v) for v in tags.values())}')
     return 0
 
 

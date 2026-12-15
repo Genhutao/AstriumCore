@@ -13,6 +13,9 @@ int furnace_fuel_ticks(const char* item, int* out_ticks);
 // (#minecraft:logs_that_burn, #minecraft:smelts_to_glass, #minecraft:leaves).
 int furnace_item_in_smelt_tag(const char* tag, const char* item);
 
+// Generic item-tag membership ("#minecraft:planks" or "minecraft:planks" or "planks").
+int furnace_item_in_tag(const char* tag, const char* item);
+
 // Network item registry id (1..1504) -> "minecraft:<name>"; nullptr when unknown.
 const char* furnace_item_name_by_id(int item_id);
 int furnace_item_id_by_name(const char* item);
