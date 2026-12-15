@@ -46,6 +46,13 @@ furnace tick: pos=(0,-59,0) lit 1402->1401 cook 199/200->0/200 slots_changed=1 b
     `0x13` 进度；产出/槽变时用该玩家 `InventoryEntityScope` 重取背包并发送 `0x12` 权威重同步；
   - 修正 tick 线程读背包未设 `InventoryEntityScope` 会读到默认玩家背包的缺陷。
 
+## 跨重启持久化（`tools/server-bench/furnace_persistence_probe.py`，5/5 PASS）
+
+- 首轮：放熔炉、raw_iron 入输入槽、coal 点火，烧约 80 tick 后关窗退服；宿主优雅退出（写回 block-entity）。
+- 重启同一世界：重新打开熔炉，初始 `0x13` 显示 `lit=1520/1600`、`cook=81/200`、输入槽 `raw_iron×1`；
+  继续烧炼后输出 `iron_ingot×1`（`build/furnace-persist/result.json`、`host.log`）。
+- 探针 `0x13` 解析已修正为协议真实字段（VarInt window + i16 property + i16 value，大端）。
+
 ## 已知边界
 
 - 快速移动用 shift-click（mode=1）验证；光标 pickup/place（mode=0，`allow_cursor`）仍未开启，

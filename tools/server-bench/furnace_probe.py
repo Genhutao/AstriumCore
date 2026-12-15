@@ -135,8 +135,8 @@ def main() -> int:
                 if p[0] == 0x13:
                     off2 = 0
                     w, off2 = read_vi(p[1], off2)
-                    prop, off2 = read_vi(p[1], off2)
-                    val, off2 = read_vi(p[1], off2)
+                    prop = struct.unpack_from('>h', p[1], off2)[0]
+                    val = struct.unpack_from('>h', p[1], off2 + 2)[0]
                     data_init.append((w, prop, val))
             result['initial_data'] = data_init
             result['checks']['furnace_initial_data'] = len(data_init) >= 4
@@ -187,8 +187,8 @@ def main() -> int:
                     if p[0] == 0x13:
                         o = 0
                         w, o = read_vi(p[1], o)
-                        prop, o = read_vi(p[1], o)
-                        val, o = read_vi(p[1], o)
+                        prop = struct.unpack_from('>h', p[1], o)[0]
+                        val = struct.unpack_from('>h', p[1], o + 2)[0]
                         progress_seen.append((prop, val))
                     elif p[0] == 0x08:
                         x, y, z = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])

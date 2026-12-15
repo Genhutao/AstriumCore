@@ -145,6 +145,37 @@ def main() -> int:
                 result['checks']['result_taken_to_player'] = (
                     slots2.get(0, (0, 0))[0] != planks and
                     any(slots2.get(s, (0, 0))[0] == planks for s in range(10, 46)))
+
+                # Shaped 2x2 recipe: 4 oak_planks at grid (1,2,4,5) -> crafting_table x1.
+                # Uses the menu cursor: pick up planks, right-click one into each cell.
+                bot.creative_slot(36, 4, planks)
+                time.sleep(0.4)
+                ci3, slots3 = latest_content(bot, 0)
+                state = ci3['state']
+                click(bot, wid, state, 37, 0, 0)  # pick up 4 planks (hotbar0)
+                time.sleep(0.45)
+                ci3, slots3 = latest_content(bot, 0)
+                state = ci3['state']
+                for gslot in (1, 2, 4, 5):
+                    click(bot, wid, state, gslot, 1, 0)  # right-click: place one
+                    time.sleep(0.4)
+                    ci3, slots3 = latest_content(bot, 0)
+                    state = ci3['state']
+                result['shaped_grid_nonempty'] = {k: v for k, v in slots3.items() if v[1]}
+                result['checks']['shaped_grid_placed'] = all(
+                    slots3.get(g, (0, 0)) == (planks, 1) for g in (1, 2, 4, 5))
+                result['checks']['shaped_result_crafting_table'] = (
+                    slots3.get(0) == (table, 1))
+                click(bot, wid, state, 0, 0, 1)  # shift-click result
+                time.sleep(0.8)
+                ci4, slots4 = latest_content(bot, 0)
+                result['after_shaped_take'] = ci4
+                result['after_shaped_take_nonempty'] = {k: v for k, v in slots4.items() if v[1]}
+                result['checks']['shaped_grid_consumed'] = all(
+                    slots4.get(g, (0, 0))[0] != planks for g in (1, 2, 4, 5))
+                result['checks']['shaped_result_to_player'] = (
+                    slots4.get(0, (0, 0))[0] != table and
+                    any(slots4.get(s, (0, 0))[0] == table for s in range(10, 46)))
         bot.close()
         bot = None
     finally:
