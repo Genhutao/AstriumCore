@@ -79,7 +79,9 @@ enum : uint32_t {
     MC_REDSTONE_KIND_TORCH_TICK = 10u,    // 红石火把：反相 2 tick 延迟刻 / 烧毁 160 tick 恢复刻
     MC_REDSTONE_KIND_DAYLIGHT_TICK = 11u, // 阳光传感器：每 20 tick 更新 power
     MC_REDSTONE_KIND_PLATE_TICK = 12u,    // 压力板：实体踩踏/离开后重算 signal
-    MC_REDSTONE_KIND_TORCH_RECOVER = 13u  // 红石火把烧毁后 160 tick 恢复刻（与反相刻分开以免误认领）
+    MC_REDSTONE_KIND_TORCH_RECOVER = 13u, // 红石火把烧毁后 160 tick 恢复刻（与反相刻分开以免误认领）
+    MC_REDSTONE_KIND_TRIPWIRE_TICK = 14u, // 绊线/绊线钩：放置/实体触发/10 tick 复核/破坏重算
+    MC_REDSTONE_KIND_PISTON_ANIM_FINAL = 15u // 活塞 moving_piston 动画：2 tick 后落终态
 };
 
 // 安装红石规则（在 mc_world_updates_init + 火把支撑规则之后调用）。
@@ -131,6 +133,11 @@ typedef struct mc_redstone_stats {
     uint64_t daylight_writes;   // 阳光传感器 power 写回次数
     uint64_t plate_writes;      // 压力板状态写回次数
     uint64_t interact_daylight; // 阳光传感器右键切 inverted 次数
+    // ---- round3（追加在末尾，保持既有字段偏移）----
+    uint64_t tripwire_writes;      // 绊线状态写回次数（sides/powered/attached）
+    uint64_t hook_writes;          // 绊线钩状态写回次数（attached/powered）
+    uint64_t piston_anim_moves;    // moving_piston 中间态写入次数（动画开启时）
+    uint64_t piston_anim_finalize; // moving_piston → 终态落盘次数
 } mc_redstone_stats;
 void mc_redstone_stats_get(mc_redstone_stats* out);
 

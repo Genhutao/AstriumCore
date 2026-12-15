@@ -54,13 +54,52 @@ def setblock(bot, x, y, z, spec, expect='Changed the block'):
     return expect in joined, joined
 
 
+def _read_varlong(data, off):
+    value = 0
+    for shift in range(0, 70, 7):
+        b = data[off]
+        off += 1
+        value |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+    return value, off
+
+
 def updates_since(bot, start):
+    """Decode 0x08 Block Update and 0x52 Section Blocks Update (round3).
+
+    The host batches >=2 dirty positions in one section into 0x52 (latest state per
+    position); single-position ticks stay 0x08. Both are flattened in packet order.
+    """
     out = []
     for p in bot.packets[start:]:
         if p[0] == 0x08:
             x, y, z = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])
             st, _ = read_vi(p[1], 8)
             out.append((x, y, z, st))
+        elif p[0] == 0x52:
+            try:
+                key = struct.unpack('>q', p[1][:8])[0] & 0xFFFFFFFFFFFFFFFF
+                sx = (key >> 42) & 0x3FFFFF
+                if sx >= (1 << 21):
+                    sx -= 1 << 22
+                sz = (key >> 20) & 0x3FFFFF
+                if sz >= (1 << 21):
+                    sz -= 1 << 22
+                sy = key & 0xFFFFF
+                if sy >= (1 << 19):
+                    sy -= 1 << 20
+                count, off = read_vi(p[1], 8)
+                for _ in range(count):
+                    packed, off = _read_varlong(p[1], off)
+                    state = packed >> 12
+                    local = packed & 0xFFF
+                    lx = (local >> 8) & 15
+                    ly = local & 15
+                    lz = (local >> 4) & 15
+                    out.append((sx * 16 + lx, sy * 16 + ly, sz * 16 + lz, state))
+            except Exception:
+                continue
     return out
 
 
@@ -73,6 +112,9 @@ def main() -> int:
     ap.add_argument('--seconds', type=int, default=60)
     ap.add_argument('--debug', action='store_true',
                     help='pass MCCHAJIAN_REDSTONE_DBG=1 to the host (piston/plan trace)')
+    ap.add_argument('--piston-anim', action='store_true',
+                    help='also assert moving_piston 0x08 intermediate updates during piston '
+                         'extend/retract (round3; requires a host with moving_piston animation)')
     args = ap.parse_args()
     root = Path(__file__).resolve().parents[2]
     out = args.out.resolve()
@@ -260,8 +302,10 @@ def main() -> int:
         # ---------------- D. piston / sticky piston / unpushable ----------------
         setblock(bot, 3, 100, 6, 'piston[facing=east,extended=false]')
         setblock(bot, 4, 100, 6, 'oak_planks')
+        st_piston = len(bot.packets)
         setblock(bot, 2, 100, 6, 'redstone_block')
         time.sleep(0.7)
+        p_updates = updates_since(bot, st_piston)
         p_ext = state(bot, 3, 100, 6)
         p_head = state(bot, 4, 100, 6)
         p_far = state(bot, 5, 100, 6)
@@ -269,8 +313,10 @@ def main() -> int:
         result['checks']['piston_extended'] = 'extended=true' in p_ext
         result['checks']['piston_pushed_block'] = 'oak_planks' in p_far
         result['checks']['piston_head_placed'] = 'piston_head' in p_head
+        st_retract = len(bot.packets)
         setblock(bot, 2, 100, 6, 'air')
         time.sleep(0.7)
+        p_retract_updates = updates_since(bot, st_retract)
         p_ret = state(bot, 3, 100, 6)
         p_far2 = state(bot, 5, 100, 6)
         p_back = state(bot, 4, 100, 6)
@@ -280,6 +326,18 @@ def main() -> int:
         # x=5 and x=4 (head position) becomes air. (Paper oracle: oracle-piston-retract.log)
         result['checks']['piston_retract_clears_head'] = 'air' in p_back
         result['checks']['piston_retract_leaves_pushed_block'] = 'oak_planks' in p_far2
+        # round3 (opt-in --piston-anim): moving_piston (state ids 2109..2120 in the
+        # 1.21.11 registry: 6 facing × 2 type) must be broadcast via 0x08 on extend
+        # (head x=4 + pushed destination x=5) and on retract (base x=3).
+        result['scenes']['piston_extend_updates'] = p_updates
+        result['scenes']['piston_retract_updates'] = p_retract_updates
+        if args.piston_anim:
+            MOVING = range(2109, 2121)
+            ext_moving = [(x, y, z) for x, y, z, st in p_updates if st in MOVING]
+            ret_moving = [(x, y, z) for x, y, z, st in p_retract_updates if st in MOVING]
+            result['checks']['piston_extend_moving_piston_0x08'] = (
+                (4, 100, 6) in ext_moving and (5, 100, 6) in ext_moving)
+            result['checks']['piston_retract_moving_piston_0x08'] = (3, 100, 6) in ret_moving
 
         # sticky piston pulls block back on retract.
         setblock(bot, 3, 100, 10, 'sticky_piston[facing=east,extended=false]')

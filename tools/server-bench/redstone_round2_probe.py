@@ -96,6 +96,10 @@ class Probe:
                 ('torch_toggles', ctypes.c_uint64), ('torch_burnouts', ctypes.c_uint64),
                 ('daylight_writes', ctypes.c_uint64), ('plate_writes', ctypes.c_uint64),
                 ('interact_daylight', ctypes.c_uint64),
+                # round3 追加字段（保持 ABI 偏移；探针需同步结构体大小）
+                ('tripwire_writes', ctypes.c_uint64), ('hook_writes', ctypes.c_uint64),
+                ('piston_anim_moves', ctypes.c_uint64),
+                ('piston_anim_finalize', ctypes.c_uint64),
             ]
         self.Stats = Stats
         L.mc_redstone_stats_get.argtypes = [ctypes.POINTER(Stats)]

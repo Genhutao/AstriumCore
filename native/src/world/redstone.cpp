@@ -243,6 +243,30 @@ struct PlateDesc {  // 压力板：powered(bool, 石/木) 或 power(0..15, 轻�
     uint32_t max_weight = 15;
 };
 
+// round3：绊线（attached/disarmed/east/north/powered/south/west）与绊线钩（attached/facing/powered）
+struct TripwireDesc {
+    PropLayout layout;
+    uint32_t block = 0;
+    int i_attached = -1, i_disarmed = -1, i_east = -1, i_north = -1, i_powered = -1,
+        i_south = -1, i_west = -1;
+};
+
+struct HookDesc {
+    PropLayout layout;
+    uint32_t block = 0;
+    int i_attached = -1, i_facing = -1, i_powered = -1;
+    int d[6] = {-1, -1, -1, -1, -1, -1};  // horizontal only
+};
+
+// 活塞 moving_piston：facing(6 向) + type(normal/sticky)
+struct MovingPistonDesc {
+    PropLayout layout;
+    uint32_t block = 0;
+    int i_facing = -1, i_type = -1;
+    int d[6] = {-1, -1, -1, -1, -1, -1};
+    int d_normal = -1, d_sticky = -1;
+};
+
 constexpr uint32_t kMaxButtons = 16;
 constexpr uint32_t kButtonSlots = kMaxButtons * 2;
 static_assert(kMaxButtons <= UINT8_MAX && (kButtonSlots & (kButtonSlots - 1)) == 0);
@@ -251,6 +275,8 @@ constexpr uint32_t kMaxPlates = 32;
 constexpr uint32_t kMaxPlateTrack = 64;
 constexpr int32_t kMaxEntities = 256;
 constexpr uint32_t kMaxTorchToggles = 256;
+constexpr uint32_t kMaxTripwireTrack = 64;
+constexpr uint32_t kMaxAnim = 128;
 
 struct World {
     bool ready = false;
@@ -276,6 +302,9 @@ struct World {
     DaylightDesc daylight;
     PlateDesc plates[kMaxPlates];
     uint32_t plate_count = 0;
+    TripwireDesc tripwire;
+    HookDesc hook;
+    MovingPistonDesc moving;
     int32_t day_time = 0;  // 0..23999（由 mc_redstone_set_day_time 更新）
     uint32_t moving_piston_block = 0;
     uint32_t hopper_block = 0;
@@ -307,6 +336,16 @@ struct PlateTrack {
     bool used = false;
 };
 PlateTrack g_plate_track[kMaxPlateTrack];
+PlateTrack g_tw_track[kMaxTripwireTrack];
+
+// moving_piston 动画：坐标 → 2 tick 后的终态（tick 线程）。
+struct AnimEntry {
+    int32_t x = 0, y = 0, z = 0;
+    uint32_t final_state = 0;
+    int64_t due = 0;
+    bool used = false;
+};
+AnimEntry g_anim[kMaxAnim];
 
 struct EntityPos {
     double x = 0.0, y = 0.0, z = 0.0;
@@ -560,6 +599,113 @@ void plate_track_add(int x, int y, int z) {
     for (uint32_t i = 0; i < kMaxPlateTrack; ++i) {
         if (!g_plate_track[i].used) {
             g_plate_track[i] = PlateTrack{x, y, z, true};
+            return;
+        }
+    }
+}
+
+// ---- round3：绊线/绊线钩/移动活塞 基础谓词与状态读写 ----
+int dir_of_digits(const int d[6], const PropLayout& layout, int i_prop, uint32_t state);
+uint32_t prop_with_bool(const PropLayout& l, int i_prop, uint32_t state, bool value);
+
+bool is_tripwire(uint32_t s) { return g.tripwire.block != 0u && is_block(s, g.tripwire.block); }
+bool is_hook(uint32_t s) { return g.hook.block != 0u && is_block(s, g.hook.block); }
+bool is_moving_piston(uint32_t s) {
+    return g.moving.block != 0u && is_block(s, g.moving.block);
+}
+
+bool tripwire_attached(uint32_t s) {
+    return prop_true(g.tripwire.layout, g.tripwire.i_attached, s);
+}
+bool tripwire_powered(uint32_t s) {
+    return prop_true(g.tripwire.layout, g.tripwire.i_powered, s);
+}
+bool tripwire_disarmed(uint32_t s) {
+    return prop_true(g.tripwire.layout, g.tripwire.i_disarmed, s);
+}
+bool hook_attached(uint32_t s) { return prop_true(g.hook.layout, g.hook.i_attached, s); }
+bool hook_powered(uint32_t s) { return prop_true(g.hook.layout, g.hook.i_powered, s); }
+int hook_facing(uint32_t s) {
+    return dir_of_digits(g.hook.d, g.hook.layout, g.hook.i_facing, s);
+}
+
+// 绊线/绊线钩布尔属性写入（prop 索引）。
+uint32_t tw_bool(const PropLayout& l, int i_prop, uint32_t state, bool v) {
+    return prop_with_bool(l, static_cast<uint32_t>(i_prop), state, v);
+}
+
+// 绊线钩 state：facing + attached + powered（保留其它位，现仅这 3 个属性）。
+uint32_t hook_build(uint32_t state, int facing, bool attached, bool powered) {
+    const PropLayout& l = g.hook.layout;
+    uint32_t digits[kMaxProps] = {};
+    for (uint32_t i = 0; i < l.pc; ++i) digits[i] = digit_of(l, i, state);
+    if (g.hook.i_facing >= 0) {
+        const int d = g.hook.d[facing];
+        if (d >= 0) digits[static_cast<uint32_t>(g.hook.i_facing)] = static_cast<uint32_t>(d);
+    }
+    if (g.hook.i_attached >= 0) {
+        const int t = value_digit(l, static_cast<uint32_t>(g.hook.i_attached), "true");
+        const int f = value_digit(l, static_cast<uint32_t>(g.hook.i_attached), "false");
+        if (t >= 0 && f >= 0) {
+            digits[static_cast<uint32_t>(g.hook.i_attached)] =
+                static_cast<uint32_t>(attached ? t : f);
+        }
+    }
+    if (g.hook.i_powered >= 0) {
+        const int t = value_digit(l, static_cast<uint32_t>(g.hook.i_powered), "true");
+        const int f = value_digit(l, static_cast<uint32_t>(g.hook.i_powered), "false");
+        if (t >= 0 && f >= 0) {
+            digits[static_cast<uint32_t>(g.hook.i_powered)] =
+                static_cast<uint32_t>(powered ? t : f);
+        }
+    }
+    return compose(l, digits);
+}
+
+// moving_piston state：facing(6 向) + type(normal/sticky；dest 位置用 normal)。
+uint32_t moving_piston_state(int facing, bool sticky) {
+    const PropLayout& l = g.moving.layout;
+    if (l.pc == 0u) return 0u;
+    uint32_t digits[kMaxProps] = {};
+    for (uint32_t i = 0; i < l.pc; ++i) digits[i] = 0;  // 默认值：type=normal? 由下覆盖
+    if (g.moving.i_facing >= 0) {
+        const int d = g.moving.d[facing];
+        if (d >= 0) digits[static_cast<uint32_t>(g.moving.i_facing)] = static_cast<uint32_t>(d);
+    }
+    if (g.moving.i_type >= 0) {
+        const int t = sticky ? g.moving.d_sticky : g.moving.d_normal;
+        if (t >= 0) digits[static_cast<uint32_t>(g.moving.i_type)] = static_cast<uint32_t>(t);
+    }
+    return compose(l, digits);
+}
+
+// 实体是否在绊线碰撞形状内（近似的 AABB 相交，玩家/生物脚坐标）：
+//   attached: shape y∈[1/16, 2.5/16]（取 top=0.16）；未 attached: y∈[0, 8/16]（top=0.5）；
+//   水平：线宽满格，实体半宽 0.3 → 中心 x∈(bx-0.3, bx+1.3) 即与方块相交。
+int tripwire_entity_count(int bx, int by, int bz, bool attached) {
+    std::lock_guard<std::mutex> guard(g_entity_mu);
+    const double top = attached ? 0.16 : 0.5;
+    int c = 0;
+    for (int i = 0; i < g_entity_count; ++i) {
+        const EntityPos& e = g_entities[i];
+        if (e.x > bx - 0.3 && e.x < bx + 1.3 && e.z > bz - 0.3 && e.z < bz + 1.3 &&
+            e.y >= by - 0.01 && e.y < by + top) {
+            ++c;
+        }
+    }
+    return c;
+}
+
+void tripwire_track_add(int x, int y, int z) {
+    for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) {
+        if (g_tw_track[i].used && g_tw_track[i].x == x && g_tw_track[i].y == y &&
+            g_tw_track[i].z == z) {
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) {
+        if (!g_tw_track[i].used) {
+            g_tw_track[i] = PlateTrack{x, y, z, true};
             return;
         }
     }
@@ -843,7 +989,11 @@ int weak_signal(mc_chunk_store* store, int64_t x, int64_t y, int64_t z, uint32_t
         // BasePressurePlateBlock.getSignal：getSignalForState（与方向无关）。
         return plate_signal_value(*plate, state);
     }
-    // 仍未实现的信号源（绊线钩/探测铁轨/标靶/避雷针/陷阱箱/...）：返回 0，绝不猜测。
+    if (is_hook(state)) {
+        // TripWireHookBlock.getSignal：POWERED ? 15 : 0（与方向无关）。
+        return hook_powered(state) ? 15 : 0;
+    }
+    // 仍未实现的信号源（探测铁轨/标靶/避雷针/陷阱箱 analog 由比较器处理等）：返回 0。
     return 0;
 }
 
@@ -882,7 +1032,11 @@ int direct_signal(mc_chunk_store* store, int64_t x, int64_t y, int64_t z, uint32
         // BasePressurePlateBlock.getDirectSignal：side == UP → getSignalForState，其余 0。
         return dir == kUp ? plate_signal_value(*plate, state) : 0;
     }
-    // 红石块（PoweredBlock）只覆写 getSignal；阳光传感器/标靶/绊线钩等未覆写
+    if (is_hook(state)) {
+        // TripWireHookBlock.getDirectSignal：POWERED && FACING == side → 15。
+        return (hook_powered(state) && hook_facing(state) == dir) ? 15 : 0;
+    }
+    // 红石块（PoweredBlock）只覆写 getSignal；阳光传感器/标靶等未覆写
     // getDirectSignal（Block 默认 0）。红石块之外不再猜测。
     return 0;
 }
@@ -1364,6 +1518,65 @@ bool redstone_dbg() {
     return on;
 }
 
+// moving_piston 动画开关：默认开启（对齐 Paper oracle：扩展/收回后 base/head/推动目标
+// 先写 moving_piston，2 tick 后落终态）。MCCHAJIAN_PISTON_ANIM=0 时退回旧的即时结算
+// （同 tick 写终态；仅用于对照旧时序，不改变终态）。
+bool piston_anim_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("MCCHAJIAN_PISTON_ANIM");
+        if (v == nullptr) return true;
+        return !(v[0] == '0' || v[0] == '\0' || std::strcmp(v, "false") == 0);
+    }();
+    return on;
+}
+
+// moving_piston 动画表：记录 (x,y,z) 的终态与到期 tick；终态由 PISTON_ANIM_FINAL 刻写回。
+bool anim_record(int x, int y, int z, uint32_t final_state, int64_t due) {
+    for (uint32_t i = 0; i < kMaxAnim; ++i) {
+        AnimEntry& e = g_anim[i];
+        if (e.used && e.x == x && e.y == y && e.z == z) {
+            e.final_state = final_state;
+            e.due = due;
+            return true;
+        }
+    }
+    for (uint32_t i = 0; i < kMaxAnim; ++i) {
+        AnimEntry& e = g_anim[i];
+        if (!e.used) {
+            e = AnimEntry{x, y, z, final_state, due, true};
+            return true;
+        }
+    }
+    return false;
+}
+
+int anim_free_slots() {
+    int free = 0;
+    for (uint32_t i = 0; i < kMaxAnim; ++i) {
+        if (!g_anim[i].used) ++free;
+    }
+    return free;
+}
+
+bool anim_take(int x, int y, int z, int64_t now, uint32_t* final_state) {
+    for (uint32_t i = 0; i < kMaxAnim; ++i) {
+        AnimEntry& e = g_anim[i];
+        if (e.used && e.x == x && e.y == y && e.z == z && e.due <= now) {
+            if (final_state != nullptr) *final_state = e.final_state;
+            e.used = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+void anim_forget(int x, int y, int z) {
+    for (uint32_t i = 0; i < kMaxAnim; ++i) {
+        AnimEntry& e = g_anim[i];
+        if (e.used && e.x == x && e.y == y && e.z == z) e.used = false;
+    }
+}
+
 // 中继器延迟刻的 TickPriority 次序（vanilla DiodeBlock.checkTickOnNeighbor）：
 //   shouldPrioritize（前方是朝侧向的二极管）→ EXTREMELY_HIGH；正在关断 → VERY_HIGH；
 //   其余 → HIGH。引擎延迟堆只按 (due, seq) 排序，不携带优先级；这里记录本模块排出的
@@ -1448,9 +1661,10 @@ constexpr uint32_t kComponentKinds = kind_bit(MC_REDSTONE_KIND_BUTTON_RELEASE) |
                                      kind_bit(MC_REDSTONE_KIND_TORCH_TICK) |
                                      kind_bit(MC_REDSTONE_KIND_DAYLIGHT_TICK) |
                                      kind_bit(MC_REDSTONE_KIND_PLATE_TICK) |
-                                     kind_bit(MC_REDSTONE_KIND_TORCH_RECOVER);
+                                     kind_bit(MC_REDSTONE_KIND_TORCH_RECOVER) |
+                                     kind_bit(MC_REDSTONE_KIND_TRIPWIRE_TICK);
 uint32_t effective_kind(int x, int y, int z, uint32_t kind, int64_t now, uint32_t allowed) {
-    if (kind == 0u || kind > MC_REDSTONE_KIND_TORCH_RECOVER) return 0u;
+    if (kind == 0u || kind > MC_REDSTONE_KIND_PISTON_ANIM_FINAL) return 0u;
     if ((allowed & kind_bit(kind)) == 0u) return 0u;  // 不属于本规则的延迟刻 → 邻居传播
     for (uint32_t i = 0; i < kMaxSchedNotes; ++i) {
         SchedNote& n = g_sched_notes[i];
@@ -1930,6 +2144,155 @@ struct PistonResolver {
     }
 };
 
+// ===========================================================================
+// round3：绊线 / 绊线钩（TripWireBlock / TripWireHookBlock 的状态级移植）
+//   线属性：attached / disarmed / east,north,south,west / powered
+//   钩属性：attached / facing / powered
+//   连接：shouldConnectTo(neighbor, dir) = neighbor 是绊线，或 neighbor 是 facing==opposite(dir) 的钩。
+//   钩的 FACING 指向线（支撑块在 opposite(FACING)）；calculateState 从钩沿 FACING 扫描至对端钩。
+// ===========================================================================
+bool tripwire_should_connect(mc_chunk_store* store, int nx, int ny, int nz, int dir) {
+    const uint32_t s = get_state(store, nx, ny, nz);
+    if (is_tripwire(s)) return true;
+    if (is_hook(s)) return hook_facing(s) == opposite_dir(dir);
+    return false;
+}
+
+// getStateForPlacement / updateShape：水平四侧连接形状（attached/powered 不变）。
+uint32_t tripwire_sides_state(mc_chunk_store* store, int x, int y, int z, uint32_t state) {
+    const PropLayout& l = g.tripwire.layout;
+    uint32_t digits[kMaxProps] = {};
+    for (uint32_t i = 0; i < l.pc; ++i) digits[i] = digit_of(l, i, state);
+    const int idx[4] = {g.tripwire.i_north, g.tripwire.i_east, g.tripwire.i_south,
+                        g.tripwire.i_west};
+    const int dirs[4] = {kNorth, kEast, kSouth, kWest};
+    const int t = value_digit(l, static_cast<uint32_t>(g.tripwire.i_north), "true");
+    const int f = value_digit(l, static_cast<uint32_t>(g.tripwire.i_north), "false");
+    if (t < 0 || f < 0) return state;
+    for (int i = 0; i < 4; ++i) {
+        if (idx[i] < 0) continue;
+        const int nx = x + kDx[dirs[i]], ny = y + kDy[dirs[i]], nz = z + kDz[dirs[i]];
+        const bool c = tripwire_should_connect(store, nx, ny, nz, dirs[i]);
+        digits[static_cast<uint32_t>(idx[i])] = static_cast<uint32_t>(c ? t : f);
+    }
+    return compose(l, digits);
+}
+
+// TripWireHookBlock.calculateState（状态级；改动写入 plan 表，由 PISTON_WRITE 同 tick 落盘）。
+//   search_range: -1 = 无 override；>=1 = 该位置的线用 override_state（放置/破坏/实体触发时传入）。
+void tripwire_calculate(mc_chunk_store* store, int hx, int hy, int hz, uint32_t hook_state,
+                        bool attaching, int search_range, bool has_override,
+                        uint32_t override_state, int64_t now, PlanItem* items, int* n_out,
+                        bool* schedule_hook_tick) {
+    if (n_out != nullptr) *n_out = 0;
+    if (schedule_hook_tick != nullptr) *schedule_hook_tick = false;
+    const int dir = hook_facing(hook_state);
+    if (dir < 0 || items == nullptr) return;
+    const bool flag = hook_attached(hook_state);
+    (void)now;
+    bool flag2 = !attaching;
+    bool flag3 = false;
+    int i = 0;
+    uint32_t wire_state[42] = {};
+    bool wire_valid[42] = {};
+    for (int i1 = 1; i1 < 42; ++i1) {
+        const int px = hx + kDx[dir] * i1;
+        const int py = hy + kDy[dir] * i1;
+        const int pz = hz + kDz[dir] * i1;
+        const uint32_t bs = get_state(store, px, py, pz);
+        if (is_hook(bs)) {
+            if (hook_facing(bs) == opposite_dir(dir)) i = i1;
+            break;
+        }
+        if (!is_tripwire(bs) && i1 != search_range) {
+            wire_valid[i1] = false;
+            flag2 = false;
+            continue;
+        }
+        uint32_t cur = bs;
+        if (i1 == search_range && has_override) cur = override_state;
+        const bool disarmed = tripwire_disarmed(cur);
+        const bool pw = tripwire_powered(cur);
+        if (!disarmed && pw) flag3 = true;
+        wire_state[i1] = cur;
+        wire_valid[i1] = true;
+        if (i1 == search_range) {
+            flag2 = flag2 && !disarmed;
+            if (schedule_hook_tick != nullptr) *schedule_hook_tick = true;
+        }
+    }
+    flag2 = flag2 && i > 1;
+    flag3 = flag3 && flag2;
+    int n = 0;
+    if (i > 0) {
+        const int ox = hx + kDx[dir] * i;
+        const int oy = hy + kDy[dir] * i;
+        const int oz = hz + kDz[dir] * i;
+        const uint32_t os = get_state(store, ox, oy, oz);
+        if (is_hook(os)) {
+            const uint32_t ns = hook_build(os, opposite_dir(dir), flag2, flag3);
+            if (ns != os) n = plan_add(items, n, ox, oy, oz, ns);
+        }
+    }
+    if (!attaching) {
+        const uint32_t ns = hook_build(hook_state, dir, flag2, flag3);
+        if (ns != hook_state) n = plan_add(items, n, hx, hy, hz, ns);
+    }
+    if (flag != flag2) {
+        for (int i2 = 1; i2 < i; ++i2) {
+            if (!wire_valid[i2]) continue;
+            const int px = hx + kDx[dir] * i2;
+            const int py = hy + kDy[dir] * i2;
+            const int pz = hz + kDz[dir] * i2;
+            const uint32_t cs = get_state(store, px, py, pz);
+            if (!is_tripwire(cs)) continue;
+            const uint32_t ns =
+                tw_bool(g.tripwire.layout, g.tripwire.i_attached, wire_state[i2], flag2);
+            if (ns != cs) n = plan_add(items, n, px, py, pz, ns);
+        }
+    }
+    if (n_out != nullptr) *n_out = n;
+}
+
+// TripWireBlock.updateSource：从线/钩坐标向南、向西找"面向本线"的钩，再跑 calculateState。
+void tripwire_update_source(mc_chunk_store* store, int x, int y, int z, uint32_t state,
+                            int64_t now, PlanItem* items, int* n_out, bool* sched_hook,
+                            int* sched_x, int* sched_y, int* sched_z) {
+    int total = 0;
+    if (sched_hook != nullptr) *sched_hook = false;
+    static const int kScanDirs[2] = {kSouth, kWest};
+    for (int si = 0; si < 2; ++si) {
+        const int dir = kScanDirs[si];
+        for (int i = 1; i < 42; ++i) {
+            const int px = x + kDx[dir] * i;
+            const int py = y + kDy[dir] * i;
+            const int pz = z + kDz[dir] * i;
+            const uint32_t bs = get_state(store, px, py, pz);
+            if (is_hook(bs)) {
+                if (hook_facing(bs) == opposite_dir(dir)) {
+                    PlanItem tmp[kPlanCap];
+                    int n = 0;
+                    bool sh = false;
+                    tripwire_calculate(store, px, py, pz, bs, /*attaching=*/false, i,
+                                       /*has_override=*/true, state, now, tmp, &n, &sh);
+                    for (int j = 0; j < n && total < static_cast<int>(kPlanCap); ++j) {
+                        items[total++] = tmp[j];
+                    }
+                    if (sh && sched_hook != nullptr && !*sched_hook) {
+                        *sched_hook = true;
+                        if (sched_x != nullptr) *sched_x = px;
+                        if (sched_y != nullptr) *sched_y = py;
+                        if (sched_z != nullptr) *sched_z = pz;
+                    }
+                }
+                break;
+            }
+            if (!is_tripwire(bs)) break;
+        }
+    }
+    if (n_out != nullptr) *n_out = total;
+}
+
 // 计划提交后由规则链落盘；这里只做"计划 + 返回 base 新 state"的规划。
 uint32_t piston_head_state(int facing, bool sticky) {
     const PropLayout& l = g.piston_head.layout;
@@ -2020,7 +2383,44 @@ uint32_t piston_update(mc_chunk_store* store, int x, int y, int z, uint32_t cur_
             }
         }
         if (n < 0) return cur_state;
-        plan_commit(items, n, current_tick64());
+        const int64_t now = current_tick64();
+        // moving_piston 中间态（默认开启；MCCHAJIAN_PISTON_ANIM=0 关闭）：
+        //   base 立即 extended=true（与 vanilla moveBlocks 返回后一致）；
+        //   活塞头位置 → moving_piston[facing, type=sticky?]（终态 piston_head）；
+        //   被推动方块的目标位置 → moving_piston[facing, type=normal]（终态=方块原 state）；
+        //   源位置/被破坏位置 → air（同 tick）；2 tick 后 PISTON_ANIM_FINAL 落终态。
+        if (piston_anim_enabled() && g.moving.block != 0u && anim_free_slots() >= n) {
+            const uint32_t mh = moving_piston_state(facing, sticky);
+            const uint32_t md = moving_piston_state(facing, false);
+            if (mh != 0u && md != 0u) {
+                int anim_idx[kPlanCap];
+                int anim_n = 0;
+                for (int pi = 0; pi < n; ++pi) {
+                    PlanItem& it = items[pi];
+                    if (it.x == hx && it.y == hy && it.z == hz && it.state == hs) {
+                        if (anim_record(it.x, it.y, it.z, hs, now + 2)) {
+                            it.state = mh;
+                            anim_idx[anim_n++] = pi;
+                        }
+                    } else if (it.state != 0u) {
+                        if (anim_record(it.x, it.y, it.z, it.state, now + 2)) {
+                            it.state = md;
+                            anim_idx[anim_n++] = pi;
+                        }
+                    }
+                }
+                g.stats.piston_anim_moves += static_cast<uint64_t>(anim_n);
+                for (int ai = 0; ai < anim_n; ++ai) {
+                    const PlanItem& it = items[anim_idx[ai]];
+                    if (!mc::world::has_scheduled_tick(it.x, it.y, it.z,
+                                                       MC_REDSTONE_KIND_PISTON_ANIM_FINAL)) {
+                        (void)redstone_schedule(it.x, it.y, it.z, now + 2,
+                                                MC_REDSTONE_KIND_PISTON_ANIM_FINAL);
+                    }
+                }
+            }
+        }
+        plan_commit(items, n, now);
         ++g.stats.piston_extend;
         *moved_out = true;
         uint32_t digits[kMaxProps] = {};
@@ -2062,14 +2462,53 @@ uint32_t piston_update(mc_chunk_store* store, int x, int y, int z, uint32_t cur_
         if (n == 0 && have_head) {
             n = plan_add(items, n, hx, hy, hz, 0u);
         }
-        if (n > 0) plan_commit(items, n, current_tick64());
-        ++g.stats.piston_retract;
-        *moved_out = true;
+        const int64_t now = current_tick64();
         uint32_t digits[kMaxProps] = {};
         for (uint32_t i = 0; i < pd.layout.pc; ++i) digits[i] = digit_of(pd.layout, i, cur_state);
         const int f = value_digit(pd.layout, static_cast<uint32_t>(pd.i_extended), "false");
         if (f >= 0) digits[static_cast<uint32_t>(pd.i_extended)] = static_cast<uint32_t>(f);
-        return compose(pd.layout, digits);
+        const uint32_t base_final = compose(pd.layout, digits);
+        uint32_t base_out = base_final;
+        // moving_piston 中间态（收回）：base → moving_piston[facing, type]（终态 piston
+        // extended=false）；粘性拉回的目标位置 → moving_piston[facing]（终态=被拉方块）；
+        // 头/源位置 air 同 tick；2 tick 后落终态。对齐 oracle-piston-retract.log。
+        if (piston_anim_enabled() && g.moving.block != 0u && anim_free_slots() >= n + 1) {
+            const uint32_t mb = moving_piston_state(facing, sticky);
+            const uint32_t md = moving_piston_state(facing, false);
+            if (mb != 0u && md != 0u) {
+                int anim_idx[kPlanCap];
+                int anim_n = 0;
+                for (int pi = 0; pi < n; ++pi) {
+                    PlanItem& it = items[pi];
+                    if (it.state == 0u) continue;
+                    if (anim_record(it.x, it.y, it.z, it.state, now + 2)) {
+                        it.state = md;
+                        anim_idx[anim_n++] = pi;
+                    }
+                }
+                if (anim_record(x, y, z, base_final, now + 2)) {
+                    base_out = mb;
+                    g.stats.piston_anim_moves += static_cast<uint64_t>(anim_n + 1);
+                    if (!mc::world::has_scheduled_tick(x, y, z,
+                                                       MC_REDSTONE_KIND_PISTON_ANIM_FINAL)) {
+                        (void)redstone_schedule(x, y, z, now + 2,
+                                                MC_REDSTONE_KIND_PISTON_ANIM_FINAL);
+                    }
+                    for (int ai = 0; ai < anim_n; ++ai) {
+                        const PlanItem& it = items[anim_idx[ai]];
+                        if (!mc::world::has_scheduled_tick(
+                                it.x, it.y, it.z, MC_REDSTONE_KIND_PISTON_ANIM_FINAL)) {
+                            (void)redstone_schedule(it.x, it.y, it.z, now + 2,
+                                                    MC_REDSTONE_KIND_PISTON_ANIM_FINAL);
+                        }
+                    }
+                }
+            }
+        }
+        if (n > 0) plan_commit(items, n, now);
+        ++g.stats.piston_retract;
+        *moved_out = true;
+        return base_out;
     }
     return cur_state;
 }
@@ -2082,14 +2521,25 @@ uint32_t rule_wire(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t 
     (void)ctx;
     (void)cause_old;
     (void)cause_new;
-    (void)kind;
     // 活塞移动计划优先：任意坐标/任意 kind 先查计划表（一次只能写回本坐标）。
     if (g_plan_count != 0u) {
         uint32_t planned = 0;
         if (plan_take(x, y, z, &planned)) {
             sched_note_clear(x, y, z, MC_REDSTONE_KIND_PISTON_WRITE);
+            if (is_hook(planned)) ++g.stats.hook_writes;
+            else if (is_tripwire(planned)) ++g.stats.tripwire_writes;
             return planned;
         }
+    }
+    // moving_piston 动画终态：到期（或同 tick 被邻居传播提前带到且已到期）时写回终态。
+    if (kind == MC_REDSTONE_KIND_PISTON_ANIM_FINAL) {
+        uint32_t fin = 0u;
+        if (anim_take(x, y, z, current_tick64(), &fin)) {
+            sched_note_clear(x, y, z, MC_REDSTONE_KIND_PISTON_ANIM_FINAL);
+            ++g.stats.piston_anim_finalize;
+            return fin;
+        }
+        return cur_state;
     }
     if (!is_wire(cur_state)) return cur_state;  // 快速拒绝：非红石线
     // 支撑：RedStoneWireBlock.canSurviveOn（sturdy UP 或 hopper）；失去支撑 → 空气。
@@ -2494,6 +2944,99 @@ uint32_t handle_plate_rule(mc_chunk_store* store, int x, int y, int z, uint32_t 
     return plate_set_signal(plate, cur_state, desired);
 }
 
+// ---------------------------------------------------------------------------
+// round3 规则：绊线 / 绊线钩
+//   绊线：邻居更新只重算四侧连接；TRIPWIRE_TICK（放置/实体进入/10 tick 复核）：
+//     实体在碰撞形状内 → powered=true + updateSource + 排 10 tick 复核；
+//     实体离开后的复核刻 → powered=false + updateSource；attached 由钩的 calculateState 写入。
+//   绊线钩：放置/复核刻 → calculateState；失去支撑掉落；信号 weak=powered?15:0、direct=朝向侧。
+// ---------------------------------------------------------------------------
+uint32_t handle_tripwire_rule(mc_chunk_store* store, int x, int y, int z, uint32_t cur_state,
+                              uint32_t kind, int64_t now) {
+    if (kind != 0u && kind != MC_REDSTONE_KIND_TRIPWIRE_TICK) return cur_state;
+    if (kind == 0u) {
+        const uint32_t ns = tripwire_sides_state(store, x, y, z, cur_state);
+        if (ns != cur_state) ++g.stats.tripwire_writes;
+        return ns;
+    }
+    // TRIPWIRE_TICK：先重算四侧；实体检测；更新 powered；updateSource 同步钩/线 attached。
+    uint32_t base = tripwire_sides_state(store, x, y, z, cur_state);
+    const bool attached = tripwire_attached(cur_state) || tripwire_attached(base);
+    const bool inside = tripwire_entity_count(x, y, z, attached) > 0;
+    const bool powered = tripwire_powered(cur_state);
+    if (inside != powered) {
+        base = tw_bool(g.tripwire.layout, g.tripwire.i_powered, base, inside);
+    }
+    PlanItem items[kPlanCap];
+    int n = 0;
+    bool sched = false;
+    int sx = 0, sy = 0, sz = 0;
+    tripwire_update_source(store, x, y, z, base, now, items, &n, &sched, &sx, &sy, &sz);
+    // 当前线自身可能出现在计划里（attached 变化）：取出作为返回值，避免二次写。
+    bool changed = (base != cur_state);
+    int m = 0;
+    for (int i = 0; i < n; ++i) {
+        if (items[i].x == x && items[i].y == y && items[i].z == z) {
+            if (items[i].state != base) {
+                base = items[i].state;
+                changed = true;
+            }
+        } else {
+            items[m++] = items[i];
+        }
+    }
+    n = m;
+    if (n > 0) plan_commit(items, n, now);
+    if (changed && base != cur_state) ++g.stats.tripwire_writes;
+    // 有实体 → 原版 TripWire.checkPressed 排 10 tick 复核刻（期间离开则在复核刻释放）。
+    if (inside && !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+        (void)redstone_schedule(x, y, z, now + 10, MC_REDSTONE_KIND_TRIPWIRE_TICK);
+    }
+    if (sched && !mc::world::has_scheduled_tick(sx, sy, sz, MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+        (void)redstone_schedule(sx, sy, sz, now + 10, MC_REDSTONE_KIND_TRIPWIRE_TICK);
+    }
+    return base != cur_state ? base : cur_state;
+}
+
+uint32_t handle_tripwire_hook_rule(mc_chunk_store* store, int x, int y, int z,
+                                   uint32_t cur_state, uint32_t kind, int64_t now) {
+    if (kind != 0u && kind != MC_REDSTONE_KIND_TRIPWIRE_TICK) return cur_state;
+    const int facing = hook_facing(cur_state);
+    if (facing < 0) return cur_state;
+    const int back = opposite_dir(facing);
+    const uint32_t support =
+        get_state(store, x + kDx[back], y + kDy[back], z + kDz[back]);
+    if (!sturdy_full(support, facing)) {
+        ++g.stats.support_drops;
+        return 0u;
+    }
+    if (kind == 0u) return cur_state;
+    // TRIPWIRE_TICK：放置/复核 → calculateState(attaching=false, searchRange=-1)。
+    PlanItem items[kPlanCap];
+    int n = 0;
+    bool sched = false;
+    tripwire_calculate(store, x, y, z, cur_state, /*attaching=*/false, /*search_range=*/-1,
+                       /*has_override=*/false, 0u, now, items, &n, &sched);
+    uint32_t base = cur_state;
+    bool changed = false;
+    int m = 0;
+    for (int i = 0; i < n; ++i) {
+        if (items[i].x == x && items[i].y == y && items[i].z == z) {
+            base = items[i].state;
+            changed = true;
+        } else {
+            items[m++] = items[i];
+        }
+    }
+    n = m;
+    if (n > 0) plan_commit(items, n, now);
+    if (changed) ++g.stats.hook_writes;
+    if (sched && !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+        (void)redstone_schedule(x, y, z, now + 10, MC_REDSTONE_KIND_TRIPWIRE_TICK);
+    }
+    return base;
+}
+
 uint32_t rule_button(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t cause_old,
                      uint32_t cause_new, uint32_t kind) {
     (void)ctx;
@@ -2502,6 +3045,9 @@ uint32_t rule_button(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_
     // 只有真正到期的本模块延迟刻才算事件；引擎传播给邻居的非 0 kind 按邻居更新处理
     // （见 effective_kind 注释）。
     kind = effective_kind(x, y, z, kind, now, kComponentKinds);
+
+    if (is_tripwire(cur_state)) return handle_tripwire_rule(store, x, y, z, cur_state, kind, now);
+    if (is_hook(cur_state)) return handle_tripwire_hook_rule(store, x, y, z, cur_state, kind, now);
 
     // ---- 按钮到点复位 ----
     if (const FaceDesc* btn = button_of(cur_state)) {
@@ -2932,6 +3478,58 @@ void collect_plates() {
     }
 }
 
+bool init_tripwire(const char* name, TripwireDesc* out) {
+    const int32_t b = mc_reg_find_block(name);
+    if (b < 0) return false;
+    out->block = static_cast<uint32_t>(b);
+    if (layout_init(out->block, &out->layout) != 0) return false;
+    out->i_attached = prop_index(out->layout, "attached");
+    out->i_disarmed = prop_index(out->layout, "disarmed");
+    out->i_east = prop_index(out->layout, "east");
+    out->i_north = prop_index(out->layout, "north");
+    out->i_powered = prop_index(out->layout, "powered");
+    out->i_south = prop_index(out->layout, "south");
+    out->i_west = prop_index(out->layout, "west");
+    if (out->i_attached < 0 || out->i_disarmed < 0 || out->i_east < 0 || out->i_north < 0 ||
+        out->i_powered < 0 || out->i_south < 0 || out->i_west < 0) {
+        return false;
+    }
+    static const int kBoolProps[] = {0, 1, 2, 3, 4, 5, 6};
+    (void)kBoolProps;
+    return roundtrip_ok(out->layout);
+}
+
+bool init_hook(const char* name, HookDesc* out) {
+    const int32_t b = mc_reg_find_block(name);
+    if (b < 0) return false;
+    out->block = static_cast<uint32_t>(b);
+    if (layout_init(out->block, &out->layout) != 0) return false;
+    out->i_attached = prop_index(out->layout, "attached");
+    out->i_facing = prop_index(out->layout, "facing");
+    out->i_powered = prop_index(out->layout, "powered");
+    if (out->i_attached < 0 || out->i_facing < 0 || out->i_powered < 0) return false;
+    if (!fill_dir_digits(out->layout, out->i_facing, /*horizontal=*/true, out->d)) return false;
+    if (out->d[kNorth] < 0 || out->d[kSouth] < 0 || out->d[kWest] < 0 || out->d[kEast] < 0) {
+        return false;
+    }
+    return roundtrip_ok(out->layout);
+}
+
+bool init_moving_piston(const char* name, MovingPistonDesc* out) {
+    const int32_t b = mc_reg_find_block(name);
+    if (b < 0) return false;
+    out->block = static_cast<uint32_t>(b);
+    if (layout_init(out->block, &out->layout) != 0) return false;
+    out->i_facing = prop_index(out->layout, "facing");
+    out->i_type = prop_index(out->layout, "type");
+    if (out->i_facing < 0 || out->i_type < 0) return false;
+    if (!fill_dir_digits(out->layout, out->i_facing, /*horizontal=*/false, out->d)) return false;
+    out->d_normal = value_digit(out->layout, static_cast<uint32_t>(out->i_type), "normal");
+    out->d_sticky = value_digit(out->layout, static_cast<uint32_t>(out->i_type), "sticky");
+    if (out->d_normal < 0 || out->d_sticky < 0) return false;
+    return roundtrip_ok(out->layout);
+}
+
 bool meta_validate() {
     if (mc_reg_block_count() != kMetaBlocks) return false;
     uint32_t h = 0x811C9DC5u;
@@ -3011,6 +3609,8 @@ void collect_buttons(void) {
 void on_world_change_impl(int x, int y, int z, uint32_t old_state, uint32_t new_state,
                           bool placement_ticks) {
     if (!g.ready || g.store == nullptr) return;
+    // moving_piston 被外部覆盖/已落终态：清掉遗留动画终态（动画自身落终态时已 take 过）。
+    if (is_moving_piston(old_state)) anim_forget(x, y, z);
     if (placement_ticks && mc_world_updates_ready() != 0) {
         const int64_t now = current_tick64();
         if (is_repeater(new_state) && !is_repeater(old_state)) {
@@ -3074,6 +3674,51 @@ void on_world_change_impl(int x, int y, int z, uint32_t old_state, uint32_t new_
     }
     // 压力板登记（实体踩踏在 tick_pump 里按实体表重算）。
     if (plate_of(new_state) != nullptr) plate_track_add(x, y, z);
+    // ---- round3：绊线/绊线钩 放置与破坏重算（onPlace / affectNeighborsAfterRemoval）----
+    {
+        const int64_t now = current_tick64();
+        if (is_tripwire(new_state) && !is_tripwire(old_state)) {
+            tripwire_track_add(x, y, z);
+            if (mc_world_updates_ready() != 0 &&
+                !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+                (void)redstone_schedule(x, y, z, now, MC_REDSTONE_KIND_TRIPWIRE_TICK);
+            }
+        } else if (is_hook(new_state) && !is_hook(old_state)) {
+            if (mc_world_updates_ready() != 0 &&
+                !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+                (void)redstone_schedule(x, y, z, now, MC_REDSTONE_KIND_TRIPWIRE_TICK);
+            }
+        } else if (is_tripwire(old_state) && !is_tripwire(new_state)) {
+            // TripWireBlock.affectNeighborsAfterRemoval：updateSource(state.setValue(POWERED,true))
+            if (mc_world_updates_ready() != 0) {
+                const uint32_t ov =
+                    tw_bool(g.tripwire.layout, g.tripwire.i_powered, old_state, true);
+                PlanItem items[kPlanCap];
+                int n = 0;
+                bool sched = false;
+                int sx = 0, sy = 0, sz = 0;
+                tripwire_update_source(g.store, x, y, z, ov, now, items, &n, &sched, &sx, &sy,
+                                       &sz);
+                if (n > 0) plan_commit(items, n, now);
+                if (sched && !mc::world::has_scheduled_tick(sx, sy, sz,
+                                                            MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+                    (void)redstone_schedule(sx, sy, sz, now + 10,
+                                            MC_REDSTONE_KIND_TRIPWIRE_TICK);
+                }
+            }
+        } else if (is_hook(old_state) && !is_hook(new_state)) {
+            // TripWireHookBlock.affectNeighborsAfterRemoval：attached||powered → calculateState(attaching=true)
+            if (mc_world_updates_ready() != 0 &&
+                (hook_attached(old_state) || hook_powered(old_state))) {
+                PlanItem items[kPlanCap];
+                int n = 0;
+                bool sched = false;
+                tripwire_calculate(g.store, x, y, z, old_state, /*attaching=*/true, -1,
+                                   /*has_override=*/false, 0u, now, items, &n, &sched);
+                if (n > 0) plan_commit(items, n, now);
+            }
+        }
+    }
     // 漏斗放置/被活塞移到新位置：onPlace → checkPoweredState（enabled = !hasNeighborSignal）；
     // 已有漏斗的 enabled 翻转由邻居规则自己处理，这里不重复排刻。
     if (is_hopper(new_state) && !is_hopper(old_state) && mc_world_updates_ready() != 0 &&
@@ -3210,8 +3855,13 @@ int mc_redstone_install(struct mc_chunk_store* store) {
     if (!init_piston_head("piston_head", &g.piston_head)) return -1;
     if (!init_hopper("hopper", &g.hopper)) return -1;
     if (!init_daylight("daylight_detector", &g.daylight)) return -1;
+    if (!init_tripwire("tripwire", &g.tripwire)) return -1;
+    if (!init_hook("tripwire_hook", &g.hook)) return -1;
+    if (!init_moving_piston("moving_piston", &g.moving)) return -1;
+    for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) g_tw_track[i] = PlateTrack{};
+    for (uint32_t i = 0; i < kMaxAnim; ++i) g_anim[i] = AnimEntry{};
     collect_plates();
-    g.moving_piston_block = find_block_or_zero("moving_piston");
+    g.moving_piston_block = g.moving.block;
     g.hopper_block = g.hopper.block;
     g.slime_block = find_block_or_zero("slime_block");
     g.honey_block = find_block_or_zero("honey_block");
@@ -3425,6 +4075,46 @@ void mc_redstone_tick_pump(uint64_t tick_index) {
             if (desired == plate_signal_value(*plate, cur)) continue;
             if (mc::world::has_scheduled_tick(t.x, t.y, t.z, MC_REDSTONE_KIND_PLATE_TICK)) continue;
             (void)redstone_schedule(t.x, t.y, t.z, base, MC_REDSTONE_KIND_PLATE_TICK);
+        }
+    }
+    // ---- round3：绊线实体触发（实体进入 → 本 tick 排 TRIPWIRE_TICK；离开由 10 tick 复核刻释放）----
+    {
+        EntityPos snap[kMaxEntities];
+        int n = 0;
+        {
+            std::lock_guard<std::mutex> guard(g_entity_mu);
+            n = g_entity_count;
+            for (int i = 0; i < n; ++i) snap[i] = g_entities[i];
+        }
+        // 实体所在格发现未登记的绊线（与压力板同：floor(x), floor(y+0.01), floor(z)）。
+        for (int i = 0; i < n; ++i) {
+            const int bx = static_cast<int>(std::floor(snap[i].x));
+            const int by = static_cast<int>(std::floor(snap[i].y + 0.01));
+            const int bz = static_cast<int>(std::floor(snap[i].z));
+            if (is_tripwire(get_state(g.store, bx, by, bz))) tripwire_track_add(bx, by, bz);
+        }
+        for (uint32_t i = 0; i < kMaxTripwireTrack; ++i) {
+            const PlateTrack& t = g_tw_track[i];
+            if (!t.used) continue;
+            const uint32_t cur = get_state(g.store, t.x, t.y, t.z);
+            if (!is_tripwire(cur)) {
+                g_tw_track[i].used = false;
+                continue;
+            }
+            if (tripwire_powered(cur)) {
+                // 已通电：保持 10 tick 复核刻（原版 checkPressed 每 10 tick 复核一次）。
+                if (!mc::world::has_scheduled_tick(t.x, t.y, t.z,
+                                                   MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+                    (void)redstone_schedule(t.x, t.y, t.z, base + 10,
+                                            MC_REDSTONE_KIND_TRIPWIRE_TICK);
+                }
+                continue;
+            }
+            if (tripwire_entity_count(t.x, t.y, t.z, tripwire_attached(cur)) > 0 &&
+                !mc::world::has_scheduled_tick(t.x, t.y, t.z,
+                                               MC_REDSTONE_KIND_TRIPWIRE_TICK)) {
+                (void)redstone_schedule(t.x, t.y, t.z, base, MC_REDSTONE_KIND_TRIPWIRE_TICK);
+            }
         }
     }
     {
