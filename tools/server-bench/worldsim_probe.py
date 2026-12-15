@@ -6,9 +6,13 @@ fresh chunk store, then:
 
   1. prints the registry properties worldplay relies on (independent ctypes read);
   2. runs the C++ self-check ``mc_worldplay_probe_run(store)`` which builds a
-     scratch scene high above chunk (0,0), advances ~65 ticks through the real
+     scratch scene high above chunk (0,0), advances ~145 ticks through the real
      blockupdates engine and prints one ``[worldplay-probe] ... PASS/FAIL`` line
-     per behavior;
+     per behavior (water/falling/infinite source, sand/gravel/3-stack gravity,
+     wheat on farmland + pop on dirt, oak tree, leaf distance/decay, grass
+     spread, fire age/burn/spread, lava 30-tick 2/4/6 + falling, observer count);
+     the probe explicitly enables random-tick acceleration (watch hot list +
+     short fire tick) and restores production defaults afterwards;
   3. checks the C API is safe after shutdown (tick becomes a no-op).
 
 Usage (from the repository root, after building the bridge):
@@ -82,11 +86,11 @@ class PropDesc(ct.Structure):
 def print_registry(lib):
     """Independently read the property layout worldplay depends on."""
     print('[worldsim] registry properties used by worldplay:')
-    for name in ('water', 'sand', 'gravel', 'red_sand',
+    for name in ('water', 'lava', 'sand', 'gravel', 'red_sand',
                  'black_concrete_powder', 'red_concrete_powder',
                  'wheat', 'carrots', 'potatoes', 'beetroots',
                  'oak_sapling', 'oak_leaves', 'grass_block', 'short_grass',
-                 'fire', 'oak_log'):
+                 'fire', 'oak_log', 'farmland', 'torch', 'redstone_wire'):
         b = lib.mc_reg_find_block(name.encode())
         if b < 0:
             print(f'  {name:16s} ABSENT')
