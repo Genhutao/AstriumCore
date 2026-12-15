@@ -69,6 +69,7 @@
 #include "config_state.h"
 #include "blockentity.h"
 #include "container_transaction.h"
+#include "../world/furnace_rules.h"
 #include "compress.h"   // P2-01：Set Compression / zlib 帧编码
 #include "crypt.h"      // P2-01：AES-CFB8 / RSA-1024 / sessionserver 校验
 #include "entitypool.h"
@@ -796,6 +797,14 @@ struct PlaySlot {
     std::uint64_t track_ticks = 0;         // 参与追踪的 tick 数（诊断）
     std::uint64_t track_packets = 0;       // 本实体发出的追踪包数（诊断）
     std::mutex write_mutex;                // 保护 socket 写、codec 加密流与直接写路径
+    // 熔炉窗口共享给宿主 tick 线程（进度/输出/点亮广播仅读此小结构；连接线程在
+    // 打开/点击/关闭时更新）。tick 线程不触碰 PlayRuntime（连接线程栈局部）。
+    std::mutex furnace_window_mutex;
+    std::int32_t furnace_window_id = 0;
+    std::int32_t furnace_window_x = 0;
+    std::int32_t furnace_window_y = 0;
+    std::int32_t furnace_window_z = 0;
+    std::int32_t furnace_window_state = 1;
     std::atomic<bool> closed{false};
     std::atomic<bool> write_failed{false};
     // Allocated only on receipt of a valid minecraft:register. Guarded by write_mutex.
@@ -10127,6 +10136,34 @@ void append_stored_window(WriteBuffer& frame, int entity, int window, int state,
         std::span(contents.patches).first(static_cast<std::size_t>(storage_slots)));
 }
 
+// Publish this connection's open furnace window to the tick thread (locked small copy).
+void publish_furnace_window(PlayRuntime& runtime, std::int32_t window_id,
+                            std::int32_t x, std::int32_t y, std::int32_t z,
+                            std::int32_t state) {
+    if (!runtime.slot) return;
+    std::lock_guard<std::mutex> guard(runtime.slot->furnace_window_mutex);
+    runtime.slot->furnace_window_id = window_id;
+    runtime.slot->furnace_window_x = x;
+    runtime.slot->furnace_window_y = y;
+    runtime.slot->furnace_window_z = z;
+    runtime.slot->furnace_window_state = state;
+}
+
+void update_furnace_window_state(PlayRuntime& runtime, std::int32_t state) {
+    if (!runtime.slot) return;
+    std::lock_guard<std::mutex> guard(runtime.slot->furnace_window_mutex);
+    if (runtime.slot->furnace_window_id != 0) {
+        runtime.slot->furnace_window_state = state;
+    }
+}
+
+void clear_furnace_window(PlayRuntime& runtime) {
+    if (!runtime.slot) return;
+    std::lock_guard<std::mutex> guard(runtime.slot->furnace_window_mutex);
+    runtime.slot->furnace_window_id = 0;
+    runtime.slot->furnace_window_state = 1;
+}
+
 bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
                        const mc::net::PlayUseItemOn& use, std::uint32_t chest_state) {
     if (!runtime.slot || runtime.slot->entity_id <= 0) {
@@ -10246,6 +10283,28 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     std::int32_t local_slots[mc::net::kPlayChestWindowSlots];
     build_container_window_slots(inv, container_slots, window_slots, items, local_slots);
 
+    // 熔炉族：读取真实 block-entity 快照（输入/燃料/输出 + 4 个计时器），与箱子
+    // 共用 stored-window 事务；工作台仍走无 block-entity 的 46 槽空菜单（合成另见）。
+    StoredWindow contents;
+    mc::containers::Kind furnace_kind = mc::containers::Kind::none;
+    if (window_kind == kOpenWindowFurnace) {
+        furnace_kind = mc::containers::kind_of_state(hit_state);
+        if (furnace_kind == mc::containers::Kind::none) {
+            furnace_kind = mc::containers::Kind::furnace;
+        }
+        const auto status = mc::containers::read(mc_store_current(),
+                                                 {use.x, use.y, use.z}, furnace_kind,
+                                                 contents.storage);
+        if (status != mc::containers::Status::ok || contents.storage.slot_count != 3 ||
+            !encode_stored_window(contents)) {
+            log_net("play conn=%llu furnace GUI: block-entity read failed at (%d,%d,%d) "
+                    "status=%d -> window NOT opened (interaction still consumed)",
+                    static_cast<unsigned long long>(conn_index), use.x, use.y, use.z,
+                    static_cast<int>(status));
+            return false;
+        }
+    }
+
     // MenuType 注册 id + 标题语言键（工作台固定 = CraftingMenu；熔炉族按方块真实名）。
     std::int32_t menu_type = mc::net::kPlayMenuTypeCrafting;
     const char* title = "container.crafting";
@@ -10263,10 +10322,21 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
 
     WriteBuffer frame;
     mc::net::append_play_open_window(frame, window_id, menu_type, title);
-    const mc::net::PlayInventoryItem carried{0, 0};
-    mc::net::append_play_window_items_local_slots(
-        frame, runtime.slot->entity_id, window_id, 1, items, local_slots,
-        static_cast<std::size_t>(window_slots), carried);
+    if (window_kind == kOpenWindowFurnace) {
+        append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
+        // AbstractFurnaceMenu ContainerData: 0=litTimeRemaining, 1=litTotalTime,
+        // 2=cookingTimer, 3=cookingTotalTime.  Vanilla sends these after the content.
+        const auto& t = contents.storage.timers;
+        mc::net::append_play_container_set_data(frame, window_id, 0, t.lit_time_remaining);
+        mc::net::append_play_container_set_data(frame, window_id, 1, t.lit_total_time);
+        mc::net::append_play_container_set_data(frame, window_id, 2, t.cooking_time_spent);
+        mc::net::append_play_container_set_data(frame, window_id, 3, t.cooking_total_time);
+    } else {
+        const mc::net::PlayInventoryItem carried{0, 0};
+        mc::net::append_play_window_items_local_slots(
+            frame, runtime.slot->entity_id, window_id, 1, items, local_slots,
+            static_cast<std::size_t>(window_slots), carried);
+    }
     const bool sent = play_slot_send_frame(runtime.slot, frame);
     if (sent) {
         runtime.open_window_kind = window_kind;
@@ -10275,6 +10345,12 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
         runtime.open_window_x = use.x;
         runtime.open_window_y = use.y;
         runtime.open_window_z = use.z;
+        if (window_kind == kOpenWindowFurnace) {
+            runtime.stored_window_kind = furnace_kind;
+            runtime.stored_window_incarnation = contents.storage.incarnation;
+            runtime.stored_window_revision = contents.storage.revision;
+            publish_furnace_window(runtime, window_id, use.x, use.y, use.z, 1);
+        }
     }
     log_net_hot("play conn=%llu %s GUI: hit=(%d,%d,%d) state=%u -> Open Window(0x%X) "
                 "windowId=%d type=%d title=%s + Window Items(0x%X) slots=%d -> %s",
@@ -10286,12 +10362,14 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
                 static_cast<unsigned>(mc::net::kPlayClientboundContainerSetContent),
                 static_cast<int>(window_slots), sent ? "sent" : "send failed");
     if (sent && window_kind == kOpenWindowFurnace) {
-        log_net("play conn=%llu furnace GUI: tick NOT implemented (UOE) — no block-entity "
-                "/ slot-move model: fuel/input cannot enter furnace slots, so litTime/"
-                "cookingProgress and Container Set Data(0x%X) progress updates are never "
-                "produced (GUI opens; nothing burns)",
-                static_cast<unsigned long long>(conn_index),
-                static_cast<unsigned>(mc::net::kPlayClientboundContainerSetData));
+        log_net_hot("play conn=%llu furnace GUI: tick active (layout=AbstractFurnaceMenu, "
+                    "slots=3+36, timers lit=%d/%d cook=%d/%d, windowId=%d, pos=(%d,%d,%d))",
+                    static_cast<unsigned long long>(conn_index),
+                    contents.storage.timers.lit_time_remaining,
+                    contents.storage.timers.lit_total_time,
+                    contents.storage.timers.cooking_time_spent,
+                    contents.storage.timers.cooking_total_time,
+                    window_id, use.x, use.y, use.z);
     }
     return sent;
 }
@@ -10475,6 +10553,7 @@ bool handle_play_container_close(std::uint64_t conn_index,
     runtime.stored_window_kind = mc::containers::Kind::none;
     runtime.stored_window_incarnation = 0;
     runtime.stored_window_revision = 0;
+    clear_furnace_window(runtime);
     if (kind != kOpenWindowChest) {
         // A3b（P1 5.4/5.5）：工作台/熔炉关窗 —— vanilla 这两类方块没有开/关 SoundEvent，
         // 只清跟踪；绝不借用 chest 音效（那会是伪造的声音）。
@@ -10974,6 +11053,28 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
         request.snapshot = view->descriptors;
         request.options.allow_top = true;
         request.options.allow_top_to_player_patch = jni.container_top_payload_registered;
+        if (view->storage.kind == mc::containers::Kind::furnace ||
+            view->storage.kind == mc::containers::Kind::blast_furnace ||
+            view->storage.kind == mc::containers::Kind::smoker) {
+            const auto* storage = &view->storage;
+            const int cook_kind = storage->kind == mc::containers::Kind::blast_furnace
+                                      ? 1
+                                      : (storage->kind == mc::containers::Kind::smoker ? 2 : 0);
+            request.options.classification_context = storage;
+            request.options.is_smeltable = [](const void* ctx,
+                                              const container_slots::Stack& stack) noexcept {
+                const auto* snap = static_cast<const mc::containers::Snapshot*>(ctx);
+                const int k = snap->kind == mc::containers::Kind::blast_furnace
+                                  ? 1
+                                  : (snap->kind == mc::containers::Kind::smoker ? 2 : 0);
+                return furnace_item_is_smeltable_id(stack.item_id, k) != 0;
+            };
+            request.options.is_fuel = [](const void*,
+                                         const container_slots::Stack& stack) noexcept {
+                return furnace_item_is_fuel_id(stack.item_id) != 0;
+            };
+            (void)cook_kind;
+        }
     }
     request.click = {click.slot, click.button, static_cast<container_slots::ClickType>(click.mode)};
     active_inventory_click = &request;
@@ -11000,6 +11101,7 @@ bool close_stored_window(PlayRuntime& runtime) {
     runtime.stored_window_kind = mc::containers::Kind::none;
     runtime.stored_window_incarnation = 0;
     runtime.stored_window_revision = 0;
+    clear_furnace_window(runtime);
     return play_slot_send_frame(runtime.slot, frame);
 }
 
@@ -11026,7 +11128,8 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
     const InventoryEntityScope scope(runtime.slot->entity_id);
     if (click) {
         container_tx::PreparedClick prepared;
-        const bool committed = runtime.open_window_kind == kOpenWindowChest &&
+        const bool committed = (runtime.open_window_kind == kOpenWindowChest ||
+                                runtime.open_window_kind == kOpenWindowFurnace) &&
             click->state_id == runtime.window_state_id &&
             contents.storage.revision == runtime.stored_window_revision &&
             refresh_runtime_gamemode(runtime, runtime.slot->conn_index) != 3 &&
@@ -11051,6 +11154,9 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
     if (!play_slot_send_frame(runtime.slot, frame)) return false;
     runtime.window_state_id = state;
     runtime.stored_window_revision = contents.storage.revision;
+    if (runtime.open_window_kind == kOpenWindowFurnace) {
+        update_furnace_window_state(runtime, state);
+    }
     return true;
 }
 
@@ -14765,10 +14871,92 @@ void Acceptor::set_world_state(const struct mc_worldtime* world_time) {
             snapshot.raining ? 1 : 0, snapshot.thundering ? 1 : 0);
 }
 
+// Furnace block-entity tick: advance tracked furnace-family block entities, broadcast
+// lit block updates, and push Container Set Data(0x13) / output resync (0x12) to players
+// that currently have the matching furnace window open.  Tick thread only; the open
+// window identity is a small mutex-guarded copy on PlaySlot.
+static void play_furnace_tick() {
+    auto* store = mc_store_current();
+    if (store == nullptr) return;
+    std::vector<mc::containers::FurnaceTickChange> changes;
+    if (mc::containers::tick_furnaces(store, changes) <= 0) return;
+    const auto slots = play_slots_snapshot_all();
+    for (const auto& change : changes) {
+        if (change.lit_changed) {
+            (void)broadcast_play_block_update(change.position.x, change.position.y,
+                                              change.position.z, change.block_state);
+        }
+        if (slots.empty()) continue;
+        StoredWindow view;
+        view.storage = change.snapshot;
+        const bool encoded = encode_stored_window(view);
+        if (change.lit_changed || change.slots_changed) {
+            log_net_hot("furnace tick: pos=(%d,%d,%d) lit %d->%d cook %d/%d->%d/%d "
+                        "slots_changed=%d block_state=%u",
+                        change.position.x, change.position.y, change.position.z,
+                        change.before_timers.lit_time_remaining,
+                        change.snapshot.timers.lit_time_remaining,
+                        change.before_timers.cooking_time_spent,
+                        change.before_timers.cooking_total_time,
+                        change.snapshot.timers.cooking_time_spent,
+                        change.snapshot.timers.cooking_total_time,
+                        change.slots_changed ? 1 : 0, change.block_state);
+        }
+        for (const auto& slot : slots) {
+            if (!slot) continue;
+            std::int32_t window_id = 0, wx = 0, wy = 0, wz = 0, state = 1;
+            {
+                std::lock_guard<std::mutex> guard(slot->furnace_window_mutex);
+                window_id = slot->furnace_window_id;
+                wx = slot->furnace_window_x;
+                wy = slot->furnace_window_y;
+                wz = slot->furnace_window_z;
+                state = slot->furnace_window_state;
+            }
+            if (window_id == 0 || wx != change.position.x || wy != change.position.y ||
+                wz != change.position.z) {
+                continue;
+            }
+            // The tick thread has no connection-local InventoryEntityScope; pin the
+            // target player explicitly or the snapshot would read the default player.
+            const InventoryEntityScope scope(slot->entity_id);
+            mc::net::PlayInventoryItem inventory[mc::net::kPlayInventorySyncSlots];
+            const bool inv_ok = inventory_read_snapshot(inventory);
+            WriteBuffer frame;
+            if (change.slots_changed && encoded && inv_ok) {
+                append_stored_window(frame, slot->entity_id, window_id, state, view,
+                                     inventory);
+            }
+            const auto& before = change.before_timers;
+            const auto& after = change.snapshot.timers;
+            if (after.lit_time_remaining != before.lit_time_remaining) {
+                mc::net::append_play_container_set_data(frame, window_id, 0,
+                                                        after.lit_time_remaining);
+            }
+            if (after.lit_total_time != before.lit_total_time) {
+                mc::net::append_play_container_set_data(frame, window_id, 1,
+                                                        after.lit_total_time);
+            }
+            if (after.cooking_time_spent != before.cooking_time_spent) {
+                mc::net::append_play_container_set_data(frame, window_id, 2,
+                                                        after.cooking_time_spent);
+            }
+            if (after.cooking_total_time != before.cooking_total_time) {
+                mc::net::append_play_container_set_data(frame, window_id, 3,
+                                                        after.cooking_total_time);
+            }
+            if (frame.size() > 0) {
+                (void)play_slot_send_frame(slot, frame);
+            }
+        }
+    }
+}
+
 void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
     }
+    play_furnace_tick();
     // P0（受伤血量同步）：上一 tick 真实伤害（HIT/KILL）→ 受害者 Set Health(0x66) +
     // Set Entity Data(0x61)。必须在 combat_net_tick 之前：上一 tick 的 EV_ENTITY_DAMAGE
     // 已由 jvm.tick 派发完毕，插件取消回滚后的血量才是最终值（回滚项不发过期血量）。

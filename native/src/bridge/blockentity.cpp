@@ -36,6 +36,7 @@
 #include "mcchajian/registry/state.h"
 #include "nbt.h"
 #include "worldsave.h"
+#include "../world/furnace_rules.h"
 
 namespace {
 
@@ -765,6 +766,147 @@ Status block_changed(const mc_chunk_store* store, Position pos, Kind before, Kin
     repository[store][chunk_of(pos)].insert_or_assign(pos, std::move(next));
     (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
     return Status::ok;
+}
+
+int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out) {
+    out.clear();
+    if (store == nullptr) return 0;
+    std::lock_guard guard(repository_mutex);
+    auto world = repository.find(store);
+    if (world == repository.end()) return 0;
+    const auto furnace_kind = [](Kind kind) -> int {
+        switch (kind) {
+            case Kind::furnace: return 0;
+            case Kind::blast_furnace: return 1;
+            case Kind::smoker: return 2;
+            default: return -1;
+        }
+    };
+    for (auto& [chunk, entries] : world->second) {
+        (void)chunk;
+        for (auto& [pos, entry] : entries) {
+            if (entry.status != Status::ok || !loaded(store, pos)) continue;
+            const int kind = furnace_kind(entry.snapshot.kind);
+            if (kind < 0) continue;
+            const std::uint32_t state_before = mc_store_get(store, pos.x, pos.y, pos.z);
+            if (kind_of_state(state_before) != entry.snapshot.kind) continue;
+
+            const Snapshot before = entry.snapshot;
+            Snapshot next = before;
+            FurnaceTimers timers = before.timers;
+            const bool was_lit = timers.lit_time_remaining > 0;
+            if (timers.lit_time_remaining > 0) --timers.lit_time_remaining;
+
+            Stack& input = next.slots[0];
+            Stack& fuel = next.slots[1];
+            Stack& output = next.slots[2];
+            bool recipe_ok = false;
+            char result_item[64] = {};
+            int result_count = 0;
+            if (input.count > 0) {
+                recipe_ok = furnace_find_recipe(kind, input.id.c_str(), result_item,
+                                                sizeof(result_item), &result_count) != 0;
+            }
+            const auto can_burn = [&]() -> bool {
+                if (input.count <= 0 || !recipe_ok) return false;
+                if (output.count <= 0) return true;
+                return output.id == result_item && output.count + result_count <= 64;
+            };
+
+            bool slots_changed = false;
+            bool lit_changed = false;
+            if (timers.lit_time_remaining > 0 || (fuel.count > 0 && input.count > 0)) {
+                // Ignite: vanilla only lights when the recipe can currently burn.
+                if (timers.lit_time_remaining <= 0 && can_burn() && fuel.count > 0) {
+                    int burn = 0;
+                    if (furnace_fuel_ticks(fuel.id.c_str(), &burn) != 0 && burn > 0) {
+                        timers.lit_time_remaining = burn;
+                        timers.lit_total_time = burn;
+                        fuel.count -= 1;
+                        if (fuel.count <= 0) {
+                            const char* remainder = furnace_fuel_remainder(fuel.id.c_str());
+                            if (remainder != nullptr) {
+                                fuel.id = remainder;
+                                fuel.count = 1;
+                                fuel.payload.clear();
+                            } else {
+                                fuel = Stack{};
+                            }
+                        }
+                        slots_changed = true;
+                    }
+                }
+                if (timers.lit_time_remaining > 0 && can_burn()) {
+                    if (timers.cooking_total_time <= 0) {
+                        timers.cooking_total_time = furnace_cook_time(kind);
+                    }
+                    ++timers.cooking_time_spent;
+                    if (timers.cooking_time_spent >= timers.cooking_total_time) {
+                        timers.cooking_time_spent = 0;
+                        timers.cooking_total_time = furnace_cook_time(kind);
+                        if (output.count <= 0) {
+                            output.id = result_item;
+                            output.count = result_count;
+                            output.payload.clear();
+                        } else {
+                            output.count += result_count;
+                        }
+                        input.count -= 1;
+                        if (input.count <= 0) input = Stack{};
+                        slots_changed = true;
+                    }
+                } else {
+                    timers.cooking_time_spent = 0;
+                }
+            } else if (timers.lit_time_remaining <= 0 && timers.cooking_time_spent > 0) {
+                timers.cooking_time_spent = std::max(0, timers.cooking_time_spent - 2);
+            }
+
+            const bool now_lit = timers.lit_time_remaining > 0;
+            lit_changed = was_lit != now_lit;
+            const bool timers_changed = !(timers == before.timers);
+            if (!slots_changed && !timers_changed && !lit_changed) continue;
+
+            std::vector<SlotEdit> edits;
+            if (slots_changed) {
+                for (int slot = 0; slot < 3; ++slot) {
+                    if (!(next.slots[slot] == before.slots[slot])) {
+                        edits.push_back(SlotEdit{slot, next.slots[slot]});
+                    }
+                }
+            }
+            Entry next_entry = entry;
+            const Edit edit{pos, before.revision, edits, &timers};
+            const Status status = update_entity(edit, next_entry);
+            if (status != Status::ok) continue;  // unreadable block entity: keep old state
+            if (slots_changed || timers_changed) {
+                (void)mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4);
+            }
+            entry = std::move(next_entry);
+
+            std::uint32_t state_after = state_before;
+            if (lit_changed) {
+                const std::uint32_t toggled = furnace_lit_state(state_before, now_lit ? 1 : 0);
+                if (toggled != 0 &&
+                    mc::store_detail::compare_exchange(store, pos.x, pos.y, pos.z,
+                                                       state_before, toggled) != 0) {
+                    (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                    state_after = toggled;
+                } else {
+                    lit_changed = false;  // block state could not be updated; do not claim it
+                }
+            }
+            FurnaceTickChange change;
+            change.position = pos;
+            change.snapshot = entry.snapshot;
+            change.before_timers = before.timers;
+            change.slots_changed = slots_changed;
+            change.lit_changed = lit_changed;
+            change.block_state = state_after;
+            out.push_back(std::move(change));
+        }
+    }
+    return static_cast<int>(out.size());
 }
 
 void forget(const mc_chunk_store* store) {

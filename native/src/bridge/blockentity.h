@@ -82,6 +82,23 @@ struct Snapshot {
     FurnaceTimers timers;
 };
 
+// One furnace tick result (after state), emitted by tick_furnaces() for network
+// progress/block updates.  `before_timers` is the pre-tick timer snapshot.
+struct FurnaceTickChange {
+    Position position;
+    Snapshot snapshot;
+    FurnaceTimers before_timers;
+    bool slots_changed = false;
+    bool lit_changed = false;
+    std::uint32_t block_state = 0;
+};
+
+// Advance every loaded/tracked furnace-family block entity by one server tick
+// (vanilla AbstractFurnaceBlockEntity.serverTick: fuel burn, cook progress,
+// 200/100-tick output, lit state update, timers persisted to the block entity).
+// Returns number of changed furnaces; changes are appended to `out`.
+int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out);
+
 struct SlotEdit { int slot; Stack after; };
 struct Edit {
     Position position;
