@@ -262,7 +262,7 @@ def scan_mod(jars: list[Path], index: TreeIndex, mapping_classes: set[str],
     # ---- classes
     cls_exact = cls_alias = 0
     missing_classes: list[dict] = []
-    for ref, count in class_ref_counts.most_common():
+    for ref, count in sorted(class_ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         exact, alias, _resolved = resolve_owner(ref)
         if exact:
             cls_exact += 1
@@ -276,7 +276,7 @@ def scan_mod(jars: list[Path], index: TreeIndex, mapping_classes: set[str],
     # ---- methods
     m_sig = m_name = m_cls_missing = m_missing = 0
     missing_methods: list[dict] = []
-    for (owner, name, desc), count in method_ref_counts.most_common():
+    for (owner, name, desc), count in sorted(method_ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         exact, alias, resolved = resolve_owner(owner)
         if resolved is None:
             m_cls_missing += 1
@@ -308,7 +308,7 @@ def scan_mod(jars: list[Path], index: TreeIndex, mapping_classes: set[str],
     #      (int)/(long) shadow constructors; mods call real parameterized constructors)
     c_exact = c_cls_missing = c_missing = 0
     missing_ctors: list[dict] = []
-    for (owner, desc), count in ctor_ref_counts.most_common():
+    for (owner, desc), count in sorted(ctor_ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         exact, alias, resolved = resolve_owner(owner)
         if resolved is None:
             c_cls_missing += 1
@@ -331,7 +331,7 @@ def scan_mod(jars: list[Path], index: TreeIndex, mapping_classes: set[str],
     # ---- fields
     f_sig = f_name = f_cls_missing = f_missing = 0
     missing_fields: list[dict] = []
-    for (owner, name, desc), count in field_ref_counts.most_common():
+    for (owner, name, desc), count in sorted(field_ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         exact, alias, resolved = resolve_owner(owner)
         if resolved is None:
             f_cls_missing += 1
@@ -476,13 +476,14 @@ def merge_aggregate(mods: dict, limit: int = 300):
         for item in m["missing_constructors"]:
             miss_ctor[(item["owner"], item["desc"])] += item["refs"]
     return {
-        "missing_classes_top": [{"class": k, "refs": v} for k, v in miss_cls.most_common(limit)],
+        "missing_classes_top": [{"class": k, "refs": v}
+                                for k, v in sorted(miss_cls.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]],
         "missing_methods_top": [{"owner": o, "name": n, "desc": d, "refs": v}
-                                for (o, n, d), v in miss_meth.most_common(limit)],
+                                for (o, n, d), v in sorted(miss_meth.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]],
         "missing_fields_top": [{"owner": o, "name": n, "desc": d, "refs": v}
-                               for (o, n, d), v in miss_field.most_common(limit)],
+                               for (o, n, d), v in sorted(miss_field.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]],
         "missing_constructors_top": [{"owner": o, "desc": d, "refs": v}
-                                      for (o, d), v in miss_ctor.most_common(limit)],
+                                      for (o, d), v in sorted(miss_ctor.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]],
     }
 
 
@@ -539,7 +540,7 @@ def main() -> int:
             "source_alias_note": "anonymous nested classes cannot be spelled in Java source as "
                                  "`$1` (digit after $), so declarations/references use sanitized "
                                  "`_1`; the alias table maps mapping binary name -> emitted name",
-            "source_alias_sample": dict(list(alias_of.items())[: 20]),
+            "source_alias_sample": dict(sorted(alias_of.items())[: 20]),
         },
         "mods": mods,
         "targets": {

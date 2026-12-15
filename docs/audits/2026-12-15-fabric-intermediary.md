@@ -149,23 +149,30 @@
 5. `javap` 抽取 Java `TABLE_FINGERPRINT` 与 `shadow_dispatch_table.h` 比对（不一致即 FAIL）；
 6. `coverage.py --all`、`validate_mapping.py`。
 
-复现验证（2026-12-15）：在独立输出根 `build/fabric-shadow-repro` 运行脚本，与定稿 `build/fabric-intermediary` 对比：
+复现验证（2026-12-15，独立输出根 `build/fabric-shadow-repro`；日志 `build/fabric-intermediary/repro-check.log`）：
 
-- merged tiny（sha256 见 §7.1）、生成源树（`diff -r` 0 差异）、`cpp/*`（0 差异）、`TABLE_FINGERPRINT/LAYOUT` 一致；
-- 重新 javac 0 error；coverage/validation 数值一致（见 `build/fabric-shadow-repro.log`）。
+- **第 1 次完整运行**（含重新生成 merged mapping → 生成器 → 4376 源 javac → 表 → coverage → validation）：`script exit=0`；`javac exit=0 errors=0`、`TREE-JAVAC: OK (6831 classes)`；`FINGERPRINT: MATCH`、`cpp layout-fingerprint = 0x6BECA8462D450A65`；coverage 与 validation 结果与定稿一致。
+- **与定稿 `build/fabric-intermediary` 对比**：
+  - merged tiny：sha256 `f7fa2870…ddee6` 完全相同；merge-report 去掉 `inputs/output/output_bytes` 路径字段后归一化相同。
+  - 生成源树：4376 个 `.java` 的（相对路径+sha256）聚合哈希 `1b207e3ed4df47bb4ddc99961e3552cf5c34d5f393ef50d17f0c995ca2366629` 两次完全相同。
+  - 编译产物：6831 个 `.class` 聚合哈希 `498564185afb0d5cd8dbed4b6960f94b44eb7a3921aee8036f80df01404688f1` 两次完全相同（javac 输出字节级一致）。
+  - `cpp/`：`shadow_dispatch_table.h`（`0711a609…f5b3e6`）、`shadow_dispatch_table.cpp`（`bb6bd790…e4aa0`）、`shadow_layout.h`（`13afc9ae…4c800`）逐字节相同。
+  - `mapping-sample-validation.json`：去掉 `inputs` 路径后归一化相同（同为 PASS：60/60 类、40/40 方法、40/40 字段）。
+  - `coverage.json`：数值完全一致（仅 `tree`/`mapping.file` 路径字段不同）；`coverage.py` 已对并列项做 `(-refs, name)` 排序，连续两次运行输出**字节一致**（sha256 `933f32c314474b98234662eeed84ae4d965b49bcc4e1b8a3f3e808e1f6d5110e`）。
+- **第 2 次校验运行**（`SKIP_JAVAC=1`，复用已编译类）：脚本完整跑通 [1]→[6]，输出 `entries=38054`、`FINGERPRINT: MATCH`、coverage/validation PASS（见 `repro-check.log`）。
 - 生成器确定性：同一输入两次生成 `ShadowDispatch.java`、`shadow_dispatch_table.h/.cpp`、`shadow_layout.h` 字节一致（`--dispatch-out` 与 `--out` 同参数）；`generate.log` 中 `done in` 时间除外。
 
 ### 7.1 定稿文件指纹（供联调核对）
 
 | 文件 | SHA-256 |
 | --- | --- |
-| `build/fabric-intermediary/mappings/fabric-1.21.11-official-intermediary-named.tiny` | 见 `build/fabric-intermediary/checksums.txt` |
-| `build/fabric-intermediary/cpp/shadow_dispatch_table.h` | 见 `checksums.txt` |
-| `build/fabric-intermediary/cpp/shadow_layout.h` | 见 `checksums.txt` |
-| `build/fabric-intermediary/coverage.json` | 见 `checksums.txt` |
-| `build/fabric-intermediary/mapping-sample-validation.json` | 见 `checksums.txt` |
+| `build/fabric-intermediary/mappings/fabric-1.21.11-official-intermediary-named.tiny` | `f7fa28706ee5fb2928da4128c3bae28c8fcfb3052fc493b02718755e791ddee6` |
+| `build/fabric-intermediary/cpp/shadow_dispatch_table.h` | `0711a609c5a96b19f0a95d33fb05aa3d8c2545c7cc2b90bc0a2095b5d1f5b3e6` |
+| `build/fabric-intermediary/cpp/shadow_layout.h` | `13afc9ae2194e897ee6a25961c0e106f0f5a1d7a5165b7306d90f2833464c800` |
+| `build/fabric-intermediary/coverage.json` | `933f32c314474b98234662eeed84ae4d965b49bcc4e1b8a3f3e808e1f6d5110e` |
+| `build/fabric-intermediary/mapping-sample-validation.json` | `3e0f4ea88e1fba5ec9e5f2e127e2cb1114d1d1728afe0cc0fd21b7e0a4ddd0db` |
 
-（定稿后由 `find … -exec sha256sum` 生成 `build/fabric-intermediary/checksums.txt`；复现运行不覆盖定稿目录。）
+（完整清单见 `build/fabric-intermediary/checksums.txt`；复现运行写独立目录，不覆盖定稿目录。树/cpp 自 15:26 定稿后未再改动。）
 
 ## 8. 与 mod-finish / lead 的联调
 
