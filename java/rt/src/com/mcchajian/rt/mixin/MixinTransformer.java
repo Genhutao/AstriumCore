@@ -102,15 +102,44 @@ public final class MixinTransformer {
                         + " but the transformed class is " + classNode.name
                         + " (config target and shadow tree disagree; refusing to skip silently)");
             }
-            validateShadows(application, classNode);
+            // 逐 mixin / 逐注入点失败隔离（仅真实 Sponge mixin，tolerant）：
+            //   · @Shadow 校验失败 → 跳过该 mixin（记录 shadow skipped），同 target 其他 mixin 继续；
+            //   · 单条 @Inject/@ModifyVariable 注入点缺失/形状不匹配/require 不满足 → 只跳过该
+            //     注入点（记录 inject skipped），同 mixin 的其他注入点与同 target 的其他 mixin
+            //     （尤其 @Accessor/@Invoker）照常改写。
+            // 自研注解 mixin（非 tolerant）保持原有的严格抛错语义（既有门禁/自测依赖）。
+            // 每个注入点先暂存 hook，全部校验通过后才并入全局表 → 失败的注入点不留半截字节码。
+            try {
+                validateShadows(application, classNode);
+            } catch (MixinException e) {
+                if (!application.info().tolerant()) {
+                    throw e;
+                }
+                recordTolerantSkip(application, classNode, "shadow skipped", e);
+                continue;
+            }
             for (ModifyVariableSpec spec : application.info().modifyVariables()) {
-                applyModifyVariable(application, spec, classNode, headHooks, typeResolver);
+                try {
+                    applyModifyVariable(application, spec, classNode, headHooks, typeResolver);
+                } catch (MixinException e) {
+                    if (!application.info().tolerant()) {
+                        throw e;
+                    }
+                    recordTolerantSkip(application, classNode, "inject skipped", e);
+                }
             }
             for (InjectSpec spec : application.info().injects()) {
-                if ("HEAD".equals(spec.at())) {
-                    applyHead(application, spec, classNode, headHooks);
-                } else {
-                    applyReturn(application, spec, classNode, returnHooks, returnLabels);
+                try {
+                    if ("HEAD".equals(spec.at())) {
+                        applyHead(application, spec, classNode, headHooks);
+                    } else {
+                        applyReturn(application, spec, classNode, returnHooks, returnLabels);
+                    }
+                } catch (MixinException e) {
+                    if (!application.info().tolerant()) {
+                        throw e;
+                    }
+                    recordTolerantSkip(application, classNode, "inject skipped", e);
                 }
             }
         }
@@ -139,6 +168,13 @@ public final class MixinTransformer {
 
     // ------------------------------------------------------------------ injections
 
+    /** Records a tolerable skip (printed by the binder as {@code [mod] mixin <note>}). */
+    private static void recordTolerantSkip(MixinApplication application, ClassNode classNode,
+                                           String what, MixinException e) {
+        AccessorSupport.recordSkip(what + " " + application.mixinFqn() + " -> " + classNode.name
+                + ": " + e.getMessage());
+    }
+
     private static void applyHead(MixinApplication application, InjectSpec spec, ClassNode classNode,
                                   Map<MethodNode, InsnList> headHooks) {
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
@@ -147,17 +183,28 @@ public final class MixinTransformer {
             return;
         }
         int applied = 0;
+        // Stage hooks per method first; merge only after checkRequire succeeds, so a failed
+        // spec never leaves a partial hook behind.
+        List<MethodNode> stagedMethods = new ArrayList<MethodNode>();
+        List<InsnList> stagedHooks = new ArrayList<InsnList>();
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "HEAD");
+            InsnList hooks = new InsnList();
+            hooks.add(buildHeadHook(method, spec));
+            stagedMethods.add(method);
+            stagedHooks.add(hooks);
+            applied++;
+        }
+        checkRequire(application, spec, "HEAD", applied, classNode);
+        for (int i = 0; i < stagedMethods.size(); i++) {
+            MethodNode method = stagedMethods.get(i);
             InsnList hooks = headHooks.get(method);
             if (hooks == null) {
                 hooks = new InsnList();
                 headHooks.put(method, hooks);
             }
-            hooks.add(buildHeadHook(method, spec));
-            applied++;
+            hooks.add(stagedHooks.get(i));
         }
-        checkRequire(application, spec, "HEAD", applied, classNode);
     }
 
     private static void applyReturn(MixinApplication application, InjectSpec spec, ClassNode classNode,
@@ -169,6 +216,10 @@ public final class MixinTransformer {
             return;
         }
         int applied = 0;
+        // Stage hooks per return site; labels are shared through returnLabels (an unused
+        // label left by a failed spec is never inserted because the final pass only walks
+        // returnHooks). Hooks are merged only after checkRequire succeeds.
+        Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "RETURN");
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
@@ -177,7 +228,7 @@ public final class MixinTransformer {
                     continue;
                 }
                 ReturnSite site = new ReturnSite(method, insn);
-                InsnList hooks = returnHooks.get(site);
+                InsnList hooks = stagedHooks.get(site);
                 LabelNode label = returnLabels.get(site);
                 if (label == null) {
                     label = new LabelNode();
@@ -185,7 +236,7 @@ public final class MixinTransformer {
                 }
                 if (hooks == null) {
                     hooks = new InsnList();
-                    returnHooks.put(site, hooks);
+                    stagedHooks.put(site, hooks);
                 }
                 hooks.add(buildReturnHook(method, spec, label));
                 applied++;
@@ -196,6 +247,15 @@ public final class MixinTransformer {
             return;
         }
         checkRequire(application, spec, "RETURN", applied, classNode);
+        for (Map.Entry<ReturnSite, InsnList> entry : stagedHooks.entrySet()) {
+            ReturnSite site = entry.getKey();
+            InsnList hooks = returnHooks.get(site);
+            if (hooks == null) {
+                hooks = new InsnList();
+                returnHooks.put(site, hooks);
+            }
+            hooks.add(entry.getValue());
+        }
     }
 
     private static void applyModifyVariable(MixinApplication application, ModifyVariableSpec spec,
@@ -207,6 +267,8 @@ public final class MixinTransformer {
             return;
         }
         int applied = 0;
+        List<MethodNode> stagedMethods = new ArrayList<MethodNode>();
+        List<InsnList> stagedHooks = new ArrayList<InsnList>();
         for (MethodNode method : matches) {
             if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
                 throw new MixinException("@ModifyVariable at " + location(application, method)
@@ -214,12 +276,10 @@ public final class MixinTransformer {
             }
             Type localType = parameterTypeAt(application, spec, method);
             validateHandlerType(application, spec, localType, typeResolver);
-            InsnList hooks = headHooks.get(method);
-            if (hooks == null) {
-                hooks = new InsnList();
-                headHooks.put(method, hooks);
-            }
+            InsnList hooks = new InsnList();
             hooks.add(buildModifyVariableHook(spec, localType));
+            stagedMethods.add(method);
+            stagedHooks.add(hooks);
             applied++;
         }
         int require = spec.require();
@@ -227,6 +287,15 @@ public final class MixinTransformer {
             throw new MixinException("@ModifyVariable not applied: " + spec + " from " + application.mixinFqn()
                     + " matched " + applied + " injection point(s) in " + classNode.name
                     + ", require=" + require + " (v1 never skips an injection silently)");
+        }
+        for (int i = 0; i < stagedMethods.size(); i++) {
+            MethodNode method = stagedMethods.get(i);
+            InsnList hooks = headHooks.get(method);
+            if (hooks == null) {
+                hooks = new InsnList();
+                headHooks.put(method, hooks);
+            }
+            hooks.add(stagedHooks.get(i));
         }
     }
 

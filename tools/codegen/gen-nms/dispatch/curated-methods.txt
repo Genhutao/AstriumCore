@@ -792,7 +792,7 @@ net/minecraft/world/level/Level#dimension:()Lnet/minecraft/resources/ResourceKey
 net/minecraft/world/level/Level#dimensionTypeRegistration:()Lnet/minecraft/core/Holder;	java_native	expr:getDimensionTypeRegistration()
 net/minecraft/world/level/Level#palettedContainerFactory:()Lnet/minecraft/world/level/chunk/PalettedContainerFactory;	java_native	expr:getPalettedContainerFactory()
 net/minecraft/world/level/Level#registryAccess:()Lnet/minecraft/core/RegistryAccess;	java_native	expr:getRegistryAccess()
-net/minecraft/world/level/block/Block#builtInRegistryHolder:()Lnet/minecraft/core/Holder$Reference;	java_native	stmts:net.minecraft.class_6880.class_6883 h = new net.minecraft.class_6880.class_6883(); h.field_36452 = new net.minecraft.class_5321(new net.minecraft.class_2960("minecraft", "root"), new net.minecraft.class_2960("minecraft", "block_" + Integer.toHexString(System.identityHashCode(this)))); return h;
+net/minecraft/world/level/block/Block#builtInRegistryHolder:()Lnet/minecraft/core/Holder$Reference;	java_native	stmts:net.minecraft.class_2960 __a = new net.minecraft.class_2960("minecraft", "block"); net.minecraft.class_2960 __b = new net.minecraft.class_2960("minecraft", "block_" + Integer.toHexString(System.identityHashCode(this))); net.minecraft.class_5321 __k = new net.minecraft.class_5321(__a, __b); __k.setField_25137(__a); __k.setField_25138(__b); net.minecraft.class_6880.class_6883 __h = new net.minecraft.class_6880.class_6883(); __h.field_36452 = __k; __h.setField_36452(__k); return __h;
 net/minecraft/world/level/block/Block$ShapePairKey#first:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:getFirst()
 net/minecraft/world/level/block/Block$ShapePairKey#second:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:getSecond()
 net/minecraft/world/level/block/state/BlockBehaviour#getSoundType:(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/SoundType;	java_native	expr:getSoundType()
@@ -1157,8 +1157,8 @@ net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec#ty
 net/minecraft/resources/FileToIdConverter#json:(Ljava/lang/String;)Lnet/minecraft/resources/FileToIdConverter;	java_native	stmts:return new net.minecraft.class_7654(arg0, ".json");
 # SingletonArgumentInfo.contextFree(Supplier) -> real SingletonArgumentInfo shell (ctor Function param null).
 net/minecraft/commands/synchronization/SingletonArgumentInfo#contextFree:(Ljava/util/function/Supplier;)Lnet/minecraft/commands/synchronization/SingletonArgumentInfo;	java_native	expr:new net.minecraft.class_2319(null)
-# BlockBehaviour.simpleCodec(Function) -> MapCodec.unit(null) placeholder (real map codec shape not built).
-net/minecraft/world/level/block/state/BlockBehaviour#simpleCodec:(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;	java_native	expr:com.mojang.serialization.MapCodec.unit(null)
+# BlockBehaviour.simpleCodec(Function) -> MapCodec.unit("") placeholder (real map codec shape not built).
+net/minecraft/world/level/block/state/BlockBehaviour#simpleCodec:(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;	java_native	expr:com.mojang.serialization.MapCodec.unit("")
 # SpawnPrioritySelectors.fallback(int) -> shell with empty selector list.
 net/minecraft/world/entity/variant/SpawnPrioritySelectors#fallback:(I)Lnet/minecraft/world/entity/variant/SpawnPrioritySelectors;	java_native	stmts:return new net.minecraft.class_10702(java.util.List.of());
 # Registry.registerForHolder static helpers: perform the real registration in the managed
@@ -1322,9 +1322,9 @@ net/minecraft/world/entity/ai/attributes/Attribute#getDescriptionId:()Ljava/lang
 # CompoundTag.getCompound/getList -> Optional.ofNullable(map.get); getAllKeys -> keySet.
 net/minecraft/nbt/CompoundTag#getCompound:(Ljava/lang/String;)Ljava/util/Optional;	java_native	stmts:return java.util.Optional.ofNullable(this.field_11515 == null ? null : this.field_11515.get(arg0));
 net/minecraft/nbt/CompoundTag#getList:(Ljava/lang/String;)Ljava/util/Optional;	java_native	stmts:return java.util.Optional.ofNullable(this.field_11515 == null ? null : this.field_11515.get(arg0));
-# BlockBehaviour.codec / propertiesCodec -> placeholders (MapCodec.unit(null) / null RecordCodecBuilder;
+# BlockBehaviour.codec / propertiesCodec -> placeholders (MapCodec.unit("") / null RecordCodecBuilder;
 # real block property codec shape not built).
-net/minecraft/world/level/block/state/BlockBehaviour#codec:()Lcom/mojang/serialization/MapCodec;	java_native	expr:com.mojang.serialization.MapCodec.unit(null)
+net/minecraft/world/level/block/state/BlockBehaviour#codec:()Lcom/mojang/serialization/MapCodec;	java_native	expr:com.mojang.serialization.MapCodec.unit("")
 net/minecraft/world/level/block/state/BlockBehaviour#propertiesCodec:()Lcom/mojang/serialization/codecs/RecordCodecBuilder;	java_native	expr:null
 
 # ============================================================================
@@ -1399,3 +1399,107 @@ net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#equals:(Lj
 net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData#type:()Lnet/minecraft/world/entity/EntityType;	java_native	expr:this.comp_3488
 net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData#minCount:()I	java_native	expr:this.comp_3489
 net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData#maxCount:()I	java_native	expr:this.comp_3490
+
+# ============================================================================
+#  group: java_native: round5a packet codec / structure mirror / block predicate / food builder
+# ============================================================================
+# CustomPacketPayload.TypeAndCodec.codec() record accessor (comp_2244).
+net/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec#codec:()Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:this.comp_2244
+# StructurePlaceSettings.setMirror(Mirror) -> this (mirror mode not tracked; structure placement
+# keeps default mirror).
+net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings#setMirror:(Lnet/minecraft/world/level/block/Mirror;)Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;	java_native	expr:this
+# BlockPredicate.replaceable()/replaceable(Vec3i) -> real TrueBlockPredicate shell (class_6680
+# implements BlockPredicate; predicate semantics not evaluated).
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#replaceable:()Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:new net.minecraft.class_6680()
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#replaceable:(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:new net.minecraft.class_6680()
+# FoodProperties.Builder setters -> this; build -> FoodProperties shell (values default 0/false;
+# builder fields not tracked). FoodProperties accessors read record fields.
+net/minecraft/world/food/FoodProperties$Builder#nutrition:(I)Lnet/minecraft/world/food/FoodProperties$Builder;	java_native	expr:this
+net/minecraft/world/food/FoodProperties$Builder#saturation:(F)Lnet/minecraft/world/food/FoodProperties$Builder;	java_native	expr:this
+net/minecraft/world/food/FoodProperties$Builder#effect:(Lnet/minecraft/world/effect/MobEffectInstance;F)Lnet/minecraft/world/food/FoodProperties$Builder;	java_native	expr:this
+net/minecraft/world/food/FoodProperties$Builder#alwaysEdible:()Lnet/minecraft/world/food/FoodProperties$Builder;	java_native	expr:this
+net/minecraft/world/food/FoodProperties$Builder#fastFood:()Lnet/minecraft/world/food/FoodProperties$Builder;	java_native	expr:this
+net/minecraft/world/food/FoodProperties$Builder#build:()Lnet/minecraft/world/food/FoodProperties;	java_native	expr:new net.minecraft.class_4174()
+net/minecraft/world/food/FoodProperties#nutrition:()I	java_native	expr:this.comp_2491
+net/minecraft/world/food/FoodProperties#saturation:()F	java_native	expr:this.comp_2492
+
+# ============================================================================
+#  group: java_native: round5b resource key codec / block item / structure settings / registry codecs
+# ============================================================================
+# ResourceKey.codec(registryKey) / streamCodec(registryKey) -> real placeholder Codec/StreamCodec.
+net/minecraft/resources/ResourceKey#codec:(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+net/minecraft/resources/ResourceKey#streamCodec:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
+# BlockItem.registerBlocks(Map, Item) -> no-op (block<->item registry map not tracked in C++).
+net/minecraft/world/item/BlockItem#registerBlocks:(Ljava/util/Map;Lnet/minecraft/world/item/Item;)V	java_native	stmts:return;
+# FoodProperties.Builder.saturationModifier(float) -> this.
+net/minecraft/world/food/FoodProperties$Builder#saturationModifier:(F)Lnet/minecraft/world/food/FoodProperties$Builder;	java_native	expr:this
+# StructurePlaceSettings chain setters -> this (processor list / rotation / bounding box / liquid
+# settings / flags not tracked; structure placement uses defaults/empty processors).
+net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings#addProcessor:(Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessor;)Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;	java_native	expr:this
+net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings#setRotation:(Lnet/minecraft/world/level/block/Rotation;)Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;	java_native	expr:this
+net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings#setBoundingBox:(Lnet/minecraft/world/level/levelgen/structure/BoundingBox;)Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;	java_native	expr:this
+net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings#setLiquidSettings:(Lnet/minecraft/world/level/levelgen/structure/templatesystem/LiquidSettings;)Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;	java_native	expr:this
+net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings#setIgnoreEntities:(Z)Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;	java_native	expr:this
+net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings#setKnownShape:(Z)Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;	java_native	expr:this
+# RegistryCodecs.homogeneousList(...) -> Codec.STRING placeholder (real registry-list codec not built).
+net/minecraft/core/RegistryCodecs#homogeneousList:(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+net/minecraft/core/RegistryCodecs#homogeneousList:(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+net/minecraft/core/RegistryCodecs#homogeneousList:(Lnet/minecraft/resources/ResourceKey;Z)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+net/minecraft/core/RegistryCodecs#homogeneousList:(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;Z)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+
+# ============================================================================
+#  group: java_native: round5c holder set / extra codecs
+# ============================================================================
+# HolderSet.empty() -> real ListBacked HolderSet shell (class_6885$class_6887 implements HolderSet).
+net/minecraft/core/HolderSet#empty:()Lnet/minecraft/core/HolderSet;	java_native	expr:new net.minecraft.class_6885.class_6887()
+# ExtraCodecs.nonEmptyHolderSet(Codec) -> arg0 (validation wrapper not applied).
+net/minecraft/util/ExtraCodecs#nonEmptyHolderSet:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
+
+# ============================================================================
+#  group: java_native: round5d equippable builder / registry codec / conditional function fields
+# ============================================================================
+# Equippable.builder(EquipmentSlot) -> real Equippable.Builder shell (class_10192$class_10217).
+net/minecraft/world/item/equipment/Equippable#builder:(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:new net.minecraft.class_10192.class_10217()
+# Registry.byNameCodec()/holderByNameCodec() on interface -> real DFU Codec.STRING placeholder
+# (name<->value mapping not built; managed proxies also handle byNameCodec in RealShadowRuntime).
+net/minecraft/core/Registry#byNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+net/minecraft/core/Registry#holderByNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+# LootItemConditionalFunction.commonFields(Instance) -> null placeholder (record codec fields not built).
+net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction#commonFields:(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;	java_native	expr:null
+
+# ============================================================================
+#  group: java_native: round5e equippable builder chain / extra codecs non-empty
+# ============================================================================
+net/minecraft/world/item/equipment/Equippable$Builder#setCameraOverlay:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setAsset:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setEquipSound:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setAllowedEntities:(Lnet/minecraft/core/HolderSet;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setDispensable:(Z)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setAllowedEntities:([Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setShearingSound:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setSwappable:(Z)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setDamageOnHurt:(Z)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setEquipOnInteract:(Z)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#setCanBeSheared:(Z)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:this
+net/minecraft/world/item/equipment/Equippable$Builder#build:()Lnet/minecraft/world/item/equipment/Equippable;	java_native	expr:new net.minecraft.class_10192()
+net/minecraft/util/ExtraCodecs#nonEmptyList:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
+net/minecraft/util/ExtraCodecs#nonEmptyMap:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
+
+# ============================================================================
+#  group: java_native: round5f standing/wall block item + entity short string
+# ============================================================================
+net/minecraft/world/item/StandingAndWallBlockItem#registerBlocks:(Ljava/util/Map;Lnet/minecraft/world/item/Item;)V	java_native	stmts:return;
+# EntityType.toShortString() -> synthetic stable string (registry id not tracked).
+net/minecraft/world/entity/EntityType#toShortString:()Ljava/lang/String;	java_native	stmts:return "entity_" + Integer.toHexString(System.identityHashCode(this));
+
+# ============================================================================
+#  group: java_native: round5g data component map codec
+# ============================================================================
+net/minecraft/core/component/DataComponentMap#makeCodec:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
+net/minecraft/core/component/DataComponentMap#makeCodec:(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
+
+# ============================================================================
+#  group: java_native: round5h consumables / registry fixed codec
+# ============================================================================
+net/minecraft/world/item/component/Consumables#defaultFood:()Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	expr:new net.minecraft.class_10124.class_10125()
+net/minecraft/resources/RegistryFixedCodec#create:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/RegistryFixedCodec;	java_native	expr:new net.minecraft.class_6899()

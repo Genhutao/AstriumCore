@@ -157,6 +157,9 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         // Registry/ResourceKey 等值类方法按 decompiled 1.21.11 语义改写为真实实现。
         // 仅在真实 Fabric intermediary 树启用（旧"派生 intermediary"树编号不同，不能按名改写）。
         final boolean realTree = realIntermediaryTree();
+        if (realTree) {
+            ensureThrowableClassesLoaded();
+        }
         if (realTree && RealShadowSemantics.isTarget(internalName)) {
             final byte[] real = RealShadowSemantics.rewrite(internalName, bytes);
             if (real != bytes) {
@@ -230,6 +233,38 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     private static final java.util.Map<String, java.util.List<String[]>> STATIC_SEEDS =
             new java.util.LinkedHashMap<String, java.util.List<String[]>>();
     private static boolean staticSeedsLoaded = false;
+
+    private volatile boolean throwablesLoaded = false;
+
+    private void ensureThrowableClassesLoaded() {
+        if (throwablesLoaded) {
+            return;
+        }
+        try {
+            final java.nio.file.Path root = source.rootPath();
+            if (root == null || root.getParent() == null) {
+                return;
+            }
+            final java.nio.file.Path list = root.getParent().resolve("throwables.txt");
+            if (!java.nio.file.Files.isRegularFile(list)) {
+                return;
+            }
+            final java.util.Set<String> names = new java.util.HashSet<String>();
+            for (String line : java.nio.file.Files.readAllLines(list,
+                    java.nio.charset.StandardCharsets.UTF_8)) {
+                final String n = line.trim();
+                if (!n.isEmpty()) {
+                    names.add(n.replace('.', '/'));
+                }
+            }
+            if (!names.isEmpty()) {
+                RealShadowSemantics.setThrowableClasses(names);
+            }
+            throwablesLoaded = true;
+        } catch (Throwable ignored) {
+            // best-effort: generated exception classes stay ShadowBase if list missing
+        }
+    }
 
     private void ensureStaticSeedsLoaded() {
         if (staticSeedsLoaded) {
@@ -379,6 +414,28 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     value = new java.util.ArrayList<Object>();
                 } else if ("set".equals(kind)) {
                     value = new java.util.HashSet<Object>();
+                } else if ("resourcekey".equals(kind)) {
+                    // value = "<registry path>|<NAMED field>" -> real ResourceKey(Identifier registry,
+                    // Identifier location) with both plain fields and shadow slots set.
+                    final int bar = named.indexOf('|');
+                    final String regPath = bar > 0 ? named.substring(0, bar) : "enchantment";
+                    final String keyName = bar > 0 ? named.substring(bar + 1) : named;
+                    final ClassLoader cl = defined.getClassLoader();
+                    final Class<?> idCls = Class.forName("net.minecraft.class_2960", true, cl);
+                    final Class<?> rkCls = Class.forName("net.minecraft.class_5321", true, cl);
+                    final java.lang.reflect.Constructor<?> idCtor =
+                            idCls.getConstructor(String.class, String.class);
+                    final Object regId = idCtor.newInstance("minecraft", regPath);
+                    final Object locId = idCtor.newInstance("minecraft",
+                            keyName.toLowerCase(java.util.Locale.ROOT));
+                    final Object rk = rkCls.getConstructor(idCls, idCls).newInstance(regId, locId);
+                    try {
+                        rkCls.getMethod("setField_25137", idCls).invoke(rk, regId);
+                        rkCls.getMethod("setField_25138", idCls).invoke(rk, locId);
+                    } catch (NoSuchMethodException ignored) {
+                        // plain fields only (slot accessors optional)
+                    }
+                    value = rk;
                 } else if ("tagkey".equals(kind)) {
                     // value = "<registry path>|<NAMED field>" -> real TagKey(ResourceKey, Identifier)
                     final int bar = named.indexOf('|');

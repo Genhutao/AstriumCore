@@ -45,10 +45,11 @@ TARGETS = {
     # holders are seeded with a real MobEffect / Potion shadow shell value.
     "net/minecraft/world/effect/MobEffects": ("holder_mobeffect", None),
     "net/minecraft/world/item/alchemy/Potions": ("holder_potion", None),
-    # Enchantments / Instruments / JukeboxSongs Holder constants (artifacts, etc.)
-    "net/minecraft/world/item/enchantment/Enchantments": ("holder_enchant", None),
+    # Instruments / JukeboxSongs Holder constants (artifacts, etc.)
     "net/minecraft/world/item/Instruments": ("holder_instrument", None),
     "net/minecraft/world/item/JukeboxSongs": ("holder_jukeboxsong", None),
+    # Fabric command argument registry map (ArgumentTypeInfos.BY_CLASS)
+    "net/minecraft/commands/synchronization/ArgumentTypeInfos": ("map", "Ljava/util/Map;"),
     # EntityDataSerializers static serializers + CrudeIncrementalIntIdentityHashBiMap (Fabric
     # tracked-data registry accessor reads them); DefaultAttributes SUPPLIERS map.
     "net/minecraft/network/syncher/EntityDataSerializers": ("shell", None),
@@ -61,6 +62,11 @@ TARGETS = {
 # Classes whose static constants are instances of a concrete shadow class (field type):
 # Items.* (Item), EntityType.* (EntityType), ParticleTypes.* (ParticleType).  The plan emits
 # kind "shell" + the intermediary class name to instantiate for each field.
+# Classes whose static constants are ResourceKey<T> (registry id + name): Enchantments.*.
+RESOURCEKEY_TARGETS = {
+    "net/minecraft/world/item/enchantment/Enchantments": "enchantment",
+}
+
 SHELL_TARGETS = {
     "net/minecraft/world/item/Items",
     "net/minecraft/world/entity/EntityType",
@@ -90,6 +96,7 @@ def main() -> int:
     kind = None
     want_desc = None
     tag_registry = None
+    rk_registry = None
     rows = []
     official_to_inter = {}
     raw_lines = pathlib.Path(tiny_path).read_text(encoding="utf-8").splitlines()
@@ -98,10 +105,12 @@ def main() -> int:
         if len(p) >= 4 and p[0] == "c":
             official_to_inter[p[1]] = p[2]
     official_tagkey = None
+    official_resourcekey = None
     for off, inter_cls in official_to_inter.items():
         if inter_cls == "net/minecraft/class_6862":
             official_tagkey = off
-            break
+        if inter_cls == "net/minecraft/class_5321":
+            official_resourcekey = off
     for line in raw_lines:
         p = line.split("\t")
         if len(p) >= 4 and p[0] == "c":
@@ -111,7 +120,11 @@ def main() -> int:
             kind = spec[0] if spec else None
             want_desc = spec[1] if spec else None
             tag_registry = None
-            if p[3] in SHELL_TARGETS:
+            rk_registry = RESOURCEKEY_TARGETS.get(p[3])
+            if rk_registry is not None:
+                kind = "resourcekey"
+                want_desc = None
+            elif p[3] in SHELL_TARGETS:
                 kind = "shell"
                 want_desc = None
             elif p[3].startswith("net/minecraft/tags/") and p[3].split("/")[-1] in TAG_REGISTRIES:
@@ -138,6 +151,11 @@ def main() -> int:
                 if official_tagkey is None or desc != "L" + official_tagkey + ";":
                     continue
                 rows.append((cur_inter, inter_field, "tagkey", tag_registry + "|" + named))
+                continue
+            if kind == "resourcekey":
+                if official_resourcekey is None or desc != "L" + official_resourcekey + ";":
+                    continue
+                rows.append((cur_inter, inter_field, "resourcekey", rk_registry + "|" + named))
                 continue
             rows.append((cur_inter, inter_field, kind, named))
     with open(out_path, "w", encoding="utf-8", newline="\n") as fh:

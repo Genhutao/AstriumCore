@@ -2401,6 +2401,18 @@ public final class ShadowGenerator {
         for (String w : set.warnings) {
             System.out.println("[gen] warning: " + w);
         }
+        try {
+            THROWABLE_CLASSES.add("net/minecraft/class_151");
+            THROWABLE_CLASSES.add("net/minecraft/IdentifierException");
+            final java.nio.file.Path tf = cfg.outDir.toAbsolutePath().getParent()
+                    .resolve("throwables.txt");
+            java.nio.file.Files.write(tf, THROWABLE_CLASSES,
+                    java.nio.charset.StandardCharsets.UTF_8);
+            System.out.println("[gen] throwable classes=" + THROWABLE_CLASSES.size()
+                    + " -> " + tf);
+        } catch (Throwable t) {
+            System.out.println("[gen] warning: throwables.txt write failed: " + t);
+        }
         System.out.println("[gen] done in " + elapsed + " ms");
     }
 
@@ -2847,6 +2859,10 @@ public final class ShadowGenerator {
                 ClassMapping sup = set.byName(ns, info.superName);
                 if (sup != null) {
                     c.superName = sup.canonicalName;
+                } else if (c.superName == null) {
+                    // external superclass (e.g. java/lang/Exception): keep raw name so the
+                    // generator can detect Throwable-derived classes for exception rewriting.
+                    c.superName = info.superName;
                     st.hierarchyEntries++;
                 }
             }
@@ -3188,6 +3204,10 @@ public final class ShadowGenerator {
                         }
                         sb.append(pad).append("        this.").append(assign.substring(0, eq))
                                 .append(" = ").append(assign.substring(eq + 1)).append(";\n");
+                        final String sync = ctorSlotSync(c, assign);
+                        if (sync != null) {
+                            sb.append(pad).append("        ").append(sync).append("\n");
+                        }
                     }
                     if ("net/minecraft/world/level/block/Block".equals(c.canonicalName)) {
                         // Real Block ctor builds stateDefinition from properties + the block's
@@ -3286,7 +3306,7 @@ public final class ShadowGenerator {
             }
             // static Codec / MapCodec / StreamCodec constants: emit a REAL initializer at the
             // declaration instead of null (generated interfaces make static fields implicitly
-            // final, so reflection seeding is impossible).  Values: Codec.STRING, MapCodec.unit(null),
+            // final, so reflection seeding is impossible).  Values: Codec.STRING, MapCodec.unit(\"\"),
             // and a concrete StreamCodec shadow object (class_10185._1); actual data codec shapes /
             // wire encode-decode are NOT emulated (documented in heavy-init-round2.md).
             final String codecInit = codecFieldInitializer(type);
@@ -3357,6 +3377,15 @@ public final class ShadowGenerator {
             }
         }
 
+        // Extra methods for interfaces (e.g. Registry.addAlias missing from tiny mapping).
+        if (isInterface) {
+            final List<String> ifaceExtras = extraClassMethods(c.canonicalName);
+            if (ifaceExtras != null) {
+                for (String em : ifaceExtras) {
+                    sb.append(pad).append("    ").append(em).append("\n\n");
+                }
+            }
+        }
         // ---- methods
         for (MethodMapping m : c.methods) {
             String mname = m.name(ns);
@@ -3674,8 +3703,20 @@ public final class ShadowGenerator {
         }
     }
 
+    /** Generated classes whose real superclass is a JDK Throwable (need Throwable-ized rewrite). */
+    private static final Set<String> THROWABLE_CLASSES = new TreeSet<String>();
+
+    private static boolean isThrowableSuper(String superName) {
+        return "java/lang/Exception".equals(superName) || "java/lang/RuntimeException".equals(superName)
+                || "java/lang/Throwable".equals(superName) || "java/lang/Error".equals(superName);
+    }
+
     private static String hierarchyClause(MappingSet set, ClassMapping c, int ns, boolean isInterface,
             Set<String> generated, Stats stats, boolean emitHierarchy) {
+        if (!isInterface && isThrowableSuper(c.superName)) {
+            final String emitted = c.name(ns);
+            THROWABLE_CLASSES.add((emitted == null ? c.canonicalName : emitted).replace('.', '/'));
+        }
         List<String> extendsList = new ArrayList<String>();
         List<String> implementsList = new ArrayList<String>();
         if (emitHierarchy && c.superName != null && !c.superName.equals("java/lang/Object")) {
@@ -3693,6 +3734,12 @@ public final class ShadowGenerator {
                     stats.hierarchy++;
                 }
             }
+        }
+        if (extraCodecInterfaces(c.canonicalName) != null) {
+            // Classes whose real superclass is a DFU codec type (StringRepresentableCodec extends
+            // MapCodec, RegistryFileCodec implements Codec): shadow classes already extend
+            // ShadowBase, so implement the DFU Codec interface directly + raw placeholder methods.
+            implementsList.add(extraCodecInterfaces(c.canonicalName));
         }
         StringBuilder sb = new StringBuilder();
         if (isInterface) {
@@ -5295,11 +5342,70 @@ public final class ShadowGenerator {
         return null;
     }
 
+    /** DFU Codec interface implemented directly by shadow classes with external codec supertypes. */
+    private static String extraCodecInterfaces(String canonicalName) {
+        if ("net/minecraft/util/StringRepresentable$StringRepresentableCodec".equals(canonicalName)
+                || "net/minecraft/resources/RegistryFileCodec".equals(canonicalName)) {
+            return "com.mojang.serialization.Codec";
+        }
+        return null;
+    }
+
+    /** Plain-field ctor assignments also sync the shadow slot accessors for record-like key classes. */
+    private static String ctorSlotSync(ClassMapping c, String assign) {
+        final int eq = assign.indexOf('=');
+        if (eq <= 0) {
+            return null;
+        }
+        final String field = assign.substring(0, eq);
+        final String expr = assign.substring(eq + 1).trim();
+        if (!expr.startsWith("arg")) {
+            return null;
+        }
+        final String cn = c.canonicalName;
+        final String setter;
+        if ("net/minecraft/resources/Identifier".equals(cn)) {
+            setter = "field_13353".equals(field) ? "setField_13353"
+                    : ("field_13355".equals(field) ? "setField_13355" : null);
+        } else if ("net/minecraft/resources/ResourceKey".equals(cn)) {
+            setter = "field_25137".equals(field) ? "setField_25137"
+                    : ("field_25138".equals(field) ? "setField_25138" : null);
+        } else if ("net/minecraft/tags/TagKey".equals(cn)) {
+            setter = "comp_326".equals(field) ? "setComp_326"
+                    : ("comp_327".equals(field) ? "setComp_327" : null);
+        } else {
+            setter = null;
+        }
+        return setter == null ? null : "this." + setter + "(" + expr + ");";
+    }
+
     /** Extra hand-written methods merged into specific generated classes (external superclass gaps). */
     private static List<String> extraClassMethods(String canonicalName) {
-        if ("net/minecraft/util/StringRepresentable$StringRepresentableCodec".equals(canonicalName)) {
+        if ("net/minecraft/core/Registry".equals(canonicalName)) {
+            // 1.21.11 Registry.addAlias(Identifier, Identifier) is missing from the merged tiny
+            // mapping; mods (thermoo) call it at init. No-op default (alias table not tracked).
             return java.util.Arrays.asList(
-                    "public com.mojang.serialization.MapCodec fieldOf(String name) { return com.mojang.serialization.MapCodec.unit(null); }");
+                    "default void addAlias(net.minecraft.class_2960 alias, net.minecraft.class_2960 target) { }");
+        }
+        if ("net/minecraft/resources/RegistryFileCodec".equals(canonicalName)) {
+            return java.util.Arrays.asList(
+                    "public com.mojang.serialization.DataResult parse(com.mojang.serialization.DynamicOps ops, Object input) { return com.mojang.serialization.DataResult.error(() -> \"shadow: RegistryFileCodec.parse not implemented\"); }",
+                    "public com.mojang.serialization.DataResult encode(Object input, com.mojang.serialization.DynamicOps ops, Object prefix) { return com.mojang.serialization.DataResult.error(() -> \"shadow: RegistryFileCodec.encode not implemented\"); }");
+        }
+        if ("net/minecraft/util/StringRepresentable$StringRepresentableCodec".equals(canonicalName)) {
+            // Real StringRepresentableCodec extends DFU MapCodec (which implements Codec), so mods call
+            // inherited Codec/MapCodec defaults on EnumCodec; emit raw placeholders backed by real DFU objects.
+            return java.util.Arrays.asList(
+                    "public com.mojang.serialization.MapCodec fieldOf(String name) { return com.mojang.serialization.MapCodec.unit(\"\"); }",
+                    "public com.mojang.serialization.MapCodec optionalFieldOf(String name) { return com.mojang.serialization.MapCodec.unit(\"\"); }",
+                    "public com.mojang.serialization.MapCodec optionalFieldOf(String name, Object defaultValue) { return com.mojang.serialization.MapCodec.unit(\"\"); }",
+                    "public com.mojang.serialization.Codec listOf() { return com.mojang.serialization.Codec.STRING; }",
+                    "public com.mojang.serialization.Codec xmap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
+                    "public com.mojang.serialization.Codec comapFlatMap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
+                    "public com.mojang.serialization.Codec flatXmap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
+                    "public com.mojang.serialization.Codec flatComapMap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
+                    "public com.mojang.serialization.DataResult parse(com.mojang.serialization.DynamicOps ops, Object input) { return com.mojang.serialization.DataResult.error(() -> \"shadow: EnumCodec.parse not implemented\"); }",
+                    "public com.mojang.serialization.DataResult encode(Object input, com.mojang.serialization.DynamicOps ops, Object prefix) { return com.mojang.serialization.DataResult.error(() -> \"shadow: EnumCodec.encode not implemented\"); }");
         }
         return null;
     }
@@ -5369,10 +5475,16 @@ public final class ShadowGenerator {
             return "com.mojang.serialization.Codec.STRING";
         }
         if ("com.mojang.serialization.MapCodec".equals(type)) {
-            return "com.mojang.serialization.MapCodec.unit(null)";
+            return "com.mojang.serialization.MapCodec.unit(\"\")";
         }
         if ("net.minecraft.class_9139".equals(type)) {
             return "new net.minecraft.class_10185._1()";
+        }
+        if ("net.minecraft.class_3542$class_7292".equals(type)
+                || "net.minecraft.class_3542.class_7292".equals(type)
+                || "net.minecraft.class_3542$class_8808".equals(type)
+                || "net.minecraft.class_3542.class_8808".equals(type)) {
+            return "new net.minecraft.class_3542.class_7292()";
         }
         return null;
     }

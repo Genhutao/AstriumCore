@@ -88,6 +88,22 @@ public final class AccessorSupport {
         NOTES.add(text);
     }
 
+    /**
+     * Records a per-declaration / per-injection skip reason. Printed by the mod mixin binder
+     * as {@code [mod] mixin <note>} after registration (e.g. {@code inject skipped ...} or
+     * {@code accessor skipped ...}). Shared with {@link MixinTransformer} so all tolerable
+     * skip records reach the same log stream.
+     */
+    public static void recordSkip(String text) {
+        if (text != null && !text.isEmpty()) {
+            synchronized (NOTES) {
+                if (!NOTES.contains(text)) {
+                    NOTES.add(text);
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ target side
 
     /**

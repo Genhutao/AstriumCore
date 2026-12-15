@@ -781,8 +781,22 @@ public final class RealShadowRuntime {
 
     /** 类初始化顺序：REGISTRY_DATA 必须在首次使用前存在。 */
     private static RegistryData dataOf(final Object registry) {
-        return REGISTRY_DATA.get(registry);
+        RegistryData data = REGISTRY_DATA.get(registry);
+        if (data == null && registry != null) {
+            data = UNMANAGED_REGISTRY_DATA.get(registry);
+            if (data == null) {
+                data = new RegistryData("unmanaged:" + Integer.toHexString(System.identityHashCode(registry)));
+                final RegistryData prev = UNMANAGED_REGISTRY_DATA.putIfAbsent(registry, data);
+                if (prev != null) {
+                    data = prev;
+                }
+            }
+        }
+        return data;
     }
+
+    private static final Map<Object, RegistryData> UNMANAGED_REGISTRY_DATA =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<Object, RegistryData>());
 
     /**
      * BuiltInRegistries 字段 getter 的真实实现：返回该字段对应的注册表句柄（惰性创建、稳定同一对象）。
@@ -990,6 +1004,8 @@ public final class RealShadowRuntime {
                 return reg;
             }
             switch (name) {
+                case "addAlias": // 1.21.11 Registry.addAlias(alias, target): alias table not tracked
+                    return null;
                 case "toString":
                     return "Registry[" + data.registryId + ", entries=" + data.byId.size() + "]";
                 case "hashCode":

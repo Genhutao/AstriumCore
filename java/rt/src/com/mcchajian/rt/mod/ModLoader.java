@@ -940,9 +940,14 @@ public final class ModLoader {
         }
         // 注册/校验阶段（含真实 Sponge mixin 的跳过原因）的说明放在 finishRegistration 之后，
         // 这样"目标缺失/变换失败 → 跳过"的逐条记录也能完整输出（不静默）。
+        // @Accessor/@Inject/@Shadow 逐条跳过记录存于进程级表（多个 namespace binder 共享），
+        // 这里跨 binder 去重，避免同一记录打印两遍。
+        final Set<String> printedMixinNotes = new LinkedHashSet<String>();
         for (ModMixinBinder binder : BINDERS.values()) {
             for (String note : binder.registryNotes()) {
-                System.out.println(PREFIX + "mixin " + note);
+                if (printedMixinNotes.add(note)) {
+                    System.out.println(PREFIX + "mixin " + note);
+                }
             }
         }
         printAccessWidenerNotes();

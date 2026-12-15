@@ -103,9 +103,17 @@ public final class RealShadowSemantics {
         return new LinkedHashMap<String, Integer>(BY_CLASS);
     }
 
+    /** Generated exception classes (real superclass is a JDK Throwable); populated by ShadowClassLoader. */
+    private static volatile java.util.Set<String> THROWABLE_CLASSES = java.util.Collections.emptySet();
+
+    public static void setThrowableClasses(final java.util.Set<String> names) {
+        THROWABLE_CLASSES = names == null ? java.util.Collections.<String>emptySet()
+                : java.util.Collections.unmodifiableSet(new java.util.HashSet<String>(names));
+    }
+
     /** 是否是我们会做真实语义改写的影子类（供 ShadowClassLoader 快速跳过）。 */
     public static boolean isTarget(final String internalName) {
-        return TARGETS.contains(internalName);
+        return TARGETS.contains(internalName) || THROWABLE_CLASSES.contains(internalName);
     }
 
     /**
@@ -160,11 +168,11 @@ public final class RealShadowSemantics {
      * 对目标影子类做真实语义改写；非目标类返回原数组（零拷贝）。
      */
     public static synchronized byte[] rewrite(final String internalName, final byte[] bytes) {
-        if (!TARGETS.contains(internalName)) {
+        if (!isTarget(internalName)) {
             return bytes;
         }
-        if (IDENTIFIER_EXCEPTION.equals(internalName)) {
-            final byte[] out = throwableExceptionClass(internalName);
+        if (IDENTIFIER_EXCEPTION.equals(internalName) || THROWABLE_CLASSES.contains(internalName)) {
+            final byte[] out = throwableExceptionClass(internalName, bytes);
             if (out != null) {
                 record(internalName, 4);
                 return out;
@@ -217,16 +225,52 @@ public final class RealShadowSemantics {
      * 而不是 Throwable（模组 catch 它会导致 VerifyError / 无法捕获）。这里重建为真实异常类：
      * 构造器 {@code ()V}、{@code (String)V}、{@code (String, Throwable)V}。
      */
-    private static byte[] throwableExceptionClass(final String internalName) {
+    private static byte[] throwableExceptionClass(final String internalName, final byte[] original) {
+        final java.util.Set<String> ctors = new java.util.LinkedHashSet<String>();
+        try {
+            final ClassNode orig = new ClassNode();
+            new ClassReader(original).accept(orig, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG
+                    | ClassReader.SKIP_FRAMES);
+            for (MethodNode m : orig.methods) {
+                if ("<init>".equals(m.name) && (m.access & Opcodes.ACC_PRIVATE) == 0
+                        && !"(I)V".equals(m.desc) && !"(J)V".equals(m.desc)) {
+                    ctors.add(m.desc);
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through to standard ctors
+        }
+        ctors.add("()V");
+        ctors.add("(Ljava/lang/String;)V");
+        ctors.add("(Ljava/lang/String;Ljava/lang/Throwable;)V");
         final ClassNode cn = new ClassNode();
         cn.version = Opcodes.V21;
         cn.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER;
         cn.name = internalName;
         cn.superName = "java/lang/RuntimeException";
-        addExceptionCtor(cn, "()V", "()V", false);
-        addExceptionCtor(cn, "(Ljava/lang/String;)V", "(Ljava/lang/String;)V", true);
-        addExceptionCtor(cn, "(Ljava/lang/String;Ljava/lang/Throwable;)V",
-                "(Ljava/lang/String;Ljava/lang/Throwable;)V", true);
+        for (String desc : ctors) {
+            final MethodNode m = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", desc, null, null);
+            final InsnList list = new InsnList();
+            list.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            final boolean strThrowable = "(Ljava/lang/String;Ljava/lang/Throwable;)V".equals(desc);
+            final boolean strOnly = "(Ljava/lang/String;)V".equals(desc);
+            if (strThrowable || strOnly) {
+                list.add(new VarInsnNode(Opcodes.ALOAD, 1));
+                if (strThrowable) {
+                    list.add(new VarInsnNode(Opcodes.ALOAD, 2));
+                }
+                list.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/lang/RuntimeException",
+                        "<init>", desc, false));
+            } else {
+                list.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/lang/RuntimeException",
+                        "<init>", "()V", false));
+            }
+            list.add(new InsnNode(Opcodes.RETURN));
+            m.instructions = list;
+            m.maxStack = 4;
+            m.maxLocals = 4;
+            cn.methods.add(m);
+        }
         final ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         cn.accept(writer);
         return writer.toByteArray();

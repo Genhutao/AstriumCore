@@ -372,7 +372,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
 - **命令/红石第三轮（`2026-12-16-gameplay-round3.md`）**：命令 48→58（bossbar/scoreboard/team/damage/
   clone/execute/random/locate/spreadplayers/item；自测 218/218、协议探针 380/380）；红石绊线/绊线钩、
   moving_piston 中间态、trapped_chest analog（48/48 ctypes + 24/24 协议 + 26/26 --piston-anim +
-  oracle 逐状态一致）。容器扩展/动态世界生成/多维度/剩余 28 命令仍是缺口（round3 §4）。
+  oracle 逐状态一致）。
+- **第四轮（`2026-12-16-gameplay-round4.md` + `2026-12-16-heavy-init-round5.md`）**：
+  - 容器扩展第一轮：漏斗 hopper（5 槽/8gt/push→pull/物品实体/充能停止/持久化）+ dispenser/dropper
+    （9 槽/红石沿/4gt/放置或丢出）；`container_hopper_probe` 24/24；回归红石 48/48、50/50、functional 41/41、
+    mob 13/13（GUI 未接线等边界见文档）。
+  - 命令 58→60：`/execute` 扩展（if/unless block|blocks|score|entity|biome|dimension、rotated/facing/
+    anchored/positioned as/^ ^ ^）、`/playsound`(0x73)、`/ride`(0x69)；自测 245/245、协议探针 422/422。
+  - 重型第五轮：strict 根 init 6/19→**8/19**（新增 magic-vibe-decorations、repurposed-structures-fabric），
+    large 95/73/22、mixin 193；`@Accessor` 后 mixin 逐注入点容错、异常类 Throwable 化、EnumCodec/
+    RegistryFileCodec Codec 接口、Enchantments ResourceKey、ArgumentTypeInfos/DefaultAttributes/
+    EntityDataSerializers/WRITABLE_REGISTRY 播种等。
+  - 重型进服探针：7/7 进服成功、6/7 根 init；**模组内容 0 进入运行时**（方块/物品/实体/命令全 Unknown；
+    0x07/0x0D/0x10 无 mod 项；C++ 静态原版表 + 无 Java→C++ 注册桥 + CommandRegistrationCallback 未派发）；
+    heavy-content 运行时桥 WIP 未合入（`build/tmp/heavy-content-wip/`），下轮合并。
+  - 仍缺：容器 GUI/酿造/附魔/铁砧/切石/锻造、动态世界生成、下界/末地、剩余 26 命令、重型真实内容进运行时。
 - **仍未补齐**：噪声地形生成/结构/维度、岩浆与流体完整语义、漏斗/发射器/酿造/附魔/铁砧/切石/锻造等容器、
   部分红石（绊线/标靶/避雷针/moving_piston/事件）、剩余 38 个命令名、mob 寻路/远程/持久化等；清单见
   `2026-12-15-gameplay-round2.md` §4。
