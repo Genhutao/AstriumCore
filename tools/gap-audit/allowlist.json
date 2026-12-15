@@ -529,6 +529,66 @@
       "method": "tabComplete",
       "value": "return List.of();",
       "justification": "该位置没有补全候选（或由参数解析层处理）：返回空列表是真实值（无候选 = 空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/BossBarCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/CloneCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/DamageCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/ExecuteCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/ItemCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/LocateCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/RandomCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/ScoreboardCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SpreadPlayersCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TeamCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
     }
   ],
   "empty_impls": [

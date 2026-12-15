@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -121,6 +122,66 @@ def texts_since(bot, start: int):
 
 def pids_since(bot, start: int):
     return [p[0] for p in bot.packets[start:]]
+
+
+def read_mcstr(data: bytes, off: int = 0):
+    n, off = fp.read_vi(data, off)
+    return data[off:off + n].decode('utf8', 'replace'), off + n
+
+
+def decode_set_scores(packets, start: int):
+    """Decode Set Score (0x6C) -> [(owner, objective, score)]."""
+    out = []
+    for pid, body, _rid in packets[start:]:
+        if pid != 0x6C:
+            continue
+        try:
+            owner, off = read_mcstr(body, 0)
+            obj, off = read_mcstr(body, off)
+            score, off = fp.read_vi(body, off)
+            if score >= (1 << 31):
+                score -= (1 << 32)
+            out.append((owner, obj, score))
+        except Exception:
+            continue
+    return out
+
+
+def decode_set_health(packets, start: int):
+    """Decode Set Health (0x66) -> [health float]."""
+    out = []
+    for pid, body, _rid in packets[start:]:
+        if pid != 0x66:
+            continue
+        try:
+            out.append(struct.unpack('>f', body[:4])[0])
+        except Exception:
+            continue
+    return out
+
+
+def decode_boss_events(packets, start: int):
+    """Decode Boss Event (0x09) -> [(op, body)]; op = body[16] (UUID is 16 bytes)."""
+    out = []
+    for pid, body, _rid in packets[start:]:
+        if pid != 0x09:
+            continue
+        out.append((body[16] if len(body) > 16 else -1, body))
+    return out
+
+
+def packets_with(bot, start: int, pid: int, needle: str):
+    return [p for p in bot.packets[start:] if p[0] == pid and fp.body_has(p[1], needle)]
+
+
+def wait_until(fn, timeout: float = 2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.03)
+    return fn()
 
 
 # ---------------------------------------------------------------------------
@@ -773,6 +834,381 @@ def main() -> int:
         p.check('tab.enchant sha -> sharpness', cands == ['sharpness'], cands)
         cands = suggest(a, '/setblock 10 100 10 sto')
         p.check('tab.setblock sto -> stone', cands is not None and 'stone' in cands, cands)
+
+        # ================= 6b. /bossbar（真实 BossRegistry + 0x09 Boss Event 包） =================
+        p.expect('bossbar.add', a, '/bossbar add probered Probe Boss Bar',
+                 "Created bossbar 'minecraft:probered'")
+        p.expect('bossbar.set color', a, '/bossbar set probered color red',
+                 "Set color of bossbar 'minecraft:probered' to red")
+        p.expect('bossbar.set style', a, '/bossbar set probered style segmented_6',
+                 "Set style of bossbar 'minecraft:probered' to segmented_6")
+        p.expect('bossbar.set max', a, '/bossbar set probered max 200',
+                 "Set max of bossbar 'minecraft:probered' to 200")
+        p.expect('bossbar.set value', a, '/bossbar set probered value 50',
+                 "Set value of bossbar 'minecraft:probered' to 50 (max 200)")
+        p.expect('bossbar.set name', a, '/bossbar set probered name Probe Boss Updated',
+                 "Set name of bossbar 'minecraft:probered' to 'Probe Boss Updated'")
+        p.expect('bossbar.set visible', a, '/bossbar set probered visible true',
+                 "Set visible of bossbar 'minecraft:probered' to true")
+        st_b = len(b.packets)
+        p.expect('bossbar.set players', a, '/bossbar set probered players ProbeA ProbeB',
+                 "Set players of bossbar 'minecraft:probered' to 2 player(s)")
+        ops = wait_until(lambda: [o for o in decode_boss_events(b.packets, st_b) if o[0] == 0], 2.0)
+        p.check('bossbar 0x09 ADD delivered to ProbeB with updated title',
+                bool(ops) and any(fp.body_has(body, 'Probe Boss Updated') for _, body in ops),
+                decode_boss_events(b.packets, st_b)[:2])
+        p.expect('bossbar.get value', a, '/bossbar get probered value',
+                 "Bossbar 'minecraft:probered' value = 50")
+        p.expect('bossbar.get max', a, '/bossbar get probered max',
+                 "Bossbar 'minecraft:probered' max = 200")
+        p.expect('bossbar.get color', a, '/bossbar get probered color',
+                 "Bossbar 'minecraft:probered' color = red")
+        p.expect('bossbar.get style', a, '/bossbar get probered style',
+                 "Bossbar 'minecraft:probered' style = segmented_6")
+        p.expect('bossbar.get players', a, '/bossbar get probered players',
+                 "Bossbar 'minecraft:probered' players = ProbeA, ProbeB")
+        joined, _ = p.run(a, '/bossbar list', 'There are')
+        p.check('bossbar.list includes minecraft:probered', 'minecraft:probered' in joined, joined[:200])
+        st_b = len(b.packets)
+        p.expect('bossbar.remove', a, '/bossbar remove probered',
+                 "Removed bossbar 'minecraft:probered'")
+        ops = wait_until(lambda: [o for o in decode_boss_events(b.packets, st_b) if o[0] == 1], 2.0)
+        p.check('bossbar 0x09 REMOVE delivered to ProbeB', bool(ops),
+                decode_boss_events(b.packets, st_b)[:2])
+        p.expect('bossbar.get missing after remove', a, '/bossbar get probered value',
+                 "No bossbar exists with id 'minecraft:probered'")
+        p.expect('nonop.bossbar', b, '/bossbar list', 'do not have permission')
+
+        # ================= 6c. /scoreboard（真实 McScoreboard + 0x68/0x60/0x6C/0x4D 包） =================
+        p.expect('scoreboard.objectives add', a,
+                 '/scoreboard objectives add sbprobe dummy Probe Objective',
+                 "Added objective 'sbprobe' with criteria 'dummy'")
+        st_b = len(b.packets)
+        p.expect('scoreboard.players set ProbeA 7', a, '/scoreboard players set ProbeA sbprobe 7',
+                 "Set ProbeA's score on 'sbprobe' to 7")
+        scores = wait_until(lambda: [s for s in decode_set_scores(b.packets, st_b)
+                                     if s == ('ProbeA', 'sbprobe', 7)], 2.0)
+        p.check('scoreboard 0x6C Set Score ProbeA=7 delivered to ProbeB', bool(scores),
+                decode_set_scores(b.packets, st_b))
+        p.expect('scoreboard.players set ProbeB 3', a, '/scoreboard players set ProbeB sbprobe 3',
+                 "Set ProbeB's score on 'sbprobe' to 3")
+        st_b = len(b.packets)
+        p.expect('scoreboard.players add ProbeB 4', a, '/scoreboard players add ProbeB sbprobe 4',
+                 "Added 4 to ProbeB's score on 'sbprobe' (now 7)")
+        scores = wait_until(lambda: [s for s in decode_set_scores(b.packets, st_b)
+                                     if s == ('ProbeB', 'sbprobe', 7)], 2.0)
+        p.check('scoreboard 0x6C updated score ProbeB=7 delivered', bool(scores),
+                decode_set_scores(b.packets, st_b))
+        p.expect('scoreboard.players get ProbeB', a, '/scoreboard players get ProbeB sbprobe',
+                 "Score for ProbeB on 'sbprobe' is 7")
+        p.expect('scoreboard.players remove ProbeB 2', a,
+                 '/scoreboard players remove ProbeB sbprobe 2',
+                 "Removed 2 from ProbeB's score on 'sbprobe' (now 5)")
+        p.expect('scoreboard.players list ProbeA', a, '/scoreboard players list ProbeA',
+                 'Scores for ProbeA: sbprobe=7')
+        st_b = len(b.packets)
+        p.expect('scoreboard.objectives setdisplay sidebar', a,
+                 '/scoreboard objectives setdisplay sidebar sbprobe',
+                 "Set display slot sidebar to objective 'sbprobe'")
+        disp = wait_until(lambda: packets_with(b, st_b, 0x60, 'sbprobe'), 2.0)
+        p.check('scoreboard 0x60 Set Display Objective delivered', bool(disp),
+                pids_since(b, st_b))
+        st_b = len(b.packets)
+        p.expect('scoreboard.players reset ProbeB', a,
+                 '/scoreboard players reset ProbeB sbprobe',
+                 "Reset score for ProbeB on 'sbprobe'")
+        reset = wait_until(lambda: [pkt for pkt in packets_with(b, st_b, 0x4D, 'ProbeB')], 2.0)
+        p.check('scoreboard 0x4D Reset Score delivered to ProbeB', bool(reset),
+                pids_since(b, st_b))
+        p.expect('scoreboard.objectives list', a, '/scoreboard objectives list',
+                 'There are 1 objective(s): sbprobe(dummy)')
+        st_b = len(b.packets)
+        p.expect('scoreboard.objectives remove', a, '/scoreboard objectives remove sbprobe',
+                 "Removed objective 'sbprobe'")
+        rem = wait_until(lambda: packets_with(b, st_b, 0x68, 'sbprobe'), 2.0)
+        p.check('scoreboard 0x68 Set Objective REMOVE delivered', bool(rem),
+                pids_since(b, st_b))
+        p.expect('scoreboard.objectives list empty', a, '/scoreboard objectives list',
+                 'There are no objectives')
+        p.expect('scoreboard.objectives clear display', a,
+                 '/scoreboard objectives setdisplay sidebar', 'Cleared display slot sidebar')
+        p.expect('nonop.scoreboard', b, '/scoreboard objectives list', 'do not have permission')
+
+        # ================= 6d. /team + /teammsg（真实 McTeam + 0x6B 包 + 同队消息） =================
+        p.expect('team.add', a, '/team add probes', "Added team 'probes'")
+        st_b = len(b.packets)
+        joined, _ = p.run(a, '/team join probes ProbeA ProbeB', "Added ProbeB to team 'probes'", 2.5)
+        p.check('team.join both members replied',
+                "Added ProbeA to team 'probes'" in joined
+                and "Added ProbeB to team 'probes'" in joined, joined[:300])
+        tj = wait_until(lambda: packets_with(b, st_b, 0x6B, 'probes'), 2.0)
+        p.check('team 0x6B join packet delivered to ProbeB', bool(tj), pids_since(b, st_b))
+        st_b = len(b.packets)
+        p.expect('team.prefix', a, '/team prefix probes [P]',
+                 "Set prefix of team 'probes' to '[P]'")
+        tp = wait_until(lambda: packets_with(b, st_b, 0x6B, '[P]'), 2.0)
+        p.check('team 0x6B update carries prefix [P]', bool(tp), pids_since(b, st_b))
+        p.expect('team.color', a, '/team color probes aqua',
+                 "Set color of team 'probes' to aqua")
+        p.expect('team.friendlyfire', a, '/team friendlyfire probes false',
+                 "Set friendlyfire of team 'probes' to false")
+        p.expect('team.option', a, '/team option probes nametagvisibility never',
+                 "Set option nametagvisibility of team 'probes' to never")
+        p.expect('team.list summary', a, '/team list', 'There are 1 team(s): probes(2)')
+        joined, _ = p.run(a, '/team list probes', "Team 'probes':", 2.0)
+        p.check('team.list detail properties + members',
+                "prefix='[P]'" in joined and 'color=AQUA' in joined
+                and 'friendlyFire=false' in joined
+                and 'members=[ProbeA, ProbeB]' in joined, joined[:300])
+        # /teammsg 来自非 OP 的同队成员 ProbeB：只发同队（ProbeA 收到），发送者收到回执。
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        joined_b, _ = p.run(b, '/teammsg team-hi-from-b', 'You whisper to your team', 2.0)
+        got_a = a.wait_text('ProbeB whispers to your team: team-hi-from-b', 2.0, st_a)
+        p.check('teammsg from ProbeB delivered to teammate ProbeA', got_a is not None,
+                texts_since(a, st_a)[:200])
+        p.check('teammsg sender ProbeB gets self receipt',
+                'You whisper to your team: team-hi-from-b' in joined_b, joined_b[:200])
+        st_b = len(b.packets)
+        p.run(a, '/teammsg team-hi-from-a', None, 0.5)
+        got_b = b.wait_text('ProbeA whispers to your team: team-hi-from-a', 2.0, st_b)
+        p.check('teammsg from ProbeA delivered to teammate ProbeB', got_b is not None,
+                texts_since(b, st_b)[:200])
+
+        # ================= 6e. /damage（真实 entityDamage 池结算 + 0x66 Set Health） =================
+        p.expect('damage ProbeB 4', a, '/damage ProbeB 4',
+                 'Damaged ProbeB for 4.0 (health 20.0 -> 16.0)')
+        p.expect('damage ProbeB 2 magic (health persists in pool)', a,
+                 '/damage ProbeB 2 magic',
+                 'Damaged ProbeB for 2.0 (health 16.0 -> 14.0) [cause=magic]')
+        p.expect('damage ProbeB 1 generic', a, '/damage ProbeB 1 generic',
+                 'Damaged ProbeB for 1.0 (health 14.0 -> 13.0) [cause=generic]')
+        p.expect('damage.zero rejected', a, '/damage ProbeB 0', 'Invalid damage amount: 0')
+        p.expect('damage.unknown cause', a, '/damage ProbeB 1 bogus_cause',
+                 'Unknown damage cause: bogus_cause')
+        p.expect('damage.missing player', a, '/damage Nobody 1', 'Player not found: Nobody')
+        p.expect('nonop.damage', b, '/damage ProbeA 1', 'do not have permission')
+
+        # ================= 6f. /clone（真实方块复制 + 0x08 BlockUpdate） =================
+        st_a = len(a.packets)
+        p.expect('clone source stone 10,100,10 -> 15,100,15', a,
+                 '/clone 10 100 10 10 100 10 15 100 15', 'Successfully cloned 1 block(s)')
+        time.sleep(0.35)
+        ups = decode_block_updates(a.packets, st_a)
+        p.check('clone emitted BlockUpdate 0x08 at (15,100,15)',
+                (15, 100, 15) in ups and ups[(15, 100, 15)] != 0,
+                {str(k): v for k, v in ups.items()})
+        val = p.state('clone dest state', a, '/cmdstate block 15 100 15', 'STATE 15 100 15')
+        p.check('clone destination = minecraft:stone', val.strip() == 'minecraft:stone', val)
+        p.expect('clone overwrite replace', a,
+                 '/setblock 15 100 14 glass', 'Changed the block at 15, 100, 14')
+        p.expect('clone replace over glass', a,
+                 '/clone 15 100 15 15 100 15 15 100 14 replace',
+                 'Successfully cloned 1 block(s)')
+        val = p.state('clone replace dest state', a, '/cmdstate block 15 100 14', 'STATE 15 100 14')
+        p.check('clone replace overwrote glass with stone', val.strip() == 'minecraft:stone', val)
+        # 12,100,10 是前面 setblock 错误路径验证过的空气格；masked 应跳过空气不写入。
+        joined, _ = p.run(a, '/clone 12 100 10 12 100 10 13 100 10 masked', 'No blocks', 2.0)
+        p.check('clone masked all-air -> no blocks', 'No blocks were cloned' in joined, joined[:200])
+        val = p.state('clone masked air untouched', a, '/cmdstate block 13 100 10', 'STATE 13 100 10')
+        p.check('clone masked left destination air', val.strip() == 'minecraft:air', val)
+        p.expect('clone.usage', a, '/clone 0 0 0 1 1 1 2 2', 'Usage: /clone')
+        p.expect('clone.unknown mode', a, '/clone 10 100 10 10 100 10 15 100 15 bogus',
+                 'Unknown clone mode: bogus')
+        p.expect('nonop.clone', b, '/clone 10 100 10 10 100 10 15 100 15',
+                 'do not have permission')
+
+        # ================= 6g. /execute（as/at/positioned/run 递归分发） =================
+        p.expect('execute.run seed', a, '/execute run seed', 'Seed: [')
+        st_a = len(a.packets)
+        p.expect('execute.positioned setblock', a,
+                 '/execute positioned 6 100 6 run setblock 6 100 6 glass',
+                 'Changed the block at 6, 100, 6')
+        time.sleep(0.35)
+        ups = decode_block_updates(a.packets, st_a)
+        p.check('execute positioned setblock emitted BlockUpdate 0x08 at (6,100,6)',
+                (6, 100, 6) in ups and ups[(6, 100, 6)] != 0,
+                {str(k): v for k, v in ups.items()})
+        val = p.state('execute positioned dest state', a,
+                      '/cmdstate block 6 100 6', 'STATE 6 100 6')
+        p.check('execute positioned wrote glass at (6,100,6)', val.strip() == 'minecraft:glass', val)
+        # at/positioned 的 Player 代理位置：/spawnpoint 无参数把发送者位置写进回执。
+        p.expect('execute.positioned overrides sender location', a,
+                 '/execute positioned 31 100 31 run spawnpoint',
+                 'Set spawn point for ProbeA to 31, 100, 31')
+        bx = int(math.floor(b.pos[0])) if b.pos else 0
+        by = int(math.floor(b.pos[1])) if b.pos else 0
+        bz = int(math.floor(b.pos[2])) if b.pos else 0
+        joined, _ = p.run(a, '/execute as ProbeA at ProbeB run spawnpoint',
+                          'Set spawn point for ProbeA', 2.0)
+        p.check('execute.at uses target ProbeB position for command source',
+                ('Set spawn point for ProbeA to %d, %d, %d' % (bx, by, bz)) in joined,
+                'expected=(%d,%d,%d) got=%s' % (bx, by, bz, joined[:240]))
+        st_b = len(b.packets)
+        p.run(a, '/execute as ProbeB run seed', None, 0.5)
+        got = b.wait_text('do not have permission', 2.0, st_b)
+        p.check('execute.as ProbeB (non-op) inner command denied to ProbeB',
+                got is not None, texts_since(b, st_b)[:200])
+        p.expect('execute.as missing player', a, '/execute as Nobody run seed',
+                 'No player was found matching Nobody')
+        p.expect('execute.unsupported subcommand', a, '/execute bogus',
+                 'Unsupported execute subcommand: bogus')
+        p.expect('execute.missing run', a, '/execute as ProbeA',
+                 "Missing 'run <command>' in /execute")
+        p.expect('nonop.execute', b, '/execute run seed', 'do not have permission')
+
+        # ================= 6h. /random（真实 ThreadLocalRandom） =================
+        joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)
+        m = re.search(r'Random value is (-?\d+) \(range 1\.\.6\)', joined)
+        p.check('random.roll 1..6 within range',
+                m is not None and 1 <= int(m.group(1)) <= 6, joined[:200])
+        p.expect('random.value 42 exact', a, '/random value 42',
+                 'The random value is 42 (range 42..42)')
+        p.expect('random.roll single value 5', a, '/random roll 5',
+                 'Random value is 5 (range 5..5)')
+        p.expect('random.invalid range', a, '/random roll 9..2',
+                 'Invalid range: minimum (9) is greater than maximum (2)')
+        p.expect('random.invalid range token', a, '/random roll abc', 'Invalid range: abc')
+        p.expect('random.unknown action', a, '/random bogus 1..2', 'Unknown random action: bogus')
+        p.expect('nonop.random', b, '/random value 1', 'do not have permission')
+
+        # ================= 6i. /locate biome（真实存档群系扫描） =================
+        origin_x = int(math.floor(a.pos[0])) if a.pos else 0
+        origin_z = int(math.floor(a.pos[2])) if a.pos else 0
+        found_biome = None
+        found_text = ''
+        # 先试 vanila 常见的 plains；未命中时从错误回执里读出发送者所在群系 key 再精确查找。
+        joined, _ = p.run(a, '/locate biome plains', 'The nearest', 1.2)
+        found_text = joined
+        if 'The nearest' in joined:
+            found_biome = 'plains'
+        else:
+            mo = re.search(r'biome at origin is (minecraft:[a-z0-9_]+)', joined)
+            if mo is not None:
+                found_biome = mo.group(1).split(':', 1)[1]
+                joined2, _ = p.run(a, '/locate biome ' + found_biome, 'The nearest', 1.5)
+                found_text = joined2
+                if 'The nearest' not in joined2:
+                    found_biome = None
+        lm = re.search(r'The nearest (minecraft:[a-z0-9_]+) is at \[(-?\d+), (-?\d+), (-?\d+)\] '
+                       r'\((\d+) blocks? away', found_text)
+        p.check('locate.biome found in loaded save with real coords',
+                found_biome is not None and lm is not None
+                and lm.group(1) == 'minecraft:' + str(found_biome),
+                'found=' + str(found_biome) + ' text=' + repr(found_text[:300]))
+        if lm is not None:
+            lx, ly, lz, ldist = int(lm.group(2)), int(lm.group(3)), int(lm.group(4)), int(lm.group(5))
+            p.check('locate.biome coords within +/-64 of origin',
+                    abs(lx - origin_x) <= 64 and abs(lz - origin_z) <= 64,
+                    f'origin=({origin_x},{origin_z}) got=({lx},{lz})')
+            exp = int(round(math.hypot(lx - origin_x, lz - origin_z)))
+            p.check('locate.biome distance matches reported coords', abs(ldist - exp) <= 1,
+                    f'reported={ldist} expected={exp}')
+            joined2, _ = p.run(a, '/locate biome ' + str(found_biome), 'The nearest', 2.0)
+            p.check('locate.biome deterministic repeat same coords',
+                    ('[%d, %d, %d]' % (lx, ly, lz)) in joined2, joined2[:200])
+        p.expect('locate.unknown biome', a, '/locate biome notabiome', 'Unknown biome: notabiome')
+        p.expect('locate.structure unsupported', a, '/locate structure village',
+                 'Locating structures is not supported')
+        p.expect('nonop.locate', b, '/locate biome plains', 'do not have permission')
+
+        # ================= 6j. /spreadplayers（真实 teleport + 0x46 同步，同队同点） =================
+        old_a = a.pos
+        old_b = b.pos
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        joined, _ = p.run(a, '/spreadplayers 20 20 3 8 true @a', 'Spread 2 player(s)', 3.0)
+        p.check('spreadplayers respects teams reply',
+                'Spread 2 player(s) around 20, 20 (respecting teams)' in joined, joined[:240])
+        def _moved(bot, old, timeout=3.0):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if bot.pos is not None and bot.pos != old:
+                    return bot.pos
+                time.sleep(0.03)
+            return bot.pos
+        pos_a = _moved(a, old_a)
+        pos_b = _moved(b, old_b)
+        p.check('spreadplayers 0x46 teleported ProbeA', pos_a is not None and pos_a != old_a,
+                f'{old_a} -> {pos_a}')
+        p.check('spreadplayers 0x46 teleported ProbeB', pos_b is not None and pos_b != old_b,
+                f'{old_b} -> {pos_b}')
+        same = (pos_a is not None and pos_b is not None
+                and abs(pos_a[0] - pos_b[0]) < 1e-6 and abs(pos_a[2] - pos_b[2]) < 1e-6)
+        in_range = (pos_a is not None and abs(pos_a[0] - 20.0) <= 8.5
+                    and abs(pos_a[2] - 20.0) <= 8.5 and -64.0 <= pos_a[1] <= 320.0)
+        p.check('spreadplayers same-team members share destination', same, f'a={pos_a} b={pos_b}')
+        p.check('spreadplayers destination within maxRange square + valid y', in_range, pos_a)
+        p.check('spreadplayers both bots got 0x46',
+                any(pkt[0] == 0x46 for pkt in a.packets[st_a:])
+                and any(pkt[0] == 0x46 for pkt in b.packets[st_b:]))
+        joined, _ = p.run(a, '/spreadplayers 20 20 0 5 false @a', 'Spread 2 player(s)', 3.0)
+        p.check('spreadplayers respectTeams=false reply has no team suffix',
+                'Spread 2 player(s) around 20, 20' in joined
+                and 'respecting teams' not in joined, joined[:240])
+        p.expect('spreadplayers.missing player', a, '/spreadplayers 0 0 1 5 true Nobody',
+                 'Player not found: Nobody')
+        p.expect('spreadplayers.invalid respectTeams', a,
+                 '/spreadplayers 0 0 1 5 maybe Nobody', 'Invalid respectTeams value: maybe')
+        p.expect('spreadplayers.spread > maxRange', a,
+                 '/spreadplayers 0 0 5 1 true Nobody',
+                 'Spread distance (5.0) must not be greater than max range (1.0)')
+        p.expect('nonop.spreadplayers', b, '/spreadplayers 20 20 1 5 false ProbeA',
+                 'do not have permission')
+
+        # 队伍清理（放到 spreadplayers 之后，确保同队同点用例已执行）
+        st_b = len(b.packets)
+        p.expect('team.leave ProbeB', a, '/team leave probes ProbeB',
+                 "Removed ProbeB from team 'probes'")
+        tl = wait_until(lambda: packets_with(b, st_b, 0x6B, 'probes'), 2.0)
+        p.check('team 0x6B leave packet delivered to ProbeB', bool(tl), pids_since(b, st_b))
+        p.expect('team.join ProbeB again', a, '/team join probes ProbeB',
+                 "Added ProbeB to team 'probes'")
+        p.expect('team.empty', a, '/team empty probes', "Emptied team 'probes' (removed 2 member(s))")
+        p.expect('team.remove', a, '/team remove probes', "Removed team 'probes'")
+        p.expect('team.list empty', a, '/team list', 'There are no teams')
+
+        # ================= 6k. /item（真实背包槽位读写 + 0x14 同步 + /cmdstate hand） =================
+        st_a = len(a.packets)
+        p.expect('item.replace mainhand with diamond_sword', a,
+                 '/item replace entity ProbeA mainhand with diamond_sword',
+                 'Replaced mainhand of ProbeA with 1 diamond_sword')
+        val = p.state('item.hand ProbeA diamond_sword', a, '/cmdstate hand ProbeA', 'HAND ProbeA')
+        p.check('item.replace mainhand -> diamond_sword count=1',
+                'item=diamond_sword' in val and 'count=1' in val, val)
+        inv = wait_until(lambda: [pkt for pkt in a.packets[st_a:] if pkt[0] == 0x14], 2.0)
+        p.check('item.replace emitted 0x14 Set Container Slot to ProbeA', bool(inv),
+                pids_since(a, st_a))
+        p.expect('item.replace ProbeB mainhand with bread 3', a,
+                 '/item replace entity ProbeB mainhand with bread 3',
+                 'Replaced mainhand of ProbeB with 3 bread')
+        val = p.state('item.hand ProbeB bread', a, '/cmdstate hand ProbeB', 'HAND ProbeB')
+        p.check('item.replace ProbeB mainhand -> bread count=3',
+                'item=bread' in val and 'count=3' in val, val)
+        p.expect('item.replace from entity ProbeB mainhand', a,
+                 '/item replace entity ProbeA mainhand from entity ProbeB mainhand',
+                 'Replaced mainhand of ProbeA with mainhand of ProbeB')
+        val = p.state('item.hand ProbeA copied bread', a, '/cmdstate hand ProbeA', 'HAND ProbeA')
+        p.check('item.replace from copied bread count=3 to ProbeA',
+                'item=bread' in val and 'count=3' in val, val)
+        p.expect('item.give ProbeA bread 5', a, '/item give ProbeA bread 5',
+                 'Gave 5 bread to ProbeA')
+        p.expect('item.replace offhand with shield', a,
+                 '/item replace entity ProbeA offhand with shield',
+                 'Replaced offhand of ProbeA with 1 shield')
+        p.expect('item.clear mainhand', a, '/item clear ProbeA mainhand',
+                 'Cleared mainhand of ProbeA')
+        val = p.state('item.hand ProbeA empty', a, '/cmdstate hand ProbeA', 'HAND ProbeA')
+        p.check('item.clear mainhand -> hand empty', val.strip() == 'empty', val)
+        p.expect('item.clear offhand', a, '/item clear ProbeA offhand',
+                 'Cleared offhand of ProbeA')
+        p.expect('item.clear ProbeB mainhand', a, '/item clear ProbeB mainhand',
+                 'Cleared mainhand of ProbeB')
+        p.expect('item.unknown slot', a, '/item replace entity ProbeA bogus with stone',
+                 'Unknown item slot: bogus')
+        p.expect('item.unknown item', a, '/item give ProbeA notaitem', 'Unknown item: notaitem')
+        p.expect('item.missing player', a, '/item give Nobody stone', 'Player not found: Nobody')
+        p.expect('nonop.item', b, '/item give ProbeA stone', 'do not have permission')
 
         # ================= 7. kick（真实 Disconnect 0x20 + /list 更新 + 重连） =================
         st_b = len(b.packets)

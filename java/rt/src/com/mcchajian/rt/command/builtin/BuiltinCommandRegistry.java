@@ -88,7 +88,18 @@ public final class BuiltinCommandRegistry {
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
-            new SummonCommand());
+            new SummonCommand(),
+            // ---- 第四批：命令补齐第三轮（BossBar/计分板/队伍/伤害/克隆/execute/随机/定位/散布/物品）----
+            new BossBarCommand(),
+            new ScoreboardCommand(),
+            new TeamCommand(),
+            new DamageCommand(),
+            new CloneCommand(),
+            new ExecuteCommand(),
+            new RandomCommand(),
+            new LocateCommand(),
+            new SpreadPlayersCommand(),
+            new ItemCommand());
 
     /** 命令名 → 已实现执行器（O(1) 查找；含别名；未注册回退项不在此表）。 */
     private static final Map<String, BuiltinCommand> BY_NAME = index();
@@ -187,23 +198,13 @@ public final class BuiltinCommandRegistry {
                 return "缺出生点写入数据源：McWorld.getSpawnLocation 只读 level.dat 的 SpawnX/Y/Z（无写回 API），NativeBridge 无 setspawn 通路，World#setSpawnLocation 未实现；/spawnpoint 只改单个玩家重生点，不能冒充全局出生点";
             case "datapack":
                 return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
-            case "execute":
-                return "execute 命令树未实现（Brigadier 命令树未接入，本运行时只做扁平命令分发）";
-            case "bossbar":
-                return "bossbar 命令执行器未接线（boss/ 包有 BossBar 实现与发包，命令树/颜色样式进度参数尚未接入）";
             case "particle":
-                return "客户端粒子发包子系统未实现（无对应网络包发送接口）";
+                return "缺客户端粒子发包子道：Java 侧没有 particle 网络包发送接口（McPlayer/McWorld 的 particle 相关 API 未实现），不伪造粒子效果";
             case "playsound":
             case "stopsound":
-                return "音效命令执行器未接线（音效注册表与 0x73 发包存在于 native/McWorldBorder 路径，命令层尚未接入）";
+                return "缺客户端音效发包子道：McPlayer.playSound/stopSound 明确 UOE（Java 无 0x73 Sound Effect 包发送路径），native 也没有命令侧音效广播接口；不伪造播放/停止";
             case "timings":
                 return "Bukkit 运维命令未实现（本运行时无 timings 采集数据源）";
-            case "scoreboard":
-                return "scoreboard 命令执行器未实现（计分板子系统与 0x6B/0x6C 发包已实现，但命令参数面尚未接线）";
-            case "team":
-                return "队伍管理命令执行器未实现（计分板队伍 API 已实现，/team 的 create/add/remove 等参数面尚未接线；/teammsg 已实现）";
-            case "clone":
-                return "区域克隆未实现（无完整方块实体/容器内容复制通路；不伪造克隆结果）";
             case "fillbiome":
                 return "群系写入未实现（store 群系仅只读，无 biome 写通路）";
             case "forceload":
@@ -211,36 +212,27 @@ public final class BuiltinCommandRegistry {
             case "function":
             case "schedule":
             case "return":
-                return "数据包函数/调度执行未实现（无 datapack function 加载与执行上下文栈）";
+                return "数据包函数/命令调度未实现：无 datapack function 加载/执行上下文（McScheduler 只服务插件任务，不能解析/执行 function 宏与命令队列），不伪造定时执行";
             case "attribute":
-            case "damage":
-                return "属性/伤害命令未实现（无属性修饰符注册表与完整伤害类型/来源结算；伤害仅支持战斗与 API 路径）";
+                return "缺属性系统：本运行时无属性修饰符注册表（attribute 修饰符/基础值数据源），不伪造属性变更";
             case "data":
                 return "实体/方块实体 NBT 命令未实现（无通用 NBT 路径访问命令接口；/tag 仅做实体标签，不做 NBT）";
-            case "item":
             case "loot":
-                return "物品容器命令未实现（无 /item、/loot 所需的容器槽位事务命令接口；容器点击事务由网络层处理）";
-            case "locate":
+                return "loot 命令未实现（无 loot table 解析/上下文数据源；/give 与 /item 为直接物品路径）";
             case "place":
-                return "结构定位/放置未实现（无结构生成与结构索引）";
-            case "random":
-                return "random 命令未实现（无随机序列/随机源注册表命令接口）";
+                return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
             case "recipe":
-                return "recipe 命令未实现（配方注册表已实现，但解锁/锁定命令接口尚未接线）";
+                return "recipe 命令缺玩家配方解锁写接口：RecipeRegistry 配方表可查（RecipeRegistry.getRecipeById），但 McPlayer.discoverRecipe/undiscoverRecipe 为明确 UOE，RecipeBook 会话私有在 PlayerProgression 内，没有可用的 give/take 真实写路径；不伪造解锁成功";
             case "ride":
                 return "ride 命令未实现（无载具/乘客命令控制通路；ext 侧车仅被动同步乘客状态）";
             case "spectate":
                 return "spectate 命令未实现（无观察者模式/旁观目标切换）";
-            case "spreadplayers":
-                return "spreadplayers 命令未实现（无安全落点搜索与批量传送队列）";
             case "setidletimeout":
                 return "空闲踢出未实现（无 idle 计时与玩家会话空闲跟踪）";
             case "tick":
                 return "tick 命令未实现（无 tick 冻结/步进控制接口；ServerTickManager 未实现）";
             case "transfer":
                 return "transfer 命令未实现（无跨服转移/重连下发通道）";
-            case "trigger":
-                return "trigger 命令未实现（无计分板 trigger 触发计分项路径）";
             case "debug":
             case "jfr":
             case "perf":

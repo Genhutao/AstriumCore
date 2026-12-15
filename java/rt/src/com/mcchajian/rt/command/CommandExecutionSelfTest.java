@@ -66,11 +66,11 @@ import com.mcchajian.rt.playerdata.PlayerBans;
 public final class CommandExecutionSelfTest {
 
     /**
-     * 期望有真实执行器的命令数：第一批 18 + 第二批 20 + 第三批 10（title/me/teammsg/
-     * tag/defaultgamemode/tps/save-on/save-off/trigger/summon）。
+     * 期望有真实执行器的命令数：第一批 18 + 第二批 20 + 第三批 10 + 第四批 10
+     * （bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item）。
      * 注意：setworldspawn 仍是 UnimplementedCommand（缺出生点写入数据源）。
      */
-    private static final int EXPECTED_IMPLEMENTED = 48;
+    private static final int EXPECTED_IMPLEMENTED = 58;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -279,6 +279,126 @@ public final class CommandExecutionSelfTest {
                 "Unknown entity type: notatype");
         expectContains(allowed, "summon.console requires coordinates", "/summon pig",
                 "You must specify coordinates");
+
+        // ---------------- 7a-2 第四批（bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item） ----------------
+        clear(allowed);
+        dispatch(allowed, "/bossbar add testbar Test Bossbar");
+        check("bossbar.add creates keyed bar",
+                allowed.containsMatching("Created bossbar 'minecraft:testbar'"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "bossbar.set color", "/bossbar set testbar color red",
+                "Set color of bossbar 'minecraft:testbar' to red");
+        expectContains(allowed, "bossbar.set style", "/bossbar set testbar style segmented_6",
+                "Set style of bossbar 'minecraft:testbar' to segmented_6");
+        expectContains(allowed, "bossbar.set max", "/bossbar set testbar max 200",
+                "Set max of bossbar 'minecraft:testbar' to 200");
+        expectContains(allowed, "bossbar.set value", "/bossbar set testbar value 50",
+                "Set value of bossbar 'minecraft:testbar' to 50");
+        expectContains(allowed, "bossbar.get value", "/bossbar get testbar value",
+                "Bossbar 'minecraft:testbar' value = 50");
+        expectContains(allowed, "bossbar.get max", "/bossbar get testbar max",
+                "Bossbar 'minecraft:testbar' max = 200");
+        expectContains(allowed, "bossbar.list", "/bossbar list", "minecraft:testbar");
+        expectContains(allowed, "bossbar.remove", "/bossbar remove testbar",
+                "Removed bossbar 'minecraft:testbar'");
+        expectContains(allowed, "bossbar.get missing", "/bossbar get testbar value",
+                "No bossbar exists with id 'minecraft:testbar'");
+
+        expectContains(allowed, "scoreboard.objectives add", "/scoreboard objectives add sbprobe dummy",
+                "Added objective 'sbprobe' with criteria 'dummy'");
+        expectContains(allowed, "scoreboard.players set", "/scoreboard players set FakePlayer sbprobe 5",
+                "Set FakePlayer's score on 'sbprobe' to 5");
+        expectContains(allowed, "scoreboard.players add", "/scoreboard players add FakePlayer sbprobe 3",
+                "now 8");
+        expectContains(allowed, "scoreboard.players get", "/scoreboard players get FakePlayer sbprobe",
+                "Score for FakePlayer on 'sbprobe' is 8");
+        expectContains(allowed, "scoreboard.players remove", "/scoreboard players remove FakePlayer sbprobe 2",
+                "now 6");
+        expectContains(allowed, "scoreboard.players list entry", "/scoreboard players list FakePlayer",
+                "sbprobe=6");
+        expectContains(allowed, "scoreboard.players reset", "/scoreboard players reset FakePlayer sbprobe",
+                "Reset score for FakePlayer on 'sbprobe'");
+        expectContains(allowed, "scoreboard.objectives setdisplay",
+                "/scoreboard objectives setdisplay sidebar sbprobe",
+                "Set display slot sidebar to objective 'sbprobe'");
+        expectContains(allowed, "scoreboard.objectives clear display",
+                "/scoreboard objectives setdisplay sidebar", "Cleared display slot sidebar");
+        expectContains(allowed, "scoreboard.objectives list", "/scoreboard objectives list", "sbprobe(dummy)");
+        expectContains(allowed, "scoreboard.objectives remove", "/scoreboard objectives remove sbprobe",
+                "Removed objective 'sbprobe'");
+
+        expectContains(allowed, "team.add", "/team add red [R]", "Added team 'red' with display name '[R]'");
+        expectContains(allowed, "team.prefix", "/team prefix red [R]", "Set prefix of team 'red' to '[R]'");
+        expectContains(allowed, "team.color", "/team color red red", "Set color of team 'red' to red");
+        expectContains(allowed, "team.friendlyfire", "/team friendlyfire red false",
+                "Set friendlyfire of team 'red' to false");
+        expectContains(allowed, "team.option", "/team option red nametagvisibility never",
+                "Set option nametagvisibility of team 'red' to never");
+        expectContains(allowed, "team.list names", "/team list", "red(0)");
+        expectContains(allowed, "team.list detail", "/team list red", "Team 'red':");
+        expectContains(allowed, "team.join missing player", "/team join red Nobody",
+                "No player was found matching Nobody");
+        expectContains(allowed, "team.remove", "/team remove red", "Removed team 'red'");
+
+        expectContains(allowed, "damage.unknown cause", "/damage Nobody 4 bogus",
+                "Unknown damage cause: bogus");
+        expectContains(allowed, "damage.invalid amount", "/damage Nobody -1",
+                "Invalid damage amount: -1");
+        expectContains(allowed, "damage.missing player", "/damage Nobody 4",
+                "Player not found: Nobody");
+
+        expectContains(allowed, "clone.usage", "/clone 0 0 0 1 1 1 2 2", "Usage: /clone");
+        expectContains(allowed, "clone.unknown mode", "/clone 0 0 0 0 0 0 1 1 1 bogus",
+                "Unknown clone mode: bogus");
+        expectContains(allowed, "clone.invalid coord", "/clone 0 0 0 0 0 0 x 1 1",
+                "Invalid coordinate: x");
+
+        clear(allowed);
+        dispatch(allowed, "/execute run tps");
+        check("execute.run dispatches inner command",
+                allowed.last() != null && allowed.last().contains("TPS"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "execute.as missing player", "/execute as Nobody run tps",
+                "No player was found matching Nobody");
+        expectContains(allowed, "execute.unsupported subcommand", "/execute bogus",
+                "Unsupported execute subcommand: bogus");
+        expectContains(allowed, "execute.positioned console rejected", "/execute positioned 1 2 3 run tps",
+                "requires a player executor");
+
+        expectContains(allowed, "random.value single", "/random value 5",
+                "The random value is 5 (range 5..5)");
+        clear(allowed);
+        dispatch(allowed, "/random roll 3 7");
+        check("random.roll in range",
+                allowed.last() != null && allowed.last().startsWith("Random value is ")
+                        && allowed.last().contains("range 3..7"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "random.invalid range", "/random roll 6..1",
+                "Invalid range: minimum (6) is greater than maximum (1)");
+        expectContains(allowed, "random.unknown action", "/random bogus 1..2",
+                "Unknown random action: bogus");
+
+        expectContains(allowed, "locate.unknown biome", "/locate biome notabiome",
+                "Unknown biome: notabiome");
+        expectContains(allowed, "locate.structure unsupported", "/locate structure village",
+                "Locating structures is not supported");
+        expectContains(allowed, "locate.usage", "/locate", "Usage: /locate");
+
+        expectContains(allowed, "spreadplayers.invalid respectTeams",
+                "/spreadplayers 0 0 1 5 maybe Nobody", "Invalid respectTeams value: maybe");
+        expectContains(allowed, "spreadplayers.spread > range",
+                "/spreadplayers 0 0 5 1 true Nobody",
+                "Spread distance (5.0) must not be greater than max range (1.0)");
+        expectContains(allowed, "spreadplayers.missing player",
+                "/spreadplayers 0 0 1 5 true Nobody", "Player not found: Nobody");
+
+        expectContains(allowed, "item.unknown action", "/item bogus", "Unknown item action: bogus");
+        expectContains(allowed, "item.give missing player", "/item give Nobody stone",
+                "Player not found: Nobody");
+        expectContains(allowed, "item.replace missing player",
+                "/item replace entity Nobody mainhand with stone", "Player not found: Nobody");
+        expectContains(allowed, "item.clear missing player", "/item clear Nobody",
+                "Player not found: Nobody");
 
         // ---------------- 7b 第三批真实执行器：已实现但纯 JVM 无数据源的明确报错 ----------------
         dispatch(allowed, "/whitelist list");
