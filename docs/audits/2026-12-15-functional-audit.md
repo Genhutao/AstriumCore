@@ -7,24 +7,28 @@
 
 | 范围 | 结论 | 关键数据 |
 | --- | --- | --- |
-| 原版联机核心链路 | **可用（headless 协议实测）** | 状态查询/登录/49 区块/双人可见/聊天/近战/放拆块/3 类容器 GUI/命令 45 项检查全部 PASS；另 36 项非 OP 权限检查 PASS |
-| 原版持久化 | **可用** | 玩家 NBT（Pos/Inventory/playerGameType）写回并重连恢复；世界 hash 从 `0x993B81BCC9028257` 变为 `0xD2F9AE6A1B5C8FE3`（9/9 检查 PASS） |
-| 内置功能自测 | **已测项通过** | 背包 90/90、ItemMeta 88/0、BlockBehavior 57/57、配方 17/17、命令 37/37、聊天 93/93、BossBar 34/34、计分板 70/70、权限 54/54、调度 18/18、资源包 23/23、Tab 裁剪 12/12 等 |
-| **完整原版生存玩法** | **不完整（明确缺口）** | 无动态地形生成/流体/自然刷怪与生物 AI；红石仅线/灯/拉杆/按钮/火把/红石块等，10 类红石行为明确未实现；86 个内置命令名仅 18 个真实执行器；熔炉烧炼 UOE；大量 Bukkit API 仍为 UOE（静态统计 1,062 个抛出点） |
+| 原版联机核心链路 | **可用（headless 协议实测）** | 状态查询/登录/49 区块/双人可见/聊天/近战/放拆块/3 类容器 GUI/命令 45 项检查全部 PASS；另 36 项非 OP 权限检查 PASS；命令探针 244/244 PASS（38 个真实执行器） |
+| 原版持久化 | **可用** | 玩家 NBT/世界 hash 9/9 PASS；熔炉跨重启计时器+输入/输出 5/5 PASS；箱子内容经光标写入并跨重启恢复 7/7 PASS（详见 `2026-12-15-furnace-complete.md`、`2026-12-15-crafting-cursor.md`） |
+| 内置功能自测 | **已测项通过** | 背包 90/90、ItemMeta 88/0、BlockBehavior 57/57、配方 17/17、命令 152/152、聊天 93/93、BossBar 34/34、计分板 70/70、权限 54/54、调度 18/18、资源包 23/23、Tab 裁剪 12/12 等；协议/组件探针：命令 244、合成 15、熔炉 10、熔炉重启 5、光标/箱子 7、红石 24、红石内建 242 行 G1-OK |
+| **完整原版生存玩法** | **仍不完整（明确缺口）** | 无动态地形生成/流体/自然刷怪与生物 AI；红石元件（中继器/比较器/观察者/活塞/QC/支撑/交互/容器读数）本轮已实现并对拍，但 moving_piston 动画、火把烧毁、Bukkit 红石事件等仍不做；86 个命令名 38 个真实执行器（48 个显式占位）；容器/熔炉/合成已补齐；大量 Bukkit API 仍为 UOE（静态统计 1,069 个抛出点） |
 | Bukkit 插件加载与加载后可用性 | **样例级可用** | 3 个样例插件 loaded=3/enabled=3；另编 ListenerProbe：join/chat/place/break 事件、config、plugin.yml 命令、权限拒绝/放行全部实测通过 |
-| Fabric/Forge/NeoForge 模组 | **样例级可用，真实重型模组不可用** | 样例 5 个发现→4 加载/初始化（1 客户端侧跳过），1 个 Mixin target 实际应用；真实重型 Fabric 包：19 个主模组 **0/19 加载**，20 个嵌套库加载，75 项失败，`mixin-targets=0` |
+| Fabric/Forge/NeoForge 模组 | **样例级可用；重型模组 19/19 加载但 0/19 初始化（strict），仍不可玩** | 样例 4/4 加载初始化；真实新 intermediary 树+38054 项分发表下：19 个根模组 **19/19 load**，strict **0/19 init**（large 95 loaded/51 init/44 failed，`mixin-targets=118`；旧树 95/43/52/25）；init-safe（占位、非真实语义）**1/19 init**（roguelike），large 95/54/41；根 init 阻断=未实现 C++ handler 9、缺带参构造器 5、Codec null 2 等 |
 | 100 模组 / 20 玩家 / ARM64 / 64GB 目标 | **未实测，不能宣称达成** | 重型包 32 个真实制品只完成加载筛选；当前所有实测为 Windows x64 本机 + 回环/协议代理；1GiB/4 核仅作为限额验证口径 |
 | 自有生态（Astrium 原生插件 / AstriumClient 模组） | **SDK/样例级可用** | 原生插件矩阵：正常加载、坏插件隔离、事件、热重载、批处理、玩家事件 7/7；AstriumClient 模组加载器 14/14 通过 |
 
-**一句话**：当前版本已经能作为「原版核心联机 + 持久化 + 样例插件/模组 + 自有 SDK」的 headless 运行时使用；
-但距离「完整原版 + 100 个真实模组 + 20 人 + ARM64 1GiB 盒子」仍有关键缺口，最大缺口是 **真实 Fabric 模组
-（loader 兼容版本 0.16.9 vs 官方 1.21.11 模组要求的 ≥0.17.3/0.18/0.19）** 与 **原版生存内容（世界生成/流体/生物/红石元件/命令）**。
+**一句话**：当前版本已经能作为「原版核心联机 + 持久化 + 容器/熔炉/合成 + 完整红石元件（有文档化边界）+ 样例插件/模组 + 自有 SDK」的 headless 运行时使用；但距离「完整原版 + 100 个真实模组 + 20 人 + ARM64 1GiB 盒子」仍有关键缺口：真实重型模组已从“缺类/指纹不匹配无法加载”推进到 **19/19 加载、Mixin 目标 118、真实值语义 404 方法**，但 **0/19 根模组能在 strict 下完成 onInitialize**（init-safe 仅 1/19，且非真实 MC 语义），以及 **原版生存内容（世界生成/流体/生物 AI/剩余命令）**。
+
+> **收尾更新（2026-12-15 15:45）**：本文件 §0 表格与 §2.4/§3.3 已按收尾实测更新；新增专项审计：
+> `2026-12-15-commands-complete.md`（命令 38 执行器/244 探针）、`2026-12-15-furnace-complete.md`（熔炉+重启）、
+> `2026-12-15-crafting-cursor.md`（合成 15 项+光标/箱子）、`2026-12-15-redstone-complete.md`（红石对拍/协议/性能）、
+> `2026-12-15-fabric-intermediary.md`（真实映射/新树/38k 表/覆盖率）、`2026-12-15-heavy-mod-compat.md`（重型 strict/init-safe 逐根）。
+> 收尾统一交付宿主：`build/lite-host/check62-fabric/final/mcchajian_host.exe`（新 38054 项分发表 + 最终红石/合成/命令/模组修复）；旧 2,758 项表宿主 `build/lite-host/check61/final` 仅用于对照。
 
 ---
 
 ## 1. 环境与口径
 
-- 分支/基线：`protocol-393-play-verifier`，审计基线提交 `2763933`；构建 `build/lite-host/check39/final/mcchajian_host.exe`
+- 分支/基线：`protocol-393-play-verifier`，审计基线提交 `2763933`；收尾统一交付构建 `build/lite-host/check62-fabric/final/mcchajian_host.exe`（新 38,054 表；旧表对照 `check61/final`）
   （Windows x64 MSVC RelWithDebInfo，12 逻辑 CPU 机器；重载/限额测试使用 4 核 + 1 GiB Job Object，与既有性能测试一致）。
 - **不启动完整 Minecraft 客户端**：使用 `tools/server-bench/functional_probe.py`（纯 Python 协议 774 客户端）、
   `persistence_probe.py`、各语言自测入口、`--plugins`/`--mods` 宿主加载矩阵；所有探针在 `build/**` 的**一次性世界副本**上运行，
@@ -112,17 +116,13 @@
 
 以下是**明确不完整**的部分，不能把上面的“核心链路 PASS”当成“原版完整”：
 
-1. **命令**：`/help` 实测列出 87 项（含插件/别名），内置自测为 86 个已知命令名、**18 个真实执行器**；其余为显式 `UnimplementedCommand`。
-   实测 `/gamerule keepInventory true` 回执 `No live executor for game rule keepInventory`；`/gamerule` 仅支持 `advance_time`。
-   `/summon`、`/setblock`、`/effect`、`/enchant`、`/fill`、`/clone`、`/data`、`/particle`、`/recipe` 等未实现。
+1. **命令**：本轮真实执行器 **18 → 38**（共 86 个已知命令名）；`/setblock`、`/fill`、`/effect`、`/xp`、`/enchant`、`/kick`、`/ban`、`/ban-ip`、`/pardon`、`/pardon-ip`、`/banlist`、`/whitelist`、`/op`、`/deop`、`/save-all`、`/stop`、`/reload`、`/plugins`、`/version`、`/tellraw` 等均已真实执行并由 244 项协议探针验证。
+   剩余 48 个仍为显式 `UnimplementedCommand`：`/summon`、`/clone`、`/data`、`/particle`、`/recipe`、`/bossbar`、`/playsound`、`/save-off`、`/save-on`、`/titles`、`/setworldspawn`、`/defaultgamemode`、`/spreadplayers` 等；`/gamerule` 仅对真实接线规则生效，其余明确 `No live executor`。
 2. **世界生成/流体/生物**：只加载预置 `--store-attach` 区域；未加载区块发全 air；无动态地形/结构生成；无流体 tick 模拟；
    无自然刷怪、生物 AI/寻路；实体池只有玩家/掉落物/测试实体路径。完整生存世界不可用。
-3. **红石**：线/灯/拉杆/按钮/火把/红石块/可选源（中继器/比较器等仅作为信号源）有引擎；`docs/audits/2026-12-11-redstone.md`
-   明确的 10 条否决仍有效：中继器/比较器电平+延迟+锁存、观察者朝向检测+脉冲、活塞推方块实体、准连接性、线完整爬墙/跨台阶、
-   与流体/光照交互、失去支撑掉落、`PlayerInteractEvent`/`BlockRedstoneEvent`、state 级光照发射。红石是 **PARTIAL**，不是完整原版红石。
-4. **容器/合成/熔炉**：箱子/工作台/熔炉 GUI 打开与槽数已实测（2/63、12/46、14/39），箱子点击有 0x12 重同步；
-   熔炉明确 `tick NOT implemented (UOE)`——没有 block-entity/槽位移动模型，燃料/输入无法进炉，`Container Set Data(0x13)` 永不产生，
-   “GUI 打开但烧不了”；工作台合成产物/配方消耗未做端到端验证；箱子内容物跨重启持久化未验证。
+3. **红石**：本轮已补齐**中继器（1-4 档延迟/锁存/脉冲展宽/右键改档）、比较器（比较/减法/侧输入/容器读数/右键切模式）、观察者（front 缓存/2tick 脉冲）、活塞/粘性活塞（12 块上限/不可推/破坏/粘液块/QC/收回拉回）、漏斗 enabled、支撑掉落、右键交互、容器变化通知**；与 Paper 1.21.11 oracle 对拍 **59/59 新元件 + 72/72 旧 golden 一致**，协议探针 24/24，C++ 内建探针 242 行 G1-OK，性能 15line 18.20µs / 100elements 117.30µs。
+   仍不做/未覆盖（详见 `2026-12-15-redstone-complete.md` §5）：`moving_piston` 动画与移动方块实体（即时结算终态）、红石火把 lit 反相/烧毁、`PlayerInteractEvent`/`BlockRedstoneEvent` 派发、双箱/漏斗/发射器等更多 analog 源、比较器输出缓存不持久化、state 级光照发射、活塞 BlockPistonExtend/Retract 事件、压力板/绊线/阳光传感器等电源。红石是 **元件级完整、非全量原版**。
+4. **容器/合成/熔炉**：**已补齐并通过实测**——箱子点击 0x12 重同步 + 光标事务 + 内容跨重启持久化（7/7）；熔炉真实烧炼（燃料/200tick 烧炼/100tick 每物品/点燃/`0x13` 进度/输出）10/10 + 跨重启计时器恢复 5/5；工作台 10 槽窗口 + 真实 1470 配方匹配（2x2 无序/有序、3x3 铁镐、镜像/标签、结果 shift-click 消耗）15/15。限制：光标仅无组件原型物品、关窗非空光标清空（未退回/掉落）、熔炉无经验/配方书/漏斗交互。
 5. **战斗**：基础玩家近战（1 点伤害、Damage/Hurt/击退、EntityDamageEvent）已实测；无生物战斗/AI、护甲/附魔/暴击/火焰/摔落等完整伤害模型。
 6. **Bukkit/Paper API 广度**：静态缺口审计当前统计 **UOE 原始 1,178 / 代码 1,110 / 抛出点 1,062**，集中在 `McWorld`(312)、
    `McPlayer`(258)、`McServer`(130)、`McEntity`(69)、`McItem`(68)、`McBlock`(29) 等；大量插件 API 会明确抛 UOE 而不是静默假实现。
@@ -163,28 +163,25 @@
 跑起来；但它是兼容层/API 子集，不是完整 Fabric/Forge 运行时。样例 `lifecycle-fired=0` 表示样例模组未注册 Fabric API 生命周期回调，
 不代表 Fabric API 全量可用。
 
-### 3.3 真实重型 Fabric 模组包（32 个真实制品 / 19 个 ≥200 类主模组）
+### 3.3 真实重型 Fabric 模组包（收尾实测；32 个真实制品 / 19 个根模组）
 
-`build/heavy-pack/screened.json` 的 32 个制品（含 19 个根模组与 13 个依赖），用当前构建重跑 `screen_heavy.py`（1 GiB / 4 核限额）：
+`build/heavy-pack/screened.json` 的 32 个制品（19 个根模组 + 13 依赖）。收尾构建了**真实 1.21.11 Fabric intermediary 影子树**（6,831 类，4,376 服务端源全量 javac 0 error）与配套 38,054 项 C++ 分发表（`TABLE_FINGERPRINT=0x55807477F5213032`，curated 686 = C++ 233 + Java-native 453），并用最终宿主 `check62-fabric`（1 GiB / 4 核限额）重跑：
 
-| 子集 | 根模组 | 闭包 jar | 发现（含嵌套） | 跳过 | 加载/初始化 | 失败 | Mixin targets | 峰值 RSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| big-globe | 1 | 2 | 46 | 7 | 1 / 1 | 38 | 0 | 117 MiB |
-| cc-tweaked | 1 | 2 | 50 | 7 | 5 / 5 | 38 | 0 | 116 MiB |
-| farmers-delight-refabricated | 1 | 2 | 45 | 7 | 0 / 0 | 38 | 0 | 115 MiB |
-| roguelikedungeons | 1 | 2 | 45 | 7 | 0 / 0 | 38 | 0 | 114 MiB |
-| biomes-o-plenty | 1 | 4 | 50 | 7 | 3 / 3 | 40 | 0 | 116 MiB |
-| **large（19 个主模组 + 依赖）** | **19** | **32** | **110** | **15** | **20 / 20** | **75** | **0** | **125 MiB** |
+| 模式 | 根模组 load | 根模组 init | large loaded / init / failed | Mixin targets | 峰值 RSS |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 旧派生树（check52/旧表 2,758，严格） | 19/19 | 0/19 | 95 / 43 / 52 | 25 | ~125 MiB |
+| **新真实树 + 38,054 表（严格，默认）** | **19/19** | **0/19** | **95 / 51 / 44** | **118** | ~225 MiB |
+| 新真实树 + init-safe（`--init-stubs`，非真实语义） | 19/19 | 1/19（roguelike） | 95 / 54 / 41 | 118 | ~235 MiB |
 
-- `large` 加载成功的 20 个 id 全是**非根库/嵌套依赖**（cloth-config、cobalt、netty、mixinconstraints 等）；**19 个根模组 0 个加载**。
-- 75 项失败的直接原因集中在依赖版本门：
-  `'fabricloader' 需要 >=0.17.3 / >=0.18 / >=0.18.2 / >=0.18.3 / >=0.19 / >=0.19.3 / >=0.19.5，实际 0.16.9`；
-  fabric-api 及其子模块失败后，依赖它们的根模组（bigglobe、biomesoplenty、artifacts、computercraft、farmersdelight 等）级联失败。
-- 宿主退出正常（`G1-OK`），**不是崩溃**，而是明确的依赖拒绝；但**真实重型模组不可玩**，且 `mixin-targets=0` 表示这些模组没有进入 Mixin 应用阶段。
-- `ModLoader.FABRIC_LOADER_VERSION = "0.16.9"`；官方 1.21.11 Fabric API 0.139.4/0.141.7 正式包要求 ≥0.17.3，部分模组要求 ≥0.19.x。
-  **没有通过改版本号/忽略依赖伪造“加载成功”**；要真正可用必须补齐对应 Fabric Loader/API、Mixin/AW、注册表/网络/资源加载接口后逐项验证。
-- 因此：**“100 个大模组”当前不可用/未验证**；32 个真实制品中主模组 0/19，不能宣称 100 模组支持。ARM64 1GiB 盒子、64GB 存储、
-  20 真人玩家同样未在本轮实测（历史基准仅 Windows x64 回环代理、4 核限额）。
+（子集：big-globe 39 loaded/27 init/12 failed、cc-tweaked 43/31/12、farmers-delight 38/26/12、roguelike 38/26/12、biomes-o-plenty 43/30/13；严格模式数字。证据：`build/heavy-pack/screen-kz2hotao/`、`screen-xi7i_h5b/`、`build/lead-heavy-final-strict2.log`、`build/lead-heavy-final-initsafe2.log`、`build/mod-finish/screen-{saip0mry,gfw2sk13,5xux7gjp}/`。）
+
+**真实修复**（详见 `2026-12-15-fabric-intermediary.md`、`2026-12-15-heavy-mod-compat.md`）：
+- 根因修复：官方 Fabric intermediary 映射错位（旧树 6,830 类中仅 156/595 引用命中）、嵌套 `_1._1` JLS 命名导致的大面积缺类级联、影子字段 private 无法 `getstatic`、宿主 JNI `FindClass(ShadowDispatch)` 触发 `<clinit>` 早于 `RegisterNatives` 导致 `NATIVE_READY=false` 固化（`RealShadowRuntime.repairDispatchBinding()` 仅在指纹一致时修复）、Access Widener、Fabric API child-first/真实模块加载、`Class::method` 入口点、Sponge 配置等。
+- 真实值语义（strict+init-safe 共用，404 方法/7 类）：Identifier 全构造/parse/equals/toString + 真实 DFU Codec、Component/MutableComponent（literal/translatable/append/style/getString...）、Registry.register 真实内存注册表写入/查询/重复 key 报错、ResourceKey/Registries/BuiltInRegistries 惰性真实值、class_151 真 RuntimeException。
+- init-safe（显式 `MCCHAJIAN_COMPAT_INITSTUBS=1`，默认关闭）：带参构造器调用点改写、静态字段/Codec 占位、直接 `ShadowDispatch` 方法体安全替换；日志明确 `init-only`。**不是真实 Minecraft 语义**，只用于评估“模组初始化代码能执行到哪一步”。
+
+**仍不可玩（阻塞明确）**：19 根模组全部能 load、Mixin 可应用（118 目标），但 strict 下 **0/19 根 onInitialize 完成**。根失败分类：未实现 C++ handler 9（如 `TagKey.create`、`SoundEvent.createVariableRangeEvent`、`DataComponentType.builder`、`Item.Properties.setId`）、缺带参构造器 5（`Item`/`Block`/`Vec3` 等生成器未生成）、Codec 静态常量 null 2（`BlockPos.CODEC` 等）、BigGlobe AutoCodec 泛型 `TypeReificationException` 1、GlitchCore 空 message UOE 1、streamsreflowing NPE 1；全部 44 项失败中 cannotDispatch 15 / native-handler 11 / missing-ctor 10 / codec 2 / unsupported 2 / missing-class 1 / NPE 1 / other 1 / ClassCast 1。init-safe 也只让 roguelike 1 根完成（其余 11 根 NPE、3 根 UOE、2 根 missing-ctor、1 根 ClassCast、1 根 null-codec）。
+**结论**：重型模组从“0 加载/指纹不匹配”推进到“全部加载 + Mixin 118 + 语义层 404 方法”，但**没有达到“可玩/可进服”**；`100 个大模组` 仍不可宣称。ARM64 1GiB 盒子、64GB 存储、20 真人玩家同样未实测。
 
 ### 3.4 自有生态
 
@@ -229,14 +226,16 @@
 
 - 原版核心联机链路（状态/登录/配置/区块/双人可见/聊天/私聊/基础命令/权限/加密压缩/KeepAlive）在协议 774 headless 客户端下实测可用；
 - 玩家存档、世界方块写回、背包/位置/游戏模式重连恢复实测可用；
-- 箱子/工作台/熔炉 GUI 打开、槽数、关闭、箱子点击重同步实测可用（熔炉烧炼除外）；
+- 箱子/工作台/熔炉完整容器链路：熔炉真实烧炼与重启恢复、工作台 2x2/3x3 合成、箱子光标事务与跨重启持久化均实测可用；
+- 红石元件级完整：中继器/比较器/观察者/活塞/粘性活塞/QC/支撑掉落/右键交互/容器读数，与 Paper 1.21.11 oracle 对拍并通过 24 项协议探针；
+- 38 个内置命令真实执行器（setblock/fill/effect/xp/enchant/kick/ban/op/save-all/stop/reload/tellraw 等），244 项协议探针通过；
 - 样例 Bukkit 插件（含监听器/配置/命令/权限）与样例 Fabric/Forge/NeoForge 模组（含 1 个 Mixin target）加载后可用；
 - Astrium 原生插件 SDK 与 AstriumClient 模组加载器样例矩阵通过。
 
 **不能宣称**：
 
-- 完整原版生存（世界生成/流体/生物 AI/红石完整元件/完整命令/熔炉合成）；
-- 100 个真实重型模组可用（当前主模组 0/19，Fabric loader 0.16.9 门禁）；
+- 完整原版生存（世界生成/流体/生物 AI/剩余 48 个命令/红石动画与事件/更多 analog 源）；
+- 100 个真实重型模组可玩（新树+38k 表下 19/19 根加载、Mixin 118，但 strict 0/19、init-safe 1/19 根完成初始化，均未进服验证玩法）；
 - ARM64 1GiB 设备、64GB 存储、20 真人玩家下的最终性能/稳定性（仅 Windows x64 代理数据与限额验证）；
 - 真实 Minecraft 客户端画面/UI 渲染体验（本轮无 GUI 客户端）。
 
@@ -299,3 +298,51 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
 - `build/plugin-mod-current/`（plugins/mods/combined 日志）
 - `build/heavy-screen-current.log`、`build/heavy-pack/screen-csde1d84/`（heavy large/各子集 screen.log）
 - `build/gap-audit/gap-report.md`（UOE/静默假值/空实现/债务；门禁 PASS）
+
+---
+
+## 8. 收尾统一回归（check62-fabric，2026-12-15 15:45）
+
+统一交付宿主 `build/lite-host/check62-fabric/final/mcchajian_host.exe`（新 Fabric 38,054 项分发表 + 最终红石/合成/命令/模组修复；Java 构建 15:36:48）上的最终重跑：
+
+| 项目 | 结果 | 证据 |
+| --- | --- | --- |
+| `functional_probe` OP | **45/45 PASS** | `build/final-func-op/`、`build/final-func-op.stdout` |
+| `functional_probe` 非 OP | **36/36 PASS** | `build/final-func-nonop/` |
+| `command_probe`（/setblock /fill /effect /xp /enchant /ban /op /save-all /stop 等） | **244/244 PASS** | `build/final-cmd-probe/`、`build/final-cmd-probe.stdout` |
+| `crafting_probe`（2x2 + 3x3 铁镐） | **15/15 PASS** | `build/final-crafting/` |
+| `furnace_probe` | **10/10 PASS** | `build/final-furnace/` |
+| `furnace_persistence_probe`（跨重启计时器/输入/输出） | **5/5 PASS** | `build/final-furnace-persist/` |
+| `container_cursor_probe`（光标 + 箱子重启持久化） | **7/7 PASS** | `build/final-cursor/` |
+| `persistence_probe`（玩家 NBT/世界 hash/重连） | **9/9 PASS** | `build/final-persistence/` |
+| `redstone_probe`（协议：中继器/比较器/观察者/活塞/支撑/交互） | **24/24 PASS** | `build/final-redstone-probe/` |
+| C++ 红石内建探针（`MCCHAJIAN_REDSTONE_PROBE=1`） | 242 行 probe、**G1-OK / 无 FAIL** | `build/redstone-native/host-final.log` |
+| Paper 1.21.11 oracle 对拍 | 新元件 **59/59**、旧 golden **72/72** | `build/redstone-oracle/compare-report.json` |
+| 命令自测 `CommandExecutionSelfTest` / `CommandSelfTest` / `TabTrimSelfTest` | **152/152、35/35、12/12** | `build/selftest-matrix/` |
+| Boss/Scoreboard/Chat/Message/Scheduler/ResourcePack/NamespacedKey/Permission 自测 | 34/34、70/70、93/93、57/57、18/18、23/23、19/19、54/54 | `build/selftest-matrix/` |
+| 缺口门禁 `scripts/verify-gap.ps1` | **PASS（FAIL 0 / WARN 4 / INFO 3）**；静默假值未登记 0、空实现未登记 0 | `build/gap-audit-final.log` |
+| heavy 严格（新表，check62-fabric） | 19/19 根 load、**0/19 根 init**；large 95/51/44，mixin 118 | `build/lead-heavy-final-strict2.log`、`build/heavy-pack/screen-kz2hotao/` |
+| heavy init-safe（check62-fabric） | 19/19 根 load、**1/19 根 init**（roguelike，init-only）；large 95/54/41，mixin 118 | `build/lead-heavy-final-initsafe2.log`、`build/heavy-pack/screen-xi7i_h5b/` |
+
+复现命令：
+
+```powershell
+# 协议/容器/红石/命令探针（示例；均使用 build/** 一次性世界副本）
+python -B tools/server-bench/functional_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --plugins build/functional-probe-op/plugins --out build/final-func-op --mode op --seconds 65
+python -B tools/server-bench/command_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --world-dir build/functional-probe-listener/world --plugins build/cmd-probe/plugins --out build/final-cmd-probe --seconds 60
+python -B tools/server-bench/redstone_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --plugins build/cmd-probe/plugins --out build/final-redstone-probe --seconds 55
+python -B tools/server-bench/crafting_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --out build/final-crafting --seconds 55
+python -B tools/server-bench/furnace_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --out build/final-furnace --seconds 30
+python -B tools/server-bench/furnace_persistence_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --out build/final-furnace-persist --seconds 10
+python -B tools/server-bench/container_cursor_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --out build/final-cursor --seconds 22
+python -B tools/server-bench/persistence_probe.py --host build/lite-host/check62-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --plugins build/probe-plugins --world-probe-jar build/plugin-mod-current/plugins/WorldHashProbe.jar --out build/final-persistence --seconds 12
+
+# heavy（新真实树 + 新表；严格/init-safe）
+python -B tools/server-bench/screen_heavy.py build/fabric-intermediary/classes-real-intermediary build/lite-host/check62-fabric/final/mcchajian_host.exe --pinned --named-shadow J:/MC-chajian/tools/codegen/gen-nms/classes-real-named
+python -B tools/server-bench/screen_heavy.py build/fabric-intermediary/classes-real-intermediary build/lite-host/check62-fabric/final/mcchajian_host.exe --pinned --named-shadow J:/MC-chajian/tools/codegen/gen-nms/classes-real-named --init-stubs
+
+# 缺口门禁
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
+```
+
+**重新构建收尾宿主**：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Preset msvc-x64-rel -ShadowDispatchTableDir build/fabric-intermediary/cpp -ShadowDispatchBuildDir build/lite-host/check62-fabric`（先按 `tools/server-bench/fabric-mapping/run_fabric_shadow.sh` 生成新树/表；旧表宿主只需 `-ShadowDispatchTableDir J:/MC-chajian/tools/codegen/gen-nms/out/cpp`）。**注意**：新 38,054 表只配新 intermediary 树；旧 `classes-real-named` 样例模组需旧表宿主（`check61`）或在同一 JVM 中仅作纯库使用（C 派发指纹不一致会如实 `not-repaired`/UOE）。`build/gap-audit/allowlist.json` 已登记 18 个新命令空别名、FabricLoader 桥已知默认与 record 规范构造器（均附理由）；`verify-gap.ps1` 4 个 WARN 为基线/allowlist 哈希/新增债务标记（非 FAIL）。
