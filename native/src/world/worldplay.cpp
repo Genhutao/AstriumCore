@@ -287,6 +287,9 @@ struct Worldplay {
 
     uint32_t gravity_blocks[24] = {};
     int gravity_count = 0;
+    // 树苗可扎根的泥土类方块（vanilla #minecraft:dirt 标签近似）。
+    uint32_t soil_blocks[16] = {};
+    int soil_count = 0;
 
     uint8_t flammable[2048] = {};
     // 非碰撞方块：水/沙可穿过并替换（torch / redstone_wire / sapling / 花草 / 雪层 /
@@ -987,6 +990,29 @@ bool crop_supported(int x, int y, int z) {
     return block_of(get_state_at(x, y - 1, z)) == g.farmland_block;
 }
 
+// 树苗生存：下方必须是泥土类（#minecraft:dirt 近似集合）。
+bool sapling_supported(int x, int y, int z) {
+    if (g.soil_count == 0) return true;
+    const uint32_t b = block_of(get_state_at(x, y - 1, z));
+    for (int i = 0; i < g.soil_count; ++i) {
+        if (g.soil_blocks[i] == b) return true;
+    }
+    return false;
+}
+
+// 天空暴露近似亮度（0..15）：从 (x,y,z) 向上累减各方块的 filterLight
+// （stone/planks/dirt=15 直接 0；air/glass=0；leaves/water=1）。用于作物/树苗
+// 生长与草蔓延的"基本光照 ≥ 9"近似（不做时间/方块光/雷暴等）。
+int sky_bright(int x, int y, int z) {
+    int light = 15;
+    for (int yy = y; yy <= kMaxY; ++yy) {
+        const uint32_t s = get_state_at(x, yy, z);
+        light -= static_cast<int>(mc_reg_filter_light(block_of(s)));
+        if (light <= 0) return 0;
+    }
+    return light;
+}
+
 // 叶 distance 重算排程：pending marker（ANY 通配）+ 绝对到期 tick；1 tick 后按当前
 // 邻接状态重算，写入后给 6 邻叶排下一拍（波次传播；避免 auto-notify 同 tick 级联
 // 触发递归上限截断）。
@@ -1095,6 +1121,7 @@ void apply_random_tick(mc_chunk_store* store, uint64_t tick, int x, int y, int z
             ++g.stat_crop_pops;
             return;
         }
+        if (sky_bright(x, y + 1, z) < 9) return;  // 基本光照近似：不足 9 不生长
         if ((roll % 3u) != 0u) return;
         const int age = get_num(c.props, s, c.age);
         if (age + 1 >= c.age.count) return;
@@ -1102,7 +1129,13 @@ void apply_random_tick(mc_chunk_store* store, uint64_t tick, int x, int y, int z
         return;
     }
     // 树苗：约 1/3 概率 stage 0->1，stage 1 再成功一次 -> 长成橡树。
+    // 生存：下方须为泥土类；光照近似 ≥9；否则弹出/不生长。
     if (b == g.oak_sapling_block && g.sapling_props.ok) {
+        if (!sapling_supported(x, y, z)) {
+            (void)schedule_random_write(x, y, z, 0u, s, tick);
+            return;
+        }
+        if (sky_bright(x, y + 1, z) < 9) return;
         if ((roll % 3u) != 0u) return;
         const int stage = get_num(g.sapling_props, s, g.sapling_stage);
         if (stage == 0) {
@@ -1141,6 +1174,9 @@ void apply_random_tick(mc_chunk_store* store, uint64_t tick, int x, int y, int z
     // 条件：目标为 dirt、目标上方为空气（state 0）、目标与草相邻（3×3×3 邻域内，
     // dx/dz ∈ -1..1，dy ∈ -1..1）；不长 short_grass（short_grass 只来自骨粉/世界生成）。
     if (b == g.grass_block && g.grass_block != 0 && g.dirt_block != 0) {
+        // 基本光照近似：草上方需有天空光 ≥9（被石头/木板等盖住则不蔓延）；
+        // 目标泥土上方须为空气（现有条件）且不遮挡光（filterLight<15，空气=0）。
+        if (sky_bright(x, y + 1, z) < 9) return;
         if ((roll % 3u) != 0u) return;
         // 两遍：先数合格候选，再用 roll 确定性选一个；顺序固定 -> 可复现。
         int eligible = 0;
@@ -1279,10 +1315,14 @@ uint32_t rule_random(void* ctx, int x, int y, int z, uint32_t cur, uint32_t caus
     static const int dy6[6] = {1, -1, 0, 0, 0, 0};
     static const int dz6[6] = {0, 0, 0, 0, 1, -1};
 
-    // 作物支撑：自身或 6 邻作物下方非 farmland -> 弹出（自身立即返回 air；邻居排写入）。
+    // 作物/树苗支撑：自身或 6 邻下方非法 -> 弹出（自身立即返回 air；邻居排写入）。
     if (kind == 0u) {
         if (is_crop(cur) && !crop_supported(x, y, z)) {
             ++g.stat_crop_pops;
+            return 0u;
+        }
+        if (g.oak_sapling_block != 0u && block_of(cur) == g.oak_sapling_block &&
+            !sapling_supported(x, y, z)) {
             return 0u;
         }
         for (int i = 0; i < 6; ++i) {
@@ -1291,6 +1331,10 @@ uint32_t rule_random(void* ctx, int x, int y, int z, uint32_t cur, uint32_t caus
             const uint32_t ns = get_state_at(nx, ny, nz);
             if (is_crop(ns) && !crop_supported(nx, ny, nz)) {
                 if (schedule_random_write(nx, ny, nz, 0u, ns, now)) ++g.stat_crop_pops;
+            }
+            if (g.oak_sapling_block != 0u && block_of(ns) == g.oak_sapling_block &&
+                !sapling_supported(nx, ny, nz)) {
+                (void)schedule_random_write(nx, ny, nz, 0u, ns, now);
             }
         }
     }
@@ -1529,6 +1573,25 @@ int mc_worldplay_init(struct mc_chunk_store* store) {
     if (find_block("oak_log", &b)) {
         g.oak_log_block = b;
         g.oak_log_state = mc_reg_block_default_state(b);
+    }
+
+    // 树苗土壤集合：#minecraft:dirt 标签近似（dirt/grass_block/coarse_dirt/podzol/
+    // mycelium/rooted_dirt/mud/moss_block/muddy_mangrove_roots）。
+    {
+        static const char* const kSoilNames[] = {
+            "dirt",     "grass_block", "coarse_dirt", "podzol",
+            "mycelium", "rooted_dirt", "mud",         "moss_block",
+            "muddy_mangrove_roots"};
+        g.soil_count = 0;
+        for (const char* name : kSoilNames) {
+            uint32_t sb = 0;
+            if (!find_block(name, &sb)) continue;
+            bool dup = false;
+            for (int i = 0; i < g.soil_count; ++i) {
+                if (g.soil_blocks[i] == sb) dup = true;
+            }
+            if (!dup && g.soil_count < 16) g.soil_blocks[g.soil_count++] = sb;
+        }
     }
 
     collect_gravity_and_flammable();
@@ -1866,6 +1929,18 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
     probe_set(store, pdx, 240, pdz, wheat.default_state);
     probe_notify(pdx, 240, pdz, wheat.default_state);
 
+    // -------------------- 场景 M：树苗无土壤（石头上应弹出） --------------------
+    const int sdx = bx + 11, sdz = bz + 2;
+    probe_set(store, sdx, 240, sdz, g.sapling_default);
+    probe_notify(sdx, 240, sdz, g.sapling_default);
+
+    // -------------------- 场景 N：草被石头盖住（无天空光，不应向邻接泥土蔓延） --------------------
+    const int rfx = bx + 13, rfy = 240, rfz = bz + 12;
+    probe_set(store, rfx, rfy + 1, rfz, stone_state);  // 屋顶
+    probe_set(store, rfx, rfy, rfz, g.grass_default_state);
+    probe_set(store, rfx + 1, rfy, rfz, g.dirt_default_state);
+    probe_notify(rfx, rfy, rfz, g.grass_default_state);
+
     // -------------------- 推进 tick --------------------
     // 宿主顺序：engine tick(t) -> worldplay tick(t)。随机刻/落点/水复核排在 t+1。
     // kTicks=94：覆盖岩浆 3 步（t=30/60/90）与火/叶/草等。
@@ -2128,6 +2203,25 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
         std::snprintf(detail, sizeof(detail), "wheat_on_dirt=%s (expect air)",
                       is_air_state(ps) ? "air" : "still_wheat");
         probe_report("crop.pops_without_farmland", is_air_state(ps), detail);
+    }
+
+    // ---- 断言 16b：树苗无土壤弹出（石上树苗 -> air） ----
+    {
+        const uint32_t ss = mc_store_get(store, sdx, 240, sdz);
+        std::snprintf(detail, sizeof(detail), "sapling_on_stone=%s (expect air)",
+                      is_air_state(ss) ? "air" : "still_sapling");
+        probe_report("sapling.pops_without_soil", is_air_state(ss), detail);
+    }
+
+    // ---- 断言 16c：草被屋顶遮光时不蔓延（邻接泥土保持 dirt） ----
+    {
+        const uint32_t gs = mc_store_get(store, rfx, rfy, rfz);
+        const uint32_t dt = mc_store_get(store, rfx + 1, rfy, rfz);
+        std::snprintf(detail, sizeof(detail), "roofed_grass=%s neighbor_dirt=%s (expect grass, dirt)",
+                      gs == g.grass_default_state ? "grass" : "other",
+                      dt == dirt_state ? "dirt" : (dt == g.grass_default_state ? "grass" : "other"));
+        probe_report("grass.no_spread_under_roof",
+                     gs == g.grass_default_state && dt == dirt_state, detail);
     }
 
     // ---- 断言 17：写入经 observer（blockupdates 广播通道） ----
