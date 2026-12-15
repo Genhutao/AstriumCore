@@ -1358,6 +1358,53 @@ extern "C" int mc_store_has_chunk(const mc_chunk_store* s, int cx, int cz) {
     return s != nullptr && lookup_chunk(s, cx, cz) != nullptr;
 }
 
+extern "C" void mc_store_visit_chunks(const mc_chunk_store* s,
+                                       mc_store_chunk_visitor visitor, void* ctx) {
+    if (s == nullptr || visitor == nullptr) {
+        return;
+    }
+    // 预载矩形：行优先（cz 外层、cx 内层），与既有 chunk_bounds 口径一致。
+    if (s->grid != nullptr) {
+        for (int cz = s->min_cz; cz < s->min_cz + s->nz; ++cz) {
+            for (int cx = s->min_cx; cx < s->min_cx + s->nx; ++cx) {
+                const std::size_t idx =
+                    static_cast<std::size_t>(cz - s->min_cz) * static_cast<std::size_t>(s->nx) +
+                    static_cast<std::size_t>(cx - s->min_cx);
+                if (s->grid[idx] != nullptr) {
+                    visitor(ctx, cx, cz);
+                }
+            }
+        }
+    }
+    // lazy 按需装载：桶序 + 链序。节点发布后 next 不再变化，acquire 读桶头即可
+    // 安全遍历；与预载矩形重复的坐标在 insert 前已去重（lookup_chunk 命中即返回）。
+    for (auto& bucket : s->lazy_chunks) {
+        for (auto* node = bucket.load(std::memory_order_acquire); node != nullptr;
+             node = node->next) {
+            if (node->chunk != nullptr) {
+                visitor(ctx, node->cx, node->cz);
+            }
+        }
+    }
+}
+
+extern "C" uint32_t mc_store_chunk_section_mask(const mc_chunk_store* s, int cx, int cz) {
+    if (s == nullptr) {
+        return 0;
+    }
+    const store_chunk* ch = lookup_chunk(s, cx, cz);
+    if (ch == nullptr) {
+        return 0;
+    }
+    std::uint32_t mask = 0;
+    for (int si = 0; si < kSections; ++si) {
+        if (ch->sections[si].load(std::memory_order_acquire) != nullptr) {
+            mask |= (std::uint32_t{1} << si);
+        }
+    }
+    return mask;
+}
+
 extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
                                     char* error, std::size_t error_n) {
     if (error != nullptr && error_n != 0) {

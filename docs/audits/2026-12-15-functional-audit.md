@@ -346,3 +346,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
 ```
 
 **重新构建收尾宿主**：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Preset msvc-x64-rel -ShadowDispatchTableDir build/fabric-intermediary/cpp -ShadowDispatchBuildDir build/lite-host/check62-fabric`（先按 `tools/server-bench/fabric-mapping/run_fabric_shadow.sh` 生成新树/表；旧表宿主只需 `-ShadowDispatchTableDir J:/MC-chajian/tools/codegen/gen-nms/out/cpp`）。**注意**：新 38,054 表只配新 intermediary 树；旧 `classes-real-named` 样例模组需旧表宿主（`check61`）或在同一 JVM 中仅作纯库使用（C 派发指纹不一致会如实 `not-repaired`/UOE）。`build/gap-audit/allowlist.json` 已登记 18 个新命令空别名、FabricLoader 桥已知默认与 record 规范构造器（均附理由）；`verify-gap.ps1` 4 个 WARN 为基线/allowlist 哈希/新增债务标记（非 FAIL）。
+
+## 9. 第二轮补齐（2026-12-15 21:00，基线 check62 之后）
+
+> 详细证据与逐项命令见 `2026-12-15-gameplay-round2.md`；分项文档：`2026-12-15-mobs.md`、
+> `2026-12-15-worldsim.md`、`2026-12-15-redstone-round2.md`、`2026-12-15-commands-round2.md`、
+> `2026-12-15-heavy-init-round2.md`。
+
+- **新增玩法**：生物子系统（157 类型表、`/summon`、自然刷怪、追踪/游荡 AI、玩家↔mob 近战、武器伤害、
+  掉落、Add/Move/Hurt/Remove 网络同步；`mob_probe.py` 13/13）；世界模拟（水/重力/作物/树苗/树叶/火/草蔓延；
+  `worldsim_probe.py` 10/10）；红石第二轮（火把反相/烧毁、阳光传感器、16 种压力板；ctypes 50/50、协议 24/24）；
+  命令 38→48 真实执行器（`CommandExecutionSelfTest` 164/164、`command_probe.py` 244/244）。
+- **回归**：功能 OP 41/41、非 OP 32/32；持久化 9/9；合成 15/15；熔炉 10/10 + 持久化 5/5；光标/箱子 7/7；
+  缺口门禁 PASS（FAIL 0 / WARN 5 / INFO 2）。
+- **重型模组**：19 根仍 **0/19 strict init**；Fabric API 模块初始化改善（large 95 loaded/52 init/43 failed，
+  mixin 118）；根阻断收敛为缺带参构造器 10/19 + 静态 Codec/注册表 null 5/19（逐根表见 heavy-init-round2 §3）。
+  **仍不可宣称"重型模组可玩"**；100 模组/ARM64 1GiB/20 真人未实测。
+- **仍未补齐**：噪声地形生成/结构/维度、岩浆与流体完整语义、漏斗/发射器/酿造/附魔/铁砧/切石/锻造等容器、
+  部分红石（绊线/标靶/避雷针/moving_piston/事件）、剩余 38 个命令名、mob 寻路/远程/持久化等；清单见
+  `2026-12-15-gameplay-round2.md` §4。

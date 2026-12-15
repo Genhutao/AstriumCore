@@ -282,6 +282,17 @@ public final class NativeBridge {
     /** Ask the host to stop at the next tick boundary and run normal cleanup. */
     public static native void requestShutdown();
 
+    /**
+     * {@code (Ljava/lang/String;DDD)I} —— /summon：在原生生物子系统生成一只生物。
+     * 返回 &gt;0 = 网络实体 id；&lt;=0 = 失败（-1 类型未知 / -2 池满 / -3 参数非法 /
+     * -4 未初始化 / -5 目标区块未装载），原因用 {@link #worldLastError()} 取回。
+     * 只允许在 tick 线程调用（命令执行路径即 tick 线程）。
+     */
+    public static native int worldSummon(String type, double x, double y, double z);
+
+    /** 最近一次 worldSummon 失败原因（无错误返回空串，绝不为 null）。 */
+    public static native String worldLastError();
+
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 

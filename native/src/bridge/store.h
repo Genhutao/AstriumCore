@@ -139,6 +139,20 @@ const char* mc_store_source_dir(const mc_chunk_store* s);
 int mc_store_chunk_bounds(const mc_chunk_store* s,
                           int* cx0, int* cz0, int* cx1, int* cz1);
 
+// ---------------------------------------------------- 世界模拟迭代访问器
+// 遍历当前已装载的全部区块：预载矩形网格 [min_cx,min_cx+nx)×[min_cz,min_cz+nz)
+// 中非空 chunk，随后是 lazy 按需装载桶（桶序 + 链序，确定）。
+// 约定：只读；调用方不得在 visitor 内破坏 store（装载/写块/销毁）。并发语义：
+// 网格与 lazy 链在装载完成后只增不改（lazy 节点发布后 next 不可变），本函数用
+// acquire 读取桶头，可与热路径读写并发；但不得与 mc_store_load_region /
+// mc_store_destroy 并发（装载/销毁要求静止）。visitor 可为空（no-op）。
+typedef void (*mc_store_chunk_visitor)(void* ctx, int cx, int cz);
+void mc_store_visit_chunks(const mc_chunk_store* s, mc_store_chunk_visitor visitor, void* ctx);
+
+// 返回 24 位段掩码：bit sy = 段 sy 已分配（可能全 air 但已分配）；未装载返回 0。
+// 读法与 mc_store_get 相同（acquire 读段指针）。
+uint32_t mc_store_chunk_section_mask(const mc_chunk_store* s, int cx, int cz);
+
 // 交叉校验：对 [0,4)×[0,4)×y[0,64) 与 world-layout-v1 逐块比对
 // 成功返回 0；msg 写摘要（可为多行）
 int mc_store_crosscheck(const mc_chunk_store* s, struct mc_bridge* b, char* msg, unsigned long long n);

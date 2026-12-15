@@ -44,6 +44,14 @@ public final class NativePlayerData {
 
     /** native 绑定是否就绪（懒探测；永不抛异常）。 */
     public static boolean available() {
+        // 独立 JVM（无宿主标记且无服务端根目录）里即使能 System.load 到 bridge DLL，
+        // 也没有宿主进程的 bans/playerdata 数据源（无服务端根目录）。明确报不可用，
+        // 让命令层走"data source unavailable ... not faking success"路径。
+        final String dir = serverDir();
+        final boolean hostContext = System.getenv("MCCHAJIAN_ENTITY_POOL") != null;
+        if ((dir == null || dir.isEmpty()) && !hostContext) {
+            return false;
+        }
         ensureBound();
         return bound;
     }
@@ -296,10 +304,22 @@ public final class NativePlayerData {
             if (initialized) {
                 return initRc;
             }
+            // 独立 JVM（无宿主/无服务端根目录）下没有 bans/playerdata 数据源：
+            // 明确报不可用，而不是让原生层在无宿主标记的进程里做路径初始化。
+            // 宿主进程必在 JVM 创建前导出 MCCHAJIAN_ENTITY_POOL（main.cpp），因此
+            // 宿主路径（即使未配置 server.properties）行为保持不变。
+            final String dir = serverDir();
+            if ((dir == null || dir.isEmpty())
+                    && System.getenv("MCCHAJIAN_ENTITY_POOL") == null) {
+                throw new IllegalStateException(
+                        "native bans/playerdata data source unavailable: standalone JVM "
+                        + "without a host server root (MCCHAJIAN_SERVER_DIR / "
+                        + "MCCHAJIAN_SERVER_PROPS and MCCHAJIAN_ENTITY_POOL are not set)");
+            }
             requireBound();
             // whiteListEnabled = -1：由 native 读 MCCHAJIAN_WHITE_LIST（server.properties 的
             // white-list 由宿主发布）；运行期 Server#setWhitelist 走 nativeSetWhiteList 覆盖。
-            initRc = nativeInit(serverDir(), levelName(), -1);
+            initRc = nativeInit(dir, levelName(), -1);
             initialized = true;
             return initRc;
         }

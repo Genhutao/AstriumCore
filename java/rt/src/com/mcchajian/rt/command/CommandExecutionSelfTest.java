@@ -11,6 +11,7 @@ import java.util.UUID;
 import net.kyori.adventure.text.Component;
 
 import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
 import org.bukkit.Server;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -65,11 +66,11 @@ import com.mcchajian.rt.playerdata.PlayerBans;
 public final class CommandExecutionSelfTest {
 
     /**
-     * 期望有真实执行器的命令数：第一批 18 + 第二批 20（setblock/fill、kick/ban/ban-ip/
-     * pardon/pardon-ip/banlist/whitelist/op/deop/save-all/stop/plugins/version/reload、
-     * effect/experience/enchant/tellraw；experience 覆盖已知名 xp）。
+     * 期望有真实执行器的命令数：第一批 18 + 第二批 20 + 第三批 10（title/me/teammsg/
+     * tag/defaultgamemode/tps/save-on/save-off/trigger/summon）。
+     * 注意：setworldspawn 仍是 UnimplementedCommand（缺出生点写入数据源）。
      */
-    private static final int EXPECTED_IMPLEMENTED = 38;
+    private static final int EXPECTED_IMPLEMENTED = 48;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -217,12 +218,67 @@ public final class CommandExecutionSelfTest {
         dispatch(allowed, "/setworldspawn");
         check("gap.setworldspawn registered with explicit reason",
                 allowed.last() != null && allowed.last().contains("/setworldspawn")
-                        && allowed.last().contains("no executor"),
+                        && allowed.last().contains("no executor")
+                        && allowed.last().contains("缺出生点写入数据源"),
                 String.valueOf(allowed.last()));
-        expectContains(allowed, "gap.save-off explicit no-live-behavior",
-                "/save-off", "no executor");
-        expectContains(allowed, "gap.defaultgamemode explicit reason",
-                "/defaultgamemode survival", "no executor");
+
+        // ---------------- 7a 第三批命令：已实现（真实执行器，不再是 Unimplemented） ----------------
+        clear(allowed);
+        dispatch(allowed, "/title Nobody title hello");
+        check("title.missing player explicit",
+                "Player not found: Nobody".equals(allowed.last()), String.valueOf(allowed.last()));
+        clear(allowed);
+        dispatch(allowed, "/title @a title hello");
+        check("title.selector empty explicit",
+                allowed.last() != null && allowed.last().contains("No player was found matching @a"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "title.unknown action", "/title Nobody explode hi",
+                "Unknown title action: explode");
+        expectContains(allowed, "teammsg.console player-only", "/teammsg hi",
+                "You must be a player");
+        expectContains(allowed, "tag.missing player", "/tag Nobody list",
+                "Player not found: Nobody");
+        expectContains(allowed, "tag.unknown action", "/tag Nobody explode x",
+                "Unknown tag action: explode");
+        clear(allowed);
+        dispatch(allowed, "/defaultgamemode xyz");
+        check("defaultgamemode.unknown mode",
+                allowed.last() != null && allowed.last().startsWith("Unknown gamemode: xyz"),
+                String.valueOf(allowed.last()));
+        clear(allowed);
+        dispatch(allowed, "/defaultgamemode creative");
+        check("defaultgamemode sets runtime default",
+                server.getDefaultGameMode() == GameMode.CREATIVE
+                        && allowed.last() != null
+                        && allowed.last().contains("Set the default game mode to Creative mode"),
+                "mode=" + server.getDefaultGameMode() + " got=" + allowed.last());
+        clear(allowed);
+        dispatch(allowed, "/save-off");
+        check("save-off records state off",
+                !com.mcchajian.rt.command.builtin.AutoSaveState.isEnabled()
+                        && allowed.last() != null
+                        && allowed.containsMatching("Automatic saving is now turned off"),
+                "enabled=" + com.mcchajian.rt.command.builtin.AutoSaveState.isEnabled()
+                        + " got=" + allowed.last());
+        clear(allowed);
+        dispatch(allowed, "/save-on");
+        check("save-on records state on",
+                com.mcchajian.rt.command.builtin.AutoSaveState.isEnabled()
+                        && allowed.containsMatching("Automatic saving is now turned on"),
+                "enabled=" + com.mcchajian.rt.command.builtin.AutoSaveState.isEnabled()
+                        + " got=" + allowed.last());
+        clear(allowed);
+        dispatch(allowed, "/tps");
+        check("tps real sample or explicit unbound (never fake 20.0)",
+                allowed.last() != null && (allowed.last().contains("TPS sampling started at tick")
+                        || allowed.last().contains("TPS data source unavailable")),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "trigger.console player-only", "/trigger foo",
+                "Only players can use /trigger");
+        expectContains(allowed, "summon.unknown type", "/summon notatype",
+                "Unknown entity type: notatype");
+        expectContains(allowed, "summon.console requires coordinates", "/summon pig",
+                "You must specify coordinates");
 
         // ---------------- 7b 第三批真实执行器：已实现但纯 JVM 无数据源的明确报错 ----------------
         dispatch(allowed, "/whitelist list");

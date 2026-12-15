@@ -870,3 +870,57 @@ net/minecraft/world/level/block/state/BlockBehaviour#updateIndirectNeighbourShap
 # ============================================================================
 # Real bytecode is exactly `return this`.
 net/minecraft/world/level/block/Block#asBlock:()Lnet/minecraft/world/level/block/Block;	java_native	expr:this
+
+# ============================================================================
+#  group: java_native: round2 init initializers (real shadow objects, 0 JNI)
+# ============================================================================
+# TagKey.create(ResourceKey, Identifier) -> real TagKey shadow object holding the
+# registry key + location (fields comp_326/comp_327, the record components).
+net/minecraft/tags/TagKey#create:(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey;	java_native	stmts:net.minecraft.class_6862 t = new net.minecraft.class_6862(); t.setComp_326(arg0); t.setComp_327(arg1); return t;
+# SoundEvent.createVariableRangeEvent(Identifier) -> SoundEvent(location, empty range).
+net/minecraft/sounds/SoundEvent#createVariableRangeEvent:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/sounds/SoundEvent;	java_native	stmts:net.minecraft.class_3414 e = new net.minecraft.class_3414(); e.setComp_3319(arg0); return e;
+# DataComponentType.builder() -> real DataComponentType.Builder shadow object; the builder
+# setters store the codec/stream codec on the builder fields and return this; build() emits a
+# SimpleType (class_9333) carrying those values.
+net/minecraft/core/component/DataComponentType#builder:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:return new net.minecraft.class_9331.class_9332();
+net/minecraft/core/component/DataComponentType$Builder#persistent:(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:setCodec(arg0); return this;
+net/minecraft/core/component/DataComponentType$Builder#networkSynchronized:(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:setStreamCodec(arg0); return this;
+net/minecraft/core/component/DataComponentType$Builder#cacheEncoding:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:field_51517 = true; return this;
+net/minecraft/core/component/DataComponentType$Builder#ignoreSwapAnimation:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:field_63629 = true; return this;
+net/minecraft/core/component/DataComponentType$Builder#build:()Lnet/minecraft/core/component/DataComponentType;	java_native	stmts:net.minecraft.class_9331.class_9332.class_9333 t = new net.minecraft.class_9331.class_9332.class_9333(); t.field_49604 = field_49602; t.field_49605 = field_49603; t.field_63630 = field_63629; return t;
+# Item.Properties.setId(ResourceKey) -> store the id into field_54117 and return this.
+net/minecraft/world/item/Item$Properties#setId:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	stmts:setId(arg0); return this;
+# FeatureFlagSet.of(): cached EMPTY; of(FeatureFlag)/of(FeatureFlag, FeatureFlag...) build a real
+# set from the flags' universe + masks (public shadow fields field_40163/field_40164).
+net/minecraft/world/flag/FeatureFlagSet#of:()Lnet/minecraft/world/flag/FeatureFlagSet;	java_native	stmts:if (net.minecraft.class_7699.field_40173 == null) { net.minecraft.class_7699.field_40173 = new net.minecraft.class_7699(); } return net.minecraft.class_7699.field_40173;
+net/minecraft/world/flag/FeatureFlagSet#of:(Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;	java_native	stmts:net.minecraft.class_7699 s = new net.minecraft.class_7699(); s.setField_40174(arg0.field_40163); s.setField_40175(arg0.field_40164); return s;
+net/minecraft/world/flag/FeatureFlagSet#of:(Lnet/minecraft/world/flag/FeatureFlag;[Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;	java_native	stmts:net.minecraft.class_7699 s = new net.minecraft.class_7699(); s.setField_40174(arg0.field_40163); long m = arg0.field_40164; for (net.minecraft.class_7696 f : arg1) { m |= f.field_40164; } s.setField_40175(m); return s;
+
+# ============================================================================
+#  group: java_native: round2b initializers (TagKey identity, payload codec
+#  object, StringRepresentable EnumCodec object, Util.make, Direction text)
+# ============================================================================
+# TagKey is a record (registry=comp_326, location=comp_327). Fabric's convention
+# tags use it as a HashMap key; implement record-style equals/hashCode over the
+# two public fields (Identifier/ResourceKey are real Java objects).
+net/minecraft/tags/TagKey#hashCode:()I	java_native	stmts:return java.util.Objects.hash(this.comp_326, this.comp_327);
+net/minecraft/tags/TagKey#equals:(Ljava/lang/Object;)Z	java_native	stmts:if (!(arg0 instanceof net.minecraft.class_6862)) { return false; } net.minecraft.class_6862 o = (net.minecraft.class_6862) arg0; return java.util.Objects.equals(this.comp_326, o.comp_326) && java.util.Objects.equals(this.comp_327, o.comp_327);
+# CustomPacketPayload.codec(encoder, decoder) default method: returns a concrete
+# StreamCodec shadow object (class_10185._1 implements StreamCodec). NOTE: object
+# exists for registration/init; payload wire encode/decode is NOT implemented here.
+net/minecraft/network/protocol/common/custom/CustomPacketPayload#codec:(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
+# StringRepresentable.fromEnum / fromEnumWithMapping: return a real EnumCodec
+# shadow object (class_3542.class_7292 extends class_8808). Its value table is
+# empty (Supplier not evaluated) -- sufficient for initializers that only build
+# a codec object; byName lookup over populated enums is not emulated here.
+net/minecraft/util/StringRepresentable#fromEnum:(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;	java_native	expr:new net.minecraft.class_3542.class_7292()
+net/minecraft/util/StringRepresentable#fromEnumWithMapping:(Ljava/util/function/Supplier;Ljava/util/function/Function;)Lnet/minecraft/util/StringRepresentable$EnumCodec;	java_native	expr:new net.minecraft.class_3542.class_7292()
+# Util.make(Supplier): real semantics = return supplier.get().
+net/minecraft/util/Util#make:(Ljava/util/function/Supplier;)Ljava/lang/Object;	java_native	expr:arg0.get()
+# Direction / Direction.Axis toString: enum name lowercased (vanilla "down"/"x").
+net/minecraft/core/Direction#toString:()Ljava/lang/String;	java_native	expr:this.name().toLowerCase(java.util.Locale.ROOT)
+net/minecraft/core/Direction$Axis#toString:()Ljava/lang/String;	java_native	expr:this.name().toLowerCase(java.util.Locale.ROOT)
+# SoundEvent record identity (location=comp_3319, range=comp_3320); Fabric
+# registry/event code compares SoundEvents by value (hashCode/equals).
+net/minecraft/sounds/SoundEvent#hashCode:()I	java_native	stmts:return java.util.Objects.hash(this.comp_3319, this.comp_3320);
+net/minecraft/sounds/SoundEvent#equals:(Ljava/lang/Object;)Z	java_native	stmts:if (!(arg0 instanceof net.minecraft.class_3414)) { return false; } net.minecraft.class_3414 o = (net.minecraft.class_3414) arg0; return java.util.Objects.equals(this.comp_3319, o.comp_3319) && java.util.Objects.equals(this.comp_3320, o.comp_3320);

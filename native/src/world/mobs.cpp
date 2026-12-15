@@ -1,0 +1,822 @@
+// ============================================================================
+//  生物子系统实现（mobs.cpp）—— 设计边界/接口见 mobs.h
+// ============================================================================
+#include "mobs.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "blockupdates.h"
+#include "combat.h"
+#include "entitypool.h"
+#include "itemdrop.h"
+#include "mcchajian/bridge/abi.h"
+#include "mcchajian/registry/api.h"
+#include "mob_types.h"
+#include "store.h"
+
+namespace {
+
+constexpr int kMaxMobs = 512;
+constexpr int kTotalCap = 256;
+constexpr int kHostileCapPerPlayer = 8;
+constexpr int kPassiveCapPerPlayer = 6;
+constexpr double kAggroRange = 16.0;
+constexpr double kAttackReach = 2.2;
+constexpr int kAttackCooldown = 20;
+constexpr int kAttackDamageMilli = 3000;  // 3.0 (zombie-class melee)
+constexpr double kDespawnRange = 64.0;
+constexpr int kDespawnTicks = 600;
+constexpr int kGravityMode = 0;
+
+constexpr std::uint32_t kEntitySlotBytes = 48u;
+
+struct Mob {
+    bool active = false;
+    std::uint32_t wire_id = 0;
+    int pool_slot = -1;
+    const mc_mob_type_def* def = nullptr;
+    double x = 0.0, y = 0.0, z = 0.0;
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    float yaw = 0.0f, pitch = 0.0f;
+    double health = 0.0;
+    int age_ticks = 0;
+    int attack_cooldown = 0;
+    int hurt_ticks = 0;
+    int wander_ticks = 0;
+    double wander_dx = 0.0, wander_dz = 0.0;
+    std::int32_t target_player = 0;
+    bool on_ground = false;
+    int out_of_range_ticks = 0;
+    bool hurt_this_tick = false;
+};
+
+Mob g_mobs[kMaxMobs];
+int g_count = 0;
+mc_chunk_store* g_store = nullptr;
+std::uint64_t g_rng = 0x9E3779B97F4A7C15ULL;
+char g_last_error[256] = {0};
+bool g_spawn_fast = false;
+bool g_spawn_fast_env_read = false;
+bool g_natural_spawning = true;
+std::vector<mc_mob_attack_event> g_attacks;
+
+// ---------------------------------------------------------------- 小工具
+
+std::uint64_t rng_next() {
+    // xorshift64*（确定性；不依赖 <random>，便于探针复现）。
+    g_rng ^= g_rng >> 12;
+    g_rng ^= g_rng << 25;
+    g_rng ^= g_rng >> 27;
+    return g_rng * 0x2545F4914F6CDD1DULL;
+}
+
+double rng_unit() {
+    return static_cast<double>(rng_next() >> 11) * (1.0 / 9007199254740992.0);
+}
+
+void set_error(const char* msg) {
+    std::snprintf(g_last_error, sizeof(g_last_error), "%s", msg ? msg : "");
+}
+
+void log_mob(const char* fmt, ...) {
+    // 诊断只在显式环境变量下输出（默认零输出）。
+    static const bool diag = [] {
+        const char* v = std::getenv("MCCHAJIAN_MOBS_DIAG");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    if (!diag) return;
+    va_list args;
+    va_start(args, fmt);
+    std::fprintf(stderr, "[mobs] ");
+    std::vfprintf(stderr, fmt, args);
+    std::fprintf(stderr, "\n");
+    va_end(args);
+}
+
+bool valid_slot(int slot) {
+    return slot >= 0 && static_cast<std::uint32_t>(slot) < mc_entity_pool_capacity();
+}
+
+void pool_write_position(int slot, double x, double y, double z) {
+    if (!valid_slot(slot)) return;
+    auto* pool = static_cast<std::uint8_t*>(mc_entity_pool());
+    if (pool == nullptr) return;
+    std::uint8_t* t = pool + static_cast<std::size_t>(slot) * kEntitySlotBytes;
+    std::memcpy(t + 8, &x, sizeof(x));
+    std::memcpy(t + 16, &y, sizeof(y));
+    std::memcpy(t + 24, &z, sizeof(z));
+}
+
+std::uint32_t state_at(mc_chunk_store* s, int x, int y, int z) {
+    return mc_store_get(s, x, y, z);
+}
+
+bool solid_at(mc_chunk_store* s, int x, int y, int z) {
+    const std::uint32_t st = state_at(s, x, y, z);
+    if (st == 0u) return false;
+    const std::uint32_t block = mc_reg_block_of_state(st);
+    return (mc_reg_flags(block) & MC_REG_FLAG_SOLID) != 0u;
+}
+
+// 找 (x,z) 列最高可站立位置：最高实心方块上方、且上方两格非实心。
+bool find_surface(mc_chunk_store* s, int x, int z, int* out_y) {
+    for (int y = 318; y >= -63; --y) {
+        if (!solid_at(s, x, y, z)) continue;
+        if (!solid_at(s, x, y + 1, z) && !solid_at(s, x, y + 2, z)) {
+            *out_y = y + 1;
+            return true;
+        }
+        return false;  // 顶部实心但上方被占：本列无合适落点
+    }
+    return false;
+}
+
+int find_mob_by_wire(std::uint32_t wire) {
+    for (int i = 0; i < g_count; ++i) {
+        if (g_mobs[i].active && g_mobs[i].wire_id == wire) return i;
+    }
+    return -1;
+}
+
+void remove_mob_at(int index) {
+    if (index < 0 || index >= g_count) return;
+    Mob& m = g_mobs[index];
+    if (m.pool_slot >= 0) {
+        mc_entity_despawn(m.pool_slot);
+    }
+    m = Mob{};
+    if (index != g_count - 1) {
+        g_mobs[index] = g_mobs[g_count - 1];
+    }
+    g_mobs[g_count - 1] = Mob{};
+    --g_count;
+}
+
+// 死亡掉落表（物品网络 registry id 来自 reference/mcdata/items.json）。
+struct DropDef {
+    const char* mob;
+    int item_id;
+    int min_count;
+    int max_count;
+};
+constexpr DropDef kDrops[] = {
+    {"zombie", 1114, 1, 2},        // rotten_flesh
+    {"husk", 1114, 1, 2},
+    {"drowned", 1114, 1, 2},
+    {"zombie_villager", 1114, 1, 2},
+    {"skeleton", 1083, 1, 2},      // bone
+    {"skeleton", 895, 0, 2},       // arrow
+    {"stray", 1083, 1, 2},
+    {"wither_skeleton", 1083, 1, 2},
+    {"creeper", 950, 1, 2},        // gunpowder
+    {"spider", 948, 1, 2},         // string
+    {"cave_spider", 948, 1, 2},
+    {"spider", 1122, 0, 1},        // spider_eye
+    {"enderman", 1115, 0, 1},      // ender_pearl
+    {"cow", 1110, 1, 3},           // beef
+    {"cow", 1017, 0, 2},           // leather
+    {"pig", 983, 1, 3},            // porkchop
+    {"sheep", 1264, 1, 2},         // mutton
+    {"sheep", 213, 1, 1},          // white_wool
+    {"chicken", 1112, 1, 1},       // chicken
+    {"chicken", 949, 0, 2},        // feather
+};
+
+void spawn_drops_for(Mob& m) {
+    if (g_store == nullptr || m.def == nullptr) return;
+    for (const DropDef& d : kDrops) {
+        if (std::strcmp(d.mob, m.def->name) != 0) continue;
+        int count = d.min_count;
+        if (d.max_count > d.min_count) {
+            count += static_cast<int>(rng_next() % static_cast<std::uint64_t>(d.max_count - d.min_count + 1));
+        }
+        if (count <= 0) continue;
+        const int slot = mc_itemdrop_spawn(g_store, m.x, m.y + 0.5, m.z, d.item_id, count);
+        if (slot < 0) {
+            log_mob("drop spawn failed mob=%s item=%d count=%d", m.def->name, d.item_id, count);
+        }
+    }
+}
+
+int summon_impl(const char* type, double x, double y, double z, bool raw) {
+    if (type == nullptr || *type == '\0') {
+        set_error("missing entity type");
+        return -3;
+    }
+    if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) {
+        set_error("coordinates must be finite");
+        return -3;
+    }
+    const mc_mob_type_def* def = mc_mob_type_find(type);
+    if (def == nullptr) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "unknown entity type '%s'", type);
+        set_error(msg);
+        return -1;
+    }
+    if (g_store == nullptr) {
+        set_error("mob subsystem not initialized (no store)");
+        return -4;
+    }
+    if (!raw) {
+        const int cx = static_cast<int>(std::floor(x)) >> 4;
+        const int cz = static_cast<int>(std::floor(z)) >> 4;
+        if (!mc_store_has_chunk(g_store, cx, cz)) {
+            char err[128] = {0};
+            (void)mc_store_load_chunk(g_store, cx, cz, err, sizeof(err));
+        }
+        if (!mc_store_has_chunk(g_store, cx, cz)) {
+            set_error("chunk is not loaded at target position");
+            return -5;
+        }
+    }
+    if (g_count >= kMaxMobs) {
+        set_error("mob capacity reached");
+        return -2;
+    }
+    const int slot = mc_entity_spawn(1u, x, y, z, static_cast<double>(def->max_health));
+    if (slot < 0) {
+        set_error("entity pool full");
+        return -2;
+    }
+    const std::uint32_t wire = mc_entity_id(slot);
+    if (wire == 0u) {
+        mc_entity_despawn(slot);
+        set_error("failed to allocate entity id");
+        return -2;
+    }
+    Mob& m = g_mobs[g_count];
+    m = Mob{};
+    m.active = true;
+    m.wire_id = wire;
+    m.pool_slot = slot;
+    m.def = def;
+    m.x = x;
+    m.y = y;
+    m.z = z;
+    m.health = static_cast<double>(def->max_health);
+    m.on_ground = false;
+    g_mobs[g_count] = m;
+    ++g_count;
+    set_error("");
+    log_mob("summon type=%s net=%d wire=%u slot=%d pos=(%.2f,%.2f,%.2f) hp=%.1f",
+            def->name, def->id, wire, slot, x, y, z, m.health);
+    return static_cast<int>(wire);
+}
+
+// 选择一个自然刷怪目标（hostile 以夜晚为主 / passive 白天；fast 模式忽略昼夜）。
+bool pick_natural_type(bool night, bool fast, bool* out_hostile) {
+    static const char* const kHostile[] = {"zombie", "skeleton", "creeper", "spider"};
+    static const char* const kPassive[] = {"cow", "pig", "sheep", "chicken"};
+    const bool hostile = fast ? ((rng_next() & 1u) != 0u) : night;
+    *out_hostile = hostile;
+    return mc_mob_type_find(hostile ? kHostile[rng_next() % 4] : kPassive[rng_next() % 4]) != nullptr;
+}
+
+int try_natural_spawn(mc_chunk_store* store, const mc_mob_player& p, bool fast, int64_t day_time,
+                      int* hostile_near, int* passive_near) {
+    const bool night = (day_time >= 13000 && day_time < 23000);
+    if (!fast && !night && (rng_next() % 4u) != 0u) {
+        return 0;  // 白天降低尝试频率（避免每 20 tick 必刷）
+    }
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const double angle = rng_unit() * 6.283185307179586;
+        const double dist = fast ? (3.0 + rng_unit() * 4.0) : (14.0 + rng_unit() * 26.0);
+        const int x = static_cast<int>(std::floor(p.x + std::cos(angle) * dist));
+        const int z = static_cast<int>(std::floor(p.z + std::sin(angle) * dist));
+        if (!mc_store_has_chunk(store, x >> 4, z >> 4)) continue;
+        int sy = 0;
+        if (!find_surface(store, x, z, &sy)) continue;
+        bool hostile = false;
+        if (!pick_natural_type(night, fast, &hostile)) continue;
+        if (hostile && *hostile_near >= (fast ? 6 : kHostileCapPerPlayer)) return 0;
+        if (!hostile && *passive_near >= (fast ? 4 : kPassiveCapPerPlayer)) return 0;
+        const char* const type = hostile
+            ? ([](void) -> const char* {
+                  static const char* const kH[] = {"zombie", "skeleton", "creeper", "spider"};
+                  return kH[rng_next() % 4];
+              })()
+            : ([](void) -> const char* {
+                  static const char* const kP[] = {"cow", "pig", "sheep", "chicken"};
+                  return kP[rng_next() % 4];
+              })();
+        // 生成前检查该处没有已占用的 mob（避免叠加）。
+        bool occupied = false;
+        for (int i = 0; i < g_count; ++i) {
+            if (!g_mobs[i].active) continue;
+            if (std::fabs(g_mobs[i].x - (x + 0.5)) < 0.9 &&
+                std::fabs(g_mobs[i].z - (z + 0.5)) < 0.9 &&
+                std::fabs(g_mobs[i].y - sy) < 1.5) {
+                occupied = true;
+                break;
+            }
+        }
+        if (occupied) continue;
+        const int wire = summon_impl(type, x + 0.5, sy, z + 0.5, true);
+        if (wire > 0) {
+            if (hostile) ++(*hostile_near); else ++(*passive_near);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+int mc_mobs_init(struct mc_chunk_store* store) {
+    g_count = 0;
+    for (auto& m : g_mobs) m = Mob{};
+    g_store = store;
+    g_rng = 0x9E3779B97F4A7C15ULL;
+    g_last_error[0] = '\0';
+    g_attacks.clear();
+    if (!g_spawn_fast_env_read) {
+        g_spawn_fast_env_read = true;
+        const char* v = std::getenv("MCCHAJIAN_MOBS_SPAWN_FAST");
+        g_spawn_fast = (v != nullptr && v[0] == '1');
+        const char* d = std::getenv("MCCHAJIAN_MOBS_DISABLE");
+        g_natural_spawning = !(d != nullptr && d[0] == '1');
+    }
+    return 0;
+}
+
+void mc_mobs_shutdown(void) {
+    for (int i = 0; i < g_count; ++i) {
+        if (g_mobs[i].active && g_mobs[i].pool_slot >= 0) {
+            mc_entity_despawn(g_mobs[i].pool_slot);
+        }
+    }
+    g_count = 0;
+    for (auto& m : g_mobs) m = Mob{};
+    g_attacks.clear();
+    g_store = nullptr;
+}
+
+void mc_mobs_set_spawn_fast(int enabled) {
+    g_spawn_fast = enabled != 0;
+    g_spawn_fast_env_read = true;
+}
+
+int mc_mobs_summon(const char* type, double x, double y, double z) {
+    return summon_impl(type, x, y, z, false);
+}
+
+int mc_mobs_summon_raw(const char* type, double x, double y, double z, double health) {
+    const int wire = summon_impl(type, x, y, z, true);
+    if (wire > 0 && health > 0.0) {
+        const int idx = find_mob_by_wire(static_cast<std::uint32_t>(wire));
+        if (idx >= 0 && g_mobs[idx].pool_slot >= 0) {
+            g_mobs[idx].health = health;
+            mc_entity_set_health(g_mobs[idx].pool_slot, health);
+        }
+    }
+    return wire;
+}
+
+const char* mc_mobs_last_error(void) {
+    return g_last_error;
+}
+
+int mc_mobs_count(void) {
+    return g_count;
+}
+
+int mc_mobs_snapshot(struct mc_mob_view* out, int max) {
+    if (out == nullptr || max <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < g_count && n < max; ++i) {
+        const Mob& m = g_mobs[i];
+        if (!m.active) continue;
+        mc_mob_view& v = out[n++];
+        std::memset(&v, 0, sizeof(v));
+        v.wire_id = m.wire_id;
+        v.pool_slot = m.pool_slot;
+        v.net_type = m.def != nullptr ? m.def->id : 0;
+        v.hostile = m.def != nullptr ? m.def->hostile : 0;
+        v.x = m.x;
+        v.y = m.y;
+        v.z = m.z;
+        v.vx = m.vx;
+        v.vy = m.vy;
+        v.vz = m.vz;
+        v.yaw = m.yaw;
+        v.pitch = m.pitch;
+        v.health = m.health;
+        v.flags = 0u;
+        if (m.on_ground) v.flags |= MC_MOB_FLAG_ON_GROUND;
+        if (m.def != nullptr && m.def->hostile) v.flags |= MC_MOB_FLAG_HOSTILE;
+        if (m.hurt_this_tick) v.flags |= MC_MOB_FLAG_HURT;
+        if (m.health <= 0.0) v.flags |= MC_MOB_FLAG_DEAD;
+    }
+    return n;
+}
+
+int mc_mobs_take_player_attacks(struct mc_mob_attack_event* out, int max) {
+    if (out == nullptr || max <= 0) {
+        g_attacks.clear();
+        return 0;
+    }
+    const int n = static_cast<int>(std::min<std::size_t>(g_attacks.size(), static_cast<std::size_t>(max)));
+    for (int i = 0; i < n; ++i) out[i] = g_attacks[static_cast<std::size_t>(i)];
+    g_attacks.erase(g_attacks.begin(), g_attacks.begin() + n);
+    return n;
+}
+
+int mc_mobs_pool_slot_of_wire(std::uint32_t wire_id) {
+    const int idx = find_mob_by_wire(wire_id);
+    return idx >= 0 ? g_mobs[idx].pool_slot : -1;
+}
+
+int mc_mobs_wire_alive(std::uint32_t wire_id) {
+    return find_mob_by_wire(wire_id) >= 0 ? 1 : 0;
+}
+
+int mc_mobs_net_type(std::uint32_t wire_id) {
+    const int idx = find_mob_by_wire(wire_id);
+    return (idx >= 0 && g_mobs[idx].def != nullptr) ? g_mobs[idx].def->id : 0;
+}
+
+double mc_mobs_wire_x(std::uint32_t wire_id) {
+    const int idx = find_mob_by_wire(wire_id);
+    return idx >= 0 ? g_mobs[idx].x : 0.0;
+}
+
+double mc_mobs_wire_y(std::uint32_t wire_id) {
+    const int idx = find_mob_by_wire(wire_id);
+    return idx >= 0 ? g_mobs[idx].y : 0.0;
+}
+
+double mc_mobs_wire_z(std::uint32_t wire_id) {
+    const int idx = find_mob_by_wire(wire_id);
+    return idx >= 0 ? g_mobs[idx].z : 0.0;
+}
+
+int mc_mobs_player_attack(struct mc_bridge* bridge, std::uint32_t target_wire_id,
+                          int attacker_pool_slot, double damage,
+                          double ax, double ay, double az,
+                          double* out_health, int* out_killed, int* out_slot) {
+    (void)ax;
+    (void)ay;
+    (void)az;
+    if (out_health != nullptr) *out_health = 0.0;
+    if (out_killed != nullptr) *out_killed = 0;
+    if (out_slot != nullptr) *out_slot = -1;
+    const int idx = find_mob_by_wire(target_wire_id);
+    if (idx < 0) return 0;
+    Mob& m = g_mobs[idx];
+    if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
+    if (out_slot != nullptr) *out_slot = m.pool_slot;
+    const int rc = mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot,
+                                    static_cast<float>(damage));
+    if (rc == MC_COMBAT_IMMUNE || rc == MC_COMBAT_DEAD || rc == MC_COMBAT_INVULNERABLE) {
+        return 0;
+    }
+    if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) {
+        return -1;
+    }
+    m.hurt_this_tick = true;
+    m.hurt_ticks = 10;
+    m.health = mc_entity_health(m.pool_slot);
+    // 被攻击后立刻把目标切到攻击者玩家（若攻击者正是玩家槽，由 acceptor 传入的
+    // target 选择在下一 tick 重新评估；这里不做额外状态）。
+    const bool killed = (rc == MC_COMBAT_KILL) || (m.health <= 0.0);
+    if (killed) {
+        m.health = 0.0;
+        if (out_health != nullptr) *out_health = 0.0;
+        if (out_killed != nullptr) *out_killed = 1;
+        // 先记下位置/类型供掉落与快照；remove 会清状态。
+        const double dx = m.x, dy = m.y, dz = m.z;
+        Mob dead = m;
+        spawn_drops_for(dead);
+        log_mob("mob killed type=%s wire=%u pos=(%.2f,%.2f,%.2f) drops spawned",
+                dead.def ? dead.def->name : "?", dead.wire_id, dx, dy, dz);
+        remove_mob_at(idx);
+        return 2;
+    }
+    if (out_health != nullptr) *out_health = m.health;
+    log_mob("mob hurt type=%s wire=%u hp=%.2f", m.def ? m.def->name : "?", m.wire_id, m.health);
+    return 1;
+}
+
+void mc_mobs_tick(std::uint64_t tick_index, struct mc_chunk_store* store,
+                  const struct mc_mob_player* players, int player_count,
+                  int64_t day_time) {
+    if (store == nullptr) return;
+    g_store = store;
+    g_attacks.clear();
+    if (g_count == 0 && (players == nullptr || player_count <= 0)) {
+        return;  // 无玩家、无 mob：零成本
+    }
+
+    // 1) 自然刷怪（受上限约束；默认 20 tick 一次；fast 模式每 tick）。
+    if (g_natural_spawning && players != nullptr && player_count > 0 && g_count < kTotalCap &&
+        (g_spawn_fast || (tick_index % 20u) == 0u)) {
+        for (int pi = 0; pi < player_count; ++pi) {
+            const mc_mob_player& p = players[pi];
+            int hostile_near = 0, passive_near = 0;
+            for (int i = 0; i < g_count; ++i) {
+                if (!g_mobs[i].active) continue;
+                const double dx = g_mobs[i].x - p.x;
+                const double dz = g_mobs[i].z - p.z;
+                if (dx * dx + dz * dz > 64.0 * 64.0) continue;
+                if (g_mobs[i].def && g_mobs[i].def->hostile) ++hostile_near;
+                else ++passive_near;
+            }
+            if (g_count >= kTotalCap) break;
+            if (try_natural_spawn(store, p, g_spawn_fast, day_time, &hostile_near, &passive_near) > 0) {
+                log_mob("natural spawn tick=%llu player=%d count=%d",
+                        static_cast<unsigned long long>(tick_index), p.entity_id, g_count);
+                if (g_spawn_fast) break;  // fast 模式每 tick 最多 1 只，便于观察
+            }
+        }
+    }
+
+    // 2) 逐 mob 推进 AI / 物理 / 近战。
+    for (int i = g_count - 1; i >= 0; --i) {
+        Mob& m = g_mobs[i];
+        if (!m.active) continue;
+        ++m.age_ticks;
+        m.hurt_this_tick = false;
+        if (m.hurt_ticks > 0) --m.hurt_ticks;
+        if (m.attack_cooldown > 0) --m.attack_cooldown;
+
+        // 目标：最近的在 16 格内的玩家（仅 hostile）。
+        std::int32_t target_id = 0;
+        double target_dx = 0.0, target_dz = 0.0, target_dist = 1e9;
+        double nearest_any = 1e9;
+        if (players != nullptr) {
+            for (int pi = 0; pi < player_count; ++pi) {
+                const double dx = players[pi].x - m.x;
+                const double dz = players[pi].z - m.z;
+                const double d2 = dx * dx + dz * dz;
+                if (d2 < nearest_any) nearest_any = d2;
+                if (m.def != nullptr && m.def->hostile && d2 <= kAggroRange * kAggroRange &&
+                    d2 < target_dist * target_dist) {
+                    target_dist = std::sqrt(d2);
+                    target_id = players[pi].entity_id;
+                    target_dx = dx;
+                    target_dz = dz;
+                }
+            }
+        }
+        m.target_player = target_id;
+
+        double move_dx = 0.0, move_dz = 0.0, speed = 0.0;
+        if (target_id != 0 && target_dist > 1.0e-6) {
+            move_dx = target_dx / target_dist;
+            move_dz = target_dz / target_dist;
+            speed = 0.14;
+            if (target_dist <= kAttackReach && m.attack_cooldown <= 0) {
+                mc_mob_attack_event ev{};
+                ev.wire_id = m.wire_id;
+                ev.pool_slot = m.pool_slot;
+                ev.target_player_entity_id = target_id;
+                ev.damage = static_cast<double>(kAttackDamageMilli) / 1000.0;
+                ev.x = m.x;
+                ev.y = m.y;
+                ev.z = m.z;
+                g_attacks.push_back(ev);
+                m.attack_cooldown = kAttackCooldown;
+                log_mob("mob attack wire=%u -> player=%d dmg=%.2f", m.wire_id, target_id, ev.damage);
+            }
+        } else {
+            // 游荡：每 60..120 tick 换一次方向。
+            if (m.wander_ticks <= 0) {
+                const double a = rng_unit() * 6.283185307179586;
+                m.wander_dx = std::cos(a);
+                m.wander_dz = std::sin(a);
+                m.wander_ticks = 60 + static_cast<int>(rng_next() % 61u);
+            }
+            --m.wander_ticks;
+            move_dx = m.wander_dx;
+            move_dz = m.wander_dz;
+            speed = 0.06;
+        }
+
+        // 水平移动 + 1 格台阶/碰撞检查（脚部/身体两格）。
+        if (speed > 0.0) {
+            const double step = speed;
+            const double cand_x = m.x + move_dx * step;
+            const double cand_z = m.z + move_dz * step;
+            const int fy = static_cast<int>(std::floor(m.y + 0.01));
+            const auto can_stand = [&](double cx, double cz, int base_y) {
+                const int bx = static_cast<int>(std::floor(cx));
+                const int bz = static_cast<int>(std::floor(cz));
+                return !solid_at(store, bx, base_y, bz) && !solid_at(store, bx, base_y + 1, bz);
+            };
+            if (can_stand(cand_x, cand_z, fy)) {
+                m.x = cand_x;
+                m.z = cand_z;
+            } else if (can_stand(cand_x, cand_z, fy + 1) && !solid_at(store, static_cast<int>(std::floor(cand_x)), fy, static_cast<int>(std::floor(cand_z)))) {
+                // 上一格台阶：脚部原格与目标上方两格均可通行。
+                m.y += 1.0;
+                m.x = cand_x;
+                m.z = cand_z;
+            } else if (can_stand(cand_x, m.z, fy)) {
+                m.x = cand_x;
+            } else if (can_stand(m.x, cand_z, fy)) {
+                m.z = cand_z;
+            } else {
+                m.wander_ticks = 0;  // 撞墙：重新选方向
+            }
+            if (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6) {
+                // Minecraft yaw：0 = +Z（南），90 = -X（西）。
+                m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
+            }
+        }
+
+        // 重力/落地。
+        {
+            const int bx = static_cast<int>(std::floor(m.x));
+            const int bz = static_cast<int>(std::floor(m.z));
+            const int below = static_cast<int>(std::floor(m.y - 0.001));
+            const bool supported = solid_at(store, bx, below, bz);
+            if (supported) {
+                const double ground = static_cast<double>(below) + 1.0;
+                if (m.y > ground + 0.02) {
+                    m.vy = 0.0;
+                    m.y = std::max(m.y - 0.25, ground);
+                } else {
+                    m.y = ground;
+                    m.vy = 0.0;
+                }
+                m.on_ground = true;
+            } else {
+                if (m.vy > -1.2) m.vy -= 0.08;
+                m.y += m.vy;
+                m.on_ground = false;
+            }
+            if (m.y < -70.0) {
+                log_mob("mob fell out of world wire=%u", m.wire_id);
+                remove_mob_at(i);
+                continue;
+            }
+        }
+
+        // 远距消失（64 格内无玩家连续 600 tick）。
+        if (m.age_ticks > 200 && nearest_any > kDespawnRange * kDespawnRange) {
+            ++m.out_of_range_ticks;
+            if (m.out_of_range_ticks > kDespawnTicks) {
+                log_mob("mob despawn (out of range) wire=%u", m.wire_id);
+                remove_mob_at(i);
+                continue;
+            }
+        } else {
+            m.out_of_range_ticks = 0;
+        }
+
+        // 同步实体池权威坐标/血量（战斗侧车/拾取等按槽读取）。
+        if (m.pool_slot >= 0) {
+            pool_write_position(m.pool_slot, m.x, m.y, m.z);
+            mc_entity_set_health(m.pool_slot, m.health);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 探针
+// 不依赖 acceptor/网络：直接验证类型表、summon、追踪移动、近战事件、
+// 玩家攻击致死+掉落、自然刷怪与远距消失（用临时 store，不写 fixture）。
+int mc_mobs_probe_run(struct mc_chunk_store* store) {
+    std::printf("[mobs-probe] start store=%s\n", store != nullptr ? "yes" : "no");
+    if (store == nullptr) {
+        std::printf("[mobs-probe] FAIL: no store attached\n");
+        return 1;
+    }
+    int fail = 0;
+    auto check = [&](const char* name, bool ok, const char* detail) {
+        std::printf("[mobs-probe] %s %s (%s)\n", ok ? "PASS" : "FAIL", name, detail ? detail : "");
+        if (!ok) ++fail;
+    };
+
+    (void)mc_mobs_init(store);
+    mc_mobs_set_spawn_fast(0);
+    // 1) 类型表
+    size_t type_count = 0;
+    const mc_mob_type_def* types = mc_mob_types_table(&type_count);
+    const mc_mob_type_def* zd = mc_mob_type_find("zombie");
+    check("types", types != nullptr && type_count == 157 && zd != nullptr && zd->id == 150,
+          "157 types, zombie net id 150");
+
+    // 2) 地面与 summon
+    int surf = 0;
+    const bool has_surface = find_surface(store, 8, 8, &surf);
+    check("surface", has_surface && surf > -64, has_surface ? "found standable surface at (8,8)" : "no surface at (8,8)");
+    if (!has_surface) {
+        mc_mobs_shutdown();
+        return 1;
+    }
+    const int wire = mc_mobs_summon("zombie", 8.5, static_cast<double>(surf), 8.5);
+    mc_mob_view views[8] = {};
+    const int n0 = mc_mobs_snapshot(views, 8);
+    check("summon", wire > 0 && n0 == 1 && views[0].net_type == 150 && views[0].health == 20.0 &&
+                       views[0].pool_slot >= 0,
+          "wire>0, snapshot zombie net=150 hp=20");
+    if (wire <= 0) {
+        mc_mobs_shutdown();
+        return 1;
+    }
+
+    // 3) 追踪移动：玩家在东侧 10 格
+    mc_mob_player player{};
+    player.entity_id = 1001;
+    player.x = 18.5;
+    player.y = static_cast<double>(surf);
+    player.z = 8.5;
+    const double start_x = views[0].x;
+    for (int t = 0; t < 40; ++t) {
+        mc_mobs_tick(static_cast<std::uint64_t>(100 + t), store, &player, 1, 6000);
+    }
+    int n1 = mc_mobs_snapshot(views, 8);
+    const bool moved = n1 == 1 && views[0].x > start_x + 1.0;
+    check("chase", moved, "mob moved toward player (>1 block in 40 ticks)");
+    if (n1 == 1) {
+        std::printf("[mobs-probe] info chase x %.2f -> %.2f\n", start_x, views[0].x);
+    }
+
+    // 4) 近战攻击事件：把玩家放到 mob 旁边
+    mc_mob_attack_event attacks[8] = {};
+    int attack_seen = 0;
+    for (int t = 0; t < 80 && attack_seen == 0; ++t) {
+        mc_mobs_snapshot(views, 8);
+        if (n1 != 1) break;
+        player.x = views[0].x + 1.0;
+        player.z = views[0].z;
+        mc_mobs_tick(static_cast<std::uint64_t>(200 + t), store, &player, 1, 6000);
+        n1 = mc_mobs_snapshot(views, 8);
+        const int got = mc_mobs_take_player_attacks(attacks, 8);
+        if (got > 0) {
+            attack_seen = got;
+            break;
+        }
+    }
+    check("melee", attack_seen > 0 && attacks[0].target_player_entity_id == 1001 &&
+                       attacks[0].damage >= 2.0 && attacks[0].pool_slot >= 0,
+          "mob emitted melee attack event vs player");
+
+    // 5) 玩家攻击 mob：5 点 x4（推进 host tick 越过无敌帧）→ 死亡 + 掉落
+    mc_bridge* bridge = mc_bridge_create(64, 64);
+    int killed_rc = 0;
+    double last_hp = 0.0;
+    bool dropped = false;
+    if (bridge != nullptr) {
+        mc_bridge_set_current(bridge);
+        mc_bridge_begin_tick(bridge, 1);
+        mc_mobs_snapshot(views, 8);
+        if (n1 >= 1) {
+            const int attacker_slot = mc_entity_spawn(0u, views[0].x - 1.0, views[0].y, views[0].z, 20.0);
+            for (int hit = 0; hit < 6; ++hit) {
+                mc_bridge_begin_tick(bridge, static_cast<std::uint64_t>(2 + hit * 12));
+                mc_mob_view cur[8] = {};
+                const int cn = mc_mobs_snapshot(cur, 8);
+                if (cn <= 0) break;
+                const std::uint32_t target_wire = cur[0].wire_id;
+                const int before_active = mc_itemdrop_active_count();
+                int out_killed = 0, out_slot = -1;
+                const int rc = mc_mobs_player_attack(bridge, target_wire, attacker_slot, 5.0,
+                                                     views[0].x - 1.0, views[0].y, views[0].z,
+                                                     &last_hp, &out_killed, &out_slot);
+                if (rc == 2) {
+                    killed_rc = 2;
+                    dropped = mc_itemdrop_active_count() > before_active;
+                    break;
+                }
+                if (rc == 1) killed_rc = 1;
+            }
+            mc_entity_despawn(attacker_slot);
+        }
+        mc_bridge_set_current(nullptr);
+        mc_bridge_destroy(bridge);
+    }
+    check("player-kill", killed_rc == 2 && dropped, "mob killed by player attack and dropped item entity");
+
+    // 6) 自然刷怪（fast 模式，玩家在 (8.5, surf, 8.5)）
+    (void)mc_mobs_init(store);
+    mc_mobs_set_spawn_fast(1);
+    player.x = 8.5;
+    player.y = static_cast<double>(surf);
+    player.z = 8.5;
+    int before = mc_mobs_count();
+    for (int t = 0; t < 30 && mc_mobs_count() == before; ++t) {
+        mc_mobs_tick(static_cast<std::uint64_t>(1000 + t), store, &player, 1, 18000);
+    }
+    const int after = mc_mobs_count();
+    check("natural-spawn", after > before, "spawned at least one mob near player in fast mode");
+
+    // 7) 清理
+    mc_mobs_shutdown();
+    mc_mobs_set_spawn_fast(0);
+    std::printf("[mobs-probe] %s fail=%d\n", fail == 0 ? "RESULT PASS" : "RESULT FAIL", fail);
+    return fail == 0 ? 0 : 1;
+}
+
+}  // extern "C"

@@ -439,6 +439,13 @@ inline constexpr std::int32_t kPlaySoundRegistryBlockStoneBreak = 1535;  // bloc
 inline constexpr std::int32_t kPlaySoundRegistryBlockStonePlace = 1540;  // block.stone.place
 inline constexpr std::int32_t kPlaySoundRegistryPlayerAttackStrong = 1244;  // entity.player.attack.strong
 inline constexpr std::int32_t kPlaySoundRegistryPlayerHurt = 1251;          // entity.player.hurt
+// 生物受伤/死亡音效（source = HOSTILE(5)；数据源 reference/mcdata/sound_events.json）。
+inline constexpr std::int32_t kPlaySoundRegistryZombieHurt = 1807;          // entity.zombie.hurt
+inline constexpr std::int32_t kPlaySoundRegistryZombieDeath = 1800;         // entity.zombie.death
+inline constexpr std::int32_t kPlaySoundRegistrySkeletonHurt = 1429;        // entity.skeleton.hurt
+inline constexpr std::int32_t kPlaySoundRegistrySkeletonDeath = 1420;       // entity.skeleton.death
+inline constexpr std::int32_t kPlaySoundRegistryGenericHurt = 670;          // entity.generic.hurt
+inline constexpr std::int32_t kPlaySoundRegistryGenericDeath = 665;         // entity.generic.death
 
 inline constexpr std::int32_t kPlayServerboundChatCommand = 0x06;
 inline constexpr std::int32_t kPlayServerboundChat = 0x08;
@@ -1955,6 +1962,9 @@ inline constexpr std::int32_t kPlayClientboundDeathCombatEvent = 0x42;
 // 本运行时只有"玩家 Use Entity ATTACK"这一条**真实**伤害结算路径 → 只用得到该 id；
 // 摔落/岩浆/溺水等没有结算来源，绝不硬编码冒充。
 inline constexpr std::int32_t kPlayDamageTypePlayerAttack = 34;
+// DamageType 注册 id：minecraft:mob_attack（reference/mcdata/damage_types.json id=28）。
+// 用于 mob 近战命中玩家时的 Damage Event(0x19) 来源。
+inline constexpr std::int32_t kPlayDamageTypeMobAttack = 28;
 
 // Damage Event(0x19)：entity_id = 受击实体；source_type_id = DamageType 注册 id；
 // source_cause_id / source_direct_id = 攻击实体 id（-1 = 无；编码时 +1）。

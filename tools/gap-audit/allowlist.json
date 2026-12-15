@@ -445,6 +445,90 @@
       "method": "emptyCollection",
       "value": "return Collections.emptyList();",
       "justification": "Loader API 代理的契约默认：无集合数据返回空表；登记为已知默认。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/DefaultGameModeCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/MeCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SaveOffCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SaveOnCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SummonCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TagCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TitleCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TpsCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TriggerCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/MeCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "该位置没有补全候选（或由参数解析层处理）：返回空列表是真实值（无候选 = 空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SaveOffCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "该位置没有补全候选（或由参数解析层处理）：返回空列表是真实值（无候选 = 空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SaveOnCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "该位置没有补全候选（或由参数解析层处理）：返回空列表是真实值（无候选 = 空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TeamMsgCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "该位置没有补全候选（或由参数解析层处理）：返回空列表是真实值（无候选 = 空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TpsCommand.java",
+      "method": "tabComplete",
+      "value": "return List.of();",
+      "justification": "该位置没有补全候选（或由参数解析层处理）：返回空列表是真实值（无候选 = 空表），不是静默假值。"
     }
   ],
   "empty_impls": [

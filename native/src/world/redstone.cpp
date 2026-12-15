@@ -21,6 +21,7 @@
 // ============================================================================
 #include "redstone.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -147,6 +148,9 @@ inline uint32_t compose(const PropLayout& l, const uint32_t* digits) {
     return state;
 }
 
+// 前向声明：daylight/plate 等 round2 helper 在定义前使用（实现见文件后段）。
+bool prop_true(const PropLayout& l, int i_prop, uint32_t state);
+
 // ---------------------------------------------------------------------------
 // 元件描述
 // ---------------------------------------------------------------------------
@@ -223,10 +227,30 @@ struct PistonHeadDesc {  // 活塞头：facing / short / type
     int d_normal = -1, d_sticky = -1;
 };
 
+struct DaylightDesc {  // 阳光传感器（daylight_detector）：inverted + power(0..15)
+    PropLayout layout;
+    uint32_t block = 0;
+    int i_inverted = -1, i_power = -1;
+    int d_inv_true = -1, d_inv_false = -1;
+};
+
+struct PlateDesc {  // 压力板：powered(bool, 石/木) 或 power(0..15, 轻质/重质)
+    PropLayout layout;
+    uint32_t block = 0;
+    bool weighted = false;
+    int i_powered = -1, i_power = -1;
+    int d_true = -1, d_false = -1;
+    uint32_t max_weight = 15;
+};
+
 constexpr uint32_t kMaxButtons = 16;
 constexpr uint32_t kButtonSlots = kMaxButtons * 2;
 static_assert(kMaxButtons <= UINT8_MAX && (kButtonSlots & (kButtonSlots - 1)) == 0);
-constexpr uint32_t kMaxSources = 32;
+constexpr uint32_t kMaxSources = 64;
+constexpr uint32_t kMaxPlates = 32;
+constexpr uint32_t kMaxPlateTrack = 64;
+constexpr int32_t kMaxEntities = 256;
+constexpr uint32_t kMaxTorchToggles = 256;
 
 struct World {
     bool ready = false;
@@ -249,6 +273,10 @@ struct World {
     PistonDesc sticky_piston;
     PistonHeadDesc piston_head;
     HopperDesc hopper;
+    DaylightDesc daylight;
+    PlateDesc plates[kMaxPlates];
+    uint32_t plate_count = 0;
+    int32_t day_time = 0;  // 0..23999（由 mc_redstone_set_day_time 更新）
     uint32_t moving_piston_block = 0;
     uint32_t hopper_block = 0;
     uint32_t slime_block = 0, honey_block = 0;
@@ -262,6 +290,30 @@ struct World {
 };
 
 World g;
+
+// ---------------------------------------------------------------------------
+// round2 模块内静态表（只在 tick 线程访问；实体表由 set_entities 写、tick 读）
+// ---------------------------------------------------------------------------
+struct TorchToggle {
+    int32_t x = 0, y = 0, z = 0;
+    int64_t when = 0;
+    bool used = false;
+};
+TorchToggle g_toggles[kMaxTorchToggles];
+uint32_t g_toggle_cursor = 0;
+
+struct PlateTrack {
+    int32_t x = 0, y = 0, z = 0;
+    bool used = false;
+};
+PlateTrack g_plate_track[kMaxPlateTrack];
+
+struct EntityPos {
+    double x = 0.0, y = 0.0, z = 0.0;
+};
+std::mutex g_entity_mu;
+EntityPos g_entities[kMaxEntities];
+int g_entity_count = 0;
 
 // ---------------------------------------------------------------------------
 // 小工具：安全读（越界坐标按 air，与 store 的契约同口径）
@@ -372,6 +424,146 @@ bool is_hopper(uint32_t s) { return s != 0u && g.hopper.block != 0u && is_block(
 bool is_piston_base(uint32_t s) { return is_piston(s); }
 bool is_piston_head(uint32_t s) { return is_block(s, g.piston_head.block); }
 bool is_slime_or_honey(uint32_t s) { return is_block(s, g.slime_block) || is_block(s, g.honey_block); }
+
+// ---- round2：阳光传感器 / 压力板 / 火把烧毁 / 实体辅助 ----
+bool prop_true(const PropLayout& l, int i_prop, uint32_t state);  // 定义见下（布尔属性）
+
+bool is_daylight(uint32_t s) {
+    return g.daylight.block != 0u && is_block(s, g.daylight.block);
+}
+
+const PlateDesc* plate_of(uint32_t s) {
+    if (s == 0u || g.plate_count == 0u) return nullptr;
+    const uint32_t b = block_of(s);
+    for (uint32_t i = 0; i < g.plate_count; ++i) {
+        if (g.plates[i].block == b) return &g.plates[i];
+    }
+    return nullptr;
+}
+
+// 原版 DaylightDetector 依赖天空亮度与太阳角；本实现按任务约定的简化真实分段：
+// day_time ∈ [0,12000] → power = round((1 - t/12000) * 15)（0=15, 6000=8, 12000=0）；
+// [12000,24000) → 0。inverted 取 15 - power。该曲线是近似，不是逐 tick 原版光照采样。
+int daylight_curve(int32_t day_time) {
+    int32_t t = day_time % 24000;
+    if (t < 0) t += 24000;
+    if (t >= 12000) return 0;
+    return (15 * (12000 - t) + 6000) / 12000;
+}
+
+uint32_t daylight_state(const DaylightDesc& d, uint32_t state, int32_t day_time) {
+    const bool inverted = prop_true(d.layout, d.i_inverted, state);
+    int p = daylight_curve(day_time);
+    if (inverted) p = 15 - p;
+    uint32_t digits[kMaxProps] = {};
+    for (uint32_t i = 0; i < d.layout.pc; ++i) digits[i] = digit_of(d.layout, i, state);
+    digits[static_cast<uint32_t>(d.i_power)] = static_cast<uint32_t>(p);
+    return compose(d.layout, digits);
+}
+
+int daylight_power(uint32_t state) {
+    return static_cast<int>(digit_of(g.daylight.layout, static_cast<uint32_t>(g.daylight.i_power),
+                                     state));
+}
+
+int plate_signal_value(const PlateDesc& d, uint32_t state) {
+    if (d.weighted) {
+        return static_cast<int>(digit_of(d.layout, static_cast<uint32_t>(d.i_power), state));
+    }
+    return prop_true(d.layout, d.i_powered, state) ? 15 : 0;
+}
+
+uint32_t plate_set_signal(const PlateDesc& d, uint32_t state, int signal) {
+    uint32_t digits[kMaxProps] = {};
+    for (uint32_t i = 0; i < d.layout.pc; ++i) digits[i] = digit_of(d.layout, i, state);
+    if (d.weighted) {
+        if (signal < 0) signal = 0;
+        if (signal > 15) signal = 15;
+        digits[static_cast<uint32_t>(d.i_power)] = static_cast<uint32_t>(signal);
+    } else {
+        digits[static_cast<uint32_t>(d.i_powered)] =
+            static_cast<uint32_t>(signal > 0 ? d.d_true : d.d_false);
+    }
+    return compose(d.layout, digits);
+}
+
+void torch_toggles_prune(int64_t now) {
+    for (uint32_t i = 0; i < kMaxTorchToggles; ++i) {
+        TorchToggle& t = g_toggles[i];
+        if (t.used && now - t.when > 60) t.used = false;
+    }
+}
+
+// 记录一次 off 翻转（vanilla isToggledTooFrequently(..., logToggle=true)）：
+// 追加 (pos, now) 后统计同一坐标的条目数，>=8 → true（烧毁）。
+bool torch_toggle_record(int x, int y, int z, int64_t now) {
+    for (uint32_t i = 0; i < kMaxTorchToggles; ++i) {
+        if (!g_toggles[i].used) {
+            g_toggles[i] = TorchToggle{x, y, z, now, true};
+            break;
+        }
+        if (i + 1u == kMaxTorchToggles) {
+            // 表满：环形覆盖最旧槽（极端情形；容量 256 次翻转 / 60 tick 足够）。
+            g_toggles[g_toggle_cursor % kMaxTorchToggles] = TorchToggle{x, y, z, now, true};
+            g_toggle_cursor = (g_toggle_cursor + 1u) % kMaxTorchToggles;
+        }
+    }
+    int count = 0;
+    for (uint32_t i = 0; i < kMaxTorchToggles; ++i) {
+        const TorchToggle& t = g_toggles[i];
+        if (t.used && t.x == x && t.y == y && t.z == z) ++count;
+    }
+    return count >= 8;
+}
+
+bool torch_toggled_too_frequently(int x, int y, int z) {
+    int count = 0;
+    for (uint32_t i = 0; i < kMaxTorchToggles; ++i) {
+        const TorchToggle& t = g_toggles[i];
+        if (t.used && t.x == x && t.y == y && t.z == z) ++count;
+    }
+    return count >= 8;
+}
+
+// 压力板实体判定（任务约定）：同格水平距块心 < 0.7、脚 y ∈ [块 y, 块 y+0.5)。
+// 注：原版 TOUCH_AABB = 14/16 宽 × 4/16 高（按实体包围盒相交）；玩家半宽 0.3
+// 使中心可偏离块心约 0.74，故 0.7 是对玩家行为合理的近似。
+int entities_count_in_cell(int bx, int by, int bz) {
+    std::lock_guard<std::mutex> guard(g_entity_mu);
+    int count = 0;
+    for (int i = 0; i < g_entity_count; ++i) {
+        const EntityPos& e = g_entities[i];
+        if (e.x > bx + 0.5 - 0.7 && e.x < bx + 0.5 + 0.7 &&
+            e.z > bz + 0.5 - 0.7 && e.z < bz + 0.5 + 0.7 &&
+            e.y >= by - 0.01 && e.y < by + 0.5) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+int plate_desired_signal(const PlateDesc& d, int x, int y, int z) {
+    const int n = entities_count_in_cell(x, y, z);
+    if (n <= 0) return 0;
+    if (!d.weighted) return 15;
+    const int m = n < static_cast<int>(d.max_weight) ? n : static_cast<int>(d.max_weight);
+    return (m * 15 + static_cast<int>(d.max_weight) - 1) / static_cast<int>(d.max_weight);
+}
+
+void plate_track_add(int x, int y, int z) {
+    for (uint32_t i = 0; i < kMaxPlateTrack; ++i) {
+        if (g_plate_track[i].used && g_plate_track[i].x == x && g_plate_track[i].y == y &&
+            g_plate_track[i].z == z) {
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < kMaxPlateTrack; ++i) {
+        if (!g_plate_track[i].used) {
+            g_plate_track[i] = PlateTrack{x, y, z, true};
+            return;
+        }
+    }
+}
 
 const FaceDesc* button_of(uint32_t s) {
     const uint32_t block = block_of(s);
@@ -643,7 +835,15 @@ int weak_signal(mc_chunk_store* store, int64_t x, int64_t y, int64_t z, uint32_t
         // ObserverBlock.getSignal：powered && FACING == side → 15。
         return (observer_powered(state) && observer_facing(state) == dir) ? 15 : 0;
     }
-    // 未实现的信号源（压力板/绊线/阳光传感器/标靶/...）：返回 0，绝不猜测。
+    if (is_daylight(state)) {
+        // DaylightDetectorBlock.getSignal：state POWER（与方向无关）。
+        return daylight_power(state);
+    }
+    if (const PlateDesc* plate = plate_of(state)) {
+        // BasePressurePlateBlock.getSignal：getSignalForState（与方向无关）。
+        return plate_signal_value(*plate, state);
+    }
+    // 仍未实现的信号源（绊线钩/探测铁轨/标靶/避雷针/陷阱箱/...）：返回 0，绝不猜测。
     return 0;
 }
 
@@ -678,7 +878,12 @@ int direct_signal(mc_chunk_store* store, int64_t x, int64_t y, int64_t z, uint32
         // DiodeBlock.getDirectSignal = getSignal；ObserverBlock.getDirectSignal = getSignal。
         return weak_signal(store, x, y, z, state, dir, allow_wire);
     }
-    // 红石块（PoweredBlock）只覆写 getSignal，Block 默认 getDirectSignal = 0。
+    if (const PlateDesc* plate = plate_of(state)) {
+        // BasePressurePlateBlock.getDirectSignal：side == UP → getSignalForState，其余 0。
+        return dir == kUp ? plate_signal_value(*plate, state) : 0;
+    }
+    // 红石块（PoweredBlock）只覆写 getSignal；阳光传感器/标靶/绊线钩等未覆写
+    // getDirectSignal（Block 默认 0）。红石块之外不再猜测。
     return 0;
 }
 
@@ -1239,9 +1444,13 @@ constexpr uint32_t kComponentKinds = kind_bit(MC_REDSTONE_KIND_BUTTON_RELEASE) |
                                      kind_bit(MC_REDSTONE_KIND_COMPARATOR_TICK) |
                                      kind_bit(MC_REDSTONE_KIND_OBSERVER_TICK) |
                                      kind_bit(MC_REDSTONE_KIND_PISTON_CHECK) |
-                                     kind_bit(MC_REDSTONE_KIND_HOPPER_CHECK);
+                                     kind_bit(MC_REDSTONE_KIND_HOPPER_CHECK) |
+                                     kind_bit(MC_REDSTONE_KIND_TORCH_TICK) |
+                                     kind_bit(MC_REDSTONE_KIND_DAYLIGHT_TICK) |
+                                     kind_bit(MC_REDSTONE_KIND_PLATE_TICK) |
+                                     kind_bit(MC_REDSTONE_KIND_TORCH_RECOVER);
 uint32_t effective_kind(int x, int y, int z, uint32_t kind, int64_t now, uint32_t allowed) {
-    if (kind == 0u || kind > MC_REDSTONE_KIND_HOPPER_CHECK) return 0u;
+    if (kind == 0u || kind > MC_REDSTONE_KIND_TORCH_RECOVER) return 0u;
     if ((allowed & kind_bit(kind)) == 0u) return 0u;  // 不属于本规则的延迟刻 → 邻居传播
     for (uint32_t i = 0; i < kMaxSchedNotes; ++i) {
         SchedNote& n = g_sched_notes[i];
@@ -2181,6 +2390,110 @@ uint32_t handle_observer_rule(mc_chunk_store* store, int x, int y, int z, uint32
     return cur_state;
 }
 
+// ---------------------------------------------------------------------------
+// round2 规则：红石火把 lit 反相 + 8/60 tick 烧毁；阳光传感器；压力板
+//   RedstoneTorchBlock（Paper 1.21.11 反编译，见 RedstoneTorchBlock.java）：
+//     neighborChanged: lit == hasNeighborSignal && !willTickThisTick → scheduleTick(2)
+//     tick: lit && hasNeighborSignal → set lit=false；若 isToggledTooFrequently(true)
+//           （60 tick 内同一火把 >=8 次）→ 排 160 tick 恢复刻（期间保持熄灭）。
+//           !lit && !hasNeighborSignal && !isToggledTooFrequently(false) → lit=true。
+//     hasNeighborSignal：立地 = level.hasSignal(pos.below(), DOWN)；
+//       墙火把 = level.hasSignal(pos.relative(facing.getOpposite()), facing.getOpposite())。
+// ---------------------------------------------------------------------------
+// 红石火把 hasNeighborSignal（立地/墙火把各自的取信号位置，见 RedstoneTorchBlock）。
+bool torch_has_signal(mc_chunk_store* store, int x, int y, int z, uint32_t state) {
+    if (is_torch(state)) {
+        // level.hasSignal(pos.below(), DOWN)：下方方块（含导体强信号）在 DOWN 方向 > 0。
+        return level_signal(store, x, y - 1, z, kDown, /*allow_wire=*/true) > 0;
+    }
+    const int facing = wall_torch_facing_dir(state);
+    if (facing < 0) return false;
+    const int back = opposite_dir(facing);
+    return level_signal(store, x + kDx[back], y + kDy[back], z + kDz[back], back,
+                        /*allow_wire=*/true) > 0;
+}
+
+uint32_t handle_torch_rule(mc_chunk_store* store, int x, int y, int z, uint32_t cur_state,
+                           uint32_t kind, int64_t now) {
+    const bool standing = is_torch(cur_state);
+    const PropLayout& l = standing ? g.torch.layout : g.wall_torch.layout;
+    const int i_lit = standing ? g.torch.i_lit : g.wall_torch.i_lit;
+    const bool lit = prop_true(l, i_lit, cur_state);
+    const bool has_sig = torch_has_signal(store, x, y, z, cur_state);
+    if (kind != MC_REDSTONE_KIND_TORCH_TICK && kind != MC_REDSTONE_KIND_TORCH_RECOVER) {
+        // neighborChanged：仅当"该翻"且本 tick 未排刻时排 2 tick 延迟刻。
+        if (lit == has_sig &&
+            !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TORCH_TICK)) {
+            (void)redstone_schedule(x, y, z, now + 2, MC_REDSTONE_KIND_TORCH_TICK);
+        }
+        return cur_state;
+    }
+    // tick（含 160 tick 烧毁恢复刻：此时旧翻转已 prune，!lit && !hasSig → 重新点亮）
+    torch_toggles_prune(now);
+    if (lit) {
+        if (has_sig) {
+            const bool burned = torch_toggle_record(x, y, z, now);
+            ++g.stats.torch_toggles;
+            if (burned) {
+                ++g.stats.torch_burnouts;
+                if (redstone_dbg()) {
+                    std::fprintf(stderr, "[redstone] torch burnout (%d,%d,%d) t=%lld\n", x, y, z,
+                                 static_cast<long long>(now));
+                }
+                // 160 tick 后用独立 kind 恢复，避免被期间邻居更新排的 2 tick 刻误认领/清 note。
+                (void)redstone_schedule(x, y, z, now + 160,
+                                        MC_REDSTONE_KIND_TORCH_RECOVER);
+            }
+            return prop_with_bool(l, i_lit, cur_state, false);
+        }
+    } else if (!has_sig && !torch_toggled_too_frequently(x, y, z)) {
+        ++g.stats.torch_toggles;
+        return prop_with_bool(l, i_lit, cur_state, true);
+    }
+    return cur_state;
+}
+
+// 阳光传感器：每 20 tick（gameTime % 20 == 0 的节拍）按 day_time 更新 power。
+// 邻居更新/放置只负责补排下一次节拍；inverted 由交互立即切换并重算。
+uint32_t handle_daylight_rule(int x, int y, int z, uint32_t cur_state, uint32_t kind,
+                              int64_t now) {
+    if (kind != 0u && kind != MC_REDSTONE_KIND_DAYLIGHT_TICK) return cur_state;
+    if (kind == 0u) {
+        if (!mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_DAYLIGHT_TICK)) {
+            const int64_t rem = now % 20;
+            const int64_t next = now + (rem == 0 ? 20 : 20 - rem);
+            (void)redstone_schedule(x, y, z, next, MC_REDSTONE_KIND_DAYLIGHT_TICK);
+        }
+        return cur_state;
+    }
+    const uint32_t target = daylight_state(g.daylight, cur_state, g.day_time);
+    (void)redstone_schedule(x, y, z, now + 20, MC_REDSTONE_KIND_DAYLIGHT_TICK);
+    if (target != cur_state) {
+        ++g.stats.daylight_writes;
+        return target;
+    }
+    return cur_state;
+}
+
+// 压力板：规则被触发（邻居更新或 tick_pump 排的 PLATE_TICK）时按实体表重算信号。
+uint32_t handle_plate_rule(mc_chunk_store* store, int x, int y, int z, uint32_t cur_state,
+                           uint32_t kind, const PlateDesc& plate, int64_t now) {
+    (void)now;
+    if (kind != 0u && kind != MC_REDSTONE_KIND_PLATE_TICK) return cur_state;
+    if (kind == 0u) {
+        // BasePressurePlateBlock.canSurvive：下方可支撑（canSupportRigidBlock || canSupportCenter）。
+        const uint32_t below = get_state(store, x, y - 1, z);
+        if (!sturdy_full(below, kUp) && !sturdy_center(below, kUp)) {
+            ++g.stats.support_drops;
+            return 0u;
+        }
+    }
+    const int desired = plate_desired_signal(plate, x, y, z);
+    if (desired == plate_signal_value(plate, cur_state)) return cur_state;
+    ++g.stats.plate_writes;
+    return plate_set_signal(plate, cur_state, desired);
+}
+
 uint32_t rule_button(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t cause_old,
                      uint32_t cause_new, uint32_t kind) {
     (void)ctx;
@@ -2213,21 +2526,25 @@ uint32_t rule_button(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_
         }
         return cur_state;
     }
-    if (is_wall_torch(cur_state)) {
-        if (kind != 0u) return cur_state;
-        if (!wall_torch_supported(store, x, y, z, cur_state)) {
+    if (is_wall_torch(cur_state) || is_torch(cur_state)) {
+        if (kind != 0u && kind != MC_REDSTONE_KIND_TORCH_TICK &&
+            kind != MC_REDSTONE_KIND_TORCH_RECOVER) {
+            return cur_state;
+        }
+        if (is_wall_torch(cur_state)) {
+            if (!wall_torch_supported(store, x, y, z, cur_state)) {
+                ++g.stats.support_drops;
+                return 0u;
+            }
+        } else if (!standing_redstone_torch_supported(store, x, y, z)) {
             ++g.stats.support_drops;
             return 0u;
         }
-        return cur_state;
+        return handle_torch_rule(store, x, y, z, cur_state, kind, now);
     }
-    if (is_torch(cur_state)) {
-        if (kind != 0u) return cur_state;
-        if (!standing_redstone_torch_supported(store, x, y, z)) {
-            ++g.stats.support_drops;
-            return 0u;
-        }
-        return cur_state;
+    if (is_daylight(cur_state)) return handle_daylight_rule(x, y, z, cur_state, kind, now);
+    if (const PlateDesc* plate = plate_of(cur_state)) {
+        return handle_plate_rule(store, x, y, z, cur_state, kind, *plate, now);
     }
     if (is_repeater(cur_state)) return handle_repeater_rule(store, x, y, z, cur_state, kind, now);
     if (is_comparator(cur_state)) {
@@ -2561,6 +2878,60 @@ bool init_hopper(const char* name, HopperDesc* out) {
     return roundtrip_ok(out->layout);
 }
 
+bool init_daylight(const char* name, DaylightDesc* out) {
+    const int32_t b = mc_reg_find_block(name);
+    if (b < 0) return false;
+    out->block = static_cast<uint32_t>(b);
+    if (layout_init(out->block, &out->layout) != 0) return false;
+    out->i_inverted = prop_index(out->layout, "inverted");
+    out->i_power = prop_index(out->layout, "power");
+    if (out->i_inverted < 0 || out->i_power < 0) return false;
+    out->d_inv_true = value_digit(out->layout, static_cast<uint32_t>(out->i_inverted), "true");
+    out->d_inv_false = value_digit(out->layout, static_cast<uint32_t>(out->i_inverted), "false");
+    if (out->d_inv_true < 0 || out->d_inv_false < 0) return false;
+    if (out->layout.nv[static_cast<uint32_t>(out->i_power)] != 16u) return false;
+    return roundtrip_ok(out->layout);
+}
+
+bool init_plate(const char* name, PlateDesc* out) {
+    const int32_t b = mc_reg_find_block(name);
+    if (b < 0) return false;
+    out->block = static_cast<uint32_t>(b);
+    if (layout_init(out->block, &out->layout) != 0) return false;
+    out->i_powered = prop_index(out->layout, "powered");
+    out->i_power = prop_index(out->layout, "power");
+    if (out->i_power >= 0) {
+        if (out->layout.nv[static_cast<uint32_t>(out->i_power)] != 16u) return false;
+        out->weighted = true;
+        out->max_weight =
+            std::strcmp(name, "light_weighted_pressure_plate") == 0 ? 15u : 150u;
+    } else if (out->i_powered >= 0) {
+        out->weighted = false;
+        out->d_true = value_digit(out->layout, static_cast<uint32_t>(out->i_powered), "true");
+        out->d_false = value_digit(out->layout, static_cast<uint32_t>(out->i_powered), "false");
+        if (out->d_true < 0 || out->d_false < 0) return false;
+    } else {
+        return false;
+    }
+    return roundtrip_ok(out->layout);
+}
+
+// 数据驱动收集所有 *_pressure_plate（石/木/铜/金/铁等；1.21.11 无 wooden_pressure_plate，
+// 木制即 oak/spruce/... 各木材压力板 = PressurePlateBlock）。
+void collect_plates() {
+    g.plate_count = 0;
+    const uint32_t blocks = mc_reg_block_count();
+    for (uint32_t b = 0; b < blocks && g.plate_count < kMaxPlates; ++b) {
+        const char* name = mc_reg_block_name(b);
+        if (name == nullptr) continue;
+        const std::size_t len = std::strlen(name);
+        if (len < 14u || std::strcmp(name + len - 14u, "pressure_plate") != 0) continue;
+        PlateDesc d;
+        if (!init_plate(name, &d) || d.block != b) continue;
+        g.plates[g.plate_count++] = d;
+    }
+}
+
 bool meta_validate() {
     if (mc_reg_block_count() != kMetaBlocks) return false;
     uint32_t h = 0x811C9DC5u;
@@ -2677,6 +3048,32 @@ void on_world_change_impl(int x, int y, int z, uint32_t old_state, uint32_t new_
     }
     // 比较器被替换/移除：清缓存（置 0）。
     if (is_comparator(old_state) && !is_comparator(new_state)) comp_cache_forget(x, y, z);
+    // 红石火把放置：原版 onPlace → notifyNeighbors 会在邻居链上把 neighborChanged 传回
+    // 自己；条件与 neighborChanged 一致：lit == hasNeighborSignal 才排 2 tick 刻
+    // （放在已供电方块上会在 2 tick 后熄灭；放在未供电方块上不排无效刻）。
+    if ((is_torch(new_state) || is_wall_torch(new_state)) &&
+        !(is_torch(old_state) || is_wall_torch(old_state)) &&
+        mc_world_updates_ready() != 0 &&
+        !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TORCH_TICK) &&
+        !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_TORCH_RECOVER)) {
+        const PropLayout& tl = is_torch(new_state) ? g.torch.layout : g.wall_torch.layout;
+        const int ti = is_torch(new_state) ? g.torch.i_lit : g.wall_torch.i_lit;
+        const bool lit = prop_true(tl, ti, new_state);
+        if (lit == torch_has_signal(g.store, x, y, z, new_state)) {
+            (void)redstone_schedule(x, y, z, current_tick64() + 2,
+                                    MC_REDSTONE_KIND_TORCH_TICK);
+        }
+    }
+    // 阳光传感器放置/替换：排下一次 20 tick 节拍（若已被邻居规则排过则跳过）。
+    if (is_daylight(new_state) && mc_world_updates_ready() != 0 &&
+        !mc::world::has_scheduled_tick(x, y, z, MC_REDSTONE_KIND_DAYLIGHT_TICK)) {
+        const int64_t now = current_tick64();
+        const int64_t rem = now % 20;
+        (void)redstone_schedule(x, y, z, now + (rem == 0 ? 20 : 20 - rem),
+                                MC_REDSTONE_KIND_DAYLIGHT_TICK);
+    }
+    // 压力板登记（实体踩踏在 tick_pump 里按实体表重算）。
+    if (plate_of(new_state) != nullptr) plate_track_add(x, y, z);
     // 漏斗放置/被活塞移到新位置：onPlace → checkPoweredState（enabled = !hasNeighborSignal）；
     // 已有漏斗的 enabled 翻转由邻居规则自己处理，这里不重复排刻。
     if (is_hopper(new_state) && !is_hopper(old_state) && mc_world_updates_ready() != 0 &&
@@ -2812,6 +3209,8 @@ int mc_redstone_install(struct mc_chunk_store* store) {
     if (!init_piston("sticky_piston", &g.sticky_piston)) return -1;
     if (!init_piston_head("piston_head", &g.piston_head)) return -1;
     if (!init_hopper("hopper", &g.hopper)) return -1;
+    if (!init_daylight("daylight_detector", &g.daylight)) return -1;
+    collect_plates();
     g.moving_piston_block = find_block_or_zero("moving_piston");
     g.hopper_block = g.hopper.block;
     g.slime_block = find_block_or_zero("slime_block");
@@ -2843,6 +3242,11 @@ int mc_redstone_install(struct mc_chunk_store* store) {
     source_add_optional("powered_rail");
     source_add_optional("lightning_rod");
     source_add_optional("trapped_chest");
+    // 压力板（16 种）：全部是 isSignalSource，补进 source 集合供红石线连接形状使用。
+    for (uint32_t i = 0; i < g.plate_count; ++i) {
+        if (g.source_count >= kMaxSources) break;
+        g.sources[g.source_count++] = g.plates[i].block;
+    }
 
     // 注册规则（顺序：红石线 → 红石灯 → 按钮；互不重叠，固定顺序保证确定性）。
     if (mc_world_updates_add_rule(&rule_wire, store) < 0) return -1;
@@ -2853,6 +3257,25 @@ int mc_redstone_install(struct mc_chunk_store* store) {
 }
 
 int mc_redstone_is_ready(void) { return g.ready ? 1 : 0; }
+
+void mc_redstone_set_day_time(int64_t day_time) {
+    int64_t t = day_time % 24000;
+    if (t < 0) t += 24000;
+    g.day_time = static_cast<int32_t>(t);
+}
+
+void mc_redstone_set_entities(const double* xs, const double* ys, const double* zs, int count) {
+    if (count < 0) count = 0;
+    if (count > kMaxEntities) count = kMaxEntities;
+    std::lock_guard<std::mutex> guard(g_entity_mu);
+    if (count > 0 && (xs == nullptr || ys == nullptr || zs == nullptr)) count = 0;
+    g_entity_count = count;
+    for (int i = 0; i < count; ++i) {
+        g_entities[i].x = xs[i];
+        g_entities[i].y = ys[i];
+        g_entities[i].z = zs[i];
+    }
+}
 
 int mc_redstone_interact(struct mc_chunk_store* store, int x, int y, int z, uint32_t* out_new) {
     if (!g.ready || store == nullptr || out_new == nullptr) return 0;
@@ -2895,6 +3318,20 @@ int mc_redstone_interact(struct mc_chunk_store* store, int x, int y, int z, uint
         ++g.stats.interact_comparator;
         return 1;
     }
+    if (is_daylight(cur)) {
+        // DaylightDetectorBlock.useWithoutItem：cycle(INVERTED) 后立即 updateSignalStrength。
+        const bool inv = prop_true(g.daylight.layout, g.daylight.i_inverted, cur);
+        uint32_t digits[kMaxProps] = {};
+        for (uint32_t i = 0; i < g.daylight.layout.pc; ++i) {
+            digits[i] = digit_of(g.daylight.layout, i, cur);
+        }
+        digits[static_cast<uint32_t>(g.daylight.i_inverted)] =
+            static_cast<uint32_t>(inv ? g.daylight.d_inv_false : g.daylight.d_inv_true);
+        const uint32_t toggled = compose(g.daylight.layout, digits);
+        *out_new = daylight_state(g.daylight, toggled, g.day_time);
+        ++g.stats.interact_daylight;
+        return 1;
+    }
     if (is_wire(cur)) {
         // RedStoneWireBlock.useWithoutItem：cross/dot 形状切换（cross→default+corners；dot→cross）。
         const PropLayout& l = g.wire.layout;
@@ -2934,6 +3371,62 @@ void mc_redstone_tick_pump(uint64_t tick_index) {
     const int64_t base = static_cast<int64_t>(tick_index);
     // 容器点击 commit（连接线程登记）→ 相邻比较器排刻（due = base+2）。
     container_ring_drain(base);
+    // ---- round2：压力板实体踩踏（tick 线程；实体快照 → 候选格 → 受跟踪板）----
+    {
+        EntityPos snap[kMaxEntities];
+        int n = 0;
+        {
+            std::lock_guard<std::mutex> guard(g_entity_mu);
+            n = g_entity_count;
+            for (int i = 0; i < n; ++i) snap[i] = g_entities[i];
+        }
+        auto count_local = [&snap, n](int bx, int by, int bz) {
+            int c = 0;
+            for (int i = 0; i < n; ++i) {
+                const EntityPos& e = snap[i];
+                if (e.x > bx + 0.5 - 0.7 && e.x < bx + 0.5 + 0.7 &&
+                    e.z > bz + 0.5 - 0.7 && e.z < bz + 0.5 + 0.7 &&
+                    e.y >= by - 0.01 && e.y < by + 0.5) {
+                    ++c;
+                }
+            }
+            return c;
+        };
+        // 实体脚下候选格（floor(x), floor(y+0.01), floor(z)）发现未登记的板。
+        for (int i = 0; i < n; ++i) {
+            const int bx = static_cast<int>(std::floor(snap[i].x));
+            const int by = static_cast<int>(std::floor(snap[i].y + 0.01));
+            const int bz = static_cast<int>(std::floor(snap[i].z));
+            if (plate_of(get_state(g.store, bx, by, bz)) != nullptr) plate_track_add(bx, by, bz);
+        }
+        // 受跟踪板：按实体数重算信号，有变化则在**本 tick** 排 PLATE_TICK（引擎写回+广播）。
+        for (uint32_t i = 0; i < kMaxPlateTrack; ++i) {
+            const PlateTrack& t = g_plate_track[i];
+            if (!t.used) continue;
+            const uint32_t cur = get_state(g.store, t.x, t.y, t.z);
+            const PlateDesc* plate = plate_of(cur);
+            if (plate == nullptr) {
+                g_plate_track[i].used = false;
+                continue;
+            }
+            int desired = 0;
+            const int cnt = count_local(t.x, t.y, t.z);
+            if (cnt > 0) {
+                if (!plate->weighted) {
+                    desired = 15;
+                } else {
+                    const int m = cnt < static_cast<int>(plate->max_weight)
+                                      ? cnt
+                                      : static_cast<int>(plate->max_weight);
+                    desired = (m * 15 + static_cast<int>(plate->max_weight) - 1) /
+                              static_cast<int>(plate->max_weight);
+                }
+            }
+            if (desired == plate_signal_value(*plate, cur)) continue;
+            if (mc::world::has_scheduled_tick(t.x, t.y, t.z, MC_REDSTONE_KIND_PLATE_TICK)) continue;
+            (void)redstone_schedule(t.x, t.y, t.z, base, MC_REDSTONE_KIND_PLATE_TICK);
+        }
+    }
     {
         std::lock_guard<std::mutex> guard(g_press.mu);
         const uint32_t n = g_press.tail - g_press.head;

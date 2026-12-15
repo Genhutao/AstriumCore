@@ -26,6 +26,8 @@
 #include "../world/wire_replay.h"
 #include "../world/blockupdates.h"  // P1-13：方块刻引擎（接线 + 内置最小规则）
 #include "../world/redstone.h"      // G2：最小可用红石体系（规则/交互/延迟刻/探针）
+#include "../world/mobs.h"          // 生物子系统：/summon、AI、刷怪、网络同步、探针
+#include "../world/worldplay.h"     // 世界模拟：流体/重力方块/随机刻/火（规则+tick）
 #include "../world/light.h"         // P1-13：光照域缓存/增量重算（启动探针用）
 #include "../world/serverprops.h"   // P1-02：server.properties 解析（纯 C ABI）
 #include "../bridge/shadowdispatch.h"
@@ -965,6 +967,8 @@ uint32_t host_blockupdates_tick(std::uint64_t tick_index) {
     // G2：按钮交互由连接线程登记、tick 线程泵入（排 "当前 tick + 20" 的绝对复位刻）。
     // 必须每 tick 调用（与引擎队列是否为空无关），否则按下后无 tick 可排刻。
     mc_redstone_tick_pump(tick_index);
+    // 世界模拟：随机刻采样 + 排程（水/重力/作物/树苗/树叶/火）；无待处理时低成本。
+    mc_worldplay_tick(tick_index, w.store);
     mc_world_update_stats before{};
     mc_world_updates_stats(&before);
     if (before.pending == 0u) {
@@ -2642,6 +2646,22 @@ int main(int argc, char** argv) {
         if (host_env_on("MCCHAJIAN_REDSTONE_NET_SEED")) {
             (void)mc_redstone_seed_net_demo(mc_store_current());
         }
+        // 生物子系统：初始化（清空状态；/summon 与 tick 线程安全）。探针默认关闭。
+        mc_mobs_init(mc_store_current());
+        if (host_env_on("MCCHAJIAN_MOBS_PROBE")) {
+            (void)mc_mobs_probe_run(mc_store_current());
+        }
+        // 世界模拟：在红石规则之后安装水/重力/随机刻 3 条规则（总 7 ≤ MAX_RULES=8）。
+        if (mc_store_current() != nullptr) {
+            if (mc_worldplay_init(mc_store_current()) != 0) {
+                std::fprintf(stderr,
+                             "[host] worldplay: init failed (registry/rule slots) -> "
+                             "fluids/gravity/random ticks NOT installed\n");
+            }
+            if (host_env_on("MCCHAJIAN_WORLDSIM_PROBE")) {
+                (void)mc_worldplay_probe_run(mc_store_current());
+            }
+        }
     }
 
     // ---- 5. 主循环 ----
@@ -3008,6 +3028,10 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // 生物子系统：回收全部 mob（释放实体池槽；网络已停，不再发包）。
+    mc_mobs_shutdown();
+    // 世界模拟：释放内部队列/规则状态（引擎本身由 host_world_tick_wiring_shutdown 停）。
+    mc_worldplay_shutdown();
     // P1-13：先停方块刻引擎 + 释放光照域缓存（tick 线程；网络已停，不再发包）。
     host_world_tick_wiring_shutdown();
 

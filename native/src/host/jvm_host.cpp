@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "../world/worldtime.h"
+#include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
 #include "../net/acceptor.h"
@@ -1790,6 +1791,39 @@ jlong JNICALL mc_jni_worldLightVerify(JNIEnv* env, jclass) {
     MC_JNI_GUARD_END(env, "mc_jni_worldLightVerify", -1)
 }
 
+// ---------------------------------------------------------------------------
+//  /summon → 原生生物子系统（native/src/world/mobs.*）
+//
+//  worldSummon(type, x, y, z)：按实体类型名生成一只生物，返回 >0 的 wire
+//  entity id；<=0 = 失败（-1 类型未知 / -2 池满 / -3 参数非法 / -4 未初始化 /
+//  -5 目标区块未装载）。失败原因由 worldLastError() 取回（= mc_mobs_last_error）。
+//  线程：命令在 JVM tick 线程执行（= 宿主 tick 线程，与 mc_mobs_tick 同一线程），
+//  不需要额外锁。
+// ---------------------------------------------------------------------------
+int JNICALL mc_jni_worldSummon(JNIEnv* env, jclass, jstring type, jdouble x, jdouble y,
+                               jdouble z) {
+    MC_JNI_GUARD_BEGIN
+    if (type == nullptr) {
+        return -3;
+    }
+    const char* utf = env->GetStringUTFChars(type, nullptr);
+    if (utf == nullptr) {
+        return -3;
+    }
+    const int wire = mc_mobs_summon(utf, static_cast<double>(x), static_cast<double>(y),
+                                    static_cast<double>(z));
+    env->ReleaseStringUTFChars(type, utf);
+    return wire;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSummon", -1)
+}
+
+jstring JNICALL mc_jni_worldLastError(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    const char* err = mc_mobs_last_error();
+    return env->NewStringUTF(err != nullptr ? err : "");
+    MC_JNI_GUARD_END(env, "mc_jni_worldLastError", nullptr)
+}
+
 #if defined(_MSC_VER)
 #pragma optimize("", off) // 恢复宿主 Debug 目标的默认 /Od（后续代码保持原行为）
 #endif
@@ -2487,6 +2521,9 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldLightAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldLightAt)},
         {const_cast<char*>("worldLightCacheStats"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldLightCacheStats)},
         {const_cast<char*>("worldLightVerify"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldLightVerify)},
+        // /summon → 原生生物子系统（mobs.*）
+        {const_cast<char*>("worldSummon"), const_cast<char*>("(Ljava/lang/String;DDD)I"), to_jni_fn(&mc_jni_worldSummon)},
+        {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
     };
 
     const jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

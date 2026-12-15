@@ -77,7 +77,18 @@ public final class BuiltinCommandRegistry {
             new EffectCommand(),
             new ExperienceCommand(),
             new EnchantCommand(),
-            new TellrawCommand());
+            new TellrawCommand(),
+            // ---- 第三批：命令补齐 / 第二轮（真实发包/广播/队伍/标签/计分板/实体/save 开关/TPS 采样）----
+            new TitleCommand(),
+            new MeCommand(),
+            new TeamMsgCommand(),
+            new TagCommand(),
+            new DefaultGameModeCommand(),
+            new TpsCommand(),
+            new SaveOnCommand(),
+            new SaveOffCommand(),
+            new TriggerCommand(),
+            new SummonCommand());
 
     /** 命令名 → 已实现执行器（O(1) 查找；含别名；未注册回退项不在此表）。 */
     private static final Map<String, BuiltinCommand> BY_NAME = index();
@@ -173,18 +184,11 @@ public final class BuiltinCommandRegistry {
     private static String missingReason(final String name) {
         switch (name) {
             case "setworldspawn":
-                return "世界出生点写接口未实现（McWorld.setSpawnLocation 无 native spawn 写通路；level.dat 出生点仅只读）";
-            case "save-off":
-            case "save-on":
-                return "自动存档开关未实现（宿主没有周期自动存档调度，save-off/save-on 无真实行为可切换；/save-all 仍可手动落盘）";
-            case "defaultgamemode":
-                return "默认游戏模式写入未接 Join Game（McServer.setDefaultGameMode 仅进程内覆盖，进服 Join Game 仍读启动配置）";
+                return "缺出生点写入数据源：McWorld.getSpawnLocation 只读 level.dat 的 SpawnX/Y/Z（无写回 API），NativeBridge 无 setspawn 通路，World#setSpawnLocation 未实现；/spawnpoint 只改单个玩家重生点，不能冒充全局出生点";
             case "datapack":
                 return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
             case "execute":
                 return "execute 命令树未实现（Brigadier 命令树未接入，本运行时只做扁平命令分发）";
-            case "title":
-                return "title 命令执行器未接线（McPlayer 已有真实 0x70/0x6E/0x55/0x71/0x0E 标题发包，命令参数解析层尚未接入）";
             case "bossbar":
                 return "bossbar 命令执行器未接线（boss/ 包有 BossBar 实现与发包，命令树/颜色样式进度参数尚未接入）";
             case "particle":
@@ -193,18 +197,11 @@ public final class BuiltinCommandRegistry {
             case "stopsound":
                 return "音效命令执行器未接线（音效注册表与 0x73 发包存在于 native/McWorldBorder 路径，命令层尚未接入）";
             case "timings":
-            case "tps":
-                return "Bukkit 运维命令未实现（本运行时无 timings/tps 采集数据源）";
+                return "Bukkit 运维命令未实现（本运行时无 timings 采集数据源）";
             case "scoreboard":
                 return "scoreboard 命令执行器未实现（计分板子系统与 0x6B/0x6C 发包已实现，但命令参数面尚未接线）";
             case "team":
-            case "teammsg":
-            case "tm":
-                return "队伍命令执行器未实现（计分板队伍 API 已实现，队伍命令参数面/teammsg 聊天尚未接线）";
-            case "me":
-                return "me 命令执行器未实现（角色扮演聊天广播路径尚未接线；/say 已实现）";
-            case "summon":
-                return "实体类型注册表/生物 AI 未实现（实体池只支持 player/zombie 槽位，无通用实体注册表与刷怪/渲染链路）";
+                return "队伍管理命令执行器未实现（计分板队伍 API 已实现，/team 的 create/add/remove 等参数面尚未接线；/teammsg 已实现）";
             case "clone":
                 return "区域克隆未实现（无完整方块实体/容器内容复制通路；不伪造克隆结果）";
             case "fillbiome":
@@ -219,8 +216,7 @@ public final class BuiltinCommandRegistry {
             case "damage":
                 return "属性/伤害命令未实现（无属性修饰符注册表与完整伤害类型/来源结算；伤害仅支持战斗与 API 路径）";
             case "data":
-            case "tag":
-                return "实体/方块实体 NBT 命令未实现（无通用 NBT 路径访问命令接口）";
+                return "实体/方块实体 NBT 命令未实现（无通用 NBT 路径访问命令接口；/tag 仅做实体标签，不做 NBT）";
             case "item":
             case "loot":
                 return "物品容器命令未实现（无 /item、/loot 所需的容器槽位事务命令接口；容器点击事务由网络层处理）";

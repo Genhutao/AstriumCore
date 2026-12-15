@@ -92,6 +92,8 @@
 #include "../world/playerdata.h"  // L-P1-04：玩家存档（进服读 / 退服写）
 #include "../world/worldtime.h"  // 世界时间/天气状态机（宿主单写；本文件只读快照）
 #include "../world/redstone.h"   // 容器内容变化 → 相邻比较器刷新（红石读数）
+#include "../world/mobs.h"        // 生物子系统：/summon、AI、网络快照（mob_net_tick）
+#include "../world/mob_types.h"   // 实体类型表（网络 id → 名称，死亡消息/音效）
 
 // 原生玩家事件（v1.2）：网络层在"进 PLAY / 移动被接受 / 断开"三处把真实 entity_id +
 // 玩家名 + 真实坐标上报宿主（astrium_host_player_join/move/leave）。astrium 加载器编译
@@ -6251,6 +6253,7 @@ void log_combat_attack_rejected(std::uint64_t count, std::int32_t attacker,
 // ---------------------------------------------------------------------------
 struct PlayerDeathWatch {
     std::int32_t last_attacker_id = 0;  // 最后成功伤害的攻击者网络实体 id（0=无）
+    std::string last_attacker_name;     // 攻击者显示名（mob 死亡消息用；空 = 回落玩家名）
     bool death_reported = false;        // 本次死亡已发过 0x42
 };
 std::unordered_map<std::int32_t, PlayerDeathWatch>& player_death_watch() {
@@ -6288,6 +6291,37 @@ std::unordered_map<std::int32_t, PendingCombatHealthSync>& combat_pending_health
     return pending;
 }
 
+// 玩家主手物品 → 近战伤害（vanilla 1.21.11 基础值；空手 1.0，武器按材质/种类）。
+// 数据源 = Java 真实背包主手物品（heldItemDebug 文本：`slot=0 DIAMOND_SWORD x1 ...`）。
+// 只在真实攻击结算时查询一次；非武器/空手 = 空手伤害 1.0。
+// 未建模：附魔/暴击/冷却/护甲/盾牌/横扫（与既有 combat.h 简化声明一致）。
+float player_attack_damage_for(std::int32_t attacker_entity_id) {
+    float damage = kPlayerAttackDamage;
+    InventoryEntityScope scope(attacker_entity_id);
+    const std::string held = inventory_held_item_debug();
+    struct WeaponDamage { const char* material; float sword; float axe; };
+    static constexpr WeaponDamage kWeapons[] = {
+        {"WOODEN_", 4.0f, 7.0f}, {"STONE_", 5.0f, 9.0f}, {"IRON_", 6.0f, 9.0f},
+        {"DIAMOND_", 7.0f, 9.0f}, {"GOLDEN_", 4.0f, 7.0f}, {"NETHERITE_", 8.0f, 10.0f},
+    };
+    if (held.find("SWORD") != std::string::npos) {
+        for (const auto& w : kWeapons) {
+            if (held.find(std::string(w.material) + "SWORD") != std::string::npos) {
+                return w.sword;
+            }
+        }
+    } else if (held.find("AXE") != std::string::npos) {
+        for (const auto& w : kWeapons) {
+            if (held.find(std::string(w.material) + "AXE") != std::string::npos) {
+                return w.axe;
+            }
+        }
+    } else if (held.find("TRIDENT") != std::string::npos) {
+        return 9.0f;
+    }
+    return damage;
+}
+
 /** tick 线程入口：消费攻击队列并完成 C++ 结算 + 事件入环（见上方文件级说明）。 */
 void combat_net_tick() {
     std::vector<PendingEntityAttack> batch;
@@ -6314,6 +6348,79 @@ void combat_net_tick() {
                 g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
                 attacker_id, target_id, "attacker not online");
             continue;
+        }
+        // 主手武器伤害（真实背包；空手 1.0）。
+        const float player_damage = player_attack_damage_for(attacker_id);
+        // 目标是 mob（生物子系统 wire id）→ 走 mob 结算路径（玩家攻击生物）。
+        {
+            const int mob_slot = mc_mobs_pool_slot_of_wire(static_cast<std::uint32_t>(target_id));
+            if (mob_slot >= 0) {
+                const int attacker_slot = host_player_slot(attacker_id);
+                if (attacker_slot < 0) {
+                    log_combat_attack_rejected(
+                        g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
+                        attacker_id, target_id, "attacker has no entity-pool slot");
+                    continue;
+                }
+                double ax = 0.0, ay = 0.0, az = 0.0;
+                if (mcchajian::bridge::hot::entity_position(attacker_slot, &ax, &ay, &az) == 0) {
+                    log_combat_attack_rejected(
+                        g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
+                        attacker_id, target_id, "empty attacker pool slot");
+                    continue;
+                }
+                const int mob_net = mc_mobs_net_type(static_cast<std::uint32_t>(target_id));
+                const double mx = mc_mobs_wire_x(static_cast<std::uint32_t>(target_id));
+                const double my = mc_mobs_wire_y(static_cast<std::uint32_t>(target_id));
+                const double mz = mc_mobs_wire_z(static_cast<std::uint32_t>(target_id));
+                double mob_hp = 0.0;
+                int killed = 0, out_slot = -1;
+                const int rc = mc_mobs_player_attack(
+                    bridge, static_cast<std::uint32_t>(target_id), attacker_slot,
+                    static_cast<double>(player_damage), ax, ay, az,
+                    &mob_hp, &killed, &out_slot);
+                if (rc <= 0) {
+                    log_combat_attack_rejected(
+                        g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
+                        attacker_id, target_id, "mob attack rejected (immune/dead/invalid)");
+                    continue;
+                }
+                g_combat_attack_settled.fetch_add(1, std::memory_order_relaxed);
+                const auto* mob_type = mc_mob_type_by_id(static_cast<std::int32_t>(mob_net));
+                const int hurt_sound =
+                    (mob_type != nullptr && std::strcmp(mob_type->name, "zombie") == 0)
+                        ? mc::net::kPlaySoundRegistryZombieHurt
+                        : ((mob_type != nullptr && std::strcmp(mob_type->name, "skeleton") == 0)
+                               ? mc::net::kPlaySoundRegistrySkeletonHurt
+                               : mc::net::kPlaySoundRegistryGenericHurt);
+                (void)broadcast_play_sound_effect_at(
+                    mc::net::kPlaySoundRegistryPlayerAttackStrong, mx, my, mz, 1.0f, 1.0f,
+                    mc::net::kPlaySoundSourcePlayers);
+                (void)broadcast_play_sound_effect_at(hurt_sound, mx, my, mz, 1.0f, 1.0f,
+                                                     mc::net::kPlaySoundSourceHostile);
+                // 受伤动画：实体事件 2（hurt）；致死则发实体事件 3（death）后由网络层 Remove。
+                {
+                    mc::net::WriteBuffer frame;
+                    mc::net::append_play_entity_status(
+                        frame, target_id, static_cast<std::uint8_t>(killed ? 3 : 2));
+                    (void)broadcast_play_world_frame(frame);
+                }
+                if (killed) {
+                    (void)broadcast_play_sound_effect_at(
+                        (mob_type != nullptr &&
+                         std::strcmp(mob_type->name, "zombie") == 0)
+                            ? mc::net::kPlaySoundRegistryZombieDeath
+                            : mc::net::kPlaySoundRegistryGenericDeath,
+                        mx, my, mz, 1.0f, 1.0f, mc::net::kPlaySoundSourceHostile);
+                }
+                log_net_hot("play Use Entity ATTACK attacker=%d target=%d(mob slot=%d type=%s) "
+                            "damage=%.3f -> %s hp=%.2f",
+                            attacker_id, target_id, out_slot,
+                            mob_type != nullptr ? mob_type->name : "?", 
+                            static_cast<double>(player_damage),
+                            killed ? "KILL" : "HIT", mob_hp);
+                continue;
+            }
         }
         if (!play_slot_by_entity(target_id)) {
             log_combat_attack_rejected(
@@ -6360,7 +6467,7 @@ void combat_net_tick() {
             continue;
         }
         const int rc = mc_combat_attack(bridge, attacker_slot, target_slot,
-                                        kPlayerAttackDamage);
+                                        player_damage);
         if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) {
             log_combat_attack_rejected(
                 g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
@@ -6407,7 +6514,7 @@ void combat_net_tick() {
                             static_cast<std::uint32_t>(attacker_id)) & 0xFFFFFFFFULL)
                        << 32);
             const std::uint64_t damage_milli = static_cast<std::uint64_t>(
-                static_cast<double>(kPlayerAttackDamage) * 1000.0 + 0.5);
+                static_cast<double>(player_damage) * 1000.0 + 0.5);
             event.b = (damage_milli & 0xFFFFFFFFULL) |
                       ((killed ? 1ULL : 0ULL) << 32);
             event.reserved = static_cast<std::uint64_t>(
@@ -6507,11 +6614,17 @@ void player_death_watch_tick() {
         const PlaySlotPtr killer = play_slot_by_entity(watch.last_attacker_id);
         // 消息文本与 Paper 的 death.attack.player 文案同义（英文渲染；客户端死亡界面
         // 直接显示该 Component）。击杀者名字来自 Player Info 注册名（真实 username）；
-        // 非战斗死亡（无击杀者记录）→ "<name> died"（与 vanilla 无击杀者消息同义）。
-        const std::string message =
-            (killer && killer.get() != slot.get())
-                ? (slot->name + " was slain by " + killer->name)
-                : (slot->name + " died");
+        // mob 击杀用 mob 类型名（last_attacker_name，如 "Zombie"）；无击杀者 →
+        // "<name> died"（与 vanilla 无击杀者消息同义）。
+        std::string killer_name;
+        if (killer && killer.get() != slot.get()) {
+            killer_name = killer->name;
+        } else if (!watch.last_attacker_name.empty()) {
+            killer_name = watch.last_attacker_name;
+        }
+        const std::string message = !killer_name.empty()
+            ? (slot->name + " was slain by " + killer_name)
+            : (slot->name + " died");
         mc::net::WriteBuffer frame;
         mc::net::append_play_death_combat_event(frame, entity_id, message);
         const bool sent = play_slot_send_frame(slot, frame);
@@ -6520,11 +6633,272 @@ void player_death_watch_tick() {
                     entity_id, watch.last_attacker_id, message.c_str(),
                     sent ? "sent" : "FAILED (slot closed)");
         watch.last_attacker_id = 0;  // 击杀者上下文随本次死亡消费完毕
+        watch.last_attacker_name.clear();
     }
     // 已离线玩家的监视项回收（避免长进程持续累积）。
     for (auto it = watches.begin(); it != watches.end();) {
         if (!play_slot_by_entity(it->first)) {
             it = watches.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  生物子系统网络同步（mobs.h 权威状态 → 774 实体包）
+//
+//  权威：native/src/world/mobs.*（mc_mobs_tick 推进 AI/刷怪；mc_mobs_snapshot 快照）。
+//  本层职责：
+//    1) 每 tick 收集在线玩家位置 → mc_mobs_tick；
+//    2) 消费 mob 发起的近战攻击 → mc_combat_attack（mob 槽 → 玩家槽）+ EV_ENTITY_DAMAGE
+//       + Damage Event(0x19, damageType=mob_attack=28) + Hurt Animation(0x29) + 击退/音效
+//       + PendingCombatHealthSync（下一 tick 经既有 flush_combat_health_sync 发 0x66/0x61）；
+//    3) 差分下发：新 mob → Add Entity(0x01, 真实网络类型 id)；移动/转向 → Sync Entity
+//       Position(0x23) + Head Rotation(0x51)；受伤 → Entity Event(0x22, 2)；移除 →
+//       Remove Entities(0x4B)；后加入玩家在下一 tick 收到已广播 mob 的 Add Entity 快照。
+//  默认无 mob 时只做一次空判断（零输出、零成本）。
+// ---------------------------------------------------------------------------
+struct MobNetTrack {
+    double x = 0.0, y = 0.0, z = 0.0;
+    float yaw = 0.0f;
+    std::uint32_t flags = 0;
+};
+std::unordered_map<std::uint32_t, MobNetTrack> g_mob_track;
+std::unordered_set<std::int32_t> g_mob_synced_players;
+
+void mob_entity_uuid(std::uint32_t wire_id, std::uint8_t uuid[16]) {
+    uuid[0] = 0x4D; uuid[1] = 0x43; uuid[2] = 0x4D; uuid[3] = 0x4F;  // "MCMO"
+    uuid[4] = 0x42; uuid[5] = 0x53;                                   // "BS"
+    uuid[6] = static_cast<std::uint8_t>(((wire_id >> 24) & 0x0FU) | 0x40U);
+    uuid[7] = static_cast<std::uint8_t>((wire_id >> 16) & 0xFFU);
+    uuid[8] = static_cast<std::uint8_t>(((wire_id >> 8) & 0x3FU) | 0x80U);
+    uuid[9] = static_cast<std::uint8_t>(wire_id & 0xFFU);
+    uuid[10] = 0x6D; uuid[11] = 0x6F; uuid[12] = 0x62; uuid[13] = 0x73;
+    uuid[14] = 0x00; uuid[15] = 0x01;
+}
+
+bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v) {
+    if (v.wire_id == 0U || v.wire_id > 0x7FFFFFFFU || v.net_type <= 0) {
+        return false;
+    }
+    std::uint8_t uuid[16] = {};
+    mob_entity_uuid(v.wire_id, uuid);
+    mc::net::PlayAddEntityTemplate tpl;
+    if (!mc::net::play_add_entity_template_init(
+            tpl, static_cast<std::int32_t>(v.wire_id), uuid, v.net_type)) {
+        return false;
+    }
+    mc::net::append_play_add_entity(frame, tpl, v.x, v.y, v.z, v.yaw, v.pitch);
+    return true;
+}
+
+std::string mob_display_name(std::uint32_t wire_id) {
+    const auto* t = mc_mob_type_by_id(mc_mobs_net_type(wire_id));
+    if (t == nullptr) return "mob";
+    std::string name = t->name;
+    if (!name.empty() && name[0] >= 'a' && name[0] <= 'z') {
+        name[0] = static_cast<char>(name[0] - 'a' + 'A');
+    }
+    for (char& c : name) {
+        if (c == '_') c = ' ';
+    }
+    return name;
+}
+
+void settle_mob_attack_on_player(const mc_mob_attack_event& ev) {
+    mc_bridge* const bridge = mc_bridge_current();
+    const PlaySlotPtr victim = play_slot_by_entity(ev.target_player_entity_id);
+    if (!victim) return;
+    const int victim_slot = host_player_slot(ev.target_player_entity_id);
+    if (victim_slot < 0 || ev.pool_slot < 0) return;
+    const double health_before = mc_entity_health(victim_slot);
+    if (!(health_before > 0.0)) return;
+    const int rc = mc_combat_attack(bridge, ev.pool_slot, victim_slot,
+                                    static_cast<float>(ev.damage));
+    if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) {
+        return;  // 免疫/已死：不扣血、不发事件/反馈
+    }
+    const bool killed = (rc == MC_COMBAT_KILL);
+    const double health_after = mc_entity_health(victim_slot);
+    {
+        PendingCombatHealthSync sync;
+        sync.settled_health = static_cast<float>(health_after);
+        combat_pending_health_sync()[ev.target_player_entity_id] = sync;
+    }
+    const std::string attacker_name = mob_display_name(ev.wire_id);
+    if (bridge != nullptr) {
+        mc_event event{};
+        event.type = MC_EV_ENTITY_DAMAGE;
+        event.a = (static_cast<std::uint64_t>(
+                       static_cast<std::uint32_t>(ev.target_player_entity_id)) & 0xFFFFFFFFULL) |
+                  ((static_cast<std::uint64_t>(ev.wire_id) & 0xFFFFFFFFULL) << 32);
+        const std::uint64_t damage_milli = static_cast<std::uint64_t>(
+            ev.damage * 1000.0 + 0.5);
+        event.b = (damage_milli & 0xFFFFFFFFULL) |
+                  ((killed ? 1ULL : 0ULL) << 32);
+        event.reserved = static_cast<std::uint64_t>(health_before * 1000.0 + 0.5) &
+                         0xFFFFFFFFULL;
+        mc_bridge_push_event(bridge, &event);
+    }
+    player_death_watch()[ev.target_player_entity_id].last_attacker_id =
+        static_cast<std::int32_t>(ev.wire_id);
+    player_death_watch()[ev.target_player_entity_id].last_attacker_name = attacker_name;
+    const PlayPosition victim_position = play_slot_position(victim);
+    {
+        mc::net::WriteBuffer damage_frame;
+        mc::net::append_play_damage_event(damage_frame, ev.target_player_entity_id,
+                                          mc::net::kPlayDamageTypeMobAttack,
+                                          static_cast<std::int32_t>(ev.wire_id),
+                                          static_cast<std::int32_t>(ev.wire_id));
+        (void)broadcast_play_world_frame(damage_frame);
+    }
+    {
+        mc::net::WriteBuffer hurt_frame;
+        const float hurt_yaw =
+            static_cast<float>(0.0 - static_cast<double>(victim_position.yaw));
+        mc::net::append_play_hurt_animation(hurt_frame, ev.target_player_entity_id,
+                                            hurt_yaw);
+        (void)play_slot_send_frame(victim, hurt_frame);
+    }
+    entity_track_knockback(ev.target_player_entity_id, static_cast<std::int32_t>(ev.wire_id),
+                           ev.x, ev.z);
+    (void)broadcast_play_sound_effect_at(mc::net::kPlaySoundRegistryPlayerHurt,
+                                         victim_position.x, victim_position.y,
+                                         victim_position.z, 1.0f, 1.0f,
+                                         mc::net::kPlaySoundSourcePlayers);
+    log_net_hot("play mob attack: mob=%u(%s) -> player=%d dmg=%.2f health=%.2f->%.2f "
+                "result=%s | EV_ENTITY_DAMAGE queued, Damage Event(0x19) + Hurt(0x29) sent",
+                ev.wire_id, attacker_name.c_str(), ev.target_player_entity_id, ev.damage,
+                health_before, health_after, killed ? "KILL" : "HIT");
+}
+
+void mob_net_tick(const struct mc_worldtime* world_time) {
+    const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+    mc_chunk_store* const store = mc_store_current();
+
+    static std::vector<mc_mob_player> players;
+    players.clear();
+    for (const PlaySlotPtr& slot : slots) {
+        if (!slot || slot->entity_id <= 0) continue;
+        const PlayPosition pos = play_slot_position(slot);
+        mc_mob_player p{};
+        p.entity_id = slot->entity_id;
+        p.x = pos.x;
+        p.y = pos.y;
+        p.z = pos.z;
+        players.push_back(p);
+    }
+    const std::int64_t ticks = world_time != nullptr ? mc_worldtime_ticks(world_time) : 0;
+    const std::int64_t day_time =
+        world_time != nullptr ? mc_worldtime_day_time(world_time) : -1;
+    mc_mobs_tick(static_cast<std::uint64_t>(ticks), store,
+                 players.empty() ? nullptr : players.data(),
+                 static_cast<int>(players.size()), day_time);
+
+    // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
+    {
+        mc_mob_attack_event attacks[16];
+        const int n = mc_mobs_take_player_attacks(attacks, 16);
+        for (int i = 0; i < n; ++i) settle_mob_attack_on_player(attacks[i]);
+    }
+
+    static std::vector<mc_mob_view> views;
+    views.resize(512);
+    const int vn = mc_mobs_snapshot(views.data(), 512);
+    views.resize(static_cast<std::size_t>(vn));
+
+    if (vn == 0 && g_mob_track.empty()) {
+        for (auto it = g_mob_synced_players.begin(); it != g_mob_synced_players.end();) {
+            bool online = false;
+            for (const PlaySlotPtr& slot : slots) {
+                if (slot && slot->entity_id == *it) { online = true; break; }
+            }
+            it = online ? std::next(it) : g_mob_synced_players.erase(it);
+        }
+        return;  // 默认运行（无 mob）：零输出、零成本
+    }
+
+    // 1) 新加入玩家：先收到"此前已广播"的 mob 的 Add Entity 快照。
+    for (const PlaySlotPtr& slot : slots) {
+        if (!slot || slot->entity_id <= 0) continue;
+        if (g_mob_synced_players.find(slot->entity_id) != g_mob_synced_players.end()) continue;
+        g_mob_synced_players.emplace(slot->entity_id);
+        mc::net::WriteBuffer frame;
+        std::size_t included = 0;
+        for (const mc_mob_view& v : views) {
+            if (g_mob_track.find(v.wire_id) == g_mob_track.end()) continue;
+            if (append_mob_spawn_frame(frame, v)) ++included;
+        }
+        if (frame.size() > 0U) {
+            const bool sent = play_slot_send_frame(slot, frame);
+            log_net_hot("play mobs: initial snapshot for player=%d mobs=%zu -> %s",
+                        slot->entity_id, included, sent ? "sent" : "send failed");
+        }
+    }
+    for (auto it = g_mob_synced_players.begin(); it != g_mob_synced_players.end();) {
+        bool online = false;
+        for (const PlaySlotPtr& slot : slots) {
+            if (slot && slot->entity_id == *it) { online = true; break; }
+        }
+        it = online ? std::next(it) : g_mob_synced_players.erase(it);
+    }
+
+    // 2) reconcile：新增 → Add Entity；移动/转向 → 0x23 + 0x51；受伤 → 0x22；消失 → 0x4B。
+    for (const mc_mob_view& v : views) {
+        auto it = g_mob_track.find(v.wire_id);
+        if (it == g_mob_track.end()) {
+            mc::net::WriteBuffer frame;
+            if (append_mob_spawn_frame(frame, v)) {
+                const std::uint64_t sent = broadcast_play_world_frame(frame);
+                log_net_hot("play mob SPAWN: wire=%u type=%d pos=(%.2f,%.2f,%.2f) hp=%.1f "
+                            "-> Add Entity(0x%X,type=%d) -> %llu player(s)",
+                            v.wire_id, v.net_type, v.x, v.y, v.z, v.health,
+                            static_cast<unsigned>(mc::net::kPlayClientboundAddEntity),
+                            v.net_type, static_cast<unsigned long long>(sent));
+            }
+            MobNetTrack tr{};
+            tr.x = v.x; tr.y = v.y; tr.z = v.z; tr.yaw = v.yaw; tr.flags = v.flags;
+            g_mob_track[v.wire_id] = tr;
+            continue;
+        }
+        MobNetTrack& tr = it->second;
+        const bool hurt_now = (v.flags & MC_MOB_FLAG_HURT) != 0U &&
+                              (tr.flags & MC_MOB_FLAG_HURT) == 0U;
+        if (hurt_now) {
+            mc::net::WriteBuffer frame;
+            mc::net::append_play_entity_status(frame, static_cast<std::int32_t>(v.wire_id), 2);
+            (void)broadcast_play_world_frame(frame);
+        }
+        const bool moved = std::fabs(v.x - tr.x) > 0.001 || std::fabs(v.y - tr.y) > 0.001 ||
+                           std::fabs(v.z - tr.z) > 0.001 || std::fabs(v.yaw - tr.yaw) > 2.0f;
+        if (moved) {
+            mc::net::WriteBuffer frame;
+            mc::net::append_play_sync_entity_position(
+                frame, static_cast<std::int32_t>(v.wire_id), v.x, v.y, v.z, 0.0, 0.0, 0.0,
+                v.yaw, v.pitch, (v.flags & MC_MOB_FLAG_ON_GROUND) != 0U);
+            mc::net::append_play_entity_head_rotation(
+                frame, static_cast<std::int32_t>(v.wire_id),
+                mc::net::play_pack_degrees(v.yaw));
+            (void)broadcast_play_world_frame(frame);
+            tr.x = v.x; tr.y = v.y; tr.z = v.z; tr.yaw = v.yaw;
+        }
+        tr.flags = v.flags;
+    }
+    for (auto it = g_mob_track.begin(); it != g_mob_track.end();) {
+        bool alive = false;
+        for (const mc_mob_view& v : views) {
+            if (v.wire_id == it->first) { alive = true; break; }
+        }
+        if (!alive) {
+            const std::int32_t id = static_cast<std::int32_t>(it->first);
+            mc::net::WriteBuffer frame;
+            mc::net::append_play_remove_entities(frame, &id, 1);
+            const std::uint64_t sent = broadcast_play_world_frame(frame);
+            log_net_hot("play mob REMOVE: wire=%d -> Remove Entities(0x%X) -> %llu player(s)",
+                        id, static_cast<unsigned>(mc::net::kPlayClientboundRemoveEntities),
+                        static_cast<unsigned long long>(sent));
+            it = g_mob_track.erase(it);
         } else {
             ++it;
         }
@@ -15191,6 +15565,23 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
     }
+    // round2 红石输入：世界时间（阳光传感器）+ 在线玩家坐标（压力板）。
+    // 下一 tick 的 host_blockupdates_tick → mc_redstone_tick_pump 消费这些值。
+    {
+        mc_redstone_set_day_time(mc_worldtime_day_time(world_time));
+        const std::vector<PlaySlotPtr> rs_slots = play_slots_snapshot_all();
+        double xs[256], ys[256], zs[256];
+        int n = 0;
+        for (const PlaySlotPtr& slot : rs_slots) {
+            if (!slot || slot->entity_id <= 0 || n >= 256) continue;
+            const PlayPosition pos = play_slot_position(slot);
+            xs[n] = pos.x;
+            ys[n] = pos.y;
+            zs[n] = pos.z;
+            ++n;
+        }
+        mc_redstone_set_entities(xs, ys, zs, n);
+    }
     play_furnace_tick();
     // P0（受伤血量同步）：上一 tick 真实伤害（HIT/KILL）→ 受害者 Set Health(0x66) +
     // Set Entity Data(0x61)。必须在 combat_net_tick 之前：上一 tick 的 EV_ENTITY_DAMAGE
@@ -15201,6 +15592,9 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     // 全部在宿主 tick 线程执行（itemdrop 侧车单写者 = 本线程）；无掉落物/无线上玩家时
     // 只做一次"空队列 + active=0"判断即返回（默认运行零额外成本、零输出）。
     itemdrop_net_tick();
+    // 生物子系统：AI/刷怪/近战攻击 → 玩家掉血/事件；mob 快照 → Add/Move/Hurt/Remove。
+    // 无 mob 时一次空判断即返回（默认运行零输出、零成本）。
+    mob_net_tick(world_time);
     // 事件生产者修复：真实客户端攻击实体（Use Entity 0x19）→ C++ 战斗结算 →
     // EV_ENTITY_DAMAGE 入环（下一行 jvm.tick 派发 EntityDamageEvent）。无攻击时零成本。
     combat_net_tick();

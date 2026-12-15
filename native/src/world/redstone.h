@@ -75,7 +75,11 @@ enum : uint32_t {
     MC_REDSTONE_KIND_PISTON_CHECK = 6u,   // 活塞 checkIfExtend（放置/QC/相邻更新）
     MC_REDSTONE_KIND_PISTON_WRITE = 7u,   // 活塞移动计划落盘（兜底排刻；计划表优先）
     MC_REDSTONE_KIND_LAMP_ON_CHECK = 8u,  // 灯放置后立即响应已存在信号（原版 getStateForPlacement lit）
-    MC_REDSTONE_KIND_HOPPER_CHECK = 9u    // 漏斗放置/被移动后重算 enabled（HopperBlock.onPlace/checkPoweredState）
+    MC_REDSTONE_KIND_HOPPER_CHECK = 9u,   // 漏斗放置/被移动后重算 enabled（HopperBlock.onPlace/checkPoweredState）
+    MC_REDSTONE_KIND_TORCH_TICK = 10u,    // 红石火把：反相 2 tick 延迟刻 / 烧毁 160 tick 恢复刻
+    MC_REDSTONE_KIND_DAYLIGHT_TICK = 11u, // 阳光传感器：每 20 tick 更新 power
+    MC_REDSTONE_KIND_PLATE_TICK = 12u,    // 压力板：实体踩踏/离开后重算 signal
+    MC_REDSTONE_KIND_TORCH_RECOVER = 13u  // 红石火把烧毁后 160 tick 恢复刻（与反相刻分开以免误认领）
 };
 
 // 安装红石规则（在 mc_world_updates_init + 火把支撑规则之后调用）。
@@ -121,6 +125,12 @@ typedef struct mc_redstone_stats {
     uint64_t interact_repeater; // 中继器右键调延迟次数
     uint64_t interact_comparator; // 比较器右键切模式次数
     uint32_t press_pending;     // 尚未被 tick 泵消费的按下登记数
+    // ---- round2（追加在末尾，保持既有字段偏移）----
+    uint64_t torch_toggles;     // 红石火把 lit 翻转次数（反相/烧毁）
+    uint64_t torch_burnouts;    // 红石火把烧毁次数（60 tick 内 8 次翻转）
+    uint64_t daylight_writes;   // 阳光传感器 power 写回次数
+    uint64_t plate_writes;      // 压力板状态写回次数
+    uint64_t interact_daylight; // 阳光传感器右键切 inverted 次数
 } mc_redstone_stats;
 void mc_redstone_stats_get(mc_redstone_stats* out);
 
@@ -156,6 +166,20 @@ void mc_redstone_on_world_change(int x, int y, int z, uint32_t old_state,
 //     由 mc_redstone_tick_pump 在 tick 线程消费后按同一逻辑排刻。
 void mc_redstone_notify_container_change(int x, int y, int z);
 void mc_redstone_queue_container_change(int x, int y, int z);
+
+// ---------------------------------------------------------------------------
+//  round2：宿主接线（tick 线程调用；未接线时保持默认值，不伪造）
+//    mc_redstone_set_day_time：每 tick 把 worldtime 的 day_time（0..23999，
+//      已取模）传进来；阳光传感器按 20 tick 节拍用该值更新 power。默认 0。
+//    mc_redstone_set_entities：每 tick 把在线玩家（或实体）坐标数组传入；
+//      压力板在 mc_redstone_tick_pump / 规则里按"同格水平距块心 <0.7、
+//      脚 y ∈ [块 y, 块 y+0.5)"计实体数并更新 pressed/power。最多 256 个。
+//      非线程安全：仅允许 tick 线程在 mc_redstone_tick_pump 之前调用
+//      （内部有 mutex，但请勿跨线程依赖顺序）。传 count=0 清空。
+// ---------------------------------------------------------------------------
+void mc_redstone_set_day_time(int64_t day_time);
+void mc_redstone_set_entities(const double* xs, const double* ys, const double* zs,
+                              int count);
 
 // 探针辅助：在给定坐标安全写入 state 并通知引擎 + 本模块（探针/测试用，返回 0 成功）。
 int mc_redstone_probe_set(struct mc_chunk_store* store, int x, int y, int z,
