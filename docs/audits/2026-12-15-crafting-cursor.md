@@ -62,3 +62,13 @@ crafting edit: slot=0 after=0/
 
 - `furnace_probe.py` 在集成版 check50 仍 **10/10 PASS**；修复了熔炉 tick 使 block-entity revision 前进后
   点击被 `revision` 相等条件误拒的问题（`sync_stored_window` 以 stateId 为门，revision 从权威块实体刷新）。
+
+## 4. 3x3 有序配方（铁镐）与空格匹配修复
+
+- 探针在 2x2 工作台（4 木板）之后继续用光标放置 3x3：`III / _S_ / _S_`
+  （3 铁锭 + 2 木棍）→ 结果槽出现 `iron_pickaxe ×1`，shift-click 取出后 5 格全部消耗，
+  成品进入背包（`build/crafting-probe/result.json`：**15/15 PASS**）。
+- 该用例暴露并修复了一个真实匹配 bug：`crafting_rules.cpp::shaped_match` 对配方中的**空格**
+  错误调用 `match_ing(empty, grid_cell)`，恒返回 false，导致所有带空位的 3x3 有序配方
+  （铁镐/剑/斧等）无法合成；现在空格要求网格对应格也为空，2x2 无空格配方保持通过。
+- 复现：`python -B tools/server-bench/crafting_probe.py --host build/lite-host/check59-fabric/final/mcchajian_host.exe --region J:/MC-chajian/fixtures/world-20261209/region --out build/crafting-probe --seconds 55`

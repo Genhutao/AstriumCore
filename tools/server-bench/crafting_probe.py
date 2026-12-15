@@ -176,6 +176,49 @@ def main() -> int:
                 result['checks']['shaped_result_to_player'] = (
                     slots4.get(0, (0, 0))[0] != table and
                     any(slots4.get(s, (0, 0))[0] == table for s in range(10, 46)))
+
+                # Shaped 3x3 recipe: iron pickaxe = III / _S_ / _S_ via cursor right-clicks.
+                ingot = item_id('IRON_INGOT')
+                stick = item_id('STICK')
+                pick = item_id('IRON_PICKAXE')
+                bot.creative_slot(37, 3, ingot)
+                bot.creative_slot(38, 2, stick)
+                time.sleep(0.45)
+                ci5, slots5 = latest_content(bot, 0)
+                state = ci5['state']
+                click(bot, wid, state, 38, 0, 0)  # pick up 3 iron ingots (hotbar1 -> window 38)
+                time.sleep(0.45)
+                ci5, slots5 = latest_content(bot, 0)
+                state = ci5['state']
+                for gslot in (1, 2, 3):
+                    click(bot, wid, state, gslot, 1, 0)
+                    time.sleep(0.4)
+                    ci5, slots5 = latest_content(bot, 0)
+                    state = ci5['state']
+                click(bot, wid, state, 39, 0, 0)  # pick up 2 sticks (hotbar2 -> window 39)
+                time.sleep(0.45)
+                ci5, slots5 = latest_content(bot, 0)
+                state = ci5['state']
+                for gslot in (5, 8):
+                    click(bot, wid, state, gslot, 1, 0)
+                    time.sleep(0.4)
+                    ci5, slots5 = latest_content(bot, 0)
+                    state = ci5['state']
+                result['scenes'] = result.get('scenes', {})
+                result['scenes']['grid_3x3'] = {k: v for k, v in slots5.items() if v[1]}
+                result['checks']['shaped_3x3_grid_placed'] = all(
+                    slots5.get(g, (0, 0))[0] in (ingot, stick) for g in (1, 2, 3, 5, 8))
+                result['checks']['shaped_3x3_result_pickaxe'] = (
+                    slots5.get(0) == (pick, 1))
+                click(bot, wid, state, 0, 0, 1)  # shift-click result
+                time.sleep(0.9)
+                ci6, slots6 = latest_content(bot, 0)
+                result['after_3x3_take_nonempty'] = {k: v for k, v in slots6.items() if v[1]}
+                result['checks']['shaped_3x3_grid_consumed'] = all(
+                    slots6.get(g, (0, 0))[0] not in (ingot, stick) for g in (1, 2, 3, 5, 8))
+                result['checks']['shaped_3x3_result_to_player'] = (
+                    slots6.get(0, (0, 0))[0] != pick and
+                    any(slots6.get(s, (0, 0))[0] == pick for s in range(10, 46)))
         bot.close()
         bot = None
     finally:

@@ -307,6 +307,144 @@
       "method": "aliases",
       "value": "return List.of();",
       "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/BanCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/BanIpCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/BanListCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/EffectCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/EnchantCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/FillCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/KickCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/OperatorCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/PardonCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/PardonIpCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/PluginsCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/ReloadCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SaveAllCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/SetBlockCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/StopCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/TellrawCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/VersionCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/WhitelistCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表）；命令名本身由注册表注册，不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/mod/FabricLoaderBridge.java",
+      "method": "getEntrypointContainers",
+      "value": "return Collections.emptyList();",
+      "justification": "Fabric Loader API 镜像：入口点容器由 ModLoader 直接按 metadata 调度；此 API 调用返回空列表（已知兼容层限制：不逐个构造 EntrypointContainer 代理），登记为已知项而非真实语义。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/mod/FabricLoaderBridge.java",
+      "method": "getEntrypoints",
+      "value": "return Collections.emptyList();",
+      "justification": "Fabric Loader API 镜像：入口点由 ModLoader 直接调度；此镜像方法返回空列表（已知兼容层限制），登记为已知项。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/mod/FabricLoaderBridge.java",
+      "method": "emptyList",
+      "value": "return Collections.emptyList();",
+      "justification": "Loader API 代理的契约默认：无数据源/可选列表时返回空表；调用方按“无元素”处理，登记为已知兼容层默认。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/mod/FabricLoaderBridge.java",
+      "method": "emptyOptional",
+      "value": "return Optional.empty();",
+      "justification": "Loader API 代理的契约默认：可选值缺失返回 Optional.empty()；登记为已知默认。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/mod/FabricLoaderBridge.java",
+      "method": "emptyCollection",
+      "value": "return Collections.emptyList();",
+      "justification": "Loader API 代理的契约默认：无集合数据返回空表；登记为已知默认。"
     }
   ],
   "empty_impls": [
@@ -448,6 +586,49 @@
         "astrium_player_move(PlaySlotPtr&,double,double,double)"
       ],
       "justification": "逐条复核：该空实现是接口契约允许的空操作（无副作用、无返回值），登记为已知项。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/advancement/AdvancementDefinitions.java",
+      "signatures": [
+        "CriterionTarget(Definition,String)"
+      ],
+      "justification": "java record 的规范构造器仅做字段赋值（编译期生成形态），不是空实现/静默假值；登记为数据载体。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/bukkit/WorldBorderSavedData.java",
+      "signatures": [
+        "Settings(double,double,double,double,long,int,int,double,double)"
+      ],
+      "justification": "java record 的规范构造器仅做字段赋值（编译期生成形态），不是空实现/静默假值；登记为数据载体。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/inventory/ContainerStackCodec.java",
+      "signatures": [
+        "Prototype(int,int,int,int,boolean,boolean)"
+      ],
+      "justification": "java record 的规范构造器仅做字段赋值（编译期生成形态），不是空实现/静默假值；登记为数据载体。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/player/PlayerProgression.java",
+      "signatures": [
+        "WorldProgression(Path,AdvancementService,Map<Material,String>)"
+      ],
+      "justification": "java record 的规范构造器仅做字段赋值（编译期生成形态），不是空实现/静默假值；登记为数据载体。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/player/PlayerRegistry.java",
+      "signatures": [
+        "AdvancementDefinition(String,String,List<String>)"
+      ],
+      "justification": "java record 的规范构造器仅做字段赋值（编译期生成形态），不是空实现/静默假值；登记为数据载体。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/recipe/RecipeBookWire.java",
+      "signatures": [
+        "Display(int,int,List<String>,byte[],int)",
+        "Entry(Display,boolean)"
+      ],
+      "justification": "java record 的规范构造器仅做字段赋值（编译期生成形态），不是空实现/静默假值；登记为数据载体。"
     }
   ]
 }

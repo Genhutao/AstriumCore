@@ -130,7 +130,12 @@ bool shaped_match(const Shaped& recipe, const char* const grid[9], int mirror) {
                     int pc = c - col0;
                     if (mirror != 0) pc = recipe.w - 1 - pc;
                     const Ingredient& ing = recipe.cell[pr * 3 + pc];
-                    if (!match_ing(ing, item)) ok = false;
+                    if (ing.empty()) {
+                        // Pattern space: the grid cell must also be empty.
+                        if (item != nullptr && item[0] != '\0') ok = false;
+                    } else if (!match_ing(ing, item)) {
+                        ok = false;
+                    }
                 }
             }
             if (ok) return true;
