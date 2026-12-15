@@ -91,7 +91,26 @@ public final class MixinDispatch {
     /** Invokes an {@code @Inject} handler with its {@link CallbackInfo}. */
     public static void invoke(int id, CallbackInfo callbackInfo) {
         Handler handler = handler(id);
-        Object[] args = handler.method.getParameterCount() == 0 ? NO_ARGS : new Object[] {callbackInfo};
+        Object[] args = NO_ARGS;
+        if (handler.method.getParameterCount() > 0) {
+            Class<?> paramType = handler.method.getParameterTypes()[0];
+            Object argument = callbackInfo;
+            if (!paramType.isInstance(callbackInfo)) {
+                // 真实 Sponge 注解 handler 的 CallbackInfo 参数：用 SpongeApiClassLoader 生成的
+                // 适配器包装自研 CallbackInfo（cancel()/isCancelled() 委托回同一个状态对象）。
+                try {
+                    java.lang.reflect.Constructor<?> ctor =
+                            paramType.getConstructor(CallbackInfo.class);
+                    ctor.setAccessible(true);
+                    argument = ctor.newInstance(callbackInfo);
+                } catch (ReflectiveOperationException e) {
+                    throw new MixinException("cannot adapt CallbackInfo for mixin handler "
+                            + handler.mixinFqn + "#" + handler.handlerName + " (param "
+                            + paramType.getName() + "): " + e, e);
+                }
+            }
+            args = new Object[] {argument};
+        }
         try {
             handler.method.invoke(handler.instance, args);
         } catch (InvocationTargetException e) {

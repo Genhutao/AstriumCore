@@ -35,8 +35,16 @@ import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
  */
 public final class MixinScanner {
 
-    /** Annotation package descriptor prefix. */
+    /** Annotation package descriptor prefix（本运行时自研注解）。 */
     private static final String PKG = "Lcom/mcchajian/rt/mixin/annotation/";
+    /**
+     * 真实 SpongePowered Mixin 注解前缀。真实模组（Fabric API / 重型模组）用
+     * {@code org.spongepowered.asm.mixin.*}，不是本运行时自研注解；扫描器两者都认，
+     * 但 Sponge 注解里超出本运行时支持子集的部分按 {@link UnsupportedMixinFeatureException}
+     * 抛出，由 {@code MixinRegistry} 降级为"跳过该 mixin 并记录原因"（不阻塞模组加载）。
+     */
+    private static final String SPONGE_PKG = "Lorg/spongepowered/asm/mixin/";
+    private static final String SPONGE_SUB = "Lorg/spongepowered/asm/mixin/injection/";
 
     static final String DESC_MIXIN = PKG + "Mixin;";
     static final String DESC_INJECT = PKG + "Inject;";
@@ -47,6 +55,16 @@ public final class MixinScanner {
     static final String DESC_OVERWRITE = PKG + "Overwrite;";
     static final String DESC_MODIFY_ARG = PKG + "ModifyArg;";
     static final String DESC_MODIFY_CONSTANT = PKG + "ModifyConstant;";
+
+    static final String SPONGE_MIXIN = SPONGE_PKG + "Mixin;";
+    static final String SPONGE_INJECT = SPONGE_SUB + "Inject;";
+    static final String SPONGE_AT = SPONGE_SUB + "At;";
+    static final String SPONGE_SHADOW = SPONGE_PKG + "Shadow;";
+    static final String SPONGE_MODIFY_VARIABLE = SPONGE_SUB + "ModifyVariable;";
+    static final String SPONGE_CALLBACK_INFO =
+            "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
+    static final String SPONGE_CALLBACK_INFO_RETURNABLE =
+            "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;";
 
     /** Runtime CallbackInfo descriptor used for handler signature validation. */
     static final String CALLBACK_INFO_DESC = "Lcom/mcchajian/rt/mixin/CallbackInfo;";
@@ -90,6 +108,7 @@ public final class MixinScanner {
         private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
 
         private Collector classMixin;
+        private boolean spongeMixin;
         private MixinInfo result;
 
         Scan(String mixinFqn, String sourceEntry, int defaultRequire) {
@@ -112,7 +131,12 @@ public final class MixinScanner {
                 classMixin = new Collector();
                 return classMixin;
             }
-            if (descriptor.startsWith(PKG)) {
+            if (SPONGE_MIXIN.equals(descriptor)) {
+                spongeMixin = true;
+                classMixin = new Collector();
+                return classMixin;
+            }
+            if (descriptor.startsWith(PKG) || descriptor.startsWith(SPONGE_PKG)) {
                 throw unsupportedAnnotation(descriptor, "class " + mixinFqn);
             }
             return null;
@@ -126,11 +150,11 @@ public final class MixinScanner {
 
                 @Override
                 public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
-                    if (DESC_SHADOW.equals(annotationDesc)) {
+                    if (DESC_SHADOW.equals(annotationDesc) || SPONGE_SHADOW.equals(annotationDesc)) {
                         shadow = new Collector();
                         return shadow;
                     }
-                    if (annotationDesc.startsWith(PKG)) {
+                    if (annotationDesc.startsWith(PKG) || annotationDesc.startsWith(SPONGE_PKG)) {
                         throw unsupportedAnnotation(annotationDesc, "field " + mixinFqn + "#" + name);
                     }
                     return null;
@@ -158,15 +182,16 @@ public final class MixinScanner {
                 @Override
                 public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
                     String location = "method " + mixinFqn + "#" + name + descriptor;
-                    if (DESC_INJECT.equals(annotationDesc)) {
+                    if (DESC_INJECT.equals(annotationDesc) || SPONGE_INJECT.equals(annotationDesc)) {
                         inject = new Collector();
                         return inject;
                     }
-                    if (DESC_MODIFY_VARIABLE.equals(annotationDesc)) {
+                    if (DESC_MODIFY_VARIABLE.equals(annotationDesc)
+                            || SPONGE_MODIFY_VARIABLE.equals(annotationDesc)) {
                         modifyVariable = new Collector();
                         return modifyVariable;
                     }
-                    if (DESC_SHADOW.equals(annotationDesc)) {
+                    if (DESC_SHADOW.equals(annotationDesc) || SPONGE_SHADOW.equals(annotationDesc)) {
                         shadow = new Collector();
                         return shadow;
                     }
@@ -187,6 +212,12 @@ public final class MixinScanner {
                                 "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
                     }
                     if (annotationDesc.startsWith(PKG)) {
+                        throw unsupportedAnnotation(annotationDesc, location);
+                    }
+                    // 真实 Sponge 注解：@Redirect/@Overwrite/@ModifyArg/@ModifyConstant/@Accessor/
+                    // @Invoker/@Unique/@Final/... 均超出当前支持子集 → 抛可识别异常，由注册层
+                    // 按"跳过该 mixin + 记录原因"处理（不阻塞模组加载）。
+                    if (annotationDesc.startsWith(SPONGE_PKG)) {
                         throw unsupportedAnnotation(annotationDesc, location);
                     }
                     return null;
@@ -218,7 +249,7 @@ public final class MixinScanner {
             }
             Map<String, Object> values = classMixin.values();
             int priority = intValue(values.get("priority"), 1000);
-            if (priority != 1000) {
+            if (priority != 1000 && !spongeMixin) {
                 throw new UnsupportedMixinFeatureException("@Mixin.priority",
                         "class " + mixinFqn,
                         "only the default priority 1000 is supported in v1 (got " + priority
@@ -229,15 +260,18 @@ public final class MixinScanner {
                 throw new MixinException("mixin class " + mixinFqn
                         + " declares no target class (@Mixin value/targets is empty)");
             }
-            result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows);
+            result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
+                    spongeMixin);
         }
 
         // -------------------------------------------------------------- builders
 
         private InjectSpec buildInject(String handlerName, String handlerDesc,
                                        Map<String, Object> values, String location) {
-            String methodName = singleMethodPattern(values.get("method"), "@Inject.method", location);
-            String methodDesc = singleDescriptor(values.get("desc"), "@Inject.desc", location);
+            String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
+                    "@Inject", location);
+            String methodName = methodRef[0];
+            String methodDesc = methodRef[1];
             String at = singleAt(values.get("at"), false, "@Inject.at", location);
             boolean cancellable = boolValue(values.get("cancellable"), false);
             int require = intValue(values.get("require"), -1);
@@ -259,8 +293,10 @@ public final class MixinScanner {
 
         private ModifyVariableSpec buildModifyVariable(String handlerName, String handlerDesc,
                                                        Map<String, Object> values, String location) {
-            String methodName = singleMethodPattern(values.get("method"), "@ModifyVariable.method", location);
-            String methodDesc = singleDescriptor(values.get("desc"), "@ModifyVariable.desc", location);
+            String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
+                    "@ModifyVariable", location);
+            String methodName = methodRef[0];
+            String methodDesc = methodRef[1];
             String at = singleAt(values.get("at"), true, "@ModifyVariable.at", location);
             int index = intValue(values.get("index"), -1);
             int ordinal = intValue(values.get("ordinal"), -1);
@@ -290,7 +326,7 @@ public final class MixinScanner {
         }
 
         private String singleAt(Object value, boolean headOnly, String what, String location) {
-            List<Object> ats = listValue(value);
+            List<Object> ats = listOrSingle(value);
             if (ats.isEmpty()) {
                 throw new MixinException(what + " is required at " + location);
             }
@@ -335,32 +371,55 @@ public final class MixinScanner {
             return upper;
         }
 
-        private String singleMethodPattern(Object value, String what, String location) {
-            List<Object> methods = listValue(value);
+        /**
+         * 解析 {@code method}/{@code desc}：兼容 Mixin 的三种写法——{@code method="foo"} +
+         * {@code desc="()V"}、{@code method="foo()V"}（Sponge 常见内联描述符）、
+         * {@code method="*"}（任意方法，可再按 desc 过滤）。
+         */
+        private String[] methodAndDesc(Object methodValue, Object descValue, String what,
+                                       String location) {
+            List<Object> methods = listOrSingle(methodValue);
             if (methods.isEmpty()) {
-                throw new MixinException(what + " is required at " + location);
+                throw new MixinException(what + ".method is required at " + location);
             }
             if (methods.size() != 1) {
-                throw new UnsupportedMixinFeatureException(what, location,
+                throw new UnsupportedMixinFeatureException(what + ".method", location,
                         "v1 supports exactly one target method name (got " + methods.size() + ")");
             }
-            String name = stringValue(methods.get(0));
-            if (name == null || name.isEmpty()) {
-                throw new MixinException(what + ": empty method name at " + location);
+            String token = stringValue(methods.get(0));
+            if (token == null || token.isEmpty()) {
+                throw new MixinException(what + ".method: empty method name at " + location);
             }
-            if (name.indexOf('(') >= 0) {
-                throw new UnsupportedMixinFeatureException(what + "(\"" + name + "\")", location,
-                        "descriptor syntax in method() is not supported in v1; use method() + desc()");
+            String name = token;
+            String inlineDesc = "";
+            int paren = token.indexOf('(');
+            if (paren >= 0) {
+                name = token.substring(0, paren).trim();
+                inlineDesc = token.substring(paren);
+                try {
+                    Type.getMethodType(inlineDesc);
+                } catch (IllegalArgumentException e) {
+                    throw new MixinException(what + ".method: invalid inline descriptor '" + token
+                            + "' at " + location);
+                }
+            }
+            if (name.isEmpty()) {
+                throw new MixinException(what + ".method: empty method name at " + location);
             }
             if (name.indexOf('*') >= 0 && !"*".equals(name)) {
-                throw new UnsupportedMixinFeatureException(what + "(\"" + name + "\")", location,
-                        "wildcard method patterns are not implemented in v1");
+                throw new UnsupportedMixinFeatureException(what + ".method(\"" + token + "\")", location,
+                        "partial wildcard method patterns are not implemented in v1");
             }
-            return name;
+            String explicit = singleDescriptor(descValue, what + ".desc", location);
+            if (!inlineDesc.isEmpty() && !explicit.isEmpty() && !inlineDesc.equals(explicit)) {
+                throw new UnsupportedMixinFeatureException(what + ".method(\"" + token + "\")", location,
+                        "inline descriptor conflicts with explicit desc()");
+            }
+            return new String[] {name, inlineDesc.isEmpty() ? explicit : inlineDesc};
         }
 
         private String singleDescriptor(Object value, String what, String location) {
-            List<Object> descs = listValue(value);
+            List<Object> descs = listOrSingle(value);
             if (descs.isEmpty()) {
                 return "";
             }
@@ -394,8 +453,19 @@ public final class MixinScanner {
             if (args.length == 1 && CALLBACK_INFO_DESC.equals(args[0].getDescriptor())) {
                 return;
             }
+            if (args.length == 1 && SPONGE_CALLBACK_INFO.equals(args[0].getDescriptor())) {
+                // 真实 Sponge 注解 handler：运行时用 SpongeApiClassLoader 的 CallbackInfo 适配器
+                // 包装自研 CallbackInfo 传入（cancel()/isCancelled() 语义一致）。
+                return;
+            }
+            if (args.length == 1 && SPONGE_CALLBACK_INFO_RETURNABLE.equals(args[0].getDescriptor())) {
+                throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable", location,
+                        "return-value override via CallbackInfoReturnable is not implemented; "
+                                + "use a void target (@Inject at HEAD/RETURN with CallbackInfo)");
+            }
             throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
-                    "v1 supports ()V or (" + CALLBACK_INFO_DESC + ")V, got " + handlerDesc);
+                    "v1 supports ()V, (" + CALLBACK_INFO_DESC + ")V or (" + SPONGE_CALLBACK_INFO
+                            + ")V, got " + handlerDesc);
         }
 
         private void validateModifyVariableHandler(String handlerDesc, String location) {
@@ -536,6 +606,21 @@ public final class MixinScanner {
             return map;
         }
         throw new MixinException(what + ": malformed nested annotation at " + location);
+    }
+
+    /** 类数组注解值：ASM 对单值/数组的访问方式不同（{@code visitAnnotation} vs {@code visitArray}）。 */
+    private static List<Object> listOrSingle(Object value) {
+        if (value == null) {
+            return new ArrayList<Object>(0);
+        }
+        if (value instanceof List) {
+            @SuppressWarnings("unchecked")
+            List<Object> list = (List<Object>) value;
+            return list;
+        }
+        List<Object> single = new ArrayList<Object>(1);
+        single.add(value);
+        return single;
     }
 
     private static List<Object> listValue(Object value) {

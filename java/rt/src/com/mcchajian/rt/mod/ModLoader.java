@@ -74,8 +74,16 @@ public final class ModLoader {
     /** 单测/调试覆盖：MC 版本。 */
     public static final String PROP_MC_VERSION = "mcchajian.mc.version";
 
-    /** 本实现提供的 Fabric Loader 版本（depends.fabricloader 校验用）。 */
-    public static final String FABRIC_LOADER_VERSION = "0.16.9";
+    /**
+     * 本实现提供的 Fabric Loader 版本（depends.fabricloader 校验用）。
+     *
+     * <p>真实 1.21.11 模组 / Fabric API 0.141.7 的 {@code fabric.mod.json} 最高要求
+     * {@code fabricloader >=0.19.5}（heavy pack 中 graveyard 4.0.0 实测要求；Fabric API 本身要求
+     * {@code >=0.17.3}）。这里声明 0.19.5，并同步补齐 Loader API 面（{@code net.fabricmc.loader.api.*} /
+     * {@code net.fabricmc.loader.impl.*}）与真实 Fabric API 模块加载能力——版本号只是准入条件，
+     * 不是兼容性本身。</p>
+     */
+    public static final String FABRIC_LOADER_VERSION = "0.19.5";
     /** 本实现提供的 Forge 版本（mods.toml loaderVersion / depends.forge 校验用）。 */
     public static final String FORGE_LOADER_VERSION = "61.0.0";
     /** 本实现提供的 NeoForge 版本。 */
@@ -112,12 +120,18 @@ public final class ModLoader {
     /** 命名空间 -> Fabric API 最小面类加载器（P2-02；按需创建，仅在该命名空间有模组时）。 */
     private static final Map<ShadowNamespace.Kind, FabricApiClassLoader> API_LOADERS =
             new LinkedHashMap<ShadowNamespace.Kind, FabricApiClassLoader>();
+    /** 命名空间 -> Fabric Loader API 面类加载器（net.fabricmc.api/loader.* 按需合成）。 */
+    private static final Map<ShadowNamespace.Kind, FabricLoaderApiClassLoader> LOADER_API_LOADERS =
+            new LinkedHashMap<ShadowNamespace.Kind, FabricLoaderApiClassLoader>();
     private static Path modsDir;
     private static ModDiscoverer.Discovery discovery;
     private static int parsedMods;
     private static int skippedMods;
     private static boolean started;
     private static boolean loadAttempted;
+    private static boolean accessWidenersLoaded;
+    /** 模组共享 classloader（主命名空间）：入口点执行期间作为线程上下文 classloader。 */
+    private static ModClassLoader sharedPrimaryLoader;
     private static final Map<Path, Boolean> JAR_MIXIN_CACHE = new LinkedHashMap<Path, Boolean>();
     private static final Map<Path, List<AnnotationScanner.ModClass>> MOD_CLASS_CACHE =
             new LinkedHashMap<Path, List<AnnotationScanner.ModClass>>();
@@ -147,10 +161,13 @@ public final class ModLoader {
     private static final class Entrypoint {
         final String className;
         final String methodName;
+        /** true = 元数据写成 Class::method 的显式方法引用（可为 static，无需构造实例）。 */
+        final boolean explicitMethod;
 
-        Entrypoint(final String className, final String methodName) {
+        Entrypoint(final String className, final String methodName, final boolean explicitMethod) {
             this.className = className;
             this.methodName = methodName;
+            this.explicitMethod = explicitMethod;
         }
     }
 
@@ -262,6 +279,14 @@ public final class ModLoader {
                 started = false;
                 return 0;
             }
+            // 宿主 JNI bind_shadow 的 FindClass 会先初始化 ShadowDispatch，早于 RegisterNatives，
+            // 导致生成类把 NATIVE_READY 固化为 false（实测 check39/55/新表宿主均复现）。
+            // 在模组类加载/入口点执行前，仅当 native 表指纹与 Java 侧完全一致时修复绑定状态。
+            final String dispatchRepair =
+                    com.mcchajian.rt.mixin.RealShadowRuntime.repairDispatchBinding();
+            if (dispatchRepair != null) {
+                System.out.println(PREFIX + "dispatch-binding " + dispatchRepair);
+            }
             discoverDir(modsDir);
             final int loaded = loadAll();
             final int initialized = initializeAll();
@@ -344,17 +369,27 @@ public final class ModLoader {
                 NS_BY_MOD.put(id, namespaceOfJar(meta.jar));
             }
         }
-        final Map<String, List<String>> fabricGroups = fabricLoaderGroups();
         ensureExtraNamespaceLayers();
         createFabricApiLoaders();
+        configureFabricLoaderBridge();
 
         if (anyMixinConfigs()) {
             loadMixins();
+        } else {
+            loadAccessWideners();
+            printAccessWidenerNotes();
         }
         propagateFailures();
 
+        // 真实 Fabric 语义：全部模组由同一套加载器可见（同一个 Knot classloader），模组之间
+        // 可以直接引用依赖模组的类（geckolib / cardinal-components / architectury 等）。
+        // 旧实现 per-mod 隔离导致依赖模组的类不可见；这里按命名空间建一个共享加载器：
+        //   ModClassLoader(全部激活 jar) -> FabricApiClassLoader(合成面兜底) ->
+        //   FabricLoaderApiClassLoader(Loader API) -> ShadowClassLoader(影子树)
+        // 真实 Fabric API 模块 jar 在同一共享加载器的 URL 里，ModClassLoader 对
+        // net.fabricmc.fabric.* 采用 child-first，保证真实 API 类优先于旧的合成面。
         int loaded = 0;
-        final Map<List<String>, ModClassLoader> groupLoaders = new IdentityHashMap<>();
+        final Map<ShadowNamespace.Kind, ModClassLoader> shared = new LinkedHashMap<>();
         for (String id : ORDER) {
             if (FAILURES.containsKey(id)) {
                 continue;
@@ -365,31 +400,36 @@ public final class ModLoader {
             }
             try {
                 final ShadowNamespace.Kind ns = namespaceOf(id);
-                final ClassLoader parent;
-                if (ns == ShadowNamespace.Kind.NAMED) {
-                    parent = mixinBinder != null
-                            ? mixinBinder.shadowLoader() : ModLoader.class.getClassLoader();
-                } else {
-                    parent = shadowLayers != null && shadowLayers.rootOf(ns) != null
-                            && BINDERS.containsKey(ns)
-                            ? BINDERS.get(ns).shadowLoader()
-                            : ModLoader.class.getClassLoader();
-                }
-                final FabricApiClassLoader apiLoader = API_LOADERS.get(ns);
-                final ClassLoader effectiveParent = apiLoader != null ? apiLoader : parent;
-                final List<String> group = fabricGroups.get(id);
-                ModClassLoader loader = group == null ? null : groupLoaders.get(group);
+                ModClassLoader loader = shared.get(ns);
                 if (loader == null) {
                     final List<URL> urls = new ArrayList<URL>();
-                    for (String member : group == null ? List.of(id) : group) {
-                        if (!FAILURES.containsKey(member)) {
-                            urls.add(byId(member).jar.toUri().toURL());
+                    for (String member : ORDER) {
+                        if (FAILURES.containsKey(member)) {
+                            continue;
                         }
+                        // 命名空间只约束"引用 Minecraft 类的模组"；纯 Java 库（无 net/minecraft
+                        // 引用，如 night-config / typetools / quilt-parsers）命名空间探测为 named，
+                        // 但必须对所有命名空间的模组可见（terrablender 的 nightconfig 实测）。
+                        if (namespaceOf(member) != ns && !isPureLibrary(byId(member).jar)) {
+                            continue;
+                        }
+                        urls.add(byId(member).jar.toUri().toURL());
                     }
-                    loader = new ModClassLoader(urls.toArray(URL[]::new), effectiveParent, id);
-                    if (group != null) {
-                        groupLoaders.put(group, loader);
+                    final ClassLoader parent;
+                    if (API_LOADERS.containsKey(ns)) {
+                        parent = API_LOADERS.get(ns);
+                    } else if (ns == ShadowNamespace.Kind.NAMED && mixinBinder != null) {
+                        parent = mixinBinder.shadowLoader();
+                    } else if (BINDERS.containsKey(ns)) {
+                        parent = BINDERS.get(ns).shadowLoader();
+                    } else {
+                        parent = ModLoader.class.getClassLoader();
                     }
+                    loader = new ModClassLoader(urls.toArray(URL[]::new), parent,
+                            "shared-" + ns.suffix());
+                    shared.put(ns, loader);
+                    System.out.println(PREFIX + "classloader ns=" + ns.suffix() + " jars=" + urls.size()
+                            + " parent=" + parent.getClass().getSimpleName());
                 }
                 final LoadedMod loadedMod = new LoadedMod(meta, loader);
                 LOADED.put(id, loadedMod);
@@ -399,6 +439,17 @@ public final class ModLoader {
                         + " deps=" + meta.depends.keySet());
             } catch (Throwable t) {
                 failMod(id, "创建 class loader 失败: " + describe(t));
+            }
+        }
+        // 入口点执行期把线程上下文 classloader 切到模组共享 loader：真实模组/库用
+        // ServiceLoader.load(...)（TCCL）读取自己 jar 的 META-INF/services（geckolib 实测）。
+        if (!shared.isEmpty()) {
+            sharedPrimaryLoader = shared.get(ShadowNamespace.Kind.INTERMEDIARY);
+            if (sharedPrimaryLoader == null) {
+                sharedPrimaryLoader = shared.get(ShadowNamespace.Kind.NAMED);
+            }
+            if (sharedPrimaryLoader == null) {
+                sharedPrimaryLoader = shared.values().iterator().next();
             }
         }
         propagateFailures();
@@ -419,6 +470,12 @@ public final class ModLoader {
      */
     public static synchronized int initializeAll() {
         int initialized = 0;
+        // 真实模组/库通过 ServiceLoader.load(...)（线程上下文 classloader）读取自身
+        // META-INF/services；入口点执行期把 TCCL 切到模组共享 loader（结束后恢复）。
+        final ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
+        if (sharedPrimaryLoader != null) {
+            Thread.currentThread().setContextClassLoader(sharedPrimaryLoader);
+        }
         // ---- 阶段 A：构造（Forge 家族只构造；Fabric 入口点在这里执行，保持原有顺序/输出）----
         for (String id : ORDER) {
             if (FAILURES.containsKey(id)) {
@@ -492,7 +549,76 @@ public final class ModLoader {
         // ChatBridge / 伤害·破块派发）使用。只有真的加载了 Fabric 模组才解析（默认零开销）。
         FabricEventHooks.refresh();
         printFabricHooks();
+        printCompatStubSummary();
+        Thread.currentThread().setContextClassLoader(previousTccl);
         return initialized;
+    }
+
+    /**
+     * init-safe 兼容桩证据行（仅启用时输出）：逐条列出被重写的方法（最多 12 条），并明确标注这是
+     * 非真实 MC 语义的 init-only 兜底，防止把"初始化跑通"误读为真实方块/注册表语义。
+     */
+    private static void printCompatStubSummary() {
+        // 真实 Java 值语义改写（strict 与 init-safe 共用；不是占位桩）：无论哪种模式都输出证据行。
+        final int realMethods = com.mcchajian.rt.mixin.RealShadowSemantics.rewrittenMethods();
+        if (realMethods > 0) {
+            final StringBuilder detail = new StringBuilder();
+            for (java.util.Map.Entry<String, Integer> e
+                    : com.mcchajian.rt.mixin.RealShadowSemantics.rewrittenByClass().entrySet()) {
+                if (detail.length() > 0) {
+                    detail.append(',');
+                }
+                detail.append(e.getKey()).append('(').append(e.getValue()).append(')');
+            }
+            System.out.println(PREFIX + "real-semantics rewritten-methods=" + realMethods
+                    + " classes="
+                    + com.mcchajian.rt.mixin.RealShadowSemantics.rewrittenClasses()
+                    + " classes-detail=" + detail
+                    + "（真实 Java 值语义：Identifier/Component/Registry/ResourceKey；非占位桩）");
+        }
+        if (!com.mcchajian.rt.mixin.CompatStubs.enabled()) {
+            return;
+        }
+        final int methods = com.mcchajian.rt.mixin.CompatStubs.rewrittenMethods();
+        final int classes = com.mcchajian.rt.mixin.CompatStubs.rewrittenClasses();
+        System.out.println(PREFIX + "compat-stub init-safe rewritten-methods=" + methods
+                + " classes=" + classes
+                + "（init-only 兜底，非真实 Minecraft 实现；-Dmcchajian.compat.initstubs=0 可关闭）");
+        final List<String> rewritten = com.mcchajian.rt.mixin.CompatStubs.rewritten();
+        for (int i = 0; i < Math.min(12, rewritten.size()); i++) {
+            System.out.println(PREFIX + "compat-stub method=" + rewritten.get(i));
+        }
+        final int placeholders = com.mcchajian.rt.mixin.InitSafeConstructors.injected();
+        if (placeholders > 0) {
+            System.out.println(PREFIX + "compat-stub init-safe placeholder-ctors=" + placeholders
+                    + "（init-only：缺失的 MC 带参构造器以占位对象代替；非真实 MC 语义）");
+            final List<String> ctorDetails =
+                    com.mcchajian.rt.mixin.InitSafeConstructors.injectedDetails();
+            for (int i = 0; i < Math.min(12, ctorDetails.size()); i++) {
+                System.out.println(PREFIX + "compat-stub ctor=" + ctorDetails.get(i) + " init-only");
+            }
+        }
+        final List<String> fieldPlaceholders =
+                com.mcchajian.rt.mixin.RealShadowRuntime.placeholderFieldsUsed();
+        if (!fieldPlaceholders.isEmpty()) {
+            System.out.println(PREFIX + "compat-stub init-safe placeholder-fields="
+                    + fieldPlaceholders.size()
+                    + "（init-only：影子树里恒 null 的 MC 静态常量按声明类型构造占位对象；非真实 MC 语义）");
+            for (int i = 0; i < Math.min(12, fieldPlaceholders.size()); i++) {
+                System.out.println(PREFIX + "compat-stub field=" + fieldPlaceholders.get(i)
+                        + " init-only");
+            }
+        }
+        final List<String> codecFields =
+                com.mcchajian.rt.mixin.RealShadowRuntime.codecPlaceholdersUsed();
+        if (!codecFields.isEmpty()) {
+            System.out.println(PREFIX + "compat-stub init-safe placeholder-codecs="
+                    + codecFields.size()
+                    + "（init-only：Codec 静态常量为 DFU unit(null) 占位，仅保证构造期链式调用；非真实编解码语义）");
+            for (int i = 0; i < Math.min(12, codecFields.size()); i++) {
+                System.out.println(PREFIX + "compat-stub codec=" + codecFields.get(i) + " init-only");
+            }
+        }
     }
 
     /** Fabric 事件面接线证据行（只有真的加载了 Fabric 模组时才打印）。 */
@@ -732,6 +858,18 @@ public final class ModLoader {
             return cached.booleanValue();
         }
         boolean found = false;
+        // 真实模组的配置文件名不一定是 *.mixins.json（例如 prefab.mixins.fabric.json）：
+        // 以 fabric.mod.json / mods.toml 里声明的 mixin 配置为准；只有未声明时才回退文件名扫描。
+        for (ModMetadata mod : ACTIVE_MODS) {
+            if (mod.jar.equals(jar) && !mod.mixinConfigs.isEmpty()) {
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            JAR_MIXIN_CACHE.put(jar, Boolean.TRUE);
+            return true;
+        }
         try (ZipFile zip = new ZipFile(jar.toFile(), StandardCharsets.UTF_8)) {
             java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
@@ -774,6 +912,9 @@ public final class ModLoader {
                     + " root=" + shadowRoot);
         }
 
+        // Access Widener 必须在加载任何影子类之前挂到 binder 上（mixin 目标加载在
+        // finishRegistration；模组类加载更晚）。named 树已在上一步打开时也能拿到 binder。
+        loadAccessWideners();
         for (ModDiscoverer.JarUnit jar : jarLoadOrder()) {
             if (!jarHasMixins(jar.path)) {
                 continue;
@@ -795,13 +936,16 @@ public final class ModLoader {
             }
         }
         for (ModMixinBinder binder : BINDERS.values()) {
+            binder.finishRegistration();
+        }
+        // 注册/校验阶段（含真实 Sponge mixin 的跳过原因）的说明放在 finishRegistration 之后，
+        // 这样"目标缺失/变换失败 → 跳过"的逐条记录也能完整输出（不静默）。
+        for (ModMixinBinder binder : BINDERS.values()) {
             for (String note : binder.registryNotes()) {
                 System.out.println(PREFIX + "mixin " + note);
             }
         }
-        for (ModMixinBinder binder : BINDERS.values()) {
-            binder.finishRegistration();
-        }
+        printAccessWidenerNotes();
         for (ModMixinBinder binder : BINDERS.values()) {
             for (String target : binder.appliedTargets()) {
                 System.out.println(PREFIX + "mixin applied target=" + target);
@@ -821,6 +965,72 @@ public final class ModLoader {
         }
         System.out.println(PREFIX + "mixin handlers=" + handlerCount()
                 + " targets=" + appliedTargetCount());
+    }
+
+    /**
+     * 为所有带 {@code accessWidener} 的激活模组解析并挂接真实 Fabric Access Widener。
+     *
+     * <p>仅当 AW 声明的命名空间与影子树命名空间一致时应用（真实模组多为 intermediary，与
+     * intermediary 影子树一致）；命名空间不一致/对应影子树未打开时逐条记录"未应用"，不静默。</p>
+     */
+    private static void loadAccessWideners() {
+        if (accessWidenersLoaded) {
+            return;
+        }
+        accessWidenersLoaded = true;
+        for (ModDiscoverer.JarUnit jar : jarLoadOrder()) {
+            for (ModMetadata mod : activeModsOf(jar)) {
+                if (mod.accessWidener == null) {
+                    continue;
+                }
+                try {
+                    final com.mcchajian.rt.mixin.AccessWidener aw = com.mcchajian.rt.mixin.AccessWidener
+                            .parseJar(jar.path, mod.accessWidener, mod.id + ":" + mod.accessWidener);
+                    // AW 的目标命名空间由文件头（v2 <namespace>）决定，而不是模组 jar 的探测
+                    // 命名空间：纯库 jar（如 fabric-transitive-access-wideners-v1）自身没有
+                    // net/minecraft 引用，会被探测为 named，但它的 AW 声明的是 intermediary。
+                    ShadowNamespace.Kind target = null;
+                    for (ShadowNamespace.Kind kind : ShadowNamespace.Kind.values()) {
+                        if (kind.suffix().equals(aw.namespace())) {
+                            target = kind;
+                            break;
+                        }
+                    }
+                    if (target == null) {
+                        System.out.println(PREFIX + "accesswidener " + mod.id + " " + mod.accessWidener
+                                + " 未应用：未知命名空间 '" + aw.namespace() + "'");
+                        continue;
+                    }
+                    ModMixinBinder binder = target == ShadowNamespace.Kind.NAMED
+                            ? (mixinBinder != null ? mixinBinder : BINDERS.get(target))
+                            : BINDERS.get(target);
+                    if (binder == null) {
+                        System.out.println(PREFIX + "accesswidener " + mod.id + " " + mod.accessWidener
+                                + " 未应用：命名空间 " + target.suffix() + " 的影子树未打开");
+                        continue;
+                    }
+                    binder.addAccessWidener(aw);
+                } catch (Throwable t) {
+                    System.out.println(PREFIX + "accesswidener " + mod.id + " " + mod.accessWidener
+                            + " 解析/挂接失败: " + describe(t));
+                }
+            }
+        }
+    }
+
+    private static void printAccessWidenerNotes() {
+        for (ModMixinBinder binder : BINDERS.values()) {
+            for (String note : binder.accessWidenerNotes()) {
+                System.out.println(PREFIX + note);
+            }
+        }
+        final List<String> widened = new ArrayList<String>();
+        for (ModMixinBinder binder : BINDERS.values()) {
+            widened.addAll(binder.shadowLoader().widenedClassNames());
+        }
+        if (!widened.isEmpty()) {
+            System.out.println(PREFIX + "accesswidener widened-classes=" + widened.size());
+        }
     }
 
     /** 某个命名空间是否有激活的模组带着 mixin 配置。 */
@@ -860,6 +1070,47 @@ public final class ModLoader {
     /** jar 的构建期命名空间（ShadowNamespace 内部按 jar 缓存，重复调用不重扫）。 */
     private static ShadowNamespace.Kind namespaceOfJar(final Path jar) {
         return ShadowNamespace.detect(jar);
+    }
+
+    private static final Map<Path, Boolean> PURE_LIBRARY_CACHE = new LinkedHashMap<Path, Boolean>();
+
+    /**
+     * 是否纯 Java 库（class 常量池里没有任何 {@code net/minecraft/} 引用）。
+     *
+     * <p>这类 jar 被 {@link ShadowNamespace#detect} 判成 named（没有命名空间标记），但它们不依赖
+     * 任何 Minecraft 类型，必须对每个命名空间的模组都可见；否则 intermediary 模组引用
+     * night-config 等库类时会 {@code ClassNotFoundException}。</p>
+     */
+    private static boolean isPureLibrary(final Path jar) {
+        final Path key = jar.toAbsolutePath().normalize();
+        final Boolean cached = PURE_LIBRARY_CACHE.get(key);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean pure = true;
+        try (ZipFile zip = new ZipFile(jar.toFile(), StandardCharsets.UTF_8)) {
+            java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                final ZipEntry entry = entries.nextElement();
+                if (entry.isDirectory() || !entry.getName().endsWith(".class")
+                        || entry.getName().startsWith("META-INF/")) {
+                    continue;
+                }
+                final byte[] bytes;
+                try (java.io.InputStream in = zip.getInputStream(entry)) {
+                    bytes = in.readAllBytes();
+                }
+                final String text = new String(bytes, StandardCharsets.ISO_8859_1);
+                if (text.indexOf("net/minecraft/") >= 0 || text.indexOf("net/minecraft\\") >= 0) {
+                    pure = false;
+                    break;
+                }
+            }
+        } catch (IOException ignored) {
+            pure = false;
+        }
+        PURE_LIBRARY_CACHE.put(key, Boolean.valueOf(pure));
+        return pure;
     }
 
     /** modId 的命名空间；未判定过的按 named 兜底（与改动前行为一致）。 */
@@ -934,17 +1185,40 @@ public final class ModLoader {
             if (API_LOADERS.containsKey(kind)) {
                 continue;
             }
-            final ClassLoader parent;
+            final ClassLoader shadowParent;
             final ModMixinBinder binder = BINDERS.get(kind);
             if (binder == null && kind == ShadowNamespace.Kind.NAMED && mixinBinder != null) {
-                parent = mixinBinder.shadowLoader();
+                shadowParent = mixinBinder.shadowLoader();
             } else if (binder != null) {
-                parent = binder.shadowLoader();
+                shadowParent = binder.shadowLoader();
             } else {
-                parent = ModLoader.class.getClassLoader();
+                shadowParent = ModLoader.class.getClassLoader();
             }
-            API_LOADERS.put(kind, new FabricApiClassLoader(parent, kind.suffix()));
+            // Loader API 面挂在影子 loader 之上；Fabric API 合成面（旧签名兜底）挂在 Loader API 之上，
+            // 真实 Fabric API 模块类由 ModClassLoader 的 child-first 优先从 jar 解析。
+            final FabricLoaderApiClassLoader loaderApi = new FabricLoaderApiClassLoader(shadowParent);
+            LOADER_API_LOADERS.put(kind, loaderApi);
+            API_LOADERS.put(kind, new FabricApiClassLoader(loaderApi, kind.suffix()));
         }
+    }
+
+    /** 把当前模组集合/目录注入 FabricLoaderBridge（FabricLoader.getModContainer 等真实可用）。 */
+    private static void configureFabricLoaderBridge() {
+        ShadowNamespace.Kind primary = null;
+        for (String id : ORDER) {
+            final ShadowNamespace.Kind ns = namespaceOf(id);
+            if (primary == null || (primary == ShadowNamespace.Kind.NAMED
+                    && ns != ShadowNamespace.Kind.NAMED)) {
+                primary = ns;
+            }
+        }
+        final FabricLoaderApiClassLoader api = primary == null ? null : LOADER_API_LOADERS.get(primary);
+        if (api == null) {
+            return;
+        }
+        final Path gameDir = Path.of("").toAbsolutePath().normalize();
+        FabricLoaderBridge.configure(api, gameDir, gameDir.resolve("config"), minecraftVersion(),
+                primary.suffix(), ALL_MODS);
     }
 
     /** 每个命名空间的 Fabric API 最小面类加载器（{@link FabricEventHooks} 装配用）。 */
@@ -1021,11 +1295,11 @@ public final class ModLoader {
     private static void initializeFabric(final LoadedMod loadedMod) {
         final ModMetadata meta = loadedMod.meta;
         final List<Entrypoint> entrypoints = new ArrayList<Entrypoint>();
-        for (String className : meta.entrypointsMain) {
-            entrypoints.add(new Entrypoint(className, "onInitialize"));
+        for (String raw : meta.entrypointsMain) {
+            entrypoints.add(parseEntrypoint(raw, "onInitialize"));
         }
-        for (String className : meta.entrypointsServer) {
-            entrypoints.add(new Entrypoint(className, "onInitializeServer"));
+        for (String raw : meta.entrypointsServer) {
+            entrypoints.add(parseEntrypoint(raw, "onInitializeServer"));
         }
         if (entrypoints.isEmpty()) {
             System.out.println(PREFIX + "init id=" + meta.id + " entry=- method=- (无 main/server entrypoints)");
@@ -1035,8 +1309,7 @@ public final class ModLoader {
         for (Entrypoint entrypoint : entrypoints) {
             try {
                 final Class<?> type = loadEntrypointClass(loadedMod, entrypoint.className);
-                final Object instance = instantiate(type, entrypoint.className, meta.id);
-                invokeEntrypoint(type, instance, entrypoint.methodName, entrypoint.className);
+                invokeEntrypoint(loadedMod, type, entrypoint);
                 loadedAny = true;
                 System.out.println(PREFIX + "init id=" + meta.id + " entry=" + entrypoint.className
                         + " method=" + entrypoint.methodName + "()");
@@ -1082,12 +1355,41 @@ public final class ModLoader {
         }
     }
 
-    private static void invokeEntrypoint(final Class<?> type, final Object instance,
-                                         final String methodName, final String className) {
+    /** 解析 Fabric 入口点值：{@code com.example.Mod} 或 {@code com.example.Mod::method}。 */
+    private static Entrypoint parseEntrypoint(final String raw, final String defaultMethod) {
+        final String text = raw == null ? "" : raw.trim();
+        int sep = text.indexOf("::");
+        if (sep >= 0) {
+            final String className = text.substring(0, sep).trim();
+            String method = text.substring(sep + 2).trim();
+            if (method.isEmpty()) {
+                method = defaultMethod;
+            }
+            return new Entrypoint(className, method, true);
+        }
+        return new Entrypoint(text, defaultMethod, false);
+    }
+
+    private static void invokeEntrypoint(final LoadedMod loadedMod, final Class<?> type,
+                                         final Entrypoint entrypoint) {
+        final String methodName = entrypoint.methodName;
+        final String className = entrypoint.className;
         Method method = findNoArgVoid(type, methodName);
         if (method == null) {
             throw new ModException("入口点类 " + className + " 未实现 " + methodName
-                    + "()V（期望 net.fabricmc.api.ModInitializer / DedicatedServerModInitializer）");
+                    + "()V（期望 net.fabricmc.api.ModInitializer / DedicatedServerModInitializer；"
+                    + "或 entrypoints 写 Class::method 引用静态无参方法）");
+        }
+        final Object instance;
+        try {
+            if (Modifier.isStatic(method.getModifiers())) {
+                instance = null;
+            } else {
+                // 只有实例方法才需要无参构造器；Class::staticMethod 不必构造实例。
+                instance = instantiate(type, className, loadedMod.meta.id);
+            }
+        } catch (ModException e) {
+            throw e;
         }
         try {
             method.setAccessible(true);
@@ -1339,6 +1641,7 @@ public final class ModLoader {
         FAILURES.clear();
         JAR_MIXIN_CACHE.clear();
         MOD_CLASS_CACHE.clear();
+        PURE_LIBRARY_CACHE.clear();
         FORGE_CONTEXTS.clear();
         FORGE_MOD_CLASSES.clear();
         ForgeRuntime.shutdown();
@@ -1349,13 +1652,21 @@ public final class ModLoader {
         }
         BINDERS.clear();
         API_LOADERS.clear();
+        LOADER_API_LOADERS.clear();
+        FabricLoaderBridge.reset();
         NS_BY_MOD.clear();
+        sharedPrimaryLoader = null;
+        com.mcchajian.rt.mixin.CompatStubs.reset();
+        com.mcchajian.rt.mixin.InitSafeConstructors.reset();
+        com.mcchajian.rt.mixin.RealShadowRuntime.resetInitSafeStats();
+        com.mcchajian.rt.mixin.RealShadowSemantics.reset();
         ShadowNamespace.clearCache();
         modsDir = null;
         parsedMods = 0;
         skippedMods = 0;
         jarFailures = 0;
         loadAttempted = false;
+        accessWidenersLoaded = false;
         started = false;
     }
 

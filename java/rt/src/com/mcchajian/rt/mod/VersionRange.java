@@ -234,8 +234,11 @@ final class VersionRange {
      * @return 负数 / 0 / 正数，语义同 {@link Comparable#compareTo(Object)}
      */
     static int compare(final String left, final String right) {
-        List<Token> a = tokenize(left);
-        List<Token> b = tokenize(right);
+        // SemVer：构建元数据（'+' 之后，如 1.1.0+mc1.21.11）不参与优先级比较。
+        // 旧实现把 "mc1.21.11" 当成额外的 prerelease token，导致 1.1.0+mc1.21.11 < 1.1.0，
+        // 真实模组 depends ">=1.1.0 <2" 因此误判失败（graveyard 4.0.0 实测）。
+        List<Token> a = tokenize(stripBuild(left));
+        List<Token> b = tokenize(stripBuild(right));
         int max = Math.max(a.size(), b.size());
         for (int i = 0; i < max; i++) {
             Token tokenA = i < a.size() ? a.get(i) : Token.MISSING;
@@ -246,6 +249,15 @@ final class VersionRange {
             }
         }
         return 0;
+    }
+
+    /** 去掉 SemVer 构建元数据（第一个 '+' 及其后内容）；null 原样返回。 */
+    private static String stripBuild(final String version) {
+        if (version == null) {
+            return null;
+        }
+        int plus = version.indexOf('+');
+        return plus < 0 ? version : version.substring(0, plus);
     }
 
     private static List<Token> tokenize(final String version) {

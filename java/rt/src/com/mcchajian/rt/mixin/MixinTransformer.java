@@ -278,7 +278,7 @@ public final class MixinTransformer {
     private static List<MethodNode> findMethods(ClassNode classNode, String name, String descriptor) {
         List<MethodNode> matches = new ArrayList<MethodNode>();
         for (MethodNode method : classNode.methods) {
-            if (!method.name.equals(name)) {
+            if (!"*".equals(name) && !method.name.equals(name)) {
                 continue;
             }
             if (!descriptor.isEmpty() && !method.desc.equals(descriptor)) {

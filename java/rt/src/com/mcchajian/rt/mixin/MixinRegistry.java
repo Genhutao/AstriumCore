@@ -49,6 +49,10 @@ import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
  */
 public final class MixinRegistry implements Closeable {
 
+    /** 进程级 Sponge 运行时类提供者（注解 + CallbackInfo 适配）。 */
+    private static final SpongeApiClassLoader SPONGE_API =
+            new SpongeApiClassLoader(MixinRegistry.class.getClassLoader());
+
     private final Map<String, List<MixinApplication>> applications =
             new LinkedHashMap<String, List<MixinApplication>>();
     private final List<MixinInfo> mixins = new ArrayList<MixinInfo>();
@@ -58,18 +62,27 @@ public final class MixinRegistry implements Closeable {
 
     /** Registers all mixins of a jar for the dedicated-server side. */
     public void registerJar(Path jar) {
-        registerJar(jar, MixinSide.SERVER);
+        registerJar(jar, MixinSide.SERVER, null);
     }
 
     /** Registers all mixins of a jar applicable on {@code side}. */
     public void registerJar(Path jar, MixinSide side) {
-        List<MixinConfig> configs = MixinConfigParser.parseJar(jar);
+        registerJar(jar, side, null);
+    }
+
+    /**
+     * Registers mixins of a jar; {@code declaredConfigs} 非空时只处理元数据里显式声明的配置
+     * （真实模组可用任意配置文件名，且 jar 内可能有未声明的遗留/客户端配置）。
+     */
+    public void registerJar(Path jar, MixinSide side, java.util.Collection<String> declaredConfigs) {
+        List<MixinConfig> configs = MixinConfigParser.parseJar(jar, declaredConfigs);
         if (configs.isEmpty()) {
             notes.add(jar.getFileName() + ": no mixin config found (plain mod)");
             return;
         }
-        URLClassLoader loader = new URLClassLoader(new URL[] {toUrl(jar)},
-                MixinRegistry.class.getClassLoader());
+        // 父链：Sponge 注解/CallbackInfo 最小面 -> 宿主 classloader；mixin class 的手写
+        // handler 参数类型（org.spongepowered...CallbackInfo）由此可解析。
+        URLClassLoader loader = new URLClassLoader(new URL[] {toUrl(jar)}, SPONGE_API);
         classLoaders.add(loader);
         for (MixinConfig config : configs) {
             List<String> classNames = config.mixinFqns(side);
@@ -91,12 +104,69 @@ public final class MixinRegistry implements Closeable {
     }
 
     private void registerMixin(MixinConfig config, String mixinFqn, URLClassLoader loader) {
-        byte[] bytes = readClassBytes(loader, mixinFqn);
+        final byte[] bytes;
+        try {
+            bytes = readClassBytes(loader, mixinFqn);
+        } catch (MixinException e) {
+            if (declaresSpongeMixin(loader, mixinFqn)) {
+                notes.add("skipped " + mixinFqn + " (" + config.sourceEntry() + "): "
+                        + e.getMessage());
+                return;
+            }
+            throw e;
+        }
+        final boolean sponge = declaresSpongeMixin(bytes);
+        try {
+            registerMixinScanned(config, mixinFqn, loader, bytes, sponge);
+        } catch (UnsupportedMixinFeatureException e) {
+            if (!sponge) {
+                throw e;
+            }
+            notes.add("skipped " + mixinFqn + " (" + config.sourceEntry() + "): unsupported "
+                    + e.getMessage());
+        } catch (MixinException e) {
+            if (!sponge) {
+                throw e;
+            }
+            notes.add("skipped " + mixinFqn + " (" + config.sourceEntry() + "): "
+                    + e.getMessage());
+        } catch (LinkageError | RuntimeException e) {
+            if (!sponge) {
+                throw e;
+            }
+            notes.add("skipped " + mixinFqn + " (" + config.sourceEntry() + "): "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    private static boolean declaresSpongeMixin(final URLClassLoader loader, final String mixinFqn) {
+        try {
+            byte[] bytes = readClassBytes(loader, mixinFqn);
+            return declaresSpongeMixin(bytes);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean declaresSpongeMixin(final byte[] bytes) {
+        if (bytes == null) {
+            return false;
+        }
+        // 常量池里的注解描述符/类名是纯 ASCII：直接按字节搜索即可（无需解析）。
+        String text = new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1);
+        return text.indexOf("Lorg/spongepowered/asm/mixin/Mixin;") >= 0
+                || text.indexOf("org/spongepowered/asm/mixin/") >= 0;
+    }
+
+    private void registerMixinScanned(MixinConfig config, String mixinFqn, URLClassLoader loader,
+                                      byte[] bytes, boolean sponge) {
         MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes, config.defaultRequire());
 
         Class<?> mixinClass;
         try {
-            mixinClass = Class.forName(mixinFqn, true, loader);
+            // Sponge mixin 的 <clinit> 可能触碰本运行时没有的 Minecraft 类型；初始化留给真正
+            // 实例化 handler holder 时再做（我们只通过反射读方法签名）。
+            mixinClass = Class.forName(mixinFqn, !sponge, loader);
         } catch (ClassNotFoundException e) {
             throw new MixinException("mixin class " + mixinFqn + " listed in "
                     + config.sourceEntry() + " is not present in the jar", e);
@@ -149,6 +219,40 @@ public final class MixinRegistry implements Closeable {
         return list == null ? Collections.<MixinApplication>emptyList() : Collections.unmodifiableList(list);
     }
 
+    /** True when the target still has at least one non-tolerant (self-authored annotation) mixin. */
+    public boolean hasStrictApplication(String targetInternalName) {
+        for (MixinApplication application : applicationsFor(targetInternalName)) {
+            if (!application.info().tolerant()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 移除绑定到该目标的所有真实 Sponge 注解 mixin 应用（目标缺失/变换失败时降级为跳过，
+     * 由调用方记录原因）；返回被移除的 mixin 名。自研注解 mixin 不受影响。
+     */
+    public List<String> dropTolerantApplications(String targetInternalName) {
+        List<MixinApplication> list = applications.get(targetInternalName);
+        if (list == null) {
+            return Collections.emptyList();
+        }
+        List<String> removed = new ArrayList<String>();
+        java.util.Iterator<MixinApplication> iterator = list.iterator();
+        while (iterator.hasNext()) {
+            MixinApplication application = iterator.next();
+            if (application.info().tolerant()) {
+                removed.add(application.mixinFqn());
+                iterator.remove();
+            }
+        }
+        if (list.isEmpty()) {
+            applications.remove(targetInternalName);
+        }
+        return removed;
+    }
+
     /**
      * Convenience wiring for PluginLoader: creates a {@link ShadowClassLoader} over a
      * generated shadow tree (directory or jar) bound to this registry.
@@ -185,6 +289,13 @@ public final class MixinRegistry implements Closeable {
     /** Diagnostic notes collected while registering jars. */
     public List<String> notes() {
         return Collections.unmodifiableList(notes);
+    }
+
+    /** 追加诊断/降级记录（由模组接线层登记跳过原因）。 */
+    public void addNote(String note) {
+        if (note != null && !note.isEmpty()) {
+            notes.add(note);
+        }
     }
 
     /**

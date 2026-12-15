@@ -59,6 +59,11 @@ final class ModMixinBinder implements Closeable {
     /** 已成功变换并加载的影子类（点分名）。 */
     private final List<String> appliedTargets = new ArrayList<String>();
     private final List<MixinFailure> failures = new ArrayList<MixinFailure>();
+    /** 跳过（未应用）的真实 Sponge mixin 明细；非静默降级，逐条进日志与交付证据。 */
+    private final List<String> skippedMixins = new ArrayList<String>();
+    /** 已挂到影子 loader 的 Access Widener（多个模组合并；null = 无）。 */
+    private com.mcchajian.rt.mixin.AccessWidener accessWidener;
+    private final List<String> accessWidenerNotes = new ArrayList<String>();
     /** 影子树里缺失的目标类（点分名）。 */
     private final Set<String> missingTargets = new LinkedHashSet<String>();
     private boolean closed;
@@ -114,9 +119,15 @@ final class ModMixinBinder implements Closeable {
      * 的 mod 标记失败并继续）。
      */
     void registerJar(final Path jar, final List<ModMetadata> mods) {
+        // 元数据显式声明的配置优先（真实 mod 的配置文件名不一定是 *.mixins.json，例如
+        // prefab.mixins.fabric.json；同一 jar 里未声明的遗留/客户端配置不应在服务端注册）。
+        final Set<String> declared = new LinkedHashSet<String>();
+        for (ModMetadata mod : mods) {
+            declared.addAll(mod.mixinConfigs);
+        }
         List<MixinConfig> configs;
         try {
-            configs = MixinConfigParser.parseJar(jar);
+            configs = MixinConfigParser.parseJar(jar, declared);
         } catch (MixinException e) {
             throw new ModException("mixin 配置解析失败: " + e.getMessage(), e);
         }
@@ -125,21 +136,13 @@ final class ModMixinBinder implements Closeable {
             parsedEntries.add(config.sourceEntry());
         }
         String owner = joinIds(mods);
-        for (ModMetadata mod : mods) {
-            for (String declared : mod.mixinConfigs) {
-                if (!parsedEntries.contains(declared)) {
-                    throw new ModException("mod '" + mod.id + "' 在元数据里声明的 mixin 配置 '"
-                            + declared + "' 未被加载器识别（文件名必须为 *.mixins.json 或 mixins.json）");
-                }
-            }
-        }
         for (MixinConfig config : configs) {
             String previous = configOwners.get(config.sourceEntry());
             configOwners.put(config.sourceEntry(),
                     previous == null ? owner : previous + "," + owner);
         }
         try {
-            registry.registerJar(jar, MixinSide.SERVER);
+            registry.registerJar(jar, MixinSide.SERVER, declared);
         } catch (MixinException e) {
             throw new ModException("mixin 注册失败: " + e.getMessage(), e);
         }
@@ -151,32 +154,118 @@ final class ModMixinBinder implements Closeable {
     }
 
     /**
+     * 挂接一个真实 Fabric Access Widener：先对影子树做存在性校验（缺类/缺成员逐条记录，不假装
+     * 已应用），再合并进影子 loader，定义类前放宽 access 标志。
+     */
+    void addAccessWidener(final com.mcchajian.rt.mixin.AccessWidener aw) {
+        final com.mcchajian.rt.mixin.AccessWidener.Validation validation = aw.validate(source);
+        for (String missing : validation.missingClasses) {
+            accessWidenerNotes.add("accesswidener " + aw.source() + ": 目标类不在影子树 " + missing);
+        }
+        for (String missing : validation.missingMembers) {
+            accessWidenerNotes.add("accesswidener " + aw.source() + ": 目标成员不在影子树 " + missing);
+        }
+        for (String skipped : aw.skippedEntries()) {
+            accessWidenerNotes.add("accesswidener " + aw.source() + ": 未实现 " + skipped);
+        }
+        accessWidenerNotes.add("accesswidener " + aw.source() + ": " + aw.namespace()
+                + " entries=" + aw.entryCount() + " classesChecked=" + validation.classesChecked
+                + " membersChecked=" + validation.membersChecked
+                + " missingClasses=" + validation.missingClasses.size()
+                + " missingMembers=" + validation.missingMembers.size());
+        if (accessWidener == null) {
+            accessWidener = aw;
+        } else {
+            accessWidener.merge(aw);
+        }
+        shadowLoader.setAccessWidener(accessWidener);
+    }
+
+    List<String> accessWidenerNotes() {
+        return Collections.unmodifiableList(accessWidenerNotes);
+    }
+
+    /**
      * 全部 mod 的 mixin 配置都注册完之后再调用：校验目标在影子树中存在，然后<b>逐个</b>加载目标
      * 影子类（触发变换）。单个目标失败只让贡献它的 mod 失败，其余目标继续。
      */
     void finishRegistration() {
-        for (String target : registry.targets()) {
-            if (!source.has(target)) {
-                String dotted = target.replace('/', '.');
-                missingTargets.add(dotted);
-                failures.add(new MixinFailure(ownersOfTarget(target),
-                        "mixin 目标类 " + dotted + " 不在影子树 " + source.description()
-                                + " 中（mixin 配置命名空间与生成树不匹配）"));
+        for (String target : new ArrayList<String>(registry.targets())) {
+            if (source.has(target)) {
+                continue;
             }
+            final String dotted = target.replace('/', '.');
+            // 真实 Sponge mixin 的目标缺失（影子树与本模组命名空间/版本不匹配）→ 跳过该 mixin
+            // 并逐条记录；自研注解 mixin 保持严格失败（既有门禁语义不变）。
+            final List<String> skipped = registry.dropTolerantApplications(target);
+            for (String mixinFqn : skipped) {
+                noteSkip(target, mixinFqn, "target class " + dotted + " not present in shadow tree "
+                        + source.description());
+            }
+            if (registry.applicationsFor(target).isEmpty()) {
+                continue;
+            }
+            missingTargets.add(dotted);
+            failures.add(new MixinFailure(ownersOfTarget(target),
+                    "mixin 目标类 " + dotted + " 不在影子树 " + source.description()
+                            + " 中（mixin 配置命名空间与生成树不匹配）"));
         }
-        for (String target : registry.targets()) {
-            String dotted = target.replace('/', '.');
+        for (String target : new ArrayList<String>(registry.targets())) {
+            final String dotted = target.replace('/', '.');
             if (missingTargets.contains(dotted)) {
                 continue;
             }
             try {
                 shadowLoader.loadShadowClass(dotted);
-                appliedTargets.add(dotted);
-            } catch (Throwable t) {
-                failures.add(new MixinFailure(ownersOfTarget(target),
-                        "mixin 应用到 " + dotted + " 失败: " + describe(t)));
+                if (!registry.applicationsFor(target).isEmpty()) {
+                    appliedTargets.add(dotted);
+                }
+            } catch (Throwable first) {
+                // 目标存在但变换失败：先尝试丢弃真实 Sponge mixin 后重试（目标仍可裸加载），
+                // 剩余自研注解 mixin 才真正让 mod 失败。
+                List<String> skipped = registry.dropTolerantApplications(target);
+                if (skipped.isEmpty()) {
+                    failures.add(new MixinFailure(ownersOfTarget(target),
+                            "mixin 应用到 " + dotted + " 失败: " + describe(first)));
+                    continue;
+                }
+                for (String mixinFqn : skipped) {
+                    noteSkip(target, mixinFqn, "transform failed: " + describe(first));
+                }
+                try {
+                    shadowLoader.loadShadowClass(dotted);
+                    if (!registry.applicationsFor(target).isEmpty()) {
+                        appliedTargets.add(dotted);
+                    }
+                } catch (Throwable second) {
+                    failures.add(new MixinFailure(ownersOfTarget(target),
+                            "mixin 应用到 " + dotted + " 失败: " + describe(second)));
+                }
             }
         }
+    }
+
+    private void noteSkip(final String target, final String mixinFqn, final String reason) {
+        final String owner = ownerOfMixin(mixinFqn, target);
+        skippedMixins.add(mixinFqn + " -> " + target.replace('/', '.') + " (" + reason + ")");
+        registry.addNote("skipped " + mixinFqn + " -> " + target.replace('/', '.')
+                + " [" + (owner == null ? "unknown" : owner) + "]: " + reason);
+    }
+
+    private String ownerOfMixin(final String mixinFqn, final String target) {
+        String owner = mixinOwners.get(mixinFqn);
+        if (owner != null) {
+            return owner;
+        }
+        for (MixinApplication application : registry.applicationsFor(target)) {
+            if (application.mixinFqn().equals(mixinFqn)) {
+                owner = configOwners.get(application.info().sourceEntry());
+                if (owner != null) {
+                    return owner;
+                }
+            }
+        }
+        return null;
     }
 
     private Set<String> ownersOfTarget(final String target) {
@@ -221,6 +310,10 @@ final class ModMixinBinder implements Closeable {
 
     List<MixinFailure> failures() {
         return Collections.unmodifiableList(failures);
+    }
+
+    List<String> skippedMixins() {
+        return Collections.unmodifiableList(skippedMixins);
     }
 
     ShadowClassLoader shadowLoader() {

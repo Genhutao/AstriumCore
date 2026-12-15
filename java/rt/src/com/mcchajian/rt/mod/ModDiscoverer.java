@@ -383,9 +383,20 @@ final class ModDiscoverer {
                 case "custom":
                 case "jars":
                     break;
-                case "accessWidener":
-                    meta.notes.add("accessWidener 未支持（需要真正的映射/访问转换运行时）");
+                case "accessWidener": {
+                    String file = Json.asString(root.get("accessWidener"), "accessWidener",
+                            FABRIC_METADATA);
+                    if (file.isBlank()) {
+                        throw new ModException(FABRIC_METADATA + ": accessWidener 不能为空");
+                    }
+                    if (zip.getEntry(file) == null) {
+                        throw new ModException(FABRIC_METADATA + ": accessWidener 声明的文件 '"
+                                + file + "' 在 jar 中不存在");
+                    }
+                    meta.accessWidener = file;
+                    meta.notes.add("accessWidener " + file + "（服务端启动时按命名空间解析/应用）");
                     break;
+                }
                 case "languageAdapters":
                     meta.notes.add("languageAdapters 未支持（只支持默认 Java 入口点）");
                     break;

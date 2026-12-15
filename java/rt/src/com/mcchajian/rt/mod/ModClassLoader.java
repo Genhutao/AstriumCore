@@ -37,16 +37,57 @@ final class ModClassLoader extends URLClassLoader {
         return modId;
     }
 
+    /**
+     * 真实 Fabric API 模块 jar（fabric-api-*.jar 的嵌套模块）优先于旧的合成 API 面。
+     *
+     * <p>父链里的 {@code FabricApiClassLoader} 会按需合成 {@code net.fabricmc.fabric.api.*}
+     * 的旧签名桩；若不 child-first，真实模块 jar 里的同名 API 类永远被合成桩遮蔽，真实
+     * Fabric API 0.141.7 的模块实现根本不会被采用。这里只对 {@code net.fabricmc.fabric.*}
+     * 做 child-first（先查本加载器 URL，再走父链；jar 里没有时仍回退到合成面）。</p>
+     */
+    @Override
+    protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+        if (name.startsWith("net.fabricmc.fabric.")) {
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded == null) {
+                    try {
+                        loaded = findClass(name);
+                    } catch (ClassNotFoundException ignored) {
+                        // 真实 jar 没有该 API 类 → 回退父链（合成面 / 影子树）
+                    }
+                }
+                if (loaded != null) {
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                }
+            }
+        }
+        return super.loadClass(name, resolve);
+    }
+
     @Override
     protected Class<?> findClass(final String name) throws ClassNotFoundException {
-        try {
-            return super.findClass(name);
-        } catch (ClassNotFoundException e) {
-            byte[] stub = FabricApiStubs.stubFor(name);
-            if (stub != null) {
-                return defineClass(name, stub, 0, stub.length);
+        // 自己读字节（而不是 super.findClass）以便在 defineClass 之前做影子字段访问改写：
+        // 真实模组/真实 Fabric API 模块的 getstatic net/minecraft/class_*.field_* 走生成的
+        // getField_* 访问器（字段可能 private；BuiltInRegistries/Registries 字段需要惰性真实值）。
+        final String path = name.replace('.', '/') + ".class";
+        final java.net.URL url = findResource(path);
+        if (url != null) {
+            try (java.io.InputStream in = url.openStream()) {
+                final byte[] bytes = in.readAllBytes();
+                final byte[] rewritten = ShadowFieldAccessRewriter.rewrite(bytes, getParent());
+                return defineClass(name, rewritten, 0, rewritten.length);
+            } catch (java.io.IOException e) {
+                throw new ClassNotFoundException(name, e);
             }
-            throw e;
         }
+        final byte[] stub = FabricApiStubs.stubFor(name);
+        if (stub != null) {
+            return defineClass(name, stub, 0, stub.length);
+        }
+        throw new ClassNotFoundException(name);
     }
 }

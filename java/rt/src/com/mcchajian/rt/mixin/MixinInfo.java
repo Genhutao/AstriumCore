@@ -21,6 +21,8 @@ public final class MixinInfo {
     private final List<InjectSpec> injects;
     private final List<ModifyVariableSpec> modifyVariables;
     private final List<ShadowMember> shadows;
+    /** 真实 Sponge 注解 mixin：超出支持子集/目标缺失时按"跳过该 mixin"降级，不阻塞模组加载。 */
+    private final boolean tolerant;
 
     MixinInfo(String mixinFqn,
               String sourceEntry,
@@ -28,6 +30,16 @@ public final class MixinInfo {
               List<InjectSpec> injects,
               List<ModifyVariableSpec> modifyVariables,
               List<ShadowMember> shadows) {
+        this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, false);
+    }
+
+    MixinInfo(String mixinFqn,
+              String sourceEntry,
+              List<String> targets,
+              List<InjectSpec> injects,
+              List<ModifyVariableSpec> modifyVariables,
+              List<ShadowMember> shadows,
+              boolean tolerant) {
         this.mixinFqn = mixinFqn;
         this.mixinInternalName = mixinFqn.replace('.', '/');
         this.sourceEntry = sourceEntry;
@@ -35,6 +47,12 @@ public final class MixinInfo {
         this.injects = Collections.unmodifiableList(new ArrayList<InjectSpec>(injects));
         this.modifyVariables = Collections.unmodifiableList(new ArrayList<ModifyVariableSpec>(modifyVariables));
         this.shadows = Collections.unmodifiableList(new ArrayList<ShadowMember>(shadows));
+        this.tolerant = tolerant;
+    }
+
+    /** True when the mixin is written against real Sponge annotations (tolerant skip policy). */
+    public boolean tolerant() {
+        return tolerant;
     }
 
     /** Fully qualified mixin class name. */

@@ -44,6 +44,8 @@ final class ModMetadata {
 
     /** 元数据里声明的 mixin 配置 entry（Fabric mixins / Forge [[mixins]]）。 */
     final List<String> mixinConfigs = new ArrayList<String>();
+    /** Fabric {@code accessWidener} 文件在 jar 内的路径（可空）。 */
+    String accessWidener;
 
     /** 依赖：modId -> 版本约束列表（空串表示不约束版本）。 */
     final Map<String, List<String>> depends = new LinkedHashMap<String, List<String>>();

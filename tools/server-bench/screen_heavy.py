@@ -3,7 +3,27 @@ import hashlib,json,os,shutil,tempfile,re,subprocess,sys
 from limited_host import LimitedHost
 ROOT=Path(__file__).resolve().parents[2]
 base=ROOT/'build/heavy-pack'
-rows=json.loads((base/('screened.json' if '--pinned' in sys.argv else 'manifest.json')).read_text())['rows']
+# 位置参数保持原用法：<shadow-classes> <host> [--pinned]；新增可选：
+#   --named-shadow <dir>         设置 MCCHAJIAN_SHADOW_DIR（旧 named 树，供样例/纯库）
+#   --intermediary-shadow <dir>  设置 MCCHAJIAN_SHADOW_DIR_INTERMEDIARY（新 Fabric 树）
+# 若第一个位置参数本身就是 classes-real-intermediary，则自动把
+# MCCHAJIAN_SHADOW_CLASSES 与 MCCHAJIAN_SHADOW_DIR_INTERMEDIARY 都指向它，named 仍用环境或默认旧树。
+_raw=list(sys.argv[1:])
+_PINNED='--pinned' in _raw
+def _opt(name):
+    if name in _raw:
+        i=_raw.index(name)
+        if i+1>=len(_raw): raise SystemExit(f'{name} needs a value')
+        v=_raw[i+1]; del _raw[i:i+2]; return v
+    return None
+_named_shadow=_opt('--named-shadow')
+_inter_shadow=_opt('--intermediary-shadow')
+_INIT_STUBS='--init-stubs' in _raw or os.environ.get('ASTRIUM_INIT_STUBS')=='1'
+if '--init-stubs' in _raw: _raw.remove('--init-stubs')
+if _PINNED and '--pinned' in _raw: _raw.remove('--pinned')
+if len(_raw)<2: raise SystemExit('usage: screen_heavy.py <shadow-classes> <host> [--pinned] [--named-shadow DIR] [--intermediary-shadow DIR]')
+_shadow_arg, _host_arg = _raw[0], _raw[1]
+rows=json.loads((base/('screened.json' if _PINNED else 'manifest.json')).read_text())['rows']
 by_mod={m['mod']:k for k,m in rows.items()}
 def closure(keys):
     todo=list(keys); seen=set(); ids=set()
@@ -36,10 +56,31 @@ def prepare():
             if hashlib.sha512(src.read_bytes()).hexdigest()!=m['sha512']:raise ValueError(src)
             shutil.copy2(src,mods/src.name)
         (wd/'tools/codegen').mkdir(parents=True)
-        shutil.copy2(ROOT/'tools/codegen/deps-cp.txt',wd/'tools/codegen')
+        # 真实 Fabric 模组/模块引用 Minecraft 自带的运行时库（DFU / Mojang logging / authlib），
+        # 它们不在仓库 deps-cp.txt（Paper API 开发依赖）里，但真实服务端 classpath 一定有。
+        # 宿主从 cwd 的 tools/codegen/deps-cp.txt 追加 classpath：这里在 staging 副本后追加本地
+        # _testserver/libraries 中对应 jar（只读发现；缺失则不追加，不伪造）。
+        deps = (ROOT/'tools/codegen/deps-cp.txt').read_text(encoding='utf-8').strip().strip('"')
+        lib_root = Path(os.environ.get('ASTRIUM_MC_LIBRARIES', 'J:/MC-chajian/_testserver/libraries'))
+        extra = []
+        for group in ('datafixerupper', 'logging', 'authlib'):
+            extra.extend(sorted(str(p) for p in (lib_root/'com/mojang'/group).glob('**/*.jar')))
+        if extra:
+            deps = deps + ';' + ';'.join(extra)
+        (wd/'tools/codegen/deps-cp.txt').write_text(deps, encoding='utf-8')
         env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','PATH','JAVA_HOME','WINDIR','COMSPEC','PATHEXT','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE')}
-        env.update(ASTRIUM_LITE='1',MCCHAJIAN_SHADOW_CLASSES=str(Path(sys.argv[1]).resolve(strict=True)),TEMP=str(wd),TMP=str(wd),USERPROFILE=str(wd),APPDATA=str(wd),LOCALAPPDATA=str(wd))
-        cmd=[str(Path(sys.argv[2]).resolve(strict=True)),'40','--fast','--no-probe','--classes',str(ROOT/'java/rt/build/classes')+';'+str(ROOT/'java/demo/build/classes'),'--mods',str(mods),'--mc-version','1.21.11']
+        named = _named_shadow or os.environ.get('ASTRIUM_NAMED_SHADOW_DIR')
+        inter = _inter_shadow or os.environ.get('ASTRIUM_INTERMEDIARY_SHADOW_DIR')
+        if not inter and Path(_shadow_arg).name == 'classes-real-intermediary':
+            inter = _shadow_arg
+        env.update(ASTRIUM_LITE='1',MCCHAJIAN_SHADOW_CLASSES=str(Path(_shadow_arg).resolve(strict=True)),TEMP=str(wd),TMP=str(wd),USERPROFILE=str(wd),APPDATA=str(wd),LOCALAPPDATA=str(wd))
+        if named:
+            env['MCCHAJIAN_SHADOW_DIR']=str(Path(named).resolve(strict=True))
+        if inter:
+            env['MCCHAJIAN_SHADOW_DIR_INTERMEDIARY']=str(Path(inter).resolve(strict=True))
+        if _INIT_STUBS:
+            env['MCCHAJIAN_COMPAT_INITSTUBS']='1'
+        cmd=[str(Path(_host_arg).resolve(strict=True)),'40','--fast','--no-probe','--classes',str(ROOT/'java/rt/build/classes')+';'+str(ROOT/'java/demo/build/classes'),'--mods',str(mods),'--mc-version','1.21.11']
         with (wd/'screen.log').open('wb') as log, LimitedHost(cmd,cwd=wd,env=env,stdout=log,stderr=subprocess.STDOUT,memory=1024,cores=4) as p:
             p.wait(timeout=120)
         text=(wd/'screen.log').read_text(encoding='utf8',errors='replace'); summary=re.findall(r'\[mod\] summary[^\r\n]+',text)

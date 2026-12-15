@@ -122,7 +122,17 @@ public final class MixinConfig {
             if (name == null || name.isEmpty()) {
                 continue;
             }
-            String fqn = name.indexOf('.') > 0 || name.indexOf('/') > 0 ? name.replace('/', '.') : qualify(name);
+            // Fabric Mixin 规范：mixins/client/server 列表里的条目一律相对 config 的 package
+            // （子包用点号，例如 "fabric.MinecraftServerMixin"）。旧实现把含 '.' 的条目误当
+            // 已限定 FQN，导致真实模组全部找不到 mixin class。已以 package 开头的 FQN 仍兼容。
+            String normalized = name.replace('/', '.');
+            String fqn;
+            if (packageName.isEmpty() || normalized.equals(packageName)
+                    || normalized.startsWith(packageName + ".")) {
+                fqn = normalized;
+            } else {
+                fqn = qualify(normalized);
+            }
             if (!out.contains(fqn)) {
                 out.add(fqn);
             }

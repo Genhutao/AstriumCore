@@ -31,8 +31,31 @@ public final class MixinConfigParser {
 
     /** Reads all mixin configs from a mod jar (never {@code null}). */
     public static List<MixinConfig> parseJar(Path jar) {
+        return parseJar(jar, null);
+    }
+
+    /**
+     * Reads mixin configs from a mod jar.
+     *
+     * <p>{@code declaredEntries} 非空时只解析 {@code fabric.mod.json}/{@code mods.toml} 里显式声明的
+     * 配置（真实模组不遵循 {@code *.mixins.json} 命名，例如 prefab 的
+     * {@code prefab.mixins.fabric.json}；同一个 jar 里还可能有未声明的客户端/遗留配置，不应在服务端
+     * 注册）。声明了但 jar 内不存在 → 明确报错。{@code null}/空集合回退到按文件名模式扫描。</p>
+     */
+    public static List<MixinConfig> parseJar(Path jar, java.util.Collection<String> declaredEntries) {
         List<MixinConfig> configs = new ArrayList<MixinConfig>();
         try (ZipFile zip = new ZipFile(jar.toFile())) {
+            if (declaredEntries != null && !declaredEntries.isEmpty()) {
+                for (String name : declaredEntries) {
+                    ZipEntry entry = zip.getEntry(name);
+                    if (entry == null || entry.isDirectory()) {
+                        throw new MixinException("mixin config '" + name
+                                + "' declared in metadata not found in jar " + jar.getFileName());
+                    }
+                    configs.add(parse(readEntry(zip, entry), name));
+                }
+                return configs;
+            }
             java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
@@ -128,12 +151,10 @@ public final class MixinConfigParser {
             }
         }
 
-        MixinConfig config = new MixinConfig(sourceEntry, required, packageName, compatibilityLevel,
+        // 空列表是合法的：真实模组常见 "mixins": [] / "client": [] 的占位配置（如 biomesoplenty、
+        // roguelike、decocraft 的 client 配置）。服务端按 0 个 mixin class 处理并记录，不报错。
+        return new MixinConfig(sourceEntry, required, packageName, compatibilityLevel,
                 mixins, client, server, defaultRequire, unknownKeys);
-        if (config.mixins().isEmpty() && config.client().isEmpty() && config.server().isEmpty()) {
-            throw new MixinException("mixin config " + sourceEntry + ": no mixin classes listed");
-        }
-        return config;
     }
 
     // ------------------------------------------------------------------ helpers
