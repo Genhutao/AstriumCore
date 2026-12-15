@@ -30,6 +30,24 @@ int      mc_be_load(struct mc_chunk_store* s, const char* region_dir, mc_be_stat
 uint64_t mc_be_count(const struct mc_chunk_store* s);
 int      mc_be_at(const struct mc_chunk_store* s, uint64_t i, mc_be_info* out);
 
+// ---------------------------------------------------- 容器扩展（task-190）
+// 容器 tick（tick 线程）：推进已跟踪/已装载区块内的 hopper 传输与 dispenser/
+// dropper 触发；原地更新 BE 槽位/NBT、按需写方块状态、生成掉落物/放置方块请求。
+// 返回本 tick 发生变化的 BE/方块条目数（0 = 无变化）。不直接发网络包；宿主
+// acceptor 的 play_container_tick 消费 tick_containers 的变更做 0x08/比较器通知。
+// 无客户端探针可直接调用本函数驱动节拍。
+int mc_container_tick(struct mc_chunk_store* store);
+
+// 容器槽位读写（探针/宿主辅助；不改方块状态，仅 BE 槽位）：
+//   mc_container_set_slot: 在已存在的容器/发射器/漏斗 BE 上设置槽位；count=0 清空。
+//     item 为 "minecraft:name"（缺命名空间自动补 minecraft:）；返回 0 成功，<0 失败。
+//   mc_container_get_slot: 读取槽位；item_out 写 NUL 结尾 id（cap 不足截断并返回 -2）；
+//     count_out 写数量（空槽写 0）。返回 0 成功，<0 失败。
+int mc_container_set_slot(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                          const char* item, int count);
+int mc_container_get_slot(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                          char* item_out, int item_cap, int* count_out);
+
 #ifdef __cplusplus
 }
 
@@ -46,7 +64,17 @@ struct mc_nbt_tag;
 
 namespace mc::containers {
 
-enum class Kind { none, chest, trapped_chest, furnace, blast_furnace, smoker };
+enum class Kind {
+    none,
+    chest,
+    trapped_chest,
+    furnace,
+    blast_furnace,
+    smoker,
+    hopper,
+    dispenser,
+    dropper
+};
 enum class Status { ok, absent, stale, invalid, unreadable, loot_pending };
 using Revision = std::uint64_t;
 inline constexpr int kMaxSlots = 27;
@@ -80,6 +108,9 @@ struct Snapshot {
     int slot_count = 0;
     std::array<Stack, kMaxSlots> slots;
     FurnaceTimers timers;
+    // 容器扩展（task-190）：
+    int transfer_cooldown = 0;  // hopper: NBT TransferCooldown（服务端 tick 冷却）
+    bool triggered = false;     // dispenser/dropper: NBT Triggered 兼容镜像（状态以方块状态为准）
 };
 
 // One furnace tick result (after state), emitted by tick_furnaces() for network
@@ -99,12 +130,46 @@ struct FurnaceTickChange {
 // Returns number of changed furnaces; changes are appended to `out`.
 int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out);
 
+// One hopper/dispenser/dropper tick change (task-190). Emitted by tick_containers().
+//  * slots_changed: BE 槽位发生变化（宿主据此通知相邻比较器刷新模拟输出）。
+//  * state_changed: 本 BE 的方块状态发生变化（hopper enabled / dispenser triggered），
+//    block_state 为写回后的状态；宿主广播 0x08。
+//  * block_changed: 发射器放置方块产生的**另一坐标**方块变化（block_old/new_state）；
+//    宿主负责 0x08 广播 + 方块更新/红石通知。位置 = block_position。
+struct ContainerTickChange {
+    Position position{};
+    Kind kind = Kind::none;
+    Revision revision = 0;
+    int slot_count = 0;
+    std::array<Stack, kMaxSlots> slots;
+    bool slots_changed = false;
+    bool state_changed = false;
+    std::uint32_t block_state = 0;
+    bool block_changed = false;
+    Position block_position{};
+    std::uint32_t block_old_state = 0;
+    std::uint32_t block_new_state = 0;
+};
+
+// Advance hopper/dispenser/dropper block entities by one server tick.
+// Hopper: 8gt cooldown, push-then-pull (vanilla HopperBlockEntity order), pulls from
+// container above or item entities above, pushes to facing container; stops while
+// powered and mirrors block-state `enabled`. Dispenser/dropper: rising redstone edge
+// schedules a 4gt dispense (triggered state mirrored); dropper inserts into facing
+// container or drops 1 item; dispenser places block items into the facing cell when
+// replaceable, otherwise drops like dropper. Returns number of emitted changes.
+int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out);
+
 struct SlotEdit { int slot; Stack after; };
 struct Edit {
     Position position;
     Revision expected;
     std::span<const SlotEdit> slots;
     const FurnaceTimers* timers = nullptr;
+    // task-190：hopper 冷却（TransferCooldown int）与 dispenser/dropper 兼容 Triggered。
+    // nullptr = 不改该字段（既有调用方逐字节不变）。
+    const int* transfer_cooldown = nullptr;
+    const bool* triggered = nullptr;
 };
 
 // Read a matching authoritative block. Retain the returned revision for commit. Revisions are allocated by the repository and expire

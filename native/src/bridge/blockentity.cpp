@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -36,7 +37,12 @@
 #include "mcchajian/registry/state.h"
 #include "nbt.h"
 #include "worldsave.h"
+#include "itemdrop.h"
+#include "../world/furnace_data.h"
 #include "../world/furnace_rules.h"
+
+// 数据表：无参 BlockState.canBeReplaced()（native/gen/block_replaceable.gen.cpp）。
+extern "C" int mc_reg_gen_state_replaceable(std::uint32_t state);
 
 namespace {
 
@@ -317,11 +323,16 @@ struct Entry {
     Status status = Status::absent;
     std::vector<std::uint8_t> entity;
     bool changed = false;
+    // task-190 运行时状态（不持久化；方块状态/NBT 为权威）：
+    bool powered_prev = false;  // dispenser/dropper 红石上升沿检测
+    int action_delay = 0;       // 4gt 触发延迟
+    bool action_fired = false;  // 本次充能周期是否已发射
 };
 using Chunk = std::map<Position, Entry>;
 using World = std::map<std::pair<int, int>, Chunk>;
 std::mutex repository_mutex;
 std::map<const mc_chunk_store*, World> repository;
+std::map<const mc_chunk_store*, std::set<std::pair<int, int>>> discovered_chunks;
 Revision next_revision = 1;
 
 std::pair<int, int> chunk_of(Position pos) { return {pos.x >> 4, pos.z >> 4}; }
@@ -341,6 +352,9 @@ const char* entity_id(Kind kind) {
         case Kind::furnace: return "minecraft:furnace";
         case Kind::blast_furnace: return "minecraft:blast_furnace";
         case Kind::smoker: return "minecraft:smoker";
+        case Kind::hopper: return "minecraft:hopper";
+        case Kind::dispenser: return "minecraft:dispenser";
+        case Kind::dropper: return "minecraft:dropper";
         case Kind::none: return nullptr;
     }
     return nullptr;
@@ -348,6 +362,26 @@ const char* entity_id(Kind kind) {
 
 bool furnace(Kind kind) {
     return kind == Kind::furnace || kind == Kind::blast_furnace || kind == Kind::smoker;
+}
+
+bool hopper_kind(Kind kind) { return kind == Kind::hopper; }
+bool dispenser_kind(Kind kind) {
+    return kind == Kind::dispenser || kind == Kind::dropper;
+}
+
+int container_slots(Kind kind) {
+    switch (kind) {
+        case Kind::furnace:
+        case Kind::blast_furnace:
+        case Kind::smoker: return 3;
+        case Kind::hopper: return 5;
+        case Kind::dispenser:
+        case Kind::dropper: return 9;
+        case Kind::chest:
+        case Kind::trapped_chest: return kMaxSlots;
+        case Kind::none: return 0;
+    }
+    return 0;
 }
 
 bool append(mc_nbt_tag* parent, Tag child) {
@@ -387,6 +421,263 @@ bool same_position(mc_nbt_tag* entity, Position pos) {
     return mc_nbt_type(x) == MC_NBT_INT && mc_nbt_type(y) == MC_NBT_INT &&
            mc_nbt_type(z) == MC_NBT_INT && mc_nbt_get_int(x, 0) == pos.x &&
            mc_nbt_get_int(y, 0) == pos.y && mc_nbt_get_int(z, 0) == pos.z;
+}
+
+bool valid_id(const std::string& id);  // 定义见下（stack id 合法性）
+
+// ---------------------------------------------------------------------------
+// task-190：方块状态属性读写 / 红石邻居信号 / 物品堆叠辅助
+// ---------------------------------------------------------------------------
+struct PropLayout {
+    uint32_t block = 0, min_state = 0, pc = 0;
+    uint32_t nv[8] = {};
+    uint32_t stride[8] = {};
+    bool ok = false;
+};
+
+bool layout_init(uint32_t block, PropLayout* out) {
+    *out = PropLayout{};
+    out->block = block;
+    out->min_state = mc_reg_block_min_state(block);
+    const uint32_t pc = mc_reg_prop_count(block);
+    if (pc == 0u || pc > 8u) return false;
+    out->pc = pc;
+    for (uint32_t i = 0; i < pc; ++i) {
+        mc_reg_prop_desc d{};
+        if (mc_reg_prop_at(block, i, &d) != 0 || d.name == nullptr || d.num_values == 0u) {
+            return false;
+        }
+        out->nv[i] = d.num_values;
+    }
+    uint32_t stride = 1u;
+    for (uint32_t i = pc; i-- > 0;) {
+        out->stride[i] = stride;
+        stride *= out->nv[i];
+        if (stride > 65536u) return false;
+    }
+    if (mc_reg_block_max_state(block) - out->min_state + 1u != stride) return false;
+    out->ok = true;
+    return true;
+}
+
+int prop_index(const PropLayout& l, const char* name) {
+    for (uint32_t i = 0; i < l.pc; ++i) {
+        mc_reg_prop_desc d{};
+        if (mc_reg_prop_at(l.block, i, &d) == 0 && d.name != nullptr &&
+            std::strcmp(d.name, name) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+uint32_t digit_of(const PropLayout& l, uint32_t pi, uint32_t state) {
+    return ((state - l.min_state) / l.stride[pi]) % l.nv[pi];
+}
+
+uint32_t compose_state(const PropLayout& l, const uint32_t* digits) {
+    uint32_t state = l.min_state;
+    for (uint32_t i = 0; i < l.pc; ++i) state += digits[i] * l.stride[i];
+    return state;
+}
+
+bool state_prop_value(uint32_t state, const char* prop, char* out, std::size_t cap) {
+    if (out == nullptr || cap == 0) return false;
+    const uint32_t block = mc_reg_block_of_state(state & 0xFFFFu);
+    PropLayout l;
+    if (!layout_init(block, &l)) return false;
+    const int pi = prop_index(l, prop);
+    if (pi < 0) return false;
+    const uint32_t d = digit_of(l, static_cast<uint32_t>(pi), state);
+    const char* v = mc_reg_prop_value_name(block, static_cast<uint32_t>(pi), d);
+    if (v == nullptr) return false;
+    std::strncpy(out, v, cap - 1);
+    out[cap - 1] = '\0';
+    return true;
+}
+
+bool state_prop_is(uint32_t state, const char* prop, const char* value) {
+    char buf[32];
+    return state_prop_value(state, prop, buf, sizeof(buf)) && std::strcmp(buf, value) == 0;
+}
+
+int state_prop_int(uint32_t state, const char* prop, int fallback) {
+    char buf[32];
+    if (!state_prop_value(state, prop, buf, sizeof(buf))) return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(buf, &end, 10);
+    return end == buf ? fallback : static_cast<int>(v);
+}
+
+bool state_with_prop_value(uint32_t state, const char* prop, const char* value, uint32_t* out) {
+    const uint32_t block = mc_reg_block_of_state(state & 0xFFFFu);
+    PropLayout l;
+    if (!layout_init(block, &l)) return false;
+    int pi = -1, want = -1;
+    for (uint32_t i = 0; i < l.pc && (pi < 0 || want < 0); ++i) {
+        mc_reg_prop_desc d{};
+        if (mc_reg_prop_at(block, i, &d) != 0 || d.name == nullptr) continue;
+        if (std::strcmp(d.name, prop) != 0) continue;
+        pi = static_cast<int>(i);
+        for (uint32_t v = 0; v < d.num_values; ++v) {
+            const char* vn = mc_reg_prop_value_name(block, i, v);
+            if (vn != nullptr && std::strcmp(vn, value) == 0) {
+                want = static_cast<int>(v);
+                break;
+            }
+        }
+    }
+    if (pi < 0 || want < 0) return false;
+    uint32_t digits[8] = {};
+    for (uint32_t i = 0; i < l.pc; ++i) digits[i] = digit_of(l, i, state);
+    digits[static_cast<uint32_t>(pi)] = static_cast<uint32_t>(want);
+    *out = compose_state(l, digits);
+    return true;
+}
+
+// facing 属性 -> 方向向量（north=-z / south=+z / west=-x / east=+x / up=+y / down=-y）。
+bool facing_delta(uint32_t state, int* dx, int* dy, int* dz) {
+    char v[16];
+    if (!state_prop_value(state, "facing", v, sizeof(v))) return false;
+    *dx = *dy = *dz = 0;
+    if (std::strcmp(v, "down") == 0) {
+        *dy = -1;
+    } else if (std::strcmp(v, "up") == 0) {
+        *dy = 1;
+    } else if (std::strcmp(v, "north") == 0) {
+        *dz = -1;
+    } else if (std::strcmp(v, "south") == 0) {
+        *dz = 1;
+    } else if (std::strcmp(v, "west") == 0) {
+        *dx = -1;
+    } else if (std::strcmp(v, "east") == 0) {
+        *dx = 1;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// 单个方块状态是否向相邻容器发出红石信号（近似 Level.hasNeighborSignal 的源侧）：
+// 红石块；红石线 power>0；拉杆/按钮/压力板/绊线钩/探测铁轨/避雷针 powered；
+// 红石火把 lit；中继器/比较器/观察者 powered；阳光传感器/标靶 power>0。
+bool state_emits_signal(uint32_t state) {
+    if (state == 0u) return false;
+    const uint32_t block = mc_reg_block_of_state(state & 0xFFFFu);
+    const char* name = mc_reg_block_name(block);
+    if (name == nullptr) return false;
+    if (std::strcmp(name, "redstone_block") == 0) return true;
+    if (std::strcmp(name, "redstone_wire") == 0) {
+        return state_prop_int(state, "power", 0) > 0;
+    }
+    if (std::strcmp(name, "lever") == 0 || std::strstr(name, "button") != nullptr ||
+        std::strcmp(name, "tripwire_hook") == 0 || std::strcmp(name, "detector_rail") == 0 ||
+        std::strcmp(name, "lightning_rod") == 0) {
+        return state_prop_is(state, "powered", "true");
+    }
+    if (std::strstr(name, "redstone_torch") != nullptr) {
+        return state_prop_is(state, "lit", "true");
+    }
+    if (std::strcmp(name, "repeater") == 0 || std::strcmp(name, "comparator") == 0 ||
+        std::strcmp(name, "observer") == 0) {
+        return state_prop_is(state, "powered", "true");
+    }
+    if (std::strstr(name, "_pressure_plate") != nullptr) {
+        return state_prop_is(state, "powered", "true");
+    }
+    if (std::strcmp(name, "daylight_detector") == 0 || std::strcmp(name, "target") == 0) {
+        return state_prop_int(state, "power", 0) > 0;
+    }
+    return false;
+}
+
+bool neighbor_signal(const mc_chunk_store* store, int x, int y, int z) {
+    static const int d[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (int i = 0; i < 6; ++i) {
+        const int ny = y + d[i][1];
+        if (ny < -64 || ny > 319) continue;
+        const uint32_t ns = mc_store_get(store, x + d[i][0], ny, z + d[i][2]);
+        if (state_emits_signal(ns)) return true;
+    }
+    return false;
+}
+
+// 物品最大堆叠数（无生成表：按 vanilla 家族名近似；注释与审计文档声明近似性）。
+int item_max_stack_by_name(const char* id) {
+    if (id == nullptr) return 64;
+    if (std::strncmp(id, "minecraft:", 10) == 0) id += 10;
+    auto eq = [id](const char* s) { return std::strcmp(id, s) == 0; };
+    auto has = [id](const char* s) { return std::strstr(id, s) != nullptr; };
+    auto ends = [id](const char* s) {
+        const std::size_t n = std::strlen(id), m = std::strlen(s);
+        return n >= m && std::strcmp(id + n - m, s) == 0;
+    };
+    // 不可堆叠（工具/武器/盔甲/载具/床/药水/书与地图/带内容桶等）
+    if (has("_sword") || has("_pickaxe") || has("_axe") || has("_shovel") || has("_hoe") ||
+        has("_helmet") || has("_chestplate") || has("_leggings") || has("_boots") ||
+        eq("bow") || eq("crossbow") || eq("trident") || eq("shield") || eq("fishing_rod") ||
+        eq("shears") || eq("flint_and_steel") || eq("elytra") || eq("totem_of_undying") ||
+        eq("water_bucket") || eq("lava_bucket") || eq("milk_bucket") || eq("potion") ||
+        eq("splash_potion") || eq("lingering_potion") || eq("written_book") ||
+        eq("writable_book") || eq("filled_map") || eq("carrot_on_a_stick") ||
+        eq("warped_fungus_on_a_stick") || eq("minecart") || ends("_minecart") ||
+        ends("_boat") || ends("_raft") || ends("_bed")) {
+        return 1;
+    }
+    // 16 堆叠：蛋/雪球/末影珍珠/蜂蜜瓶/旗帜/告示牌/盔甲架/空桶
+    if (eq("egg") || eq("snowball") || eq("ender_pearl") || eq("honey_bottle") ||
+        eq("bucket") || eq("armor_stand") || has("_banner") || has("_sign")) {
+        return 16;
+    }
+    return 64;
+}
+
+bool canonical_item_id(const char* in, std::string& out) {
+    if (in == nullptr || in[0] == '\0') return false;
+    out = std::strchr(in, ':') != nullptr ? std::string(in) : (std::string("minecraft:") + in);
+    return valid_id(out);
+}
+
+// 向槽位集合插入 1 个物品；成功返回槽位号，-1 表示满/不匹配。
+int insert_one_stack(Snapshot& snap, const int* allowed, int allowed_count, const std::string& id,
+                     const std::vector<std::uint8_t>& payload) {
+    const int max_stack = item_max_stack_by_name(id.c_str());
+    for (int k = 0; k < allowed_count; ++k) {
+        const int s = allowed[k];
+        if (s < 0 || s >= snap.slot_count) continue;
+        Stack& st = snap.slots[static_cast<std::size_t>(s)];
+        if (st.count > 0 && st.id == id && st.payload == payload && st.count < max_stack) {
+            ++st.count;
+            return s;
+        }
+    }
+    for (int k = 0; k < allowed_count; ++k) {
+        const int s = allowed[k];
+        if (s < 0 || s >= snap.slot_count) continue;
+        Stack& st = snap.slots[static_cast<std::size_t>(s)];
+        if (st.count <= 0 && st.id.empty() && st.payload.empty()) {
+            st.id = id;
+            st.count = 1;
+            st.payload = payload;
+            return s;
+        }
+    }
+    return -1;
+}
+
+bool snapshot_full(const Snapshot& snap) {
+    for (int s = 0; s < snap.slot_count; ++s) {
+        const Stack& st = snap.slots[static_cast<std::size_t>(s)];
+        if (st.count <= 0) return false;
+        if (st.count < item_max_stack_by_name(st.id.c_str())) return false;
+    }
+    return true;
+}
+
+void decrement_slot(Stack& st) {
+    if (st.count <= 0) return;
+    --st.count;
+    if (st.count <= 0) st = Stack{};
 }
 
 constexpr std::array kTimers{
@@ -454,11 +745,26 @@ Status decode_entity(mc_nbt_tag* entity, Entry& entry) {
     if (!mc_nbt::serialize_to(entity, entry.entity)) return Status::unreadable;
     if (mc_nbt_find(entity, "LootTable")) return Status::loot_pending;
     const Kind kind = entry.snapshot.kind;
-    entry.snapshot.slot_count = furnace(kind) ? 3 : kMaxSlots;
+    entry.snapshot.slot_count = container_slots(kind);
     if (furnace(kind)) {
         for (const auto& [name, member] : kTimers) {
             const int value = integer(entity, name, MC_NBT_SHORT, 0);
             entry.snapshot.timers.*member = value;
+        }
+    }
+    if (hopper_kind(kind)) {
+        // vanilla HopperBlockEntity: TransferCooldown 为 int（兼容旧 short）；默认 0。
+        int cooldown = 0;
+        if (auto* t = mc_nbt_find(entity, "TransferCooldown");
+            mc_nbt_type(t) == MC_NBT_INT || mc_nbt_type(t) == MC_NBT_SHORT) {
+            cooldown = static_cast<int>(mc_nbt_get_int(t, 0));
+        }
+        entry.snapshot.transfer_cooldown = cooldown < 0 ? 0 : cooldown;
+    }
+    if (dispenser_kind(kind)) {
+        // 部分存档/工具会在 BE 里带 Triggered（vanilla 以方块状态为准）；读作兼容镜像。
+        if (auto* t = mc_nbt_find(entity, "Triggered"); mc_nbt_type(t) == MC_NBT_BYTE) {
+            entry.snapshot.triggered = mc_nbt_get_int(t, 0) != 0;
         }
     }
     auto* items = mc_nbt_find(entity, "Items");
@@ -544,8 +850,20 @@ Status update_entity(const Edit& edit, Entry& next) {
         changed_slots |= next.snapshot.slots[update.slot] != update.after;
     }
     if (edit.timers != nullptr && !furnace(next.snapshot.kind)) return Status::invalid;
+    if (edit.transfer_cooldown != nullptr && !hopper_kind(next.snapshot.kind)) {
+        return Status::invalid;
+    }
+    if (edit.triggered != nullptr && !dispenser_kind(next.snapshot.kind)) {
+        return Status::invalid;
+    }
     const bool changed_timers = edit.timers && *edit.timers != next.snapshot.timers;
-    if (!changed_slots && !changed_timers) return Status::ok;
+    const bool changed_cooldown =
+        edit.transfer_cooldown && *edit.transfer_cooldown != next.snapshot.transfer_cooldown;
+    const bool changed_triggered =
+        edit.triggered && *edit.triggered != next.snapshot.triggered;
+    if (!changed_slots && !changed_timers && !changed_cooldown && !changed_triggered) {
+        return Status::ok;
+    }
     Tag entity = parse(next.entity);
     if (!entity) return Status::unreadable;
     if (changed_slots) {
@@ -582,6 +900,20 @@ Status update_entity(const Edit& edit, Entry& next) {
             }
         }
         next.snapshot.timers = *edit.timers;
+    }
+    if (changed_cooldown) {
+        if (!set(entity.get(),
+                 tag(mc_nbt_new_int("TransferCooldown", *edit.transfer_cooldown)))) {
+            return Status::invalid;
+        }
+        next.snapshot.transfer_cooldown = *edit.transfer_cooldown;
+    }
+    if (changed_triggered) {
+        if (!set(entity.get(),
+                 tag(mc_nbt_new_byte("Triggered", *edit.triggered ? 1 : 0)))) {
+            return Status::invalid;
+        }
+        next.snapshot.triggered = *edit.triggered;
     }
     for (const auto& update : edit.slots) next.snapshot.slots[update.slot] = update.after;
     if (!mc_nbt::serialize_to(entity.get(), next.entity)) return Status::unreadable;
@@ -661,6 +993,9 @@ Kind kind_of_state(std::uint32_t state) {
         {mc_reg_find_block("furnace"), Kind::furnace},
         {mc_reg_find_block("blast_furnace"), Kind::blast_furnace},
         {mc_reg_find_block("smoker"), Kind::smoker},
+        {mc_reg_find_block("hopper"), Kind::hopper},
+        {mc_reg_find_block("dispenser"), Kind::dispenser},
+        {mc_reg_find_block("dropper"), Kind::dropper},
     };
     const auto block = mc_reg_block_of_state_exact(state);
     for (const auto& type : kinds) {
@@ -712,7 +1047,7 @@ Status apply_block(mc_chunk_store* store, Position pos, std::uint32_t expected_s
     next.snapshot.incarnation = next.snapshot.revision;
     next.changed = true;
     if (after != Kind::none) {
-        next.snapshot.slot_count = furnace(after) ? 3 : kMaxSlots;
+        next.snapshot.slot_count = container_slots(after);
         Tag entity = new_entity(pos, after);
         if (!entity || !mc_nbt::serialize_to(entity.get(), next.entity)) return Status::unreadable;
         next.status = Status::ok;
@@ -757,7 +1092,7 @@ Status block_changed(const mc_chunk_store* store, Position pos, Kind before, Kin
     next.snapshot.incarnation = next.snapshot.revision;
     next.changed = true;
     if (after != Kind::none) {
-        next.snapshot.slot_count = furnace(after) ? 3 : kMaxSlots;
+        next.snapshot.slot_count = container_slots(after);
         Tag entity = new_entity(pos, after);
         if (!entity || !mc_nbt::serialize_to(entity.get(), next.entity)) return Status::unreadable;
         next.status = Status::ok;
@@ -909,9 +1244,513 @@ int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out) {
     return static_cast<int>(out.size());
 }
 
+// ===========================================================================
+//  task-190：hopper / dispenser / dropper tick
+// ===========================================================================
+namespace {
+
+struct DeferredPlace {
+    Position pos;
+    std::uint32_t old_state;
+    std::uint32_t new_state;
+};
+
+// 在 repository_mutex 持有期间取得（不存在则按需加载/创建）指定坐标容器 BE。
+Entry* ensure_entry_locked(const mc_chunk_store* store, Position pos) {
+    if (!loaded(store, pos)) return nullptr;
+    const Kind kind = kind_of_state(mc_store_get(store, pos.x, pos.y, pos.z));
+    if (kind == Kind::none) return nullptr;
+    auto& entries = repository[store][chunk_of(pos)];
+    auto it = entries.find(pos);
+    if (it != entries.end()) {
+        if (it->second.snapshot.kind != kind) return nullptr;
+        if (it->second.status == Status::ok) return &it->second;
+        if (it->second.status != Status::absent) return nullptr;
+    }
+    Entry entry = (it != entries.end()) ? it->second : load(store, pos, kind);
+    if (entry.status == Status::absent) {
+        // 测试/程序化写入（如 apply_silent）未走 apply_block 时，按"放置即新建空 BE"补齐。
+        Entry fresh;
+        fresh.snapshot.kind = kind;
+        fresh.snapshot.revision = next_revision++;
+        fresh.snapshot.incarnation = fresh.snapshot.revision;
+        fresh.snapshot.slot_count = container_slots(kind);
+        Tag entity = new_entity(pos, kind);
+        if (!entity || !mc_nbt::serialize_to(entity.get(), fresh.entity)) return nullptr;
+        fresh.status = Status::ok;
+        fresh.changed = true;
+        entry = std::move(fresh);
+    }
+    if (entry.status != Status::ok) return nullptr;
+    auto [ins, inserted] = entries.insert_or_assign(pos, std::move(entry));
+    (void)inserted;
+    return &ins->second;
+}
+
+// 容器槽位过滤：furnace 族上方/下方只允许 output(2) 被拉、input(0) 被推；
+// 其余容器（chest/hopper/dispenser/dropper）全部槽位可读写（简化 vanilla 侧面规则）。
+int source_slots_for(Kind kind, int* out) {
+    if (furnace(kind)) {
+        out[0] = 2;
+        return 1;
+    }
+    const int n = std::min(container_slots(kind), kMaxSlots);
+    for (int i = 0; i < n; ++i) out[i] = i;
+    return n;
+}
+
+int dest_slots_for(Kind kind, int* out) {
+    if (furnace(kind)) {
+        out[0] = 0;
+        return 1;
+    }
+    const int n = std::min(container_slots(kind), kMaxSlots);
+    for (int i = 0; i < n; ++i) out[i] = i;
+    return n;
+}
+
+std::vector<SlotEdit> diff_slot_edits(const Snapshot& before, const Snapshot& after) {
+    std::vector<SlotEdit> edits;
+    for (int s = 0; s < after.slot_count && s < kMaxSlots; ++s) {
+        if (!(before.slots[static_cast<std::size_t>(s)] ==
+              after.slots[static_cast<std::size_t>(s)])) {
+            edits.push_back(SlotEdit{s, after.slots[static_cast<std::size_t>(s)]});
+        }
+    }
+    return edits;
+}
+
+// 在锁内把 edit 应用到 entry（直接 update_entity，不重复加锁）；返回是否产生变更。
+bool apply_edits_locked(Entry& entry, Position pos, const Snapshot& before,
+                        const Snapshot& after, const int* cooldown, const bool* triggered) {
+    const std::vector<SlotEdit> edits = diff_slot_edits(before, after);
+    const bool same_slots = edits.empty();
+    const bool same_cd = cooldown == nullptr || *cooldown == before.transfer_cooldown;
+    const bool same_trig = triggered == nullptr || *triggered == before.triggered;
+    if (same_slots && same_cd && same_trig) return false;
+    Entry next = entry;
+    const Edit edit{pos, entry.snapshot.revision, edits, nullptr, cooldown, triggered};
+    if (update_entity(edit, next) != Status::ok) return false;
+    if (next.snapshot.revision == entry.snapshot.revision) return false;
+    entry = std::move(next);
+    (void)mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4);
+    return true;
+}
+
+void emit_entry_change(std::vector<ContainerTickChange>& out, const Entry& entry, Position pos,
+                       bool slots_changed, bool state_changed, std::uint32_t block_state) {
+    ContainerTickChange change;
+    change.position = pos;
+    change.kind = entry.snapshot.kind;
+    change.revision = entry.snapshot.revision;
+    change.slot_count = entry.snapshot.slot_count;
+    change.slots = entry.snapshot.slots;
+    change.slots_changed = slots_changed;
+    change.state_changed = state_changed;
+    change.block_state = block_state;
+    out.push_back(std::move(change));
+}
+
+// 物品名 -> 可放置方块（dispenser 的"可放置方块"行为）：先同名方块，再少量特殊映射。
+const char* dispenser_special_block(const char* short_name) {
+    if (std::strcmp(short_name, "redstone") == 0) return "redstone_wire";
+    if (std::strcmp(short_name, "wheat_seeds") == 0) return "wheat";
+    if (std::strcmp(short_name, "carrot") == 0) return "carrots";
+    if (std::strcmp(short_name, "potato") == 0) return "potatoes";
+    if (std::strcmp(short_name, "beetroot_seeds") == 0) return "beetroots";
+    if (std::strcmp(short_name, "string") == 0) return "tripwire";
+    return nullptr;
+}
+
+std::int32_t dispenser_block_for_item(const std::string& item_id) {
+    const char* short_name = item_id.c_str();
+    if (std::strncmp(short_name, "minecraft:", 10) == 0) short_name += 10;
+    std::int32_t block = mc_reg_find_block(short_name);
+    if (block >= 0) return block;
+    const char* special = dispenser_special_block(short_name);
+    return special != nullptr ? mc_reg_find_block(special) : -1;
+}
+
+void discover_visitor(void* ctx, int cx, int cz) {
+    mc_chunk_store* store = static_cast<mc_chunk_store*>(ctx);
+    const std::pair<int, int> key{cx, cz};
+    auto& seen = discovered_chunks[store];
+    if (seen.find(key) != seen.end()) return;
+    seen.insert(key);
+    const std::uint32_t mask = mc_store_chunk_section_mask(store, cx, cz);
+    if (mask == 0u) return;
+    for (int sy = 0; sy < 24; ++sy) {
+        if ((mask & (1u << static_cast<unsigned>(sy))) == 0u) continue;
+        const std::uint16_t* section = mc_store_section_ptr(store, cx, cz, sy);
+        if (section == nullptr) continue;
+        for (int i = 0; i < 4096; ++i) {
+            const std::uint32_t state = section[i];
+            if (state == 0u) continue;
+            const Kind kind = kind_of_state(state);
+            if (!hopper_kind(kind) && !dispenser_kind(kind)) continue;
+            // local = (ly*16 + lz)*16 + lx
+            const int lx = i & 15;
+            const int lz = (i >> 4) & 15;
+            const int ly = (i >> 8) & 15;
+            const Position pos{cx * 16 + lx, sy * 16 - 64 + ly, cz * 16 + lz};
+            Snapshot probe_snapshot;
+            if (read(store, pos, kind, probe_snapshot) == Status::absent) {
+                (void)block_changed(store, pos, Kind::none, kind);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out) {
+    out.clear();
+    if (store == nullptr) return 0;
+    // 1) 已装载区块懒发现：每个 (store, chunk) 首次 tick 扫一次段内 hopper/dispenser/dropper。
+    mc_store_visit_chunks(store, &discover_visitor, store);
+
+    std::vector<DeferredPlace> placements;
+    {
+        std::lock_guard guard(repository_mutex);
+        auto world = repository.find(store);
+        if (world == repository.end()) return 0;
+        std::vector<Position> todo;
+        for (auto& [chunk, entries] : world->second) {
+            (void)chunk;
+            for (auto& [pos, entry] : entries) {
+                if (entry.status != Status::ok || !loaded(store, pos)) continue;
+                if (!hopper_kind(entry.snapshot.kind) && !dispenser_kind(entry.snapshot.kind)) {
+                    continue;
+                }
+                todo.push_back(pos);
+            }
+        }
+        for (const Position pos : todo) {
+            Entry* ep = find_entry(store, pos);
+            if (ep == nullptr || ep->status != Status::ok) continue;
+            const Kind kind = ep->snapshot.kind;
+            std::uint32_t state = mc_store_get(store, pos.x, pos.y, pos.z);
+            if (kind_of_state(state) != kind) continue;
+
+            // ============================ hopper ============================
+            if (hopper_kind(kind)) {
+                int dx = 0, dy = 0, dz = 0;
+                const bool facing_ok = facing_delta(state, &dx, &dy, &dz);
+                const bool powered = neighbor_signal(store, pos.x, pos.y, pos.z);
+
+                // 方块状态 enabled 镜像（充能 -> enabled=false 停止传输）。
+                bool state_changed = false;
+                {
+                    const char* want = powered ? "false" : "true";
+                    std::uint32_t toggled = state;
+                    if (state_with_prop_value(state, "enabled", want, &toggled) &&
+                        toggled != state &&
+                        mc::store_detail::compare_exchange(store, pos.x, pos.y, pos.z, state,
+                                                           toggled) != 0) {
+                        state = toggled;
+                        state_changed = true;
+                        (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                    }
+                }
+
+                const Snapshot before_hopper = ep->snapshot;
+                Snapshot hop = before_hopper;
+                bool slots_changed = false;
+                bool moved = false;
+                if (hop.transfer_cooldown > 0) --hop.transfer_cooldown;
+                if (!powered && hop.transfer_cooldown <= 0 && facing_ok) {
+                    const Position dest_pos{pos.x + dx, pos.y + dy, pos.z + dz};
+                    const bool self_dest = dest_pos == pos;
+                    // ---- push（vanilla 先 push 后 pull；空漏斗跳过 push）----
+                    bool pushed = false;
+                    if (!self_dest) {
+                        const Kind dest_kind =
+                            kind_of_state(mc_store_get(store, dest_pos.x, dest_pos.y,
+                                                       dest_pos.z));
+                        if (dest_kind != Kind::none) {
+                            Entry* dep = ensure_entry_locked(store, dest_pos);
+                            if (dep != nullptr) {
+                                Snapshot dst_before = dep->snapshot;
+                                Snapshot dst = dst_before;
+                                int allowed[kMaxSlots];
+                                const int n = dest_slots_for(dest_kind, allowed);
+                                for (int s = 0; s < hop.slot_count; ++s) {
+                                    Stack& st = hop.slots[static_cast<std::size_t>(s)];
+                                    if (st.count <= 0) continue;
+                                    const int ds = insert_one_stack(dst, allowed, n, st.id,
+                                                                    st.payload);
+                                    if (ds < 0) continue;
+                                    decrement_slot(st);
+                                    if (apply_edits_locked(*dep, dest_pos, dst_before, dst,
+                                                           nullptr, nullptr)) {
+                                        emit_entry_change(out, *dep, dest_pos, true, false, 0);
+                                        slots_changed = true;
+                                        moved = true;
+                                        pushed = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // ---- pull（上方容器优先；上方非容器时吸物品实体；满则不拉）----
+                    const bool full_before_pull = snapshot_full(hop);
+                    if (!(full_before_pull && !pushed)) {
+                        const Position src_pos{pos.x, pos.y + 1, pos.z};
+                        const Kind src_kind =
+                            kind_of_state(mc_store_get(store, src_pos.x, src_pos.y, src_pos.z));
+                        if (src_kind != Kind::none) {
+                            Entry* sep = ensure_entry_locked(store, src_pos);
+                            if (sep != nullptr) {
+                                Snapshot src_before = sep->snapshot;
+                                Snapshot src = src_before;
+                                int allowed[kMaxSlots];
+                                const int n = source_slots_for(src_kind, allowed);
+                                int hop_allowed[kMaxSlots];
+                                const int hn = std::min(hop.slot_count, kMaxSlots);
+                                for (int i = 0; i < hn; ++i) hop_allowed[i] = i;
+                                for (int k = 0; k < n; ++k) {
+                                    const int ss = allowed[k];
+                                    if (ss < 0 || ss >= src.slot_count) continue;
+                                    Stack& st = src.slots[static_cast<std::size_t>(ss)];
+                                    if (st.count <= 0) continue;
+                                    const int hs = insert_one_stack(hop, hop_allowed, hn, st.id,
+                                                                    st.payload);
+                                    if (hs < 0) continue;
+                                    decrement_slot(st);
+                                    if (apply_edits_locked(*sep, src_pos, src_before, src,
+                                                           nullptr, nullptr)) {
+                                        emit_entry_change(out, *sep, src_pos, true, false, 0);
+                                        slots_changed = true;
+                                        moved = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        } else {
+                            // 物品实体（上方 1 格范围内；近似 Hopper.getSuckAabb）。
+                            const int cap = static_cast<int>(mc_itemdrop_capacity());
+                            std::vector<std::int32_t> slots(static_cast<std::size_t>(cap > 0 ? cap : 0));
+                            const std::uint32_t count =
+                                cap > 0 ? mc_itemdrop_active_slots(slots.data(),
+                                                                   static_cast<std::uint32_t>(cap))
+                                        : 0u;
+                            int hop_allowed[kMaxSlots];
+                            const int hn = std::min(hop.slot_count, kMaxSlots);
+                            for (int i = 0; i < hn; ++i) hop_allowed[i] = i;
+                            for (std::uint32_t i = 0; i < count; ++i) {
+                                mc_itemdrop_view view{};
+                                // mc_itemdrop_view_at: 1 = 有效，0 = 空槽/无效。
+                                if (mc_itemdrop_view_at(slots[i], &view) <= 0) continue;
+                                if (view.item_id <= 0 || view.count <= 0) continue;
+                                const bool in_x = view.x >= static_cast<double>(pos.x) &&
+                                                  view.x < static_cast<double>(pos.x + 1);
+                                const bool in_z = view.z >= static_cast<double>(pos.z) &&
+                                                  view.z < static_cast<double>(pos.z + 1);
+                                const bool in_y = view.y >= static_cast<double>(pos.y) + 0.9 &&
+                                                  view.y <= static_cast<double>(pos.y) + 2.0;
+                                if (!in_x || !in_y || !in_z) continue;
+                                const char* name = furnace_item_name_by_id(view.item_id);
+                                if (name == nullptr) continue;
+                                const std::string item_id(name);
+                                const int hs = insert_one_stack(hop, hop_allowed, hn, item_id, {});
+                                if (hs < 0) continue;
+                                slots_changed = true;
+                                moved = true;
+                                if (view.count <= 1) {
+                                    (void)mc_itemdrop_despawn(view.slot);
+                                } else {
+                                    // 拆分：despawn 原实体，按剩余数量在原位重建（保留位置/速度/
+                                    // 拾取延迟；近似 vanilla ItemEntity 拆分）。
+                                    (void)mc_itemdrop_despawn(view.slot);
+                                    const int ns = mc_itemdrop_spawn(store, view.x, view.y, view.z,
+                                                                     view.item_id,
+                                                                     view.count - 1);
+                                    if (ns >= 0) {
+                                        (void)mc_itemdrop_set_velocity(ns, view.vx, view.vy,
+                                                                       view.vz);
+                                        (void)mc_itemdrop_set_pickup_delay(
+                                            ns, static_cast<int>(view.pickup_delay));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    hop.transfer_cooldown = moved ? 8 : 0;
+                }
+                const bool hopper_changed =
+                    apply_edits_locked(*ep, pos, before_hopper, hop, &hop.transfer_cooldown,
+                                       nullptr);
+                (void)hopper_changed;
+                const bool hop_slots_changed =
+                    !diff_slot_edits(before_hopper, hop).empty();
+                if (hop_slots_changed) slots_changed = true;
+                if (slots_changed || state_changed) {
+                    emit_entry_change(out, *ep, pos, hop_slots_changed, state_changed, state);
+                }
+                continue;
+            }
+
+            // ========================= dispenser / dropper =========================
+            if (dispenser_kind(kind)) {
+                int dx = 0, dy = 0, dz = 0;
+                const bool facing_ok = facing_delta(state, &dx, &dy, &dz);
+                // DispenserBlock.neighborChanged: hasNeighborSignal(pos) || hasNeighborSignal(pos.above())
+                const bool powered = neighbor_signal(store, pos.x, pos.y, pos.z) ||
+                                     neighbor_signal(store, pos.x, pos.y + 1, pos.z);
+                bool triggered = state_prop_is(state, "triggered", "true");
+                bool state_changed = false;
+                if (powered && !ep->powered_prev) {
+                    ep->powered_prev = true;
+                    ep->action_fired = false;
+                    ep->action_delay = 4;  // vanilla: scheduleTick(4) before dispenseFrom
+                    if (!triggered) {
+                        std::uint32_t toggled = state;
+                        if (state_with_prop_value(state, "triggered", "true", &toggled) &&
+                            toggled != state &&
+                            mc::store_detail::compare_exchange(store, pos.x, pos.y, pos.z,
+                                                               state, toggled) != 0) {
+                            state = toggled;
+                            triggered = true;
+                            state_changed = true;
+                            (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                        }
+                    }
+                } else if (!powered) {
+                    ep->powered_prev = false;
+                    ep->action_fired = false;
+                    ep->action_delay = 0;
+                    if (triggered) {
+                        std::uint32_t toggled = state;
+                        if (state_with_prop_value(state, "triggered", "false", &toggled) &&
+                            toggled != state &&
+                            mc::store_detail::compare_exchange(store, pos.x, pos.y, pos.z,
+                                                               state, toggled) != 0) {
+                            state = toggled;
+                            triggered = false;
+                            state_changed = true;
+                            (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+                        }
+                    }
+                }
+                bool fire_now = false;
+                if (ep->action_delay > 0 && powered) {
+                    --ep->action_delay;
+                    if (ep->action_delay == 0 && !ep->action_fired) {
+                        ep->action_fired = true;
+                        fire_now = true;
+                    }
+                }
+                bool slots_changed = false;
+                if (fire_now && facing_ok) {
+                    const Snapshot before_disp = ep->snapshot;
+                    Snapshot disp = before_disp;
+                    int slot = -1;
+                    for (int s = 0; s < disp.slot_count; ++s) {
+                        if (disp.slots[static_cast<std::size_t>(s)].count > 0) {
+                            slot = s;
+                            break;
+                        }
+                    }
+                    if (slot >= 0) {
+                        const Stack item = disp.slots[static_cast<std::size_t>(slot)];
+                        const int tx = pos.x + dx, ty = pos.y + dy, tz = pos.z + dz;
+                        const auto drop_ok = [&]() -> bool {
+                            if (ty < -64 || ty > 319) return false;
+                            const int item_id = furnace_item_id_by_name(item.id.c_str());
+                            if (item_id <= 0) return false;
+                            const int spawned = mc_itemdrop_spawn(
+                                store, static_cast<double>(tx) + 0.5,
+                                static_cast<double>(ty) + 0.5,
+                                static_cast<double>(tz) + 0.5, item_id, 1);
+                            if (spawned < 0) return false;
+                            (void)mc_itemdrop_set_velocity(spawned, dx * 0.25, dy * 0.25 + 0.05,
+                                                           dz * 0.25);
+                            return true;
+                        };
+                        bool consumed = false;
+                        if (kind == Kind::dropper) {
+                            // DropperBlock: 朝向前方容器插入 1 个；否则按朝向丢出 1 个。
+                            const Kind dk =
+                                kind_of_state(mc_store_get(store, tx, ty, tz));
+                            bool inserted = false;
+                            if (dk != Kind::none) {
+                                Entry* dep = ensure_entry_locked(store, {tx, ty, tz});
+                                if (dep != nullptr) {
+                                    Snapshot dst_before = dep->snapshot;
+                                    Snapshot dst = dst_before;
+                                    int allowed[kMaxSlots];
+                                    const int n = dest_slots_for(dk, allowed);
+                                    const int ds = insert_one_stack(dst, allowed, n, item.id,
+                                                                    item.payload);
+                                    if (ds >= 0 &&
+                                        apply_edits_locked(*dep, {tx, ty, tz}, dst_before, dst,
+                                                           nullptr, nullptr)) {
+                                        emit_entry_change(out, *dep, {tx, ty, tz}, true, false,
+                                                          0);
+                                        inserted = true;
+                                        consumed = true;
+                                    }
+                                }
+                            }
+                            if (!inserted && drop_ok()) consumed = true;
+                        } else {
+                            // Dispenser：方块物品且目标可替换 -> 延迟放置默认态；否则丢出。
+                            const std::int32_t block = dispenser_block_for_item(item.id);
+                            const std::uint32_t target_state =
+                                mc_store_get(store, tx, ty, tz);
+                            const bool replaceable =
+                                target_state == 0u ||
+                                mc_reg_gen_state_replaceable(target_state) != 0;
+                            if (block >= 0 && replaceable && ty >= -64 && ty <= 319) {
+                                const std::uint32_t place_state =
+                                    mc_reg_block_default_state(static_cast<std::uint32_t>(block));
+                                if (place_state != 0u) {
+                                    placements.push_back(
+                                        DeferredPlace{{tx, ty, tz}, target_state, place_state});
+                                    consumed = true;
+                                }
+                            }
+                            if (!consumed && drop_ok()) consumed = true;
+                        }
+                        if (consumed) {
+                            decrement_slot(disp.slots[static_cast<std::size_t>(slot)]);
+                            if (apply_edits_locked(*ep, pos, before_disp, disp, nullptr,
+                                                   nullptr)) {
+                                slots_changed = true;
+                            }
+                        }
+                    }
+                }
+                if (slots_changed || state_changed) {
+                    emit_entry_change(out, *ep, pos, slots_changed, state_changed, state);
+                }
+            }
+        }
+    }
+
+    // 2) 延迟方块放置（发射器）：在释放 repository 锁之后经真实 store 写路径落盘
+    //    （write_now -> apply_store_write -> apply_block；若落点是容器会正确建 BE）。
+    for (const DeferredPlace& p : placements) {
+        const int ok = mc::store_detail::write_now(store, p.pos.x, p.pos.y, p.pos.z,
+                                                   p.new_state);
+        if (ok == 0) continue;  // 落点被抢占等：物品已消耗（见审计局限）
+        ContainerTickChange change;
+        change.kind = Kind::none;
+        change.block_changed = true;
+        change.block_position = p.pos;
+        change.block_old_state = p.old_state;
+        change.block_new_state = p.new_state;
+        out.push_back(std::move(change));
+    }
+    return static_cast<int>(out.size());
+}
+
 void forget(const mc_chunk_store* store) {
     std::lock_guard guard(repository_mutex);
     repository.erase(store);
+    discovered_chunks.erase(store);
 }
 
 SaveUpdates capture_for_save(const mc_chunk_store* store, void* context,
@@ -962,3 +1801,79 @@ bool apply_chunk(const ChunkUpdates& updates, mc_nbt_tag* chunk, std::string& er
 }
 
 }  // namespace mc::containers
+
+// ===========================================================================
+//  C API：容器 tick / 槽位辅助（task-190；供 acceptor 与无客户端探针使用）
+// ===========================================================================
+extern "C" {
+
+int mc_container_tick(struct mc_chunk_store* store) {
+    std::vector<mc::containers::ContainerTickChange> changes;
+    return mc::containers::tick_containers(store, changes);
+}
+
+int mc_container_set_slot(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                          const char* item, int count) {
+    if (store == nullptr || slot < 0 || count < 0 || count > 64) return -1;
+    const mc::containers::Position pos{x, y, z};
+    const mc::containers::Kind kind = mc::containers::kind_of_state(mc_store_get(store, x, y, z));
+    if (kind == mc::containers::Kind::none) return -1;
+    std::string id;
+    if (count > 0) {
+        if (item == nullptr || item[0] == '\0') return -1;
+        id = std::strchr(item, ':') != nullptr ? std::string(item)
+                                               : (std::string("minecraft:") + item);
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        mc::containers::Snapshot snap;
+        auto status = mc::containers::read(store, pos, kind, snap);
+        if (status == mc::containers::Status::absent) {
+            if (mc::containers::block_changed(store, pos, mc::containers::Kind::none, kind) !=
+                mc::containers::Status::ok) {
+                return -1;
+            }
+            status = mc::containers::read(store, pos, kind, snap);
+        }
+        if (status != mc::containers::Status::ok) return -1;
+        if (slot >= snap.slot_count) return -1;
+        mc::containers::Stack next;
+        if (count > 0) {
+            next.id = id;
+            next.count = count;
+        }
+        const mc::containers::SlotEdit edit{slot, next};
+        const auto rc = mc::containers::commit(store, pos, snap.revision,
+                                               std::span<const mc::containers::SlotEdit>(&edit, 1),
+                                               nullptr);
+        if (rc == mc::containers::Status::ok) return 0;
+        if (rc != mc::containers::Status::stale) return -1;
+    }
+    return -1;
+}
+
+int mc_container_get_slot(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                          char* item_out, int item_cap, int* count_out) {
+    if (store == nullptr || slot < 0) return -1;
+    if (count_out != nullptr) *count_out = 0;
+    if (item_out != nullptr && item_cap > 0) item_out[0] = '\0';
+    const mc::containers::Position pos{x, y, z};
+    const mc::containers::Kind kind = mc::containers::kind_of_state(mc_store_get(store, x, y, z));
+    if (kind == mc::containers::Kind::none) return -1;
+    mc::containers::Snapshot snap;
+    if (mc::containers::read(store, pos, kind, snap) != mc::containers::Status::ok) return -1;
+    if (slot >= snap.slot_count) return -1;
+    const mc::containers::Stack& st = snap.slots[static_cast<std::size_t>(slot)];
+    if (count_out != nullptr) *count_out = st.count;
+    if (item_out != nullptr && item_cap > 0) {
+        const std::size_t len = st.id.size();
+        if (len >= static_cast<std::size_t>(item_cap)) {
+            std::strncpy(item_out, st.id.c_str(), static_cast<std::size_t>(item_cap - 1));
+            item_out[item_cap - 1] = '\0';
+            return -2;
+        }
+        std::memcpy(item_out, st.id.c_str(), len + 1);
+    }
+    return 0;
+}
+
+}  // extern "C"

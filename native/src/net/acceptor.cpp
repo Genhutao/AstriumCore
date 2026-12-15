@@ -92,6 +92,7 @@
 #include "../world/playerdata.h"  // L-P1-04：玩家存档（进服读 / 退服写）
 #include "../world/worldtime.h"  // 世界时间/天气状态机（宿主单写；本文件只读快照）
 #include "../world/redstone.h"   // 容器内容变化 → 相邻比较器刷新（红石读数）
+#include "../world/blockupdates.h" // 发射器放置方块 → 方块更新通知（task-190）
 #include "../world/mobs.h"        // 生物子系统：/summon、AI、网络快照（mob_net_tick）
 #include "../world/mob_types.h"   // 实体类型表（网络 id → 名称，死亡消息/音效）
 
@@ -15561,6 +15562,35 @@ static void play_furnace_tick() {
     }
 }
 
+// task-190 容器扩展 tick：hopper 传输 / dispenser·dropper 触发；把变更转成
+// 比较器刷新通知、方块状态 0x08 广播与方块更新/红石通知（tick 线程；无容器时零成本）。
+static void play_container_tick() {
+    auto* store = mc_store_current();
+    if (store == nullptr) return;
+    std::vector<mc::containers::ContainerTickChange> changes;
+    if (mc::containers::tick_containers(store, changes) <= 0) return;
+    for (const auto& change : changes) {
+        if (change.block_changed) {
+            // 发射器放置方块（独立坐标）：0x08 + 方块更新引擎 + 红石观察者/QC 通知。
+            const auto& p = change.block_position;
+            (void)mc_world_updates_notify(p.x, p.y, p.z, change.block_old_state,
+                                          change.block_new_state);
+            mc_redstone_on_world_change(p.x, p.y, p.z, change.block_old_state,
+                                        change.block_new_state);
+            (void)broadcast_play_block_update(p.x, p.y, p.z, change.block_new_state);
+            continue;
+        }
+        if (change.slots_changed) {
+            mc_redstone_notify_container_change(change.position.x, change.position.y,
+                                                change.position.z);
+        }
+        if (change.state_changed) {
+            (void)broadcast_play_block_update(change.position.x, change.position.y,
+                                              change.position.z, change.block_state);
+        }
+    }
+}
+
 void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
@@ -15583,6 +15613,7 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
         mc_redstone_set_entities(xs, ys, zs, n);
     }
     play_furnace_tick();
+    play_container_tick();
     // P0（受伤血量同步）：上一 tick 真实伤害（HIT/KILL）→ 受害者 Set Health(0x66) +
     // Set Entity Data(0x61)。必须在 combat_net_tick 之前：上一 tick 的 EV_ENTITY_DAMAGE
     // 已由 jvm.tick 派发完毕，插件取消回滚后的血量才是最终值（回滚项不发过期血量）。
