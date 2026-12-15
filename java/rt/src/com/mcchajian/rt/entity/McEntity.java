@@ -1117,6 +1117,17 @@ public class McEntity implements Entity {
         return this.vehicle;
     }
 
+    /**
+     * {@code /ride} 命令用：绑定乘客自身的载体指针（与载体侧 {@code addPassenger} /
+     * 自身 {@code leaveVehicle} 配套，真实状态；载体为在线玩家时由 {@code McPlayer}
+     * 的覆写刷新 0x69 乘客侧车）。
+     *
+     * @param p0 载体实体；{@code null} = 解除绑定
+     */
+    public void bindVehicleForCommand(final org.bukkit.entity.Entity p0) {
+        this.vehicle = p0;
+    }
+
     @Override
     public org.bukkit.util.Vector getVelocity() {
         // P22：真实数据源 = C++ 战斗侧车（击退由 mc_combat_attack 写入，0 JNI 直读）。

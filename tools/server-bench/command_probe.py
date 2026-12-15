@@ -174,6 +174,45 @@ def packets_with(bot, start: int, pid: int, needle: str):
     return [p for p in bot.packets[start:] if p[0] == pid and fp.body_has(p[1], needle)]
 
 
+def decode_sound_events(packets, start: int):
+    """Decode Sound Effect (0x73) -> [(holder, source, x8, y8, z8, volume, pitch)]."""
+    out = []
+    for pid, body, _rid in packets[start:]:
+        if pid != 0x73:
+            continue
+        try:
+            off = 0
+            holder, off = fp.read_vi(body, off)
+            source, off = fp.read_vi(body, off)
+            x8, y8, z8 = struct.unpack('>iii', body[off:off + 12])
+            off += 12
+            volume, pitch = struct.unpack('>ff', body[off:off + 8])
+            out.append((holder, source, x8, y8, z8, volume, pitch))
+        except Exception:
+            continue
+    return out
+
+
+def decode_passengers(packets, start: int):
+    """Decode Set Passengers (0x69) -> [(vehicle, [passenger...])]."""
+    out = []
+    for pid, body, _rid in packets[start:]:
+        if pid != 0x69:
+            continue
+        try:
+            off = 0
+            vehicle, off = fp.read_vi(body, off)
+            count, off = fp.read_vi(body, off)
+            ids = []
+            for _ in range(count):
+                value, off = fp.read_vi(body, off)
+                ids.append(value)
+            out.append((vehicle, ids))
+        except Exception:
+            continue
+    return out
+
+
 def wait_until(fn, timeout: float = 2.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -1074,7 +1113,9 @@ def main() -> int:
 
         # ================= 6i. /locate biome（真实存档群系扫描） =================
         origin_x = int(math.floor(a.pos[0])) if a.pos else 0
+        origin_y = int(math.floor(a.pos[1])) if a.pos else -59
         origin_z = int(math.floor(a.pos[2])) if a.pos else 0
+        origin_biome_key = 'minecraft:plains'
         found_biome = None
         found_text = ''
         # 先试 vanila 常见的 plains；未命中时从错误回执里读出发送者所在群系 key 再精确查找。
@@ -1082,9 +1123,11 @@ def main() -> int:
         found_text = joined
         if 'The nearest' in joined:
             found_biome = 'plains'
+            origin_biome_key = 'minecraft:plains'
         else:
             mo = re.search(r'biome at origin is (minecraft:[a-z0-9_]+)', joined)
             if mo is not None:
+                origin_biome_key = mo.group(1)
                 found_biome = mo.group(1).split(':', 1)[1]
                 joined2, _ = p.run(a, '/locate biome ' + found_biome, 'The nearest', 1.5)
                 found_text = joined2
@@ -1111,6 +1154,144 @@ def main() -> int:
         p.expect('locate.structure unsupported', a, '/locate structure village',
                  'Locating structures is not supported')
         p.expect('nonop.locate', b, '/locate biome plains', 'do not have permission')
+
+        # ================= 6i-2. /execute 扩展（if/unless + rotated/facing/anchored/positioned as） =================
+        p.expect('execute.if block true', a, '/execute if block 10 100 10 stone run tps', 'TPS')
+        p.expect('execute.if block false -> condition failed', a,
+                 '/execute if block 10 100 10 glass run tps',
+                 'Condition failed: if block 10 100 10 glass')
+        p.expect('execute.unless block false -> runs', a,
+                 '/execute unless block 10 100 10 glass run tps', 'TPS')
+        p.expect('execute.if blocks matching columns', a,
+                 '/execute if blocks 10 100 10 10 100 10 15 100 15 run tps', 'TPS')
+        p.expect('execute.if blocks mismatch', a,
+                 '/execute if blocks 10 100 10 10 100 10 12 100 10 run tps',
+                 'Condition failed: if blocks')
+        p.expect('execute.if entity true', a, '/execute if entity ProbeA run tps', 'TPS')
+        p.expect('execute.if entity false', a, '/execute if entity Nobody run tps',
+                 'Condition failed: if entity Nobody')
+        p.expect('execute.if dimension overworld', a,
+                 '/execute if dimension minecraft:overworld run tps', 'TPS')
+        p.expect('execute.if dimension nether false', a,
+                 '/execute if dimension minecraft:the_nether run tps',
+                 'Condition failed: if dimension minecraft:the_nether')
+        p.expect('execute.if biome at origin true', a,
+                 '/execute if biome %d %d %d %s run tps'
+                 % (origin_x, origin_y, origin_z, origin_biome_key), 'TPS')
+        other_biome = ('minecraft:desert' if origin_biome_key != 'minecraft:desert'
+                       else 'minecraft:plains')
+        p.expect('execute.if biome other false', a,
+                 '/execute if biome %d %d %d %s run tps'
+                 % (origin_x, origin_y, origin_z, other_biome),
+                 'Condition failed: if biome')
+        p.expect('execute.if score objective setup', a,
+                 '/scoreboard objectives add exscores dummy', "Added objective 'exscores'")
+        p.expect('execute.if score set ProbeA 7', a,
+                 '/scoreboard players set ProbeA exscores 7',
+                 "Set ProbeA's score on 'exscores' to 7")
+        p.expect('execute.if score matches 5..9 true', a,
+                 '/execute if score ProbeA exscores matches 5..9 run tps', 'TPS')
+        p.expect('execute.if score >= 8 false', a,
+                 '/execute if score ProbeA exscores >= 8 run tps',
+                 'Condition failed: if score ProbeA exscores >= 8')
+        p.expect('execute.unless score < 5 true', a,
+                 '/execute unless score ProbeA exscores < 5 run tps', 'TPS')
+        p.expect('execute.if score = 7 true', a,
+                 '/execute if score ProbeA exscores = 7 run tps', 'TPS')
+        p.expect('execute.if score objective cleanup', a,
+                 '/scoreboard objectives remove exscores', "Removed objective 'exscores'")
+        p.expect('execute rotated 0 + local ^ ^ ^2', a,
+                 '/execute positioned 30 100 30 rotated 0 0 positioned ^ ^ ^2 run spawnpoint',
+                 'Set spawn point for ProbeA to 30, 100, 32')
+        p.expect('execute rotated 90 + local ^ ^ ^2', a,
+                 '/execute positioned 30 100 30 rotated 90 0 positioned ^ ^ ^2 run spawnpoint',
+                 'Set spawn point for ProbeA to 28, 100, 30')
+        p.expect('execute anchored eyes + local ^ ^ ^2', a,
+                 '/execute positioned 30 100 30 rotated 0 0 anchored eyes positioned ^ ^ ^2'
+                 ' run spawnpoint',
+                 'Set spawn point for ProbeA to 30, 101, 32')
+        p.expect('execute facing pos then local ^ ^ ^2', a,
+                 '/execute positioned 30 100 30 facing 30 100 34 positioned ^ ^ ^2 run spawnpoint',
+                 'Set spawn point for ProbeA to 30, 100, 32')
+        pbx = int(math.floor(b.pos[0])) if b.pos else 0
+        pby = int(math.floor(b.pos[1])) if b.pos else 0
+        pbz = int(math.floor(b.pos[2])) if b.pos else 0
+        p.expect('execute positioned as ProbeB', a,
+                 '/execute positioned as ProbeB run spawnpoint',
+                 'Set spawn point for ProbeA to %d, %d, %d' % (pbx, pby, pbz))
+        joined, _ = p.run(a,
+                          '/execute positioned 30 100 30 facing entity ProbeB feet positioned ^ ^ ^2'
+                          ' run spawnpoint', 'Set spawn point for ProbeA', 2.0)
+        p.check('execute facing entity + local coords moved toward ProbeB',
+                'Set spawn point for ProbeA to' in joined
+                and 'Set spawn point for ProbeA to 30, 100, 30' not in joined, joined[:240])
+        p.expect('execute.if blocks air-vs-stone mismatch', a,
+                 '/execute if blocks 12 100 10 12 100 10 15 100 15 all run tps',
+                 'Condition failed: if blocks')
+        p.expect('execute.if unknown condition', a, '/execute if bogus run tps',
+                 'Unsupported execute condition: bogus')
+
+        # ================= 6i-3. /playsound（真实 0x73 Sound Effect 包） =================
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('playsound block.chest.open @a at 10 100 10 0.8 1.2', a,
+                 '/playsound block.chest.open block @a 10 100 10 0.8 1.2',
+                 "Played sound 'block.chest.open' (id=329, source=block) for 2 player(s)")
+        sa = wait_until(lambda: [s for s in decode_sound_events(a.packets, st_a)
+                                 if s[0] == 330 and s[1] == 4], 2.0)
+        sb = wait_until(lambda: [s for s in decode_sound_events(b.packets, st_b)
+                                 if s[0] == 330 and s[1] == 4], 2.0)
+        p.check('playsound 0x73 to ProbeA: holder=330(329+1) source=4 BLOCK pos=(80,800,80) vol=.8 pitch=1.2',
+                bool(sa) and (sa[0][2], sa[0][3], sa[0][4]) == (80, 800, 80)
+                and abs(sa[0][5] - 0.8) < 0.01 and abs(sa[0][6] - 1.2) < 0.01,
+                sa[:2])
+        p.check('playsound 0x73 to ProbeB: same holder/source/pos/vol/pitch',
+                bool(sb) and (sb[0][2], sb[0][3], sb[0][4]) == (80, 800, 80)
+                and abs(sb[0][5] - 0.8) < 0.01 and abs(sb[0][6] - 1.2) < 0.01,
+                sb[:2])
+        st_b = len(b.packets)
+        p.expect('playsound block.chest.close ProbeB at target position', a,
+                 '/playsound block.chest.close block ProbeB',
+                 "Played sound 'block.chest.close' (id=327, source=block) for 1 player(s)")
+        sb = wait_until(lambda: [s for s in decode_sound_events(b.packets, st_b)
+                                 if s[0] == 328 and s[1] == 4], 2.0)
+        if sb and b.pos:
+            near = (abs(sb[0][2] - b.pos[0] * 8.0) <= 8 and
+                    abs(sb[0][3] - b.pos[1] * 8.0) <= 8 and
+                    abs(sb[0][4] - b.pos[2] * 8.0) <= 8)
+        else:
+            near = False
+        p.check('playsound 0x73 no-pos uses target position (fixed-point x8)', near,
+                (sb[:1], b.pos))
+        p.expect('playsound.unknown sound', a, '/playsound not_a_sound block ProbeA',
+                 'Unknown sound: not_a_sound')
+        p.expect('playsound.unknown source', a, '/playsound block.chest.open bogus ProbeA',
+                 'Unknown sound source: bogus')
+        p.expect('nonop.playsound', b, '/playsound block.chest.open block ProbeA',
+                 'do not have permission')
+
+        # ================= 6i-4. /ride（真实乘客侧车 + 0x69 Set Passengers） =================
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('ride ProbeA mount ProbeB', a, '/ride ProbeA mount ProbeB',
+                 'Mounted ProbeA on ProbeB')
+        pax = wait_until(lambda: [x for x in decode_passengers(b.packets, st_b)
+                                  if x == (b.entity_id, [a.entity_id])], 2.0)
+        p.check('ride 0x69 Set Passengers vehicle=ProbeB passengers=[ProbeA] delivered',
+                bool(pax), decode_passengers(b.packets, st_b)[:3])
+        st_a = len(a.packets)
+        p.expect('ride ProbeA dismount', a, '/ride ProbeA dismount', 'Dismounted ProbeA')
+        pax = wait_until(lambda: [x for x in decode_passengers(a.packets, st_a)
+                                  if x[0] == b.entity_id and x[1] == []], 2.0)
+        p.check('ride dismount 0x69 Set Passengers vehicle=ProbeB passengers=[] delivered',
+                bool(pax), decode_passengers(a.packets, st_a)[:3])
+        p.expect('ride dismount when not riding', a, '/ride ProbeA dismount',
+                 'ProbeA is not riding anything')
+        p.expect('ride mount self rejected', a, '/ride ProbeA mount ProbeA',
+                 'A player cannot ride themselves')
+        p.expect('ride mount missing vehicle', a, '/ride ProbeA mount Nobody',
+                 'Player not found: Nobody')
+        p.expect('nonop.ride', b, '/ride ProbeA mount ProbeB', 'do not have permission')
 
         # ================= 6j. /spreadplayers（真实 teleport + 0x46 同步，同队同点） =================
         old_a = a.pos

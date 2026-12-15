@@ -99,7 +99,10 @@ public final class BuiltinCommandRegistry {
             new RandomCommand(),
             new LocateCommand(),
             new SpreadPlayersCommand(),
-            new ItemCommand());
+            new ItemCommand(),
+            // ---- 第五批：命令补齐第四轮（真实 0x73 音效包 / 玩家骑乘 0x69 乘客侧车）----
+            new PlaysoundCommand(),
+            new RideCommand());
 
     /** 命令名 → 已实现执行器（O(1) 查找；含别名；未注册回退项不在此表）。 */
     private static final Map<String, BuiltinCommand> BY_NAME = index();
@@ -195,20 +198,17 @@ public final class BuiltinCommandRegistry {
     private static String missingReason(final String name) {
         switch (name) {
             case "setworldspawn":
-                return "缺出生点写入数据源：McWorld.getSpawnLocation 只读 level.dat 的 SpawnX/Y/Z（无写回 API），NativeBridge 无 setspawn 通路，World#setSpawnLocation 未实现；/spawnpoint 只改单个玩家重生点，不能冒充全局出生点";
+                return "缺出生点写入数据源（第四轮复核）：McWorld.getSpawnLocation 只读 level.dat 的 SpawnX/Y/Z（只读快照，无写回 API）；NativeBridge 无 spawn 写 JNI；World#setSpawnLocation 三个重载均明确 UOE；worldSave 只写 region 脏区块、不改 level.dat 出生点；仅改 Java 缓存或只写 level.dat 都不能让运行时出生点生效（会伪装成功），故不实现；/spawnpoint 只改单个玩家重生点";
             case "datapack":
                 return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
-            case "particle":
-                return "缺客户端粒子发包子道：Java 侧没有 particle 网络包发送接口（McPlayer/McWorld 的 particle 相关 API 未实现），不伪造粒子效果";
-            case "playsound":
             case "stopsound":
-                return "缺客户端音效发包子道：McPlayer.playSound/stopSound 明确 UOE（Java 无 0x73 Sound Effect 包发送路径），native 也没有命令侧音效广播接口；不伪造播放/停止";
+                return "缺 Stop Sound 包真源：/playsound 已用已验证的 0x73 Sound Effect 编码接线；但 Stop Sound 的 774 包 ID 与 payload 布局在 native/Java 均无已验证编码器（native 只实现 0x73），猜包 ID/布局会发错包或导致客户端协议错误，故不伪造停止；McPlayer.stopSound 仍为 UOE";
             case "timings":
                 return "Bukkit 运维命令未实现（本运行时无 timings 采集数据源）";
             case "fillbiome":
-                return "群系写入未实现（store 群系仅只读，无 biome 写通路）";
+                return "缺群系写回通道（第四轮复核）：McWorld.setBiome 三个重载均 UOE；native 只提供 mc_attrs_biome() 只读查询，没有改区块 biome 调色板并写回 region 的路径，故不伪造 /fillbiome";
             case "forceload":
-                return "区块强制加载未实现（无 chunk ticket 子系统；store 只装载启动区域）";
+                return "缺 chunk ticket 子系统（第四轮复核）：store 只装载启动期区域（如 4×4 区块），NativeBridge 无按坐标强制加载/卸载区块或查询 ticket 的接口；不伪造 forceload 成功";
             case "function":
             case "schedule":
             case "return":
@@ -216,29 +216,29 @@ public final class BuiltinCommandRegistry {
             case "attribute":
                 return "缺属性系统：本运行时无属性修饰符注册表（attribute 修饰符/基础值数据源），不伪造属性变更";
             case "data":
-                return "实体/方块实体 NBT 命令未实现（无通用 NBT 路径访问命令接口；/tag 仅做实体标签，不做 NBT）";
+                return "缺实体/方块实体 NBT 读写数据源（第四轮复核）：McWorld/Block 没有暴露方块实体 NBT 视图（容器/告示牌等仅 native 侧解析，Java 无 BlockEntity 对象），McEntity.getPersistentDataContainer 为 UOE，无通用 NBT 路径；/tag 仅做实体标签，/item 仅槽位，不冒充 NBT get/merge/modify";
             case "loot":
                 return "loot 命令未实现（无 loot table 解析/上下文数据源；/give 与 /item 为直接物品路径）";
             case "place":
                 return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
             case "recipe":
-                return "recipe 命令缺玩家配方解锁写接口：RecipeRegistry 配方表可查（RecipeRegistry.getRecipeById），但 McPlayer.discoverRecipe/undiscoverRecipe 为明确 UOE，RecipeBook 会话私有在 PlayerProgression 内，没有可用的 give/take 真实写路径；不伪造解锁成功";
-            case "ride":
-                return "ride 命令未实现（无载具/乘客命令控制通路；ext 侧车仅被动同步乘客状态）";
+                return "缺完整玩家配方发现写路径（第四轮复核）：RecipeRegistry 已挂载（宿主实测 1470 条配方），但 RecipeBookWire 只对 minecraft:crafting_table 有已验证的 0x48 显示元数据（display id 284），其他配方无法真实下发；RecipeBook 无 undiscover 且无已验证的 Recipe Book Remove(0x49) 包编码；PlayerProgression 的 Session/book 为私有且需 bookSent 状态。只做单一配方或只改内存会造成客户端不同步，故不伪造 give/take";
             case "spectate":
-                return "spectate 命令未实现（无观察者模式/旁观目标切换）";
+                return "缺旁观镜头跟随数据源（第四轮复核）：本运行时没有 Set Camera 实体镜头包/旁观状态机；仅切 spectator 模式+传送到目标不能让客户端镜头跟随目标移动，不等于 vanilla /spectate，故不伪造";
             case "setidletimeout":
-                return "空闲踢出未实现（无 idle 计时与玩家会话空闲跟踪）";
+                return "空闲踢出未实现（无 idle 计时与玩家会话空闲跟踪；native 连接层只做 keepalive 存活，不暴露 idle 超时配置）";
             case "tick":
-                return "tick 命令未实现（无 tick 冻结/步进控制接口；ServerTickManager 未实现）";
+                return "缺 tick 冻结/步进控制接口（第四轮复核）：McServer.getServerTickManager 未实现；NativeBridge 只暴露 readTicks/unsafeTicks 读数，无 setTickRate/freeze/step 的 JNI 写接口；不伪造 tick 控制";
             case "transfer":
-                return "transfer 命令未实现（无跨服转移/重连下发通道）";
+                return "缺跨服转移通道（第四轮复核）：McPlayer.transfer 明确 UOE，native/Java 均无 Transfer 包编码与重连下发路径，不伪造转服";
             case "debug":
             case "jfr":
             case "perf":
                 return "调试/性能采集命令未实现（无调试订阅、JFR 或 tick 性能报告数据源）";
             case "publish":
-                return "局域网发布未实现（无 LAN 发布/端口重绑子系统）";
+                return "局域网发布未实现（无 LAN 发布/端口重绑子系统；acceptor 端口在启动期绑定，无运行期 publish 通道）";
+            case "particle":
+                return "缺客户端粒子发包数据源（第四轮复核）：native 无 particle 包编码器，Java 无 particle 发送接口（McWorld/McPlayer 粒子 API 未实现），不伪造粒子效果";
             default:
                 return "该命令依赖的实体/物品/世界/记分板子系统未实现（不伪造执行结果）";
         }

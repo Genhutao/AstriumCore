@@ -589,6 +589,18 @@
       "method": "aliases",
       "value": "return List.of();",
       "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/PlaysoundCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/RideCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
     }
   ],
   "empty_impls": [

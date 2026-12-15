@@ -67,10 +67,11 @@ public final class CommandExecutionSelfTest {
 
     /**
      * 期望有真实执行器的命令数：第一批 18 + 第二批 20 + 第三批 10 + 第四批 10
-     * （bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item）。
+     * （bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item）
+     * + 第五批 2（playsound 真实 0x73 音效包 / ride 真实 0x69 乘客侧车）。
      * 注意：setworldspawn 仍是 UnimplementedCommand（缺出生点写入数据源）。
      */
-    private static final int EXPECTED_IMPLEMENTED = 58;
+    private static final int EXPECTED_IMPLEMENTED = 60;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -398,6 +399,75 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "item.replace missing player",
                 "/item replace entity Nobody mainhand with stone", "Player not found: Nobody");
         expectContains(allowed, "item.clear missing player", "/item clear Nobody",
+                "Player not found: Nobody");
+
+        // ---------------- 7a-3 第五批（execute 条件/朝向扩展 + playsound + ride） ----------------
+        expectContains(allowed, "execute.if entity false -> condition failed",
+                "/execute if entity Nobody run tps", "Condition failed: if entity Nobody");
+        clear(allowed);
+        dispatch(allowed, "/execute unless entity Nobody run tps");
+        check("execute.unless entity true -> inner runs",
+                allowed.last() != null && allowed.last().contains("TPS"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "execute.if dimension overworld",
+                "/execute if dimension minecraft:overworld run tps", "TPS");
+        expectContains(allowed, "execute.if dimension nether false",
+                "/execute if dimension minecraft:the_nether run tps",
+                "Condition failed: if dimension minecraft:the_nether");
+        expectContains(allowed, "execute.unknown condition", "/execute if bogus run tps",
+                "Unsupported execute condition: bogus");
+        expectContains(allowed, "execute.rotated needs player", "/execute rotated 90 0 run tps",
+                "requires a player executor");
+        expectContains(allowed, "execute.anchored needs player", "/execute anchored eyes run tps",
+                "requires a player executor");
+        expectContains(allowed, "execute.if block needs position", "/execute if block 0 100 0 stone run tps",
+                "requires a position source");
+        expectContains(allowed, "execute.if biome unknown", "/execute if biome 0 0 0 notabiome run tps",
+                "Unknown biome: notabiome");
+        expectContains(allowed, "execute.if score unknown objective",
+                "/execute if score Fake missingobj matches 1 run tps",
+                "Unknown scoreboard objective: missingobj");
+        expectContains(allowed, "scoreboard setup for execute.if score",
+                "/scoreboard objectives add exscores dummy", "Added objective 'exscores'");
+        expectContains(allowed, "scoreboard set Fake exscores 7",
+                "/scoreboard players set Fake exscores 7", "Set Fake's score on 'exscores' to 7");
+        clear(allowed);
+        dispatch(allowed, "/execute if score Fake exscores matches 5..9 run tps");
+        check("execute.if score matches range true",
+                allowed.last() != null && allowed.last().contains("TPS"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "execute.if score >= 8 false",
+                "/execute if score Fake exscores >= 8 run tps",
+                "Condition failed: if score Fake exscores >= 8");
+        clear(allowed);
+        dispatch(allowed, "/execute unless score Fake exscores < 5 run tps");
+        check("execute.unless score < 5 true -> inner runs",
+                allowed.last() != null && allowed.last().contains("TPS"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "execute.if score = 7 true",
+                "/execute if score Fake exscores = 7 run tps", "TPS");
+        expectContains(allowed, "scoreboard cleanup exscores",
+                "/scoreboard objectives remove exscores", "Removed objective 'exscores'");
+
+        expectContains(allowed, "playsound.usage", "/playsound", "Usage: /playsound");
+        expectContains(allowed, "playsound.unknown sound", "/playsound not_a_sound block ProbeA",
+                "Unknown sound: not_a_sound");
+        expectContains(allowed, "playsound.unknown source",
+                "/playsound block.chest.open bogus ProbeA", "Unknown sound source: bogus");
+        expectContains(allowed, "playsound.missing player",
+                "/playsound block.chest.open block Nobody", "Player not found: Nobody");
+        expectContains(allowed, "playsound.empty @a", "/playsound block.chest.open block @a",
+                "No player was found matching @a");
+        expectContains(allowed, "playsound.invalid volume",
+                "/playsound block.chest.open block ProbeA 0 0 0 -1",
+                "Invalid volume: -1");
+
+        expectContains(allowed, "ride.usage", "/ride", "Usage: /ride");
+        expectContains(allowed, "ride.unknown action", "/ride ProbeA explode",
+                "Unknown ride action: explode");
+        expectContains(allowed, "ride.target missing", "/ride Nobody mount ProbeA",
+                "Player not found: Nobody");
+        expectContains(allowed, "ride.dismount target missing", "/ride Nobody dismount",
                 "Player not found: Nobody");
 
         // ---------------- 7b 第三批真实执行器：已实现但纯 JVM 无数据源的明确报错 ----------------

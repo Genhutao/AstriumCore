@@ -6,40 +6,54 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import org.bukkit.Location;
+import org.bukkit.Server;
 import org.bukkit.World;
+import org.bukkit.block.Biome;
+import org.bukkit.block.Block;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.scoreboard.Objective;
+import org.bukkit.scoreboard.Score;
+import org.bukkit.scoreboard.Scoreboard;
 
+import com.mcchajian.rt.bukkit.McBiomeRegistry;
+import com.mcchajian.rt.bukkit.McBlock;
+import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.command.CommandRegistry;
 
 /**
- * {@code /execute} 子集 —— 真实递归分发已注册命令。
+ * {@code /execute} 子集（第四轮扩展）—— 真实递归分发已注册命令。
  *
- * <p>支持链：{@code [as <targets>] [at <targets>] [positioned <x> <y> <z>] run <command...>}，
- * 子命令按出现顺序依次应用：
+ * <p>支持链（按出现顺序依次应用）：
  * <ul>
- *   <li>{@code as <targets>}：把执行者换成目标玩家（权限/身份取目标玩家；非 OP 目标
- *       执行 OP 命令会被真实权限门禁拒绝）；</li>
- *   <li>{@code at <targets>}：把命令位置/维度换成目标玩家位置（用委托 {@link Player}
- *       代理覆盖 {@code getLocation/getWorld/getX/Y/Z}，其余方法转发真实玩家）；</li>
- *   <li>{@code positioned <x> <y> <z>}：把命令位置设为指定坐标（支持 {@code ~} /
- *       {@code ~n} 相对当前命令位置）；</li>
- *   <li>{@code run <command...>}：把剩余文本经 {@link CommandRegistry#dispatch} 递归分发；
- *       多目标时逐个执行。</li>
+ *   <li>{@code as <targets>}：替换执行者（权限/身份取目标玩家）；</li>
+ *   <li>{@code at <targets>}：替换命令位置/维度（委托 {@link Player} 代理覆盖
+ *       {@code getLocation/getWorld/getX/Y/Z/getYaw/getPitch}）；</li>
+ *   <li>{@code positioned <x> <y> <z>} / {@code positioned as <targets>}：设置位置
+ *       （支持绝对、{@code ~}/{@code ~n} 相对与 {@code ^ ^ ^} 局部坐标）；</li>
+ *   <li>{@code rotated <yaw> <pitch>} / {@code rotated as <targets>}：设置朝向；</li>
+ *   <li>{@code facing <x> <y> <z>} / {@code facing entity <targets> [feet|eyes]}：朝目标点；</li>
+ *   <li>{@code anchored feet|eyes}：局部坐标/朝向起点锚点（eyes 加真实眼高）；</li>
+ *   <li>{@code if|unless block|blocks|score|entity|biome|dimension ...}：逐上下文求值条件，
+ *       不满足的上下文被过滤；全部不满足时发 {@code Condition failed: ...} 并返回 false；</li>
+ *   <li>{@code run <command...>}：剩余文本经 {@link CommandRegistry#dispatch} 递归分发。</li>
  * </ul>
  *
- * <p><b>诚实边界</b>：{@code at}/{@code positioned} 需要一个 Player 执行者（控制台没有
- * 位置）；控制台可用 {@code execute as <player> at ...}。未支持 {@code if/unless/
- * store/align/anchored/rotated/facing/in} 等条件/存储子命令，遇到时明确报
- * "Unsupported execute subcommand"，不静默忽略。
+ * <p><b>诚实边界</b>：{@code at/positioned/rotated/facing/anchored} 需要 Player 执行者
+ * （控制台用 {@code execute as <player> ...}）；未支持 {@code store/align/in/on/summon/
+ * if function/if items/if loaded/if predicate} 等，遇到明确报
+ * "Unsupported execute subcommand/condition"，不静默忽略。条件求值全部读当前真实状态
+ * （方块 state、主计分板分数、在线玩家、存档群系、单世界维度=overworld）。
  *
  * <p>权限：{@code minecraft.command.execute}（默认 OP）。
  */
 public final class ExecuteCommand implements BuiltinCommand {
 
-    private static final List<String> KEYWORDS = List.of("as", "at", "positioned", "run");
+    private static final List<String> KEYWORDS = List.of(
+            "as", "at", "positioned", "rotated", "facing", "anchored", "if", "unless", "run");
 
     @Override
     public String name() {
@@ -58,22 +72,53 @@ public final class ExecuteCommand implements BuiltinCommand {
 
     @Override
     public String usage() {
-        return "/execute [as <targets>] [at <targets>] [positioned <x> <y> <z>] run <command...>";
+        return "/execute [as <targets>] [at <targets>] [positioned <x y z>|as <targets>]"
+                + " [rotated <yaw> <pitch>|as <targets>] [facing <x y z>|entity <targets>"
+                + " [feet|eyes]] [anchored feet|eyes] [if|unless block|blocks|score|entity|biome|"
+                + "dimension ...] run <command...>";
     }
 
     @Override
     public String description() {
-        return "按 as/at/positioned 修改执行上下文后递归执行命令";
+        return "按 as/at/positioned/rotated/facing/anchored/if/unless 修改执行上下文后递归执行命令";
     }
 
-    /** 一次执行的上下文：执行者玩家 + 可选覆盖位置。 */
+    /** 一次执行的上下文：执行者玩家 + 可选覆盖位置/朝向 + 锚点。 */
     private static final class Ctx {
         final Player base;
         final Location location;
+        final boolean anchoredEyes;
 
-        Ctx(final Player base, final Location location) {
+        Ctx(final Player base, final Location location, final boolean anchoredEyes) {
             this.base = base;
             this.location = location;
+            this.anchoredEyes = anchoredEyes;
+        }
+    }
+
+    /** 条件求值失败（数据源缺失/目标不存在等）→ 明确报错，不伪装条件不成立。 */
+    private static final class ConditionError extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        ConditionError(final String message) {
+            super(message);
+        }
+    }
+
+    /** 已解析的条件（test 内读取真实运行时状态）。 */
+    private interface Condition {
+        boolean test(CommandSender sender, Ctx ctx) throws ConditionError;
+
+        String describe();
+    }
+
+    private static final class ParsedCondition {
+        final Condition condition;
+        final int next;
+
+        ParsedCondition(final Condition condition, final int next) {
+            this.condition = condition;
+            this.next = next;
         }
     }
 
@@ -107,7 +152,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                             return false;
                         }
                         for (final Player target : targets) {
-                            next.add(new Ctx(target, null));
+                            next.add(new Ctx(target, null, false));
                         }
                     } else {
                         for (final Ctx ctx : contexts) {
@@ -116,7 +161,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 return false;
                             }
                             for (final Player target : targets) {
-                                next.add(new Ctx(target, ctx.location));
+                                next.add(new Ctx(target, ctx.location, ctx.anchoredEyes));
                             }
                         }
                     }
@@ -134,22 +179,12 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 "Missing target after 'at' in /execute");
                     }
                     final String token = args[i + 1];
+                    contexts = requirePlayerContexts(sender, contexts, "at");
                     if (contexts == null) {
-                        final Player self = CommandSupport.senderPlayer(sender);
-                        if (self == null) {
-                            return CommandSupport.error(sender,
-                                    "execute at requires a player executor (console has no"
-                                            + " position); use: execute as <player> at ...");
-                        }
-                        contexts = new ArrayList<>();
-                        contexts.add(new Ctx(self, self.getLocation()));
+                        return false;
                     }
                     final List<Ctx> next = new ArrayList<>();
                     for (final Ctx ctx : contexts) {
-                        if (ctx.base == null) {
-                            return CommandSupport.error(sender,
-                                    "execute at requires a player executor");
-                        }
                         final List<Player> targets = resolve(sender, ctx.base, token);
                         if (targets == null) {
                             return false;
@@ -161,7 +196,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                         + " has no valid location.");
                                 continue;
                             }
-                            next.add(new Ctx(ctx.base, loc.clone()));
+                            next.add(new Ctx(ctx.base, loc.clone(), ctx.anchoredEyes));
                         }
                     }
                     if (next.isEmpty()) {
@@ -173,52 +208,837 @@ public final class ExecuteCommand implements BuiltinCommand {
                     break;
                 }
                 case "positioned": {
+                    if (i + 1 >= args.length) {
+                        return CommandSupport.error(sender,
+                                "positioned requires <x> <y> <z> or 'as <targets>'");
+                    }
+                    contexts = requirePlayerContexts(sender, contexts, "positioned");
+                    if (contexts == null) {
+                        return false;
+                    }
+                    if ("as".equals(CommandSupport.lower(args[i + 1]))) {
+                        if (i + 2 >= args.length) {
+                            return CommandSupport.error(sender,
+                                    "Missing target after 'positioned as'");
+                        }
+                        final String token = args[i + 2];
+                        final List<Ctx> next = new ArrayList<>();
+                        for (final Ctx ctx : contexts) {
+                            final List<Player> targets = resolve(sender, ctx.base, token);
+                            if (targets == null) {
+                                return false;
+                            }
+                            final Location current = currentLocation(ctx);
+                            for (final Player target : targets) {
+                                final Location targetLoc = target.getLocation();
+                                if (targetLoc == null || targetLoc.getWorld() == null) {
+                                    continue;
+                                }
+                                final Location placed = new Location(targetLoc.getWorld(),
+                                        targetLoc.getX(), targetLoc.getY(), targetLoc.getZ(),
+                                        current == null ? 0.0f : current.getYaw(),
+                                        current == null ? 0.0f : current.getPitch());
+                                next.add(new Ctx(ctx.base, placed, ctx.anchoredEyes));
+                            }
+                        }
+                        if (next.isEmpty()) {
+                            return CommandSupport.error(sender,
+                                    "No player was found matching " + token);
+                        }
+                        contexts = next;
+                        i += 3;
+                        break;
+                    }
                     if (i + 3 >= args.length) {
                         return CommandSupport.error(sender,
-                                "positioned requires <x> <y> <z>");
+                                "positioned requires <x> <y> <z> or 'as <targets>'");
                     }
-                    if (contexts == null) {
-                        final Player self = CommandSupport.senderPlayer(sender);
-                        if (self == null) {
-                            return CommandSupport.error(sender,
-                                    "execute positioned requires a player executor (console has"
-                                            + " no position); use: execute as <player> positioned"
-                                            + " <x> <y> <z> run ...");
-                        }
-                        contexts = new ArrayList<>();
-                        contexts.add(new Ctx(self, self.getLocation()));
-                    }
+                    final String xs = args[i + 1];
+                    final String ys = args[i + 2];
+                    final String zs = args[i + 3];
                     final List<Ctx> next = new ArrayList<>();
                     for (final Ctx ctx : contexts) {
-                        final Location start = (ctx.location != null)
-                                ? ctx.location : ctx.base.getLocation();
-                        if (start == null || start.getWorld() == null) {
+                        final Location origin = currentLocation(ctx);
+                        if (origin == null) {
                             return CommandSupport.error(sender,
-                                    "Cannot resolve positioned coordinates without a source world.");
+                                    "Cannot resolve positioned coordinates without a source"
+                                            + " position.");
                         }
-                        final Double nx = parseCoord(args[i + 1], start.getX());
-                        final Double ny = parseCoord(args[i + 2], start.getY());
-                        final Double nz = parseCoord(args[i + 3], start.getZ());
-                        if (nx == null || ny == null || nz == null) {
-                            final String bad = (nx == null) ? args[i + 1]
-                                    : ((ny == null) ? args[i + 2] : args[i + 3]);
-                            return CommandSupport.error(sender, "Invalid coordinate: " + bad);
+                        try {
+                            final Location resolved = resolvePosition(origin, ctx,
+                                    ctx.base == null ? 0.0d : ctx.base.getEyeHeight(), xs, ys, zs);
+                            next.add(new Ctx(ctx.base, resolved, ctx.anchoredEyes));
+                        } catch (ConditionError ex) {
+                            return CommandSupport.error(sender, ex.getMessage());
                         }
-                        next.add(new Ctx(ctx.base, new Location(start.getWorld(),
-                                nx.doubleValue(), ny.doubleValue(), nz.doubleValue(),
-                                start.getYaw(), start.getPitch())));
                     }
                     contexts = next;
                     i += 4;
                     break;
                 }
+                case "rotated": {
+                    if (i + 1 >= args.length) {
+                        return CommandSupport.error(sender,
+                                "rotated requires <yaw> <pitch> or 'as <targets>'");
+                    }
+                    contexts = requirePlayerContexts(sender, contexts, "rotated");
+                    if (contexts == null) {
+                        return false;
+                    }
+                    if ("as".equals(CommandSupport.lower(args[i + 1]))) {
+                        if (i + 2 >= args.length) {
+                            return CommandSupport.error(sender,
+                                    "Missing target after 'rotated as'");
+                        }
+                        final String token = args[i + 2];
+                        final List<Ctx> next = new ArrayList<>();
+                        for (final Ctx ctx : contexts) {
+                            final List<Player> targets = resolve(sender, ctx.base, token);
+                            if (targets == null) {
+                                return false;
+                            }
+                            final Location current = currentLocation(ctx);
+                            for (final Player target : targets) {
+                                final Location targetLoc = target.getLocation();
+                                if (targetLoc == null) {
+                                    continue;
+                                }
+                                final Location rotated = current == null
+                                        ? targetLoc.clone()
+                                        : new Location(current.getWorld(), current.getX(),
+                                                current.getY(), current.getZ(),
+                                                targetLoc.getYaw(), targetLoc.getPitch());
+                                next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes));
+                            }
+                        }
+                        if (next.isEmpty()) {
+                            return CommandSupport.error(sender,
+                                    "No player was found matching " + token);
+                        }
+                        contexts = next;
+                        i += 3;
+                        break;
+                    }
+                    if (i + 2 >= args.length) {
+                        return CommandSupport.error(sender,
+                                "rotated requires <yaw> <pitch> or 'as <targets>'");
+                    }
+                    final Double yawArg = parseAngle(args[i + 1]);
+                    final Double pitchArg = parseAngle(args[i + 2]);
+                    if (yawArg == null || pitchArg == null) {
+                        return CommandSupport.error(sender, "Invalid rotation: "
+                                + (yawArg == null ? args[i + 1] : args[i + 2]));
+                    }
+                    final List<Ctx> next = new ArrayList<>();
+                    for (final Ctx ctx : contexts) {
+                        final Location current = currentLocation(ctx);
+                        if (current == null) {
+                            return CommandSupport.error(sender,
+                                    "Cannot apply rotated without a source position.");
+                        }
+                        final Location rotated = current.clone();
+                        rotated.setYaw(relativeOrAbsolute(args[i + 1], current.getYaw()));
+                        final float pitch = relativeOrAbsolute(args[i + 2], current.getPitch());
+                        rotated.setPitch(Math.max(-90.0f, Math.min(90.0f, pitch)));
+                        next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes));
+                    }
+                    contexts = next;
+                    i += 3;
+                    break;
+                }
+                case "facing": {
+                    if (i + 1 >= args.length) {
+                        return CommandSupport.error(sender,
+                                "facing requires <x> <y> <z> or 'entity <targets> [feet|eyes]'");
+                    }
+                    contexts = requirePlayerContexts(sender, contexts, "facing");
+                    if (contexts == null) {
+                        return false;
+                    }
+                    if ("entity".equals(CommandSupport.lower(args[i + 1]))) {
+                        if (i + 2 >= args.length) {
+                            return CommandSupport.error(sender,
+                                    "Missing target after 'facing entity'");
+                        }
+                        final String token = args[i + 2];
+                        String anchor = "feet";
+                        int nextIndex = i + 3;
+                        if (i + 3 < args.length) {
+                            final String anchorToken = CommandSupport.lower(args[i + 3]);
+                            if ("feet".equals(anchorToken) || "eyes".equals(anchorToken)) {
+                                anchor = anchorToken;
+                                nextIndex = i + 4;
+                            }
+                        }
+                        final List<Ctx> next = new ArrayList<>();
+                        for (final Ctx ctx : contexts) {
+                            final List<Player> targets = resolve(sender, ctx.base, token);
+                            if (targets == null) {
+                                return false;
+                            }
+                            final Location origin = currentLocation(ctx);
+                            if (origin == null) {
+                                return CommandSupport.error(sender,
+                                        "Cannot apply facing without a source position.");
+                            }
+                            for (final Player target : targets) {
+                                final Location targetLoc = target.getLocation();
+                                if (targetLoc == null) {
+                                    continue;
+                                }
+                                final double ty = targetLoc.getY()
+                                        + ("eyes".equals(anchor) ? target.getEyeHeight() : 0.0d);
+                                final float[] rot = lookAngles(origin,
+                                        ctx.anchoredEyes && ctx.base != null
+                                                ? ctx.base.getEyeHeight() : 0.0d,
+                                        targetLoc.getX(), ty, targetLoc.getZ());
+                                final Location faced = origin.clone();
+                                faced.setYaw(rot[0]);
+                                faced.setPitch(rot[1]);
+                                next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes));
+                            }
+                        }
+                        if (next.isEmpty()) {
+                            return CommandSupport.error(sender,
+                                    "No player was found matching " + token);
+                        }
+                        contexts = next;
+                        i = nextIndex;
+                        break;
+                    }
+                    if (i + 3 >= args.length) {
+                        return CommandSupport.error(sender,
+                                "facing requires <x> <y> <z> or 'entity <targets> [feet|eyes]'");
+                    }
+                    final String xs = args[i + 1];
+                    final String ys = args[i + 2];
+                    final String zs = args[i + 3];
+                    final List<Ctx> next = new ArrayList<>();
+                    for (final Ctx ctx : contexts) {
+                        final Location origin = currentLocation(ctx);
+                        if (origin == null) {
+                            return CommandSupport.error(sender,
+                                    "Cannot apply facing without a source position.");
+                        }
+                        try {
+                            final Location targetPoint = resolvePosition(origin, ctx,
+                                    ctx.base == null ? 0.0d : ctx.base.getEyeHeight(),
+                                    xs, ys, zs);
+                            final float[] rot = lookAngles(origin,
+                                    ctx.anchoredEyes && ctx.base != null
+                                            ? ctx.base.getEyeHeight() : 0.0d,
+                                    targetPoint.getX(), targetPoint.getY(), targetPoint.getZ());
+                            final Location faced = origin.clone();
+                            faced.setYaw(rot[0]);
+                            faced.setPitch(rot[1]);
+                            next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes));
+                        } catch (ConditionError ex) {
+                            return CommandSupport.error(sender, ex.getMessage());
+                        }
+                    }
+                    contexts = next;
+                    i += 4;
+                    break;
+                }
+                case "anchored": {
+                    if (i + 1 >= args.length) {
+                        return CommandSupport.error(sender, "anchored requires feet|eyes");
+                    }
+                    final String anchor = CommandSupport.lower(args[i + 1]);
+                    if (!"feet".equals(anchor) && !"eyes".equals(anchor)) {
+                        return CommandSupport.error(sender, "Invalid anchor: " + args[i + 1]
+                                + " (expected feet|eyes)");
+                    }
+                    contexts = requirePlayerContexts(sender, contexts, "anchored");
+                    if (contexts == null) {
+                        return false;
+                    }
+                    final boolean eyes = "eyes".equals(anchor);
+                    final List<Ctx> next = new ArrayList<>();
+                    for (final Ctx ctx : contexts) {
+                        next.add(new Ctx(ctx.base, currentLocation(ctx), eyes));
+                    }
+                    contexts = next;
+                    i += 2;
+                    break;
+                }
+                case "if":
+                case "unless": {
+                    final boolean negate = "unless".equals(sub);
+                    final ParsedCondition parsed;
+                    try {
+                        parsed = parseCondition(sender, args, i + 1);
+                    } catch (ConditionError ex) {
+                        return CommandSupport.error(sender, ex.getMessage());
+                    }
+                    final Condition condition = parsed.condition;
+                    i = parsed.next;
+                    final List<Ctx> eval;
+                    if (contexts == null) {
+                        final Player self = CommandSupport.senderPlayer(sender);
+                        eval = new ArrayList<>();
+                        eval.add(new Ctx(self, self == null ? null : self.getLocation(), false));
+                    } else {
+                        eval = contexts;
+                    }
+                    final List<Ctx> kept = new ArrayList<>();
+                    for (final Ctx ctx : eval) {
+                        boolean result;
+                        try {
+                            result = condition.test(sender, ctx);
+                        } catch (ConditionError ex) {
+                            return CommandSupport.error(sender, ex.getMessage());
+                        }
+                        if (negate) {
+                            result = !result;
+                        }
+                        if (result) {
+                            kept.add(ctx);
+                        }
+                    }
+                    if (kept.isEmpty()) {
+                        return CommandSupport.error(sender, "Condition failed: "
+                                + (negate ? "unless " : "if ") + condition.describe());
+                    }
+                    if (contexts != null) {
+                        contexts = kept;
+                    }
+                    break;
+                }
                 default:
                     return CommandSupport.error(sender, "Unsupported execute subcommand: "
-                            + args[i] + " (supported: as, at, positioned, run)");
+                            + args[i] + " (supported: " + String.join(", ", KEYWORDS) + ")");
             }
         }
         return CommandSupport.error(sender, "Missing 'run <command>' in /execute");
     }
+
+    // ---------------------------------------------------------------- contexts
+
+    private static List<Ctx> requirePlayerContexts(final CommandSender sender,
+                                                   final List<Ctx> contexts,
+                                                   final String what) {
+        if (contexts != null) {
+            return contexts;
+        }
+        final Player self = CommandSupport.senderPlayer(sender);
+        if (self == null) {
+            CommandSupport.error(sender, "execute " + what + " requires a player executor"
+                    + " (console has no position); use: execute as <player> " + what + " ...");
+            return null;
+        }
+        final List<Ctx> list = new ArrayList<>();
+        list.add(new Ctx(self, self.getLocation(), false));
+        return list;
+    }
+
+    private static Location currentLocation(final Ctx ctx) {
+        if (ctx.location != null) {
+            return ctx.location;
+        }
+        return ctx.base == null ? null : ctx.base.getLocation();
+    }
+
+    // ---------------------------------------------------------------- conditions
+
+    private static ParsedCondition parseCondition(final CommandSender sender, final String[] args,
+                                                  final int p) throws ConditionError {
+        if (p >= args.length) {
+            throw new ConditionError("Missing execute condition after if/unless");
+        }
+        final String kind = CommandSupport.lower(args[p]);
+        switch (kind) {
+            case "block": {
+                if (p + 4 >= args.length) {
+                    throw new ConditionError("Usage: if|unless block <x> <y> <z> <block>[state]");
+                }
+                final String xs = args[p + 1];
+                final String ys = args[p + 2];
+                final String zs = args[p + 3];
+                final String blockToken = args[p + 4];
+                final String desc = "block " + xs + " " + ys + " " + zs + " " + blockToken;
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+                        final Location origin = requireLocation(src, ctx, "if block");
+                        final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
+                                xs, ys, zs);
+                        final BlockStates.Resolved resolved;
+                        try {
+                            resolved = BlockStates.resolve(blockToken);
+                        } catch (BlockStates.BlockStateException ex) {
+                            throw new ConditionError(ex.getMessage());
+                        }
+                        final World world = pos.getWorld();
+                        final Block block = world.getBlockAt(pos.getBlockX(), pos.getBlockY(),
+                                pos.getBlockZ());
+                        if (!(block instanceof McBlock)) {
+                            throw new ConditionError(
+                                    "if block: world does not provide McBlock handles");
+                        }
+                        return ((McBlock) block).rawStateId() == resolved.state;
+                    }
+
+                    @Override
+                    public String describe() {
+                        return desc;
+                    }
+                }, p + 5);
+            }
+            case "blocks": {
+                if (p + 9 >= args.length) {
+                    throw new ConditionError("Usage: if|unless blocks <x1> <y1> <z1> <x2> <y2>"
+                            + " <z2> <dx> <dy> <dz> [all|masked]");
+                }
+                final String[] coordTokens = new String[9];
+                for (int k = 0; k < 9; k++) {
+                    coordTokens[k] = args[p + 1 + k];
+                }
+                String mode = "all";
+                int next = p + 10;
+                if (p + 10 < args.length) {
+                    final String token = CommandSupport.lower(args[p + 10]);
+                    if ("all".equals(token) || "masked".equals(token)) {
+                        mode = token;
+                        next = p + 11;
+                    }
+                }
+                final boolean masked = "masked".equals(mode);
+                final String desc = "blocks " + coordTokens[0] + " " + coordTokens[1] + " "
+                        + coordTokens[2] + " .. " + coordTokens[3] + " " + coordTokens[4] + " "
+                        + coordTokens[5] + " -> " + coordTokens[6] + " " + coordTokens[7] + " "
+                        + coordTokens[8] + " " + mode;
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+                        final Location origin = requireLocation(src, ctx, "if blocks");
+                        final int[] c = new int[9];
+                        for (int k = 0; k < 9; k++) {
+                            // 单轴解析：绝对 / ~ 相对当前上下文位置；局部坐标 ^ 不适用于方块坐标。
+                            c[k] = (int) Math.floor(parseSingleCoord(coordTokens[k],
+                                    k % 3 == 0 ? origin.getX()
+                                            : (k % 3 == 1 ? origin.getY() : origin.getZ())));
+                        }
+                        final World world = origin.getWorld();
+                        final int minX = Math.min(c[0], c[3]);
+                        final int minY = Math.min(c[1], c[4]);
+                        final int minZ = Math.min(c[2], c[5]);
+                        final int maxX = Math.max(c[0], c[3]);
+                        final int maxY = Math.max(c[1], c[4]);
+                        final int maxZ = Math.max(c[2], c[5]);
+                        final int sizeX = maxX - minX + 1;
+                        final int sizeY = maxY - minY + 1;
+                        final int sizeZ = maxZ - minZ + 1;
+                        final long volume = (long) sizeX * sizeY * sizeZ;
+                        if (volume > 32768L) {
+                            throw new ConditionError("if blocks: area too large (" + volume
+                                    + " blocks; maximum 32768)");
+                        }
+                        final int dstX = c[6];
+                        final int dstY = c[7];
+                        final int dstZ = c[8];
+                        final String err = BlockStates.positionError(world, minX, minY, minZ);
+                        if (err != null) {
+                            throw new ConditionError("if blocks: " + err);
+                        }
+                        final String err2 = BlockStates.positionError(world,
+                                dstX + sizeX - 1, dstY + sizeY - 1, dstZ + sizeZ - 1);
+                        if (err2 != null) {
+                            throw new ConditionError("if blocks: " + err2);
+                        }
+                        for (int y = 0; y < sizeY; y++) {
+                            for (int z = 0; z < sizeZ; z++) {
+                                for (int x = 0; x < sizeX; x++) {
+                                    final Block sb = world.getBlockAt(minX + x, minY + y, minZ + z);
+                                    final Block db = world.getBlockAt(dstX + x, dstY + y, dstZ + z);
+                                    if (!(sb instanceof McBlock) || !(db instanceof McBlock)) {
+                                        throw new ConditionError(
+                                                "if blocks: world does not provide McBlock handles");
+                                    }
+                                    final int s = ((McBlock) sb).rawStateId();
+                                    if (masked && BlockStates.isAir(s)) {
+                                        continue;
+                                    }
+                                    if (s != ((McBlock) db).rawStateId()) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public String describe() {
+                        return desc;
+                    }
+                }, next);
+            }
+            case "score": {
+                if (p + 4 >= args.length) {
+                    throw new ConditionError("Usage: if|unless score <target> <objective>"
+                            + " <matches <range>|<op> <value>>");
+                }
+                final String targetToken = args[p + 1];
+                final String objectiveName = args[p + 2];
+                final String opToken = CommandSupport.lower(args[p + 3]);
+                final String desc;
+                final int lo;
+                final int hi;
+                final String compareOp;
+                if ("matches".equals(opToken)) {
+                    if (p + 4 >= args.length) {
+                        throw new ConditionError("Missing score range after 'matches'");
+                    }
+                    final int[] range = parseScoreRange(args[p + 4]);
+                    if (range == null) {
+                        throw new ConditionError("Invalid score range: " + args[p + 4]);
+                    }
+                    lo = range[0];
+                    hi = range[1];
+                    compareOp = "matches";
+                    desc = "score " + targetToken + " " + objectiveName + " matches " + args[p + 4];
+                    return new ParsedCondition(scoreCondition(targetToken, objectiveName, compareOp,
+                            lo, hi, desc), p + 5);
+                }
+                if (!"<".equals(opToken) && !"<=".equals(opToken) && !"=".equals(opToken)
+                        && !">=".equals(opToken) && !">".equals(opToken)) {
+                    throw new ConditionError("Unsupported score comparison: " + args[p + 3]
+                            + " (supported: matches <range>, < <= = >= > <integer>)");
+                }
+                if (p + 4 >= args.length) {
+                    throw new ConditionError("Missing score value after '" + opToken + "'");
+                }
+                final Integer value = CommandSupport.parseInt(args[p + 4]);
+                if (value == null) {
+                    throw new ConditionError("Invalid score value: " + args[p + 4]
+                            + " (only integer comparisons and 'matches <range>' are supported)");
+                }
+                compareOp = opToken;
+                lo = value.intValue();
+                hi = value.intValue();
+                desc = "score " + targetToken + " " + objectiveName + " " + opToken + " "
+                        + value;
+                return new ParsedCondition(scoreCondition(targetToken, objectiveName, compareOp,
+                        lo, hi, desc), p + 5);
+            }
+            case "entity": {
+                if (p + 1 >= args.length) {
+                    throw new ConditionError("Usage: if|unless entity <targets>");
+                }
+                final String token = args[p + 1];
+                final String desc = "entity " + token;
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public boolean test(final CommandSender src, final Ctx ctx)
+                            throws ConditionError {
+                        final CommandSender resolver = (ctx != null && ctx.base != null)
+                                ? ctx.base : src;
+                        try {
+                            return !CommandSupport.playerTargets(resolver, token).isEmpty();
+                        } catch (IllegalArgumentException ex) {
+                            throw new ConditionError(ex.getMessage());
+                        }
+                    }
+
+                    @Override
+                    public String describe() {
+                        return desc;
+                    }
+                }, p + 2);
+            }
+            case "biome": {
+                if (p + 4 >= args.length) {
+                    throw new ConditionError("Usage: if|unless biome <x> <y> <z> <biome>");
+                }
+                final String xs = args[p + 1];
+                final String ys = args[p + 2];
+                final String zs = args[p + 3];
+                final String biomeToken = args[p + 4];
+                final String targetKey;
+                try {
+                    final Biome registryProbe = Biome.PLAINS;
+                    if (registryProbe == null || McBiomeRegistry.lookup(biomeToken) == null) {
+                        throw new ConditionError("Unknown biome: " + biomeToken);
+                    }
+                    targetKey = McBiomeRegistry.getBiome(biomeToken).getKey().asString();
+                } catch (IllegalArgumentException ex) {
+                    throw new ConditionError("Unknown biome: " + biomeToken);
+                }
+                final String desc = "biome " + xs + " " + ys + " " + zs + " " + biomeToken;
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+                        final Location origin = requireLocation(src, ctx, "if biome");
+                        final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
+                                xs, ys, zs);
+                        try {
+                            final Biome here = pos.getWorld().getBiome(pos.getBlockX(),
+                                    pos.getBlockY(), pos.getBlockZ());
+                            return here != null
+                                    && targetKey.equals(here.getKey().asString());
+                        } catch (RuntimeException ex) {
+                            throw new ConditionError("Biome data source unavailable: "
+                                    + ex.getMessage());
+                        }
+                    }
+
+                    @Override
+                    public String describe() {
+                        return desc;
+                    }
+                }, p + 5);
+            }
+            case "dimension": {
+                if (p + 1 >= args.length) {
+                    throw new ConditionError("Usage: if|unless dimension <dimension>");
+                }
+                final String token = args[p + 1];
+                final String normalized = CommandSupport.lower(token).indexOf(':') >= 0
+                        ? CommandSupport.lower(token) : "minecraft:" + CommandSupport.lower(token);
+                final String desc = "dimension " + token;
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public boolean test(final CommandSender src, final Ctx ctx) {
+                        // 本运行时单世界（overworld）；其他维度 ID 真实为 false。
+                        return "minecraft:overworld".equals(normalized);
+                    }
+
+                    @Override
+                    public String describe() {
+                        return desc;
+                    }
+                }, p + 2);
+            }
+            default:
+                throw new ConditionError("Unsupported execute condition: " + args[p]
+                        + " (supported: block, blocks, score, entity, biome, dimension)");
+        }
+    }
+
+    private static Condition scoreCondition(final String targetToken, final String objectiveName,
+                                            final String compareOp, final int lo, final int hi,
+                                            final String desc) {
+        return new Condition() {
+            @Override
+            public boolean test(final CommandSender src, final Ctx ctx) throws ConditionError {
+                final Server server = CommandSupport.server(src);
+                if (server == null || server.getScoreboardManager() == null) {
+                    throw new ConditionError("Scoreboard is unavailable.");
+                }
+                final Scoreboard board = server.getScoreboardManager().getMainScoreboard();
+                if (board == null) {
+                    throw new ConditionError("Main scoreboard is unavailable.");
+                }
+                final Objective objective = board.getObjective(objectiveName);
+                if (objective == null) {
+                    throw new ConditionError("Unknown scoreboard objective: " + objectiveName);
+                }
+                final String entry;
+                if (targetToken.startsWith("@")) {
+                    final CommandSender resolver = (ctx != null && ctx.base != null)
+                            ? ctx.base : src;
+                    final List<Player> targets;
+                    try {
+                        targets = CommandSupport.playerTargets(resolver, targetToken);
+                    } catch (IllegalArgumentException ex) {
+                        throw new ConditionError(ex.getMessage());
+                    }
+                    if (targets.isEmpty()) {
+                        return false;
+                    }
+                    entry = targets.get(0).getName();
+                } else {
+                    entry = targetToken;
+                }
+                final Score score = objective.getScore(entry);
+                final int value = score.isScoreSet() ? score.getScore() : 0;
+                switch (compareOp) {
+                    case "matches":
+                        return value >= lo && value <= hi;
+                    case "<":
+                        return value < lo;
+                    case "<=":
+                        return value <= lo;
+                    case "=":
+                        return value == lo;
+                    case ">=":
+                        return value >= lo;
+                    case ">":
+                        return value > lo;
+                    default:
+                        throw new ConditionError("Unsupported score comparison: " + compareOp);
+                }
+            }
+
+            @Override
+            public String describe() {
+                return desc;
+            }
+        };
+    }
+
+    private static int[] parseScoreRange(final String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        final int dots = raw.indexOf("..");
+        if (dots < 0) {
+            final Integer single = CommandSupport.parseInt(raw);
+            return single == null ? null : new int[] {single.intValue(), single.intValue()};
+        }
+        final Integer lo = CommandSupport.parseInt(raw.substring(0, dots));
+        final Integer hi = CommandSupport.parseInt(raw.substring(dots + 2));
+        return (lo == null || hi == null) ? null : new int[] {lo.intValue(), hi.intValue()};
+    }
+
+    private static double eyeHeight(final Ctx ctx) {
+        return ctx != null && ctx.base != null ? ctx.base.getEyeHeight() : 0.0d;
+    }
+
+    private static Location requireLocation(final CommandSender src, final Ctx ctx,
+                                            final String what) throws ConditionError {
+        final Location loc = currentLocation(ctx);
+        if (loc == null || loc.getWorld() == null) {
+            throw new ConditionError("execute " + what + " requires a position source"
+                    + " (player sender or positioned/as context)");
+        }
+        return loc;
+    }
+
+    /** 解析三个坐标（绝对 / {@code ~} 相对 / {@code ^} 局部）；局部坐标三轴必须同为 {@code ^}。 */
+    private static Location resolvePosition(final Location origin, final Ctx ctx,
+                                            final double eyeHeight, final String xs,
+                                            final String ys, final String zs)
+            throws ConditionError {
+        final boolean lx = xs != null && xs.startsWith("^");
+        final boolean ly = ys != null && ys.startsWith("^");
+        final boolean lz = zs != null && zs.startsWith("^");
+        if (lx || ly || lz) {
+            if (!(lx && ly && lz)) {
+                throw new ConditionError("Local coordinates (^) must be used for all three axes");
+            }
+            final Double a = parseLocalCoord(xs);
+            final Double b = parseLocalCoord(ys);
+            final Double c = parseLocalCoord(zs);
+            if (a == null || b == null || c == null) {
+                throw new ConditionError("Invalid local coordinate");
+            }
+            final Location eye = origin.clone();
+            if (ctx != null && ctx.anchoredEyes) {
+                eye.add(0.0d, eyeHeight, 0.0d);
+            }
+            final double yaw = Math.toRadians(eye.getYaw());
+            final double pitch = Math.toRadians(eye.getPitch());
+            final double fx = -Math.sin(yaw) * Math.cos(pitch);
+            final double fy = -Math.sin(pitch);
+            final double fz = Math.cos(yaw) * Math.cos(pitch);
+            final double leftX = Math.cos(yaw);
+            final double leftZ = Math.sin(yaw);
+            final double upX = Math.sin(yaw) * Math.sin(pitch);
+            final double upY = Math.cos(pitch);
+            final double upZ = -Math.cos(yaw) * Math.sin(pitch);
+            final double x = eye.getX() + leftX * a + upX * b + fx * c;
+            final double y = eye.getY() + upY * b + fy * c;
+            final double z = eye.getZ() + leftZ * a + upZ * b + fz * c;
+            return new Location(origin.getWorld(), x, y, z, origin.getYaw(), origin.getPitch());
+        }
+        final double x = parseSingleCoord(xs, origin.getX());
+        final double y = parseSingleCoord(ys, origin.getY());
+        final double z = parseSingleCoord(zs, origin.getZ());
+        return new Location(origin.getWorld(), x, y, z, origin.getYaw(), origin.getPitch());
+    }
+
+    private static double parseSingleCoord(final String token, final double base)
+            throws ConditionError {
+        if (token == null || token.isEmpty()) {
+            throw new ConditionError("Invalid coordinate: (empty)");
+        }
+        if (token.startsWith("^")) {
+            throw new ConditionError("Local coordinates (^) cannot be mixed with absolute/relative"
+                    + " coordinates");
+        }
+        if (token.charAt(0) == '~') {
+            if (token.length() == 1) {
+                return base;
+            }
+            final Double off = CommandSupport.parseDouble(token.substring(1));
+            if (off == null) {
+                throw new ConditionError("Invalid coordinate: " + token);
+            }
+            return base + off.doubleValue();
+        }
+        final Double v = CommandSupport.parseDouble(token);
+        if (v == null) {
+            throw new ConditionError("Invalid coordinate: " + token);
+        }
+        return v.doubleValue();
+    }
+
+    private static Double parseLocalCoord(final String token) {
+        if (token == null || token.length() < 1 || token.charAt(0) != '^') {
+            return null;
+        }
+        if (token.length() == 1) {
+            return Double.valueOf(0.0d);
+        }
+        return CommandSupport.parseDouble(token.substring(1));
+    }
+
+    /** 朝向角：{@code ~} 相对当前值，否则绝对度数。 */
+    private static Double parseAngle(final String token) {
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
+        if (token.charAt(0) == '~') {
+            if (token.length() == 1) {
+                return Double.valueOf(0.0d);
+            }
+            return CommandSupport.parseDouble(token.substring(1));
+        }
+        final Double v = CommandSupport.parseDouble(token);
+        if (v == null) {
+            return null;
+        }
+        // 绝对角度直接作为结果；用 NaN 标记不可行，改由 relativeOrAbsolute 处理。
+        return Double.valueOf(v.doubleValue());
+    }
+
+    private static float relativeOrAbsolute(final String token, final float current) {
+        if (token != null && token.charAt(0) == '~') {
+            if (token.length() == 1) {
+                return current;
+            }
+            final Double off = CommandSupport.parseDouble(token.substring(1));
+            return off == null ? current : (float) (current + off.doubleValue());
+        }
+        final Double v = CommandSupport.parseDouble(token);
+        return v == null ? current : v.floatValue();
+    }
+
+    /** 从 origin（可选眼高偏移）看向目标点的 yaw/pitch。 */
+    private static float[] lookAngles(final Location origin, final double eyeOffset,
+                                      final double tx, final double ty, final double tz) {
+        final double ox = origin.getX();
+        final double oy = origin.getY() + eyeOffset;
+        final double oz = origin.getZ();
+        final double dx = tx - ox;
+        final double dy = ty - oy;
+        final double dz = tz - oz;
+        final double horizontal = Math.sqrt(dx * dx + dz * dz);
+        final float yaw;
+        final float pitch;
+        if (horizontal < 1.0e-7d) {
+            yaw = origin.getYaw();
+            pitch = dy > 0.0d ? -90.0f : (dy < 0.0d ? 90.0f : origin.getPitch());
+        } else {
+            yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            pitch = (float) -Math.toDegrees(Math.atan2(dy, horizontal));
+        }
+        return new float[] {yaw, Math.max(-90.0f, Math.min(90.0f, pitch))};
+    }
+
+    // ---------------------------------------------------------------- dispatch
 
     private static List<Player> resolve(final CommandSender reporter, final CommandSender resolver,
                                         final String token) {
@@ -247,8 +1067,8 @@ public final class ExecuteCommand implements BuiltinCommand {
                 failed = true;
                 continue;
             }
-            final CommandSender effective = (ctx.location == null)
-                    ? ctx.base : positionedPlayer(ctx.base, ctx.location);
+            final CommandSender effective = (ctx.location == null && !ctx.anchoredEyes)
+                    ? ctx.base : positionedPlayer(ctx);
             try {
                 handled |= CommandRegistry.dispatch(effective, commandLine);
             } catch (RuntimeException ex) {
@@ -261,11 +1081,13 @@ public final class ExecuteCommand implements BuiltinCommand {
     }
 
     /**
-     * 以 {@code base} 的全部真实行为为底，覆盖位置/维度读取的 Player 代理。
-     * 这样 {@code CommandSupport.senderPlayer(sender)} 仍是真实 Player，内层命令的
-     * {@code getLocation()/getWorld()/getX/Y/Z} 读到的就是 {@code at/positioned} 的位置。
+     * 以 {@code ctx.base} 为底、覆盖位置/朝向读取的 Player 代理。
+     * 内层命令的 {@code getLocation/getWorld/getX/Y/Z/getYaw/getPitch} 读到的就是
+     * {@code at/positioned/rotated/facing} 的上下文。
      */
-    private static Player positionedPlayer(final Player base, final Location location) {
+    private static Player positionedPlayer(final Ctx ctx) {
+        final Player base = ctx.base;
+        final Location location = (ctx.location != null) ? ctx.location : base.getLocation();
         final InvocationHandler handler = (proxy, method, methodArgs) -> {
             final String name = method.getName();
             if (method.getDeclaringClass() == Object.class) {
@@ -277,7 +1099,8 @@ public final class ExecuteCommand implements BuiltinCommand {
                     case "toString":
                         return "ExecuteContext(" + base.getName() + " @ "
                                 + location.getBlockX() + "," + location.getBlockY() + ","
-                                + location.getBlockZ() + ")";
+                                + location.getBlockZ() + " yaw=" + location.getYaw()
+                                + " pitch=" + location.getPitch() + ")";
                     default:
                         break;
                 }
@@ -301,6 +1124,10 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return Integer.valueOf(location.getBlockY());
                     case "getBlockZ":
                         return Integer.valueOf(location.getBlockZ());
+                    case "getYaw":
+                        return Float.valueOf(location.getYaw());
+                    case "getPitch":
+                        return Float.valueOf(location.getPitch());
                     case "getEyeLocation":
                         return location.clone().add(0.0d, base.getEyeHeight(), 0.0d);
                     default:
@@ -322,21 +1149,6 @@ public final class ExecuteCommand implements BuiltinCommand {
         };
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(),
                 new Class<?>[] {Player.class}, handler);
-    }
-
-    /** 坐标解析：支持绝对小数与 {@code ~}/{@code ~n} 相对当前命令位置。 */
-    private static Double parseCoord(final String token, final double base) {
-        if (token == null || token.isEmpty()) {
-            return null;
-        }
-        if (token.charAt(0) == '~') {
-            if (token.length() == 1) {
-                return Double.valueOf(base);
-            }
-            final Double offset = CommandSupport.parseDouble(token.substring(1));
-            return (offset == null) ? null : Double.valueOf(base + offset.doubleValue());
-        }
-        return CommandSupport.parseDouble(token);
     }
 
     private static String join(final String[] args, final int from) {
@@ -363,11 +1175,24 @@ public final class ExecuteCommand implements BuiltinCommand {
             return CommandSupport.tabPlayerTargets(sender);
         }
         if ("positioned".equals(previous)) {
-            return List.of("~", "~0");
+            return List.of("~", "~0", "^", "as");
+        }
+        if ("rotated".equals(previous)) {
+            return List.of("~", "0", "90", "as");
+        }
+        if ("facing".equals(previous)) {
+            return List.of("entity", "~");
+        }
+        if ("anchored".equals(previous)) {
+            return List.of("feet", "eyes");
+        }
+        if ("if".equals(previous) || "unless".equals(previous)) {
+            return List.of("block", "blocks", "score", "entity", "biome", "dimension");
         }
         final String first = CommandSupport.lower(args[0]);
         if (!"run".equals(first) && args.length >= 2 && !"positioned".equals(previous)) {
-            return List.of("as", "at", "positioned", "run");
+            return List.of("as", "at", "positioned", "rotated", "facing", "anchored", "if",
+                    "unless", "run");
         }
         return List.of();
     }
