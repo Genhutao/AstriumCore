@@ -359,11 +359,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
   命令 38→48 真实执行器（`CommandExecutionSelfTest` 164/164、`command_probe.py` 244/244）。
 - **回归**：功能 OP 41/41、非 OP 32/32；持久化 9/9；合成 15/15；熔炉 10/10 + 持久化 5/5；光标/箱子 7/7；
   缺口门禁 PASS（FAIL 0 / WARN 5 / INFO 2）。
-- **重型模组（第三轮更新，见 `2026-12-15-heavy-init-round3.md`）**：真实带参构造器（4,569 个）+ 静态
-  Codec/StreamCodec 初始化 + 186 条 java_native + 运行时库补全后，**strict 根 init 0/19 → 2/19**
-  （roadweaver、decocraft），geckolib 依赖 strict init 成功；large 95 loaded / 63 init / 32 failed、mixin 118
-  （基线 51/44）。17/19 根仍阻断（10 UOE/reference-param、5 静态注册表/常量 null、1 缺类、1 AutoCodec）。
-  **仍不可宣称"重型模组可玩"**；100 模组/ARM64 1GiB/20 真人未实测、未进服验证。
+- **重型模组（第四轮更新，见 `2026-12-16-heavy-init-round4.md`）**：静态注册表/常量播种
+  （Blocks 1147/ToolMaterial/GameRuleCategory/Attributes/SoundEvents/MobEffects/Potions/Enchantments/
+  Instruments/JukeboxSongs/Items/EntityType/ParticleTypes/*Tags 640 TagKey/RegistryDataLoader）+
+  StateDefinition/CompoundTag/Registry/Attribute/IntProvider/Item.Properties 等 java_native
+  （curated 987）+ 真实根注册表 + extra-src 具体实现后，**strict 根 init 2/19 → 5/19**
+  （roadweaver、decocraft、roguelikedungeons、streams-reflowing、prefab）；large 95 loaded /
+  67 init / 28 failed、mixin 118（基线 51/44；round3 63/32）。剩余 14 根：mixin @Accessor/@Unique 3、
+  UOE 6、NPE 2、依赖缺类 1、ClassCast 1、other 1。**仍不可宣称"重型模组可玩"**；未进服验证；
+  100 模组/ARM64 1GiB/20 真人未实测。
+- **命令/红石第三轮（`2026-12-16-gameplay-round3.md`）**：命令 48→58（bossbar/scoreboard/team/damage/
+  clone/execute/random/locate/spreadplayers/item；自测 218/218、协议探针 380/380）；红石绊线/绊线钩、
+  moving_piston 中间态、trapped_chest analog（48/48 ctypes + 24/24 协议 + 26/26 --piston-anim +
+  oracle 逐状态一致）。容器扩展/动态世界生成/多维度/剩余 28 命令仍是缺口（round3 §4）。
 - **仍未补齐**：噪声地形生成/结构/维度、岩浆与流体完整语义、漏斗/发射器/酿造/附魔/铁砧/切石/锻造等容器、
   部分红石（绊线/标靶/避雷针/moving_piston/事件）、剩余 38 个命令名、mob 寻路/远程/持久化等；清单见
   `2026-12-15-gameplay-round2.md` §4。

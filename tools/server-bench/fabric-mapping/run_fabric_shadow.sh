@@ -54,6 +54,7 @@ TOOLS="$ROOT/tools/server-bench/fabric-mapping"
 GEN_SRC="$ROOT/tools/codegen/gen-nms/src/gen_nms"
 DISPATCH_SPEC="$ROOT/tools/codegen/gen-nms/dispatch/curated-methods.txt"
 CTOR_TOOL="$ROOT/tools/codegen/gen-nms/ctor_plan.py"
+SEED_TOOL="$ROOT/tools/codegen/gen-nms/static_seed_plan.py"
 
 say() { printf '\n== %s ==\n' "$*"; }
 need() { [ -e "$1" ] || { echo "missing input: $1" >&2; exit 2; }; }
@@ -79,6 +80,11 @@ say "[1b/6] real parameterized constructor plan from server jar bytecode"
 "$PY" "$(winpath "$CTOR_TOOL")" "$(winpath "$SERVER_JAR")" "$(winpath "$MERGED_TINY")" \
   "$(winpath "$OUT_ROOT/ctor-plan.tsv")" | tee "$OUT_ROOT/ctor-plan.log"
 
+# ------------------------------------------------------------------ [1c] static seed plan
+say "[1c/6] static seed plan (Blocks / ToolMaterial / GameRuleCategory)"
+"$PY" "$(winpath "$SEED_TOOL")" "$(winpath "$MERGED_TINY")" \
+  "$(winpath "$OUT_ROOT/static-seeds.tsv")" | tee "$OUT_ROOT/static-seed.log"
+
 # ------------------------------------------------------------------ [2] generator
 say "[2/6] compile gen-nms generator"
 rm -rf "$OUT_ROOT/gen-build"
@@ -103,6 +109,13 @@ mkdir -p "$OUT_ROOT/source-intermediary"
   --dispatch-out "$OUT_ROOT_W/cpp" > "$OUT_ROOT/generate.log" 2>&1
 grep -v 'shadow cell width conflict' "$OUT_ROOT/generate.log" \
   | grep -E 'mapping classes|enum bridges|pruned enum|carrier slots|dispatch table|dispatch spec|namespace intermediary|shadow layout|done'
+
+# extra hand-written classes merged into the generated tree (e.g. concrete implementations of
+# mapped interfaces); copied before javac so they are compiled with the tree.
+if [ -d "$ROOT/tools/codegen/gen-nms/extra-src" ]; then
+  cp -r "$ROOT/tools/codegen/gen-nms/extra-src/." "$OUT_ROOT/source-intermediary/"
+  echo "extra-src: $(find "$ROOT/tools/codegen/gen-nms/extra-src" -name '*.java' | wc -l | tr -d ' ') file(s)"
+fi
 
 # ------------------------------------------------------------------ [4] javac full tree
 say "[4/6] javac full tree (4376 sources, --release 21)"

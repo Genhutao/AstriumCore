@@ -120,3 +120,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
   redstone_probe 24/24 + oracle golden 72/72/components 59/59（15line 18.70µs / 100elem 122.10µs，
   对比红石基线 18.20/117.30 仅 +0.50/+4.80µs）；mob_probe 13/13、redstone_round2 50/50。
   残留：lava 不干涸/水岩浆无 stone-obsidian 反应、水仍 1 tick 铺满、草被石盖不 fade、光照为列近似等（见 worldsim §8.4）。
+
+## 7. 后续更新（2026-12-16）：命令/红石第三轮 + 重型第四轮
+
+- 命令第三轮：48→58 个真实执行器；`CommandExecutionSelfTest` 218/218、`command_probe` 380/380、
+  缺口门禁 PASS；剩余 28 命令保持 Unimplemented 并更新原因（见 `2026-12-15-commands-round3.md`）。
+- 红石第三轮：绊线/绊线钩、moving_piston 中间态、trapped_chest analog；ctypes 48/48、协议 24/24
+  （`--piston-anim` 26/26）、round2 50/50、oracle 逐状态一致（见 `2026-12-15-redstone-round3.md`）。
+- 重型第四轮：strict 根 init 2/19 → 5/19（roadweaver、decocraft、roguelikedungeons、
+  streams-reflowing、prefab）、large 95/67/28（见 `2026-12-16-heavy-init-round4.md`）。
+- 总览与缺口清单见 `2026-12-16-gameplay-round3.md`。

@@ -35,6 +35,11 @@ public abstract class ShadowSource implements Closeable {
     /** Human readable root description, used in errors/logs. */
     public abstract String description();
 
+    /** Absolute root directory for directory sources; null when backed by a jar. */
+    public java.nio.file.Path rootPath() {
+        return null;
+    }
+
     @Override
     public void close() throws IOException {
         // nothing by default
@@ -109,6 +114,11 @@ public abstract class ShadowSource implements Closeable {
         @Override
         public String description() {
             return "directory " + root;
+        }
+
+        @Override
+        public java.nio.file.Path rootPath() {
+            return root;
         }
     }
 

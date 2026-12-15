@@ -727,6 +727,19 @@ public final class RealShadowRuntime {
             "field_63925=environment_attribute,field_63926=attribute_type,field_64250=slot_source_type," +
             "field_64251=game_rule");
 
+    /** path (e.g. "block", "mob_effect") -> BuiltInRegistries field name (for root registry lookups). */
+    private static final Map<String, String> BUILTIN_PATH_TO_FIELD = invertMap(BUILTIN_FIELDS);
+
+    private static Map<String, String> invertMap(final Map<String, String> in) {
+        final Map<String, String> out = new LinkedHashMap<String, String>();
+        for (Map.Entry<String, String> e : in.entrySet()) {
+            if (e.getValue() != null && !e.getValue().isEmpty()) {
+                out.putIfAbsent(e.getValue(), e.getKey());
+            }
+        }
+        return out;
+    }
+
     private static Map<String, String> parseMap(final String data) {
         final Map<String, String> map = new LinkedHashMap<String, String>();
         for (String entry : data.split(",")) {
@@ -744,6 +757,7 @@ public final class RealShadowRuntime {
 
     private static final class RegistryData {
         final String registryId;
+        boolean rootRegistry;
         final LinkedHashMap<String, Object> byId = new LinkedHashMap<String, Object>();
         final LinkedHashMap<Object, String> ids = new LinkedHashMap<Object, String>();
         final LinkedHashMap<String, Integer> numeric = new LinkedHashMap<String, Integer>();
@@ -787,9 +801,12 @@ public final class RealShadowRuntime {
         if (proxy != null) {
             return proxy;
         }
-        final String path = BUILTIN_FIELDS.get(field);
-        final String registryId = "minecraft:" + (path == null ? field : path);
+        final boolean root = "field_41167".equals(field);
+        final String path = root ? "root" : BUILTIN_FIELDS.get(field);
+        final String registryId = root ? "minecraft:root"
+                : "minecraft:" + (path == null ? field : path);
         final RegistryData data = new RegistryData(registryId);
+        data.rootRegistry = root;
         proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[] { iface },
                 new RegistryHandler(data));
         REGISTRY_DATA.put(proxy, data);
@@ -950,6 +967,28 @@ public final class RealShadowRuntime {
                 throws Throwable {
             final String name = method.getName();
             final int argc = args == null ? 0 : args.length;
+            if (data.rootRegistry && argc >= 1
+                    && ("method_63535".equals(name) || "method_10223".equals(name)
+                        || "method_17966".equals(name) || "method_29107".equals(name)
+                        || "method_31189".equals(name) || "method_10250".equals(name)
+                        || "method_35842".equals(name))) {
+                // BuiltInRegistries.REGISTRY (root): getValue/get/getOptional/containsKey(id)
+                // resolves to the same managed proxy as the corresponding BuiltInRegistries.X field.
+                final String full = registryIdText(args[0]);
+                final int colon = full.indexOf(':');
+                final String regPath = colon >= 0 ? full.substring(colon + 1) : full;
+                final String targetField = BUILTIN_PATH_TO_FIELD.get(regPath);
+                final Object reg = targetField == null ? null
+                        : builtinRegistry(shadowClass("net/minecraft/class_2378"), targetField);
+                if ("method_10250".equals(name) || "method_35842".equals(name)) {
+                    return Boolean.valueOf(reg != null);
+                }
+                if ("method_10223".equals(name) || "method_17966".equals(name)
+                        || "method_31189".equals(name)) {
+                    return Optional.ofNullable(reg);
+                }
+                return reg;
+            }
             switch (name) {
                 case "toString":
                     return "Registry[" + data.registryId + ", entries=" + data.byId.size() + "]";
@@ -1044,9 +1083,16 @@ public final class RealShadowRuntime {
                         }
                         return v;
                     }
+                    case "method_39673": // byNameCodec -> real DFU Codec (Codec.STRING placeholder;
+                    case "method_40294": // holderByNameCodec      name/value mapping not built)
+                        try {
+                            return Class.forName("com.mojang.serialization.Codec")
+                                    .getField("STRING").get(null);
+                        } catch (ReflectiveOperationException codecMissing) {
+                            throw new UnsupportedOperationException("real-shadow registry "
+                                    + data.registryId + ": Codec.STRING unavailable");
+                        }
                     case "method_40295": // asHolderIdMap
-                    case "method_39673": // byNameCodec
-                    case "method_40294": // holderByNameCodec
                     case "method_57059": // referenceHolderWithLifecycle
                     case "method_40269": // createIntrusiveHolder
                     case "method_47983": // wrapAsHolder

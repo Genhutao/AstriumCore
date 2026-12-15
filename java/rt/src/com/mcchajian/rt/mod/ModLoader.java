@@ -1349,7 +1349,8 @@ public final class ModLoader {
             throw new ModException("入口点类 " + className + " 没有无参构造器（mod " + modId
                     + "；Fabric 入口点必须有 public 无参构造器）", e);
         } catch (InvocationTargetException e) {
-            throw new ModException("入口点类 " + className + " 构造器抛异常: " + describe(e.getCause()), e);
+            throw new ModException("入口点类 " + className + " 构造器抛异常: " + describe(e.getCause())
+                    + frames(e.getCause()), e);
         } catch (ReflectiveOperationException e) {
             throw new ModException("无法实例化入口点类 " + className + ": " + describe(e), e);
         }
@@ -1396,7 +1397,7 @@ public final class ModLoader {
             method.invoke(instance);
         } catch (InvocationTargetException e) {
             throw new ModException("入口点 " + className + "." + methodName + "() 抛异常: "
-                    + describe(e.getCause()), e.getCause());
+                    + describe(e.getCause()) + frames(e.getCause()), e.getCause());
         } catch (ReflectiveOperationException e) {
             throw new ModException("调用入口点 " + className + "." + methodName + "() 失败: "
                     + describe(e), e);
@@ -1677,6 +1678,23 @@ public final class ModLoader {
      * 缺 API 类会翻译成"缺 net.minecraftforge.xxx（本实现未覆盖）"，缺 Minecraft 类会翻译成
      * "缺 ...（未生成 NMS 影子类）"，而不是裸 {@code ClassNotFoundException}。</p>
      */
+    /** Top stack frames of a failure cause (diagnostics; appended to entrypoint failure text). */
+    static String frames(final Throwable throwable) {
+        Throwable cause = throwable;
+        while (cause != null && cause.getCause() != null && cause.getCause() != cause) {
+            cause = cause.getCause();
+        }
+        if (cause == null) {
+            return "";
+        }
+        final StringBuilder sb = new StringBuilder();
+        final StackTraceElement[] stack = cause.getStackTrace();
+        for (int i = 0; i < stack.length && i < 8; i++) {
+            sb.append(" | at ").append(stack[i]);
+        }
+        return sb.toString();
+    }
+
     static String describe(final Throwable throwable) {
         if (throwable == null) {
             return "unknown";
@@ -1699,7 +1717,14 @@ public final class ModLoader {
             // 我们自己的诊断信息已经足够具体，不再重复类名。
             return message == null ? cause.getClass().getSimpleName() : message;
         }
-        return cause.getClass().getName() + (message == null || message.isEmpty() ? "" : ": " + message);
+        final StringBuilder sb = new StringBuilder();
+        sb.append(cause.getClass().getName()).append(message == null || message.isEmpty() ? "" : ": " + message);
+        // 诊断：附前 6 帧调用栈（定位影子类/处理器/模组代码；默认失败日志即可见）
+        final StackTraceElement[] frames = cause.getStackTrace();
+        for (int i = 0; i < frames.length && i < 6; i++) {
+            sb.append(" | at ").append(frames[i]);
+        }
+        return sb.toString();
     }
 
     // ------------------------------------------------------------------ 查询（测试/诊断）

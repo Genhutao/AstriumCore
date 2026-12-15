@@ -206,10 +206,273 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             }
         }
         final Class<?> defined = defineClass(name, bytes, 0, bytes.length);
+        seedStaticFields(defined, internalName);
         if (realTree && RealShadowSemantics.tracks(internalName)) {
             RealShadowRuntime.registerClass(internalName, defined);
         }
         return defined;
+    }
+
+    // ------------------------------------------------------------------
+    //  Static registry / constant seeding (strict mode, real shadow objects)
+    //
+    //  真实模组会直接读影子类的静态常量：Blocks.*（1100+ Block 字段）、
+    //  ToolMaterial.*、GameRuleCategory.* 等。生成树里这些字段恒为 null（真实值来自
+    //  C++/注册表初始化，尚未移植）。这里在类定义后按 `static-seeds.tsv`（由
+    //  tools/codegen/gen-nms/static_seed_plan.py 从 tiny 映射生成，位于影子树根的父目录）
+    //  把**仍为 null 的非 final 静态字段**播种为真实影子对象：
+    //    · block -> new Block + shadowBlockIndex(BlockRegistry.findBlock(NAMED))
+    //               （Block.defaultBlockState() 的 C++ handler 依 blockIndex 返回真实 state）
+    //    · tool  -> new ToolMaterial(材料耐久/速度/伤害/附魔值；TagKey 参数暂 null)
+    //    · grc   -> new GameRuleCategory(new Identifier("minecraft", <named lower>))
+    //  仅填充原本 null 的字段；未知 Material / final 字段 / 缺表时跳过，真实失败仍显式。
+    // ------------------------------------------------------------------
+    private static final java.util.Map<String, java.util.List<String[]>> STATIC_SEEDS =
+            new java.util.LinkedHashMap<String, java.util.List<String[]>>();
+    private static boolean staticSeedsLoaded = false;
+
+    private void ensureStaticSeedsLoaded() {
+        if (staticSeedsLoaded) {
+            return;
+        }
+        staticSeedsLoaded = true;
+        try {
+            final java.nio.file.Path root = source.rootPath();
+            if (root == null || root.getParent() == null) {
+                return;
+            }
+            final java.nio.file.Path plan = root.getParent().resolve("static-seeds.tsv");
+            if (!java.nio.file.Files.isRegularFile(plan)) {
+                return;
+            }
+            for (String line : java.nio.file.Files.readAllLines(plan,
+                    java.nio.charset.StandardCharsets.UTF_8)) {
+                if (line.isEmpty() || line.charAt(0) == '#') {
+                    continue;
+                }
+                final String[] cols = line.split("\t", -1);
+                if (cols.length < 4) {
+                    continue;
+                }
+                java.util.List<String[]> list = STATIC_SEEDS.get(cols[0]);
+                if (list == null) {
+                    list = new java.util.ArrayList<String[]>();
+                    STATIC_SEEDS.put(cols[0], list);
+                }
+                list.add(new String[] {cols[1], cols[2], cols[3]});
+            }
+        } catch (Throwable ignored) {
+            // seeding is best-effort; class loading must not fail because of it
+        }
+    }
+
+    private void seedStaticFields(final Class<?> defined, final String internalName) {
+        if (!internalName.startsWith("net/minecraft/")) {
+            return;
+        }
+        ensureStaticSeedsLoaded();
+        final java.util.List<String[]> plan = STATIC_SEEDS.get(internalName);
+        if (plan == null || plan.isEmpty()) {
+            return;
+        }
+        for (String[] entry : plan) {
+            final String fieldName = entry[0];
+            final String kind = entry[1];
+            final String named = entry[2];
+            try {
+                // Generated shadow methods/accessors read the C++ shadow memory slots
+                // (getField_<name>/setField_<name>), not the plain Java static field; seed the
+                // slot via the static setter (the plain field is only a compile-time declaration).
+                // 两种读取路径都要一致：模组字节码常直接 getstatic/getfield **plain 字段**
+                // （ShadowFieldAccessRewriter 只改写惰性注册表 owner）；生成的方法/访问器走
+                // C++ ShadowMemory 槽。因此 plain 静态字段与 setField_ 槽同时写入。
+                java.lang.reflect.Field plain = null;
+                try {
+                    plain = defined.getDeclaredField(fieldName);
+                    if (!java.lang.reflect.Modifier.isStatic(plain.getModifiers())
+                            || java.lang.reflect.Modifier.isFinal(plain.getModifiers())) {
+                        plain = null;
+                    } else {
+                        plain.setAccessible(true);
+                    }
+                } catch (NoSuchFieldException missing) {
+                    plain = null;
+                }
+                java.lang.reflect.Method getter = null;
+                java.lang.reflect.Method setter = null;
+                try {
+                    getter = defined.getMethod("getField_" + fieldName);
+                    setter = defined.getMethod("setField_" + fieldName, getter.getReturnType());
+                    getter.setAccessible(true);
+                    setter.setAccessible(true);
+                } catch (NoSuchMethodException noAccessor) {
+                    getter = null;
+                    setter = null;
+                }
+                if (plain == null && setter == null) {
+                    continue;
+                }
+                if (plain != null && plain.get(null) != null) {
+                    continue;
+                }
+                if (getter != null && getter.invoke(null) != null) {
+                    continue;
+                }
+                final Class<?> fieldType = plain != null ? plain.getType()
+                        : (getter != null ? getter.getReturnType() : null);
+                if (fieldType == null) {
+                    continue;
+                }
+                Object value = null;
+                if ("block".equals(kind)) {
+                    final int idx = com.mcchajian.rt.BlockRegistry.findBlock(named);
+                    if (idx < 0) {
+                        continue;
+                    }
+                    // Special blocks must be instances of their real subclasses for instanceof checks
+                    // (e.g. Fabric FlammableBlockRegistry requires Blocks.FIRE instanceof FireBlock).
+                    Class<?> implCls = fieldType;
+                    if ("FIRE".equals(named)) {
+                        try {
+                            implCls = Class.forName("net.minecraft.class_2358", true,
+                                    defined.getClassLoader());
+                        } catch (Throwable ignored) {
+                            implCls = fieldType;
+                        }
+                    }
+                    final Object block = implCls.getDeclaredConstructor().newInstance();
+                    fieldType.getMethod("shadowBlockIndex", int.class).invoke(block, idx);
+                    value = block;
+                } else if ("shell".equals(kind)) {
+                    final Class<?> shellCls = Class.forName(named, true, defined.getClassLoader());
+                    value = shellCls.getDeclaredConstructor().newInstance();
+                } else if ("tool".equals(kind)) {
+                    value = newToolMaterial(defined, named);
+                } else if ("grc".equals(kind)) {
+                    value = newGameRuleCategory(defined, named);
+                } else if ("holder".equals(kind)) {
+                    // Holder.Reference shadow shell (value not bound; attributes constants only)
+                    final Class<?> refCls = Class.forName("net.minecraft.class_6880$class_6883",
+                            true, defined.getClassLoader());
+                    value = refCls.getDeclaredConstructor().newInstance();
+                } else if ("list".equals(kind)) {
+                    value = new java.util.ArrayList<Object>();
+                } else if ("set".equals(kind)) {
+                    value = new java.util.HashSet<Object>();
+                } else if ("tagkey".equals(kind)) {
+                    // value = "<registry path>|<NAMED field>" -> real TagKey(ResourceKey, Identifier)
+                    final int bar = named.indexOf('|');
+                    final String regPath = bar > 0 ? named.substring(0, bar) : "block";
+                    final String tagName = bar > 0 ? named.substring(bar + 1) : named;
+                    final ClassLoader cl = defined.getClassLoader();
+                    final Class<?> idCls = Class.forName("net.minecraft.class_2960", true, cl);
+                    final Class<?> rkCls = Class.forName("net.minecraft.class_5321", true, cl);
+                    final Class<?> tkCls = Class.forName("net.minecraft.class_6862", true, cl);
+                    final java.lang.reflect.Constructor<?> idCtor =
+                            idCls.getConstructor(String.class, String.class);
+                    final Object id = idCtor.newInstance("minecraft",
+                            tagName.toLowerCase(java.util.Locale.ROOT));
+                    final Object regId = idCtor.newInstance("minecraft", "root");
+                    final Object regKey = rkCls.getConstructor(idCls, idCls)
+                            .newInstance(regId, idCtor.newInstance("minecraft", regPath));
+                    value = tkCls.getConstructor(rkCls, idCls).newInstance(regKey, id);
+                } else if ("holder_sound".equals(kind) || "holder_mobeffect".equals(kind)
+                        || "holder_potion".equals(kind) || "holder_enchant".equals(kind)
+                        || "holder_instrument".equals(kind) || "holder_jukeboxsong".equals(kind)) {
+                    // Holder.Reference shell with a real (empty) value shell bound:
+                    // SoundEvent (class_3414), MobEffect (class_1291), Potion (class_1842).
+                    final String valueClass;
+                    if ("holder_mobeffect".equals(kind)) {
+                        valueClass = "net.minecraft.class_1291";
+                    } else if ("holder_potion".equals(kind)) {
+                        valueClass = "net.minecraft.class_1842";
+                    } else if ("holder_enchant".equals(kind)) {
+                        valueClass = "net.minecraft.class_1887";
+                    } else if ("holder_instrument".equals(kind)) {
+                        valueClass = "net.minecraft.class_7444";
+                    } else if ("holder_jukeboxsong".equals(kind)) {
+                        valueClass = "net.minecraft.class_9793";
+                    } else {
+                        valueClass = "net.minecraft.class_3414";
+                    }
+                    final ClassLoader cl = defined.getClassLoader();
+                    final Class<?> refCls = Class.forName("net.minecraft.class_6880$class_6883", true, cl);
+                    final Object ref = refCls.getDeclaredConstructor().newInstance();
+                    try {
+                        final Class<?> valueCls = Class.forName(valueClass, true, cl);
+                        final Object bound = valueCls.getDeclaredConstructor().newInstance();
+                        final java.lang.reflect.Field vf = refCls.getDeclaredField("field_36453");
+                        vf.setAccessible(true);
+                        vf.set(ref, bound);
+                        try {
+                            refCls.getMethod("setField_36453", Object.class).invoke(ref, bound);
+                        } catch (NoSuchMethodException ignored) {
+                            // plain field only (slot accessor optional)
+                        }
+                    } catch (Throwable ignored) {
+                        // leave value null: real failure remains explicit
+                    }
+                    value = ref;
+                }
+                if (value != null) {
+                    if (plain != null) {
+                        plain.set(null, value);
+                    }
+                    if (setter != null) {
+                        setter.invoke(null, value);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // leave null: the real failure remains explicit
+            }
+        }
+    }
+
+    private Object newToolMaterial(final Class<?> owner, final String named) {
+        try {
+            final ClassLoader cl = owner.getClassLoader();
+            final Class<?> tagKey = Class.forName("net.minecraft.class_6862", false, cl);
+            int durability;
+            float speed;
+            float attack;
+            int enchant;
+            switch (named) {
+                case "WOOD": durability = 59; speed = 2.0F; attack = 0.0F; enchant = 15; break;
+                case "STONE": durability = 131; speed = 4.0F; attack = 1.0F; enchant = 5; break;
+                case "IRON": durability = 250; speed = 6.0F; attack = 2.0F; enchant = 14; break;
+                case "DIAMOND": durability = 1561; speed = 8.0F; attack = 3.0F; enchant = 10; break;
+                case "GOLD": durability = 32; speed = 12.0F; attack = 0.0F; enchant = 22; break;
+                case "NETHERITE": durability = 2031; speed = 9.0F; attack = 4.0F; enchant = 15; break;
+                case "COPPER": durability = 190; speed = 5.0F; attack = 1.0F; enchant = 13; break;
+                default: durability = 100; speed = 4.0F; attack = 1.0F; enchant = 10; break;
+            }
+            try {
+                final java.lang.reflect.Constructor<?> ctor = owner.getDeclaredConstructor(
+                        tagKey, int.class, float.class, float.class, int.class, tagKey);
+                ctor.setAccessible(true);
+                return ctor.newInstance(null, durability, speed, attack, enchant, null);
+            } catch (Throwable noCtor) {
+                return owner.getDeclaredConstructor().newInstance();
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private Object newGameRuleCategory(final Class<?> owner, final String named) {
+        try {
+            final ClassLoader cl = owner.getClassLoader();
+            final Class<?> idCls = Class.forName("net.minecraft.class_2960", false, cl);
+            try {
+                final Object id = idCls.getConstructor(String.class, String.class)
+                        .newInstance("minecraft", named.toLowerCase(java.util.Locale.ROOT));
+                return owner.getConstructor(idCls).newInstance(id);
+            } catch (Throwable noId) {
+                return owner.getDeclaredConstructor().newInstance();
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /** Loads a shadow class, transforming it if mixins target it. */

@@ -375,6 +375,11 @@ final class ModMixinBinder implements Closeable {
             }
 
             @Override
+            public java.nio.file.Path rootPath() {
+                return raw.rootPath();
+            }
+
+            @Override
             public void close() throws IOException {
                 raw.close();
             }

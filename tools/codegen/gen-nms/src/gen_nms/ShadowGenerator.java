@@ -3189,7 +3189,27 @@ public final class ShadowGenerator {
                         sb.append(pad).append("        this.").append(assign.substring(0, eq))
                                 .append(" = ").append(assign.substring(eq + 1)).append(";\n");
                     }
+                    if ("net/minecraft/world/level/block/Block".equals(c.canonicalName)) {
+                        // Real Block ctor builds stateDefinition from properties + the block's
+                        // createBlockStateDefinition override; that derivation is not reproduced,
+                        // so install a real (empty) StateDefinition shell in both the plain field
+                        // (mods read `Block.field_10647` directly) and the shadow slot (accessors).
+                        sb.append(pad).append("        if (this.field_10647 == null) {\n");
+                        sb.append(pad).append("            net.minecraft.class_2689 __shadowSd = new net.minecraft.class_2689();\n");
+                        sb.append(pad).append("            this.field_10647 = __shadowSd;\n");
+                        sb.append(pad).append("            this.setField_10647(__shadowSd);\n");
+                        sb.append(pad).append("        }\n");
+                    }
                     sb.append(pad).append("    }\n\n");
+                }
+            }
+            // Extra methods for classes whose real superclass is an external library type
+            // (e.g. StringRepresentable$StringRepresentableCodec extends DFU MapCodec, so
+            // MapCodec.fieldOf(String) is missing in the shadow tree; emit placeholder methods).
+            final List<String> extraMethods = extraClassMethods(c.canonicalName);
+            if (extraMethods != null) {
+                for (String em : extraMethods) {
+                    sb.append(pad).append("    ").append(em).append("\n\n");
                 }
             }
             if (SINGLETON_TARGETS.contains(c.canonicalName)) {
@@ -3271,8 +3291,10 @@ public final class ShadowGenerator {
             // wire encode-decode are NOT emulated (documented in heavy-init-round2.md).
             final String codecInit = codecFieldInitializer(type);
             if (isInterface) {
+                final String tagInit = tagKeyInitializer(c, f);
                 sb.append(pad).append("    public static ").append(type).append(' ').append(fname)
-                        .append(" = ").append(codecInit != null ? codecInit : defaultValue(type)).append(";\n");
+                        .append(" = ").append(tagInit != null ? tagInit
+                                : (codecInit != null ? codecInit : defaultValue(type))).append(";\n");
                 stats.fields++;
                 continue;
             }
@@ -3290,8 +3312,11 @@ public final class ShadowGenerator {
                 sb.append("static ");
             }
             sb.append(type).append(' ').append(fname);
+            final String instInit = instanceFieldInitializer(c, f);
             if (f.isStatic && codecInit != null) {
                 sb.append(" = ").append(codecInit);
+            } else if (!f.isStatic && instInit != null) {
+                sb.append(" = ").append(instInit);
             }
             sb.append(";\n");
             stats.fields++;
@@ -5255,6 +5280,89 @@ public final class ShadowGenerator {
      * declaration and every reference agree, including chained anonymous classes whose
      * sanitized names would otherwise repeat an enclosing class name (JLS 8.1 forbids that).
      */
+    /**
+     * Inline initializer for specific instance fields whose real constructor builds them from
+     * derived state that the ctor plan cannot reproduce.  Currently Block.stateDefinition:
+     * mods read {@code Block.field_10647} directly and immediately call {@code any()} (e.g.
+     * farmers-delight AbstractStoveBlock/FriendsAndFoes), so every Block instance needs a real
+     * (empty) StateDefinition shell.  The property table itself is not built.
+     */
+    private static String instanceFieldInitializer(ClassMapping c, FieldMapping f) {
+        if ("net/minecraft/world/level/block/Block".equals(c.canonicalName)
+                && "stateDefinition".equals(f.primaryName())) {
+            return "new net.minecraft.class_2689()";
+        }
+        return null;
+    }
+
+    /** Extra hand-written methods merged into specific generated classes (external superclass gaps). */
+    private static List<String> extraClassMethods(String canonicalName) {
+        if ("net/minecraft/util/StringRepresentable$StringRepresentableCodec".equals(canonicalName)) {
+            return java.util.Arrays.asList(
+                    "public com.mojang.serialization.MapCodec fieldOf(String name) { return com.mojang.serialization.MapCodec.unit(null); }");
+        }
+        return null;
+    }
+
+    /** *Tags interface -> registry path for real TagKey initializers (interface fields are final). */
+    private static final Map<String, String> TAG_REGISTRIES = new java.util.HashMap<String, String>();
+    static {
+        TAG_REGISTRIES.put("net/minecraft/tags/BlockTags", "block");
+        TAG_REGISTRIES.put("net/minecraft/tags/ItemTags", "item");
+        TAG_REGISTRIES.put("net/minecraft/tags/EntityTypeTags", "entity_type");
+        TAG_REGISTRIES.put("net/minecraft/tags/FluidTags", "fluid");
+        TAG_REGISTRIES.put("net/minecraft/tags/GameEventTags", "game_event");
+        TAG_REGISTRIES.put("net/minecraft/tags/BiomeTags", "worldgen/biome");
+        TAG_REGISTRIES.put("net/minecraft/tags/StructureTags", "worldgen/structure");
+        TAG_REGISTRIES.put("net/minecraft/tags/DamageTypeTags", "damage_type");
+        TAG_REGISTRIES.put("net/minecraft/tags/EnchantmentTags", "enchantment");
+        TAG_REGISTRIES.put("net/minecraft/tags/InstrumentTags", "instrument");
+        TAG_REGISTRIES.put("net/minecraft/tags/PaintingVariantTags", "painting_variant");
+        TAG_REGISTRIES.put("net/minecraft/tags/BannerPatternTags", "banner_pattern");
+        TAG_REGISTRIES.put("net/minecraft/tags/PoiTypeTags", "point_of_interest_type");
+        TAG_REGISTRIES.put("net/minecraft/tags/DialogTags", "dialog");
+        TAG_REGISTRIES.put("net/minecraft/tags/TimelineTags", "timeline");
+        TAG_REGISTRIES.put("net/minecraft/tags/FlatLevelGeneratorPresetTags", "worldgen/flat_level_generator_preset");
+        TAG_REGISTRIES.put("net/minecraft/tags/WorldPresetTags", "worldgen/world_preset");
+    }
+
+    /**
+     * Real TagKey initializer for *Tags interface constants (interfaces make static fields
+     * implicitly final, so reflection seeding is impossible): TagKey.create(registryKey, id)
+     * inlined as constructor calls with Identifier("minecraft", <name lower>).
+     */
+    private static String tagKeyInitializer(ClassMapping c, FieldMapping f) {
+        final String regPath = TAG_REGISTRIES.get(c.canonicalName);
+        final String ft = fieldTypeTextSafe(f);
+        if (regPath == null || ft == null
+                || !("Lnet/minecraft/tags/TagKey;".equals(ft) || "net.minecraft.class_6862".equals(ft))) {
+            return null;
+        }
+        final String name = f.primaryName();
+        if (name == null || !name.matches("[A-Z][A-Z0-9_]*")) {
+            return null;
+        }
+        final String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return "new net.minecraft.class_6862(new net.minecraft.class_5321("
+                + "new net.minecraft.class_2960(\"minecraft\", \"root\"), "
+                + "new net.minecraft.class_2960(\"minecraft\", \"" + regPath + "\")), "
+                + "new net.minecraft.class_2960(\"minecraft\", \"" + lower + "\"))";
+    }
+
+    private static String fieldTypeTextSafe(FieldMapping f) {
+        if (f == null) {
+            return null;
+        }
+        // normalized canonical field type: "<class>#<field>:<type>" -> type
+        if (f.canonicalKey != null) {
+            final int colon = f.canonicalKey.lastIndexOf(':');
+            if (colon > 0) {
+                return f.canonicalKey.substring(colon + 1);
+            }
+        }
+        return null;
+    }
+
     /** Real initializer expression for static codec constants (null = keep default). */
     private static String codecFieldInitializer(String type) {
         if ("com.mojang.serialization.Codec".equals(type)) {
