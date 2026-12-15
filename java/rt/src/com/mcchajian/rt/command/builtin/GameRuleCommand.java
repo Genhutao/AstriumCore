@@ -1,57 +1,209 @@
 package com.mcchajian.rt.command.builtin;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 
-/** Commands for game rules backed by live world state. */
+/**
+ * {@code /gamerule [rule] [value]} —— 读取或修改世界游戏规则。
+ *
+ * <p><b>查询（所有规则）</b>：<b>真实数据源</b> —— 运行期覆盖（仅已实现写规则）→
+ * {@code level.dat} 的 {@code game_rules}（{@link World#getGameRuleValue(String)}，
+ * 含 1.21.11 重命名别名）；未知规则明确报 {@code Unknown game rule}。
+ *
+ * <p><b>写入（仅真实行为生效的规则）</b>：
+ * <ul>
+ *   <li>{@code advance_time} / {@code doDaylightCycle}：写入宿主 {@code mc_worldtime}
+ *       状态机（{@link World#setGameRuleValue}，真实推进/停止昼夜，停服时由宿主写回
+ *       level.dat）；</li>
+ *   <li>{@code max_block_modifications} / {@code commandModificationBlockLimit}：
+ *       写入 {@code McWorld} 的运行期覆盖，{@code /fill} 立即按新上限校验（整数 ≥ 1；
+ *       不写 level.dat，重启恢复存档值 —— 诚实边界）；</li>
+ *   <li>其余已知规则：本运行时没有对应行为落地（如 keepInventory 无死亡掉落模型、
+ *       pvp 无战斗开关、doWeatherCycle 无自动天气推进），<b>写入</b>保持明确的
+ *       {@code No live executor for game rule <rule>}，不伪造成功。</li>
+ * </ul>
+ *
+ * <p>权限：{@code minecraft.command.gamerule}（默认 OP）。
+ */
 public final class GameRuleCommand implements BuiltinCommand {
+
     private static final String ADVANCE_TIME = "minecraft:advance_time";
+    private static final String MAX_BLOCK_MODIFICATIONS = "max_block_modifications";
+    private static final String COMMAND_MODIFICATION_LIMIT = "commandModificationBlockLimit";
 
     @Override public String name() { return "gamerule"; }
     @Override public String permission() { return "minecraft.command.gamerule"; }
     @Override public List<String> aliases() { return List.of(); }
     @Override public String usage() { return "/gamerule <rule> [value]"; }
-    @Override public String description() { return "读取或修改世界游戏规则"; }
+    @Override public String description() { return "读取或修改世界游戏规则（仅写入有真实行为的规则）"; }
 
     @Override
-    public boolean execute(CommandSender sender, String label, String[] args) {
+    public boolean execute(final CommandSender sender, final String label, final String[] args) {
         if (args.length < 1 || args.length > 2) {
             return CommandSupport.usage(sender, this);
         }
-        if (!ADVANCE_TIME.equals(args[0]) && !"advance_time".equals(args[0])) {
-            return CommandSupport.error(sender, "No live executor for game rule " + args[0]);
-        }
-        World world = CommandSupport.world(sender);
+        final World world = CommandSupport.world(sender);
         if (world == null) {
             return CommandSupport.error(sender, "No world is available.");
         }
-        try {
-            if (args.length == 1) {
-                CommandSupport.send(sender, "Gamerule advance_time is currently set to: "
-                        + world.getGameRuleValue(ADVANCE_TIME));
+        final String rule = args[0];
+        final String normalized = normalize(rule);
+        if (args.length == 1) {
+            return query(sender, world, rule, normalized);
+        }
+        return set(sender, world, rule, normalized, args[1]);
+    }
+
+    private static boolean query(final CommandSender sender, final World world,
+                                 final String rule, final String normalized) {
+        if (isAdvanceTime(normalized) || isBlockLimit(normalized)) {
+            try {
+                final String value = world.getGameRuleValue(rule);
+                if (value == null) {
+                    return CommandSupport.error(sender, "Unknown game rule: " + rule);
+                }
+                CommandSupport.send(sender, "Gamerule " + rule + " is currently set to: " + value);
                 return true;
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
             }
-            if (!"true".equals(args[1]) && !"false".equals(args[1])) {
+        }
+        final boolean known;
+        try {
+            known = world.isGameRule(rule);
+        } catch (UnsupportedOperationException ex) {
+            return CommandSupport.error(sender, "Game rule data source unavailable: "
+                    + ex.getMessage());
+        }
+        if (!known) {
+            return CommandSupport.error(sender, "Unknown game rule: " + rule);
+        }
+        final String value;
+        try {
+            value = world.getGameRuleValue(rule);
+        } catch (UnsupportedOperationException ex) {
+            return CommandSupport.error(sender, "Game rule data source unavailable: "
+                    + ex.getMessage());
+        }
+        if (value == null) {
+            return CommandSupport.error(sender, "Unknown game rule: " + rule);
+        }
+        CommandSupport.send(sender, "Gamerule " + rule + " is currently set to: " + value);
+        return true;
+    }
+
+    private static boolean set(final CommandSender sender, final World world, final String rule,
+                               final String normalized, final String value) {
+        if (isAdvanceTime(normalized)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
                 return CommandSupport.error(sender, "Expected true or false");
             }
-            if (!world.setGameRuleValue(ADVANCE_TIME, args[1])) {
-                return CommandSupport.error(sender, "Gamerule advance_time could not be changed");
+            try {
+                if (!world.setGameRuleValue(rule, value)) {
+                    return CommandSupport.error(sender, "Gamerule " + rule + " could not be changed");
+                }
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
             }
-            CommandSupport.send(sender, "Gamerule advance_time is now set to: " + args[1]);
+            CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
             return true;
-        } catch (UnsupportedOperationException ex) {
-            return CommandSupport.error(sender, ex.getMessage());
         }
+        if (isBlockLimit(normalized)) {
+            final int parsed;
+            try {
+                parsed = Integer.parseInt(value);
+            } catch (NumberFormatException ex) {
+                return CommandSupport.error(sender, "Invalid value for gamerule " + rule + ": "
+                        + value + " (expected an integer >= 1)");
+            }
+            if (parsed < 1) {
+                return CommandSupport.error(sender, "Invalid value for gamerule " + rule + ": "
+                        + value + " (expected an integer >= 1)");
+            }
+            try {
+                if (!world.setGameRuleValue(rule, value)) {
+                    return CommandSupport.error(sender, "Gamerule " + rule + " could not be changed");
+                }
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
+            }
+            CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
+            return true;
+        }
+        // 写操作：只对上面有真实行为的规则生效；其余（含 level.dat 可读规则）明确报无执行器。
+        boolean known = true;
+        try {
+            known = world.isGameRule(rule);
+        } catch (UnsupportedOperationException ignored) {
+            // 查询数据源缺失也不影响"写入无真实行为"的明确报错
+        }
+        if (!known) {
+            return CommandSupport.error(sender, "Unknown game rule: " + rule);
+        }
+        return CommandSupport.error(sender, "No live executor for game rule " + rule
+                + " (readable from level.dat, but this runtime has no live behavior to change it; "
+                + "not faking success)");
+    }
+
+    private static String normalize(final String rule) {
+        String lower = (rule == null) ? "" : rule.toLowerCase(Locale.ENGLISH);
+        if (lower.startsWith("minecraft:")) {
+            lower = lower.substring("minecraft:".length());
+        }
+        return lower;
+    }
+
+    private static boolean isAdvanceTime(final String normalized) {
+        return "advance_time".equals(normalized) || "dodaylightcycle".equals(normalized);
+    }
+
+    private static boolean isBlockLimit(final String normalized) {
+        return "max_block_modifications".equals(normalized)
+                || "commandmodificationblocklimit".equals(normalized);
     }
 
     @Override
-    public List<String> tabComplete(CommandSender sender, String[] args) {
+    public List<String> tabComplete(final CommandSender sender, final String[] args) {
         if (args.length == 1) {
-            return List.of(ADVANCE_TIME);
+            final Set<String> names = new LinkedHashSet<>();
+            names.add("advance_time");
+            names.add(ADVANCE_TIME);
+            names.add("doDaylightCycle");
+            names.add(MAX_BLOCK_MODIFICATIONS);
+            names.add(COMMAND_MODIFICATION_LIMIT);
+            final World world = CommandSupport.world(sender);
+            if (world != null) {
+                try {
+                    final String[] known = world.getGameRules();
+                    if (known != null) {
+                        for (final String name : known) {
+                            if (name != null && !name.isEmpty()) {
+                                names.add(name);
+                            }
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                    // 无 level.dat（纯 JVM）：仍给出已实现规则候选
+                }
+            }
+            final List<String> out = new ArrayList<>(names);
+            out.sort(String::compareTo);
+            return out;
         }
-        if (args.length == 2 && (ADVANCE_TIME.equals(args[0]) || "advance_time".equals(args[0]))) {
-            return List.of("true", "false");
+        if (args.length == 2) {
+            final String normalized = normalize(args[0]);
+            if (isAdvanceTime(normalized)) {
+                return List.of("true", "false");
+            }
         }
         return List.of();
     }

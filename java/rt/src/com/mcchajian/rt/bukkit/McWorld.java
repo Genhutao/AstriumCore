@@ -76,6 +76,17 @@ public final class McWorld implements org.bukkit.World {
     /** 回退的世界总时间（仅 native 未绑定 = 纯 JVM 时使用）。 */
     private volatile long fallbackFullTime = FALLBACK_UNSET;
 
+    /**
+     * 运行期可写且<b>真实生效</b>的 gamerule 覆盖值（规范规则 ID → 十进制/布尔文本）。
+     *
+     * <p>目前只有 {@code max_block_modifications}（{@code /fill} 的方块上限）：写入后
+     * 立即作用于 {@link #maxBlockModifications()}，/gamerule 查询同源返回该值。
+     * <b>诚实边界</b>：这是进程内覆盖，不写回 level.dat（宿主 worldsave 补丁只持久化
+     * advance_time）；重启后恢复存档里的值。没有真实行为的规则不在此表。
+     */
+    private final java.util.Map<String, String> liveGameRuleOverrides =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     /** worldtime native 绑定状态：0 = 未探测，1 = 已绑定（真实状态机），2 = 未绑定（纯 JVM）。 */
     private static volatile int worldtimeNativeState;
     /** 回退日志只打一次。 */
@@ -1224,12 +1235,68 @@ public final class McWorld implements org.bukkit.World {
     }
     private static boolean isAdvanceTimeRule(String name) {
         return "doDaylightCycle".equals(name) || "advance_time".equals(name)
-                || "minecraft:advance_time".equals(name);
+                || "minecraft:advance_time".equals(name)
+                || "minecraft:doDaylightCycle".equals(name);
+    }
+
+    /**
+     * 规则名 → 规范规则 ID（小写；1.21.11 的 snake_case 别名归一，如
+     * {@code doDaylightCycle → advance_time}、{@code commandModificationBlockLimit →
+     * max_block_modifications}）。无法归一的名字按其小写原名返回。
+     */
+    private static String canonicalGameRuleId(final String name) {
+        if (name == null) {
+            return "";
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("minecraft:")) {
+            lower = lower.substring("minecraft:".length());
+        }
+        if ("dodaylightcycle".equals(lower)) {
+            return "advance_time";
+        }
+        final String alias = LevelDat.gameRuleAlias(lower);
+        return (alias == null) ? lower : alias;
+    }
+
+    /**
+     * {@code /fill} 当前生效的方块修改上限（gamerule {@code max_block_modifications}；
+     * vanilla 注册默认值 32768）。数据源：运行期覆盖（{@link #setGameRuleValue}）→
+     * level.dat 的 {@code max_block_modifications} / 别名 → 32768 默认。
+     */
+    public int maxBlockModifications() {
+        String raw = null;
+        try {
+            raw = getGameRuleValue("max_block_modifications");
+            if (raw == null) {
+                raw = getGameRuleValue("commandModificationBlockLimit");
+            }
+        } catch (final UnsupportedOperationException noLevelDat) {
+            raw = null; // 纯 JVM 无 level.dat：使用 vanilla 默认值（fill 在无世界时本就会先报错）
+        }
+        if (raw == null) {
+            return 32768;
+        }
+        try {
+            return Math.max(1, Integer.parseInt(raw.trim()));
+        } catch (final NumberFormatException invalid) {
+            return 32768;
+        }
     }
 
     @Override public java.lang.String getGameRuleValue(java.lang.String p0) {
         if (isAdvanceTimeRule(p0) && worldtimeNative()) {
             return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeAdvanceTime());
+        }
+        if (p0 != null) {
+            final String canonical = canonicalGameRuleId(p0);
+            final String override = liveGameRuleOverrides.get(canonical);
+            if (override != null) {
+                return override;
+            }
+            if ("advance_time".equals(canonical) && worldtimeNative()) {
+                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeAdvanceTime());
+            }
         }
         // 真实数据源：level.dat 的 game_rules（布尔规则存 TAG_Byte → "true"/"false"，
         // 整数规则存 TAG_Int → 十进制）。未知规则返回 null —— 这是 Bukkit 契约，
@@ -2342,6 +2409,20 @@ public final class McWorld implements org.bukkit.World {
                 throw new UnsupportedOperationException("Changing advance_time requires a running host");
             }
             com.mcchajian.rt.NativeBridge.worldtimeSetAdvanceTime(Boolean.parseBoolean(value));
+            return true;
+        }
+        final String canonical = canonicalGameRuleId(name);
+        if ("max_block_modifications".equals(canonical)) {
+            final int parsed;
+            try {
+                parsed = Integer.parseInt(value == null ? "" : value.trim());
+            } catch (final NumberFormatException notAnInt) {
+                return false;
+            }
+            if (parsed < 1) {
+                return false; // vanilla GameRule 下限 = 1
+            }
+            liveGameRuleOverrides.put(canonical, Integer.toString(parsed));
             return true;
         }
         throw new UnsupportedOperationException("No live executor for game rule " + name);

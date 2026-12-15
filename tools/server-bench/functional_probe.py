@@ -133,6 +133,7 @@ class Bot(threading.Thread):
         self.error = None
         self.ready = threading.Event()
         self.stop_evt = threading.Event()
+        self.kicked = False
         self.trace = []
 
     def send_raw(self, payload: bytes):
@@ -239,6 +240,13 @@ class Bot(threading.Thread):
             self.entity_id = struct.unpack('>i', body[:4])[0]
         elif pid == 0x2C:
             self.chunks += 1
+        elif pid == 0x20:  # Clientbound Disconnect (play) — a real client closes the socket
+            self.kicked = True
+            self.stop_evt.set()
+            try:
+                self.sock.close()
+            except OSError:
+                pass
 
     def wait_packet(self, pred, timeout=4.0, start=0):
         end = time.monotonic() + timeout

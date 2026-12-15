@@ -93,6 +93,19 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * 同值（同一份 774 codec 结论）：{@code f32(progress) + VarInt(level) + VarInt(total)}。
      */
     private static final int PACKET_SET_EXPERIENCE = 0x65;
+
+    /**
+     * {@code clientbound/minecraft:disconnect}（774 PLAY，包 ID 0x20）。
+     *
+     * <p>线缆 id 来源：1.21.11 {@code GameProtocols.CLIENTBOUND_TEMPLATE} 的 clientbound
+     * 包序（bundle=0x00、add_entity=0x01 … delete_chat=0x1F、disconnect=0x20、
+     * disguised_chat=0x21；与 native {@code kPlayClientboundDisguisedChat = 0x21} 互证）。
+     * payload = {@code MessageWire.componentNbt(reason)}（与
+     * {@code ClientboundDisconnectPacket} 的 {@code TRUSTED_CONTEXT_FREE_STREAM_CODEC}
+     * 同一 Component NBT 编码）。客户端收到后自行断开 TCP；宿主 acceptor 在 socket EOF
+     * 时走既有断线清理（PlayerRegistry.onLeave / 存档落盘）。
+     */
+    private static final int PACKET_DISCONNECT = 0x20;
     /** 经验同步证据日志预算（首次 64 条；无连接的合成路径完全不打印）。 */
     private static final java.util.concurrent.atomic.AtomicLong XP_SYNC_LOG_BUDGET =
             new java.util.concurrent.atomic.AtomicLong(0L);
@@ -2526,9 +2539,36 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         throw new UnsupportedOperationException("not implemented: banIp（缺 IP 封禁数据源：McServer.getIPBans/banIP 同为 UOE）");
     }
 
+    /**
+     * 真实踢出：向该玩家的 PLAY 连接发送 Clientbound Disconnect(0x20)。
+     *
+     * <p>仅对该玩家的网络连接定向发送（{@code target = networkEntityId}）；客户端收到后
+     * 断开 TCP，宿主 acceptor 在 socket EOF 时完成既有断线清理。返回是否确有连接被写出：
+     * 合成玩家（{@code networkEntityId == 0}）/ 该玩家已断线 / native 未绑定 → false
+     * （不伪造"已踢出"）。
+     *
+     * @param reason 断开原因组件（null → 空组件）
+     * @return true = 断开包已写出到该玩家的连接
+     */
+    public boolean sendDisconnect(final net.kyori.adventure.text.Component reason) {
+        if (this.networkEntityId <= 0) {
+            return false;
+        }
+        try {
+            final net.kyori.adventure.text.Component text = (reason == null)
+                    ? net.kyori.adventure.text.Component.empty() : reason;
+            final byte[] payload = com.mcchajian.rt.chat.MessageWire.componentNbt(text);
+            final int written = sendToSelf(PACKET_DISCONNECT, payload);
+            return written > 0;
+        } catch (UnsatisfiedLinkError unbound) {
+            return false; // 纯 JVM（无宿主）：无网络通道可写，不假装已踢出
+        }
+    }
+
     @Override
     public void kickPlayer(java.lang.String p0) {
-        throw new UnsupportedOperationException("not implemented: kickPlayer（缺网络连接层：无真实会话可断开）");
+        final String reason = (p0 == null) ? "Kicked by an operator" : p0;
+        sendDisconnect(com.mcchajian.rt.chat.MessageBridge.legacyComponent(reason));
     }
 
     @Override
@@ -2538,17 +2578,17 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void kick(net.kyori.adventure.text.Component p0, org.bukkit.event.player.PlayerKickEvent.Cause p1) {
-        throw new UnsupportedOperationException("not implemented: kick（缺网络连接层：无真实会话可断开）");
+        sendDisconnect(p0 == null ? net.kyori.adventure.text.Component.text("Kicked by an operator") : p0);
     }
 
     @Override
     public void kick(net.kyori.adventure.text.Component p0) {
-        throw new UnsupportedOperationException("not implemented: kick（缺网络连接层：无真实会话可断开）");
+        sendDisconnect(p0 == null ? net.kyori.adventure.text.Component.text("Kicked by an operator") : p0);
     }
 
     @Override
     public void kick() {
-        throw new UnsupportedOperationException("not implemented: kick（缺网络连接层：无真实会话可断开）");
+        sendDisconnect(net.kyori.adventure.text.Component.text("Kicked by an operator"));
     }
 
     @Override

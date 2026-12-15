@@ -1,5 +1,7 @@
 package com.mcchajian.rt.command;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -23,6 +25,9 @@ import com.mcchajian.rt.bukkit.McServer;
 import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.command.builtin.BuiltinCommandRegistry;
 import com.mcchajian.rt.command.builtin.UnimplementedCommand;
+import com.mcchajian.rt.permission.OpsJsonSource;
+import com.mcchajian.rt.permission.PermissionService;
+import com.mcchajian.rt.playerdata.PlayerBans;
 
 /**
  * P1-13：命令执行子系统的<b>单元自检</b>（纯 JVM，不依赖 native/网络，不进默认宿主输出）。
@@ -34,17 +39,23 @@ import com.mcchajian.rt.command.builtin.UnimplementedCommand;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（13 个真实执行器 +
- *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w} 可分发给同一命令；</li>
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（38 个真实执行器 +
+ *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
+ *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
  *       且命令体<b>未被调用</b>；有权限 sender 正常进入；</li>
  *   <li>参数错误 3 类：未知模式（{@code Unknown gamemode}）、未知 action/value、
  *       目标玩家不存在（{@code Player not found}）、缺参数回 usage；</li>
  *   <li>未实现命令不再是 Unknown command：{@code /setworldspawn} 明确报告"无执行器 + 缺什么"；</li>
+ *   <li>第三批真实执行器（纯 JVM 可验证部分）：setblock/fill 参数与"无世界"路径、
+ *       gamerule 无世界路径、kick/ban/ban-ip/pardon/pardon-ip/banlist/whitelist 的
+ *       数据源未绑定报错与参数错误、op/deop 用临时 ops.json 的真实写回/幂等/权限拒绝、
+ *       plugins/version/reload/stop/save-all/effect/experience/xp/enchant/tellraw 的
+ *       参数错误与纯 JVM 明确失败路径；</li>
  *   <li>{@code /help} 从真实命令表按权限生成列表/usage；{@code /list} 读真实在线玩家表；</li>
  *   <li>世界时间可写（{@code McWorld.setTime/setFullTime} 的真实覆盖值语义，
  *       未写入时读真实 level.dat；fixture 存在时校验 seed=2357701890557313181）；</li>
- *   <li>Tab 补全与执行共用同一条命令查找路径（gamemode/time/help）；</li>
+ *   <li>Tab 补全与执行共用同一条命令查找路径（gamemode/time/help/新命令固定枚举）；</li>
  *   <li>分发热路径性能：{@code CommandRegistry.dispatch} 的 ns/op 与查表下限。</li>
  * </ol>
  *
@@ -53,8 +64,12 @@ import com.mcchajian.rt.command.builtin.UnimplementedCommand;
  */
 public final class CommandExecutionSelfTest {
 
-    /** 期望有真实执行器的命令数（第一批 8 + 第二批 3 + tp/teleport 两条名字 + msg）。 */
-    private static final int EXPECTED_IMPLEMENTED = 18;
+    /**
+     * 期望有真实执行器的命令数：第一批 18 + 第二批 20（setblock/fill、kick/ban/ban-ip/
+     * pardon/pardon-ip/banlist/whitelist/op/deop/save-all/stop/plugins/version/reload、
+     * effect/experience/enchant/tellraw；experience 覆盖已知名 xp）。
+     */
+    private static final int EXPECTED_IMPLEMENTED = 38;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -204,11 +219,308 @@ public final class CommandExecutionSelfTest {
                 allowed.last() != null && allowed.last().contains("/setworldspawn")
                         && allowed.last().contains("no executor"),
                 String.valueOf(allowed.last()));
-        clear(allowed);
+        expectContains(allowed, "gap.save-off explicit no-live-behavior",
+                "/save-off", "no executor");
+        expectContains(allowed, "gap.defaultgamemode explicit reason",
+                "/defaultgamemode survival", "no executor");
+
+        // ---------------- 7b 第三批真实执行器：已实现但纯 JVM 无数据源的明确报错 ----------------
         dispatch(allowed, "/whitelist list");
-        check("gap.whitelist missing-data-source message",
-                allowed.last() != null && allowed.last().contains("白名单"),
+        check("whitelist.list native-unbound explicit (not placeholder, not fake empty)",
+                allowed.last() != null && allowed.last().contains("Whitelist data source unavailable")
+                        && allowed.last().contains("not faking success"),
                 String.valueOf(allowed.last()));
+        expectContains(allowed, "whitelist.unknown action", "/whitelist bogus",
+                "Unknown whitelist action: bogus");
+        expectContains(allowed, "whitelist.on extra arg -> usage", "/whitelist on extra", "Usage: ");
+        expectContains(allowed, "whitelist.on native-unbound", "/whitelist on",
+                "Whitelist data source unavailable");
+        expectContains(allowed, "whitelist.reload native-unbound", "/whitelist reload",
+                "Whitelist data source unavailable");
+        expectContains(allowed, "whitelist.add native-unbound", "/whitelist add Someone",
+                "Whitelist data source unavailable");
+
+        expectContains(allowed, "ban.native-unbound explicit", "/ban Nobody",
+                "Ban data source unavailable");
+        expectContains(allowed, "ban.missing args -> usage", "/ban", "Usage: /ban <player> [reason]");
+        expectContains(allowed, "ban-ip.invalid ip", "/ban-ip not-an-ip",
+                "Invalid IP address or unknown player");
+        expectContains(allowed, "ban-ip.invalid octet", "/ban-ip 999.1.1.1",
+                "Invalid IP address or unknown player");
+        expectContains(allowed, "ban-ip.native-unbound", "/ban-ip 203.0.113.7 some reason",
+                "Ban data source unavailable");
+        expectContains(allowed, "pardon.native-unbound", "/pardon Nobody",
+                "Ban data source unavailable");
+        expectContains(allowed, "pardon-ip.invalid ip", "/pardon-ip not-an-ip",
+                "Invalid IP address");
+        expectContains(allowed, "pardon-ip.native-unbound", "/pardon-ip 203.0.113.7",
+                "Ban data source unavailable");
+        expectContains(allowed, "banlist.unknown type", "/banlist bogus",
+                "Unknown banlist type: bogus");
+        expectContains(allowed, "banlist.extra arg -> usage", "/banlist ips players", "Usage: ");
+        expectContains(allowed, "banlist.native-unbound", "/banlist",
+                "Ban data source unavailable");
+        expectContains(allowed, "kick.player not found", "/kick Nobody", "Player not found: Nobody");
+        expectContains(allowed, "kick.missing target -> usage", "/kick", "Usage: /kick <player> [reason]");
+        expectContains(allowed, "kick.ban default reason const", "/kick Nobody",
+                "Player not found: Nobody");
+
+        // ---------------- 7c 世界编辑（setblock / fill）：参数错误与无世界路径 ----------------
+        expectContains(allowed, "setblock.missing args -> usage", "/setblock",
+                "Usage: /setblock <x> <y> <z> <block>[state]");
+        expectContains(allowed, "setblock.invalid coord", "/setblock x 0 0 stone",
+                "Invalid coordinate: x");
+        expectContains(allowed, "setblock.unknown mode", "/setblock 0 0 0 stone explode",
+                "Unknown setblock mode: explode");
+        expectContains(allowed, "setblock.no world", "/setblock 0 0 0 stone",
+                "No world is available.");
+        expectContains(allowed, "fill.missing args -> usage", "/fill",
+                "Usage: /fill <x1> <y1> <z1> <x2> <y2> <z2>");
+        expectContains(allowed, "fill.invalid coord", "/fill 0 0 z 1 1 1 stone",
+                "Invalid coordinate: z");
+        expectContains(allowed, "fill.unknown mode", "/fill 0 0 0 1 1 1 stone explode",
+                "Unknown fill mode: explode");
+        expectContains(allowed, "fill.filter only with replace",
+                "/fill 0 0 0 1 1 1 stone destroy stone",
+                "Filter is only supported with replace mode");
+        expectContains(allowed, "fill.no world", "/fill 0 0 0 1 1 1 stone",
+                "No world is available.");
+        expectContains(allowed, "fill.replace no world", "/fill 0 0 0 1 1 1 stone replace",
+                "No world is available.");
+        expectContains(allowed, "gamerule.missing rule -> usage", "/gamerule",
+                "Usage: /gamerule <rule> [value]");
+        expectContains(allowed, "gamerule.no world", "/gamerule keepInventory true",
+                "No world is available.");
+
+        // ---------------- 7d 管理命令：纯 JVM 无 native 的明确报错 / 真实写回 ----------------
+        expectContains(allowed, "save-all.bad arg", "/save-all bogus",
+                "Unknown save-all argument: bogus");
+        expectContains(allowed, "save-all.no world", "/save-all", "No world is available.");
+        expectContains(allowed, "stop.native-unbound", "/stop",
+                "Unable to stop the server: native requestShutdown is not bound");
+        expectContains(allowed, "stop.extra arg -> usage", "/stop now", "Usage: /stop");
+        expectContains(allowed, "plugins.extra arg -> usage", "/plugins x", "Usage: /plugins");
+        expectEquals(allowed, "plugins.empty list real", "/plugins", "Server Plugins (0):");
+        expectContains(allowed, "version.native-env-missing", "/version",
+                "Server version unavailable");
+        expectContains(allowed, "version.extra arg -> usage", "/version x", "Usage: /version");
+        expectContains(allowed, "reload.extra arg -> usage", "/reload x", "Usage: /reload");
+        clear(allowed);
+        dispatch(allowed, "/reload");
+        check("reload.real plugin/config reload path (no plugins)",
+                allowed.containsMatching("Reloading!")
+                        && allowed.containsMatching("Reload complete."),
+                String.valueOf(allowed.messages));
+
+        // op / deop：用临时 ops.json 真实原子写回（不触碰仓库工作目录）
+        OpsJsonSource previousOps = PermissionService.ops();
+        Path opsTempDir = null;
+        try {
+          try {
+            opsTempDir = Files.createTempDirectory("astrium-cmd-selftest");
+            final Path opsFile = opsTempDir.resolve("ops.json");
+            PermissionService.install(OpsJsonSource.load(opsFile, "command-selftest"));
+            expectContains(allowed, "op.missing args -> usage", "/op", "Usage: /op <player>");
+            expectContains(allowed, "deop.missing args -> usage", "/deop", "Usage: /deop <player>");
+            // 权限拒绝：命令体不得执行（不得写 ops.json）
+            final TestSender deniedOp = new TestSender("DeniedOp", false, server);
+            dispatch(deniedOp, "/op SelftestOp");
+            check("op.permission denied (exact message, not applied)",
+                    deniedOp.last() != null && deniedOp.last().startsWith(
+                            "I'm sorry, but you do not have permission to perform this command.")
+                            && !PermissionService.isOp("SelftestOp", PlayerBans.offlineUuid("SelftestOp")),
+                    String.valueOf(deniedOp.last()));
+            expectEquals(allowed, "op.success writes ops.json", "/op SelftestOp",
+                    "Made SelftestOp a server operator");
+            check("op.persisted (PermissionService + real ops.json on disk)",
+                    PermissionService.isOp("SelftestOp", PlayerBans.offlineUuid("SelftestOp"))
+                            && Files.isRegularFile(opsFile)
+                            && new String(Files.readAllBytes(opsFile), java.nio.charset.StandardCharsets.UTF_8)
+                                    .contains("SelftestOp"),
+                    "configured=" + PermissionService.isConfigured() + " file=" + opsFile);
+            expectEquals(allowed, "op.already op -> nothing changed", "/op SelftestOp",
+                    "Nothing changed. The player already is an operator");
+            check("op.tab lists op names",
+                    CommandRegistry.tabComplete(allowed, "/deop Self", null) != null
+                            && CommandRegistry.tabComplete(allowed, "/deop Self", null)
+                                    .equals(list("SelftestOp")),
+                    String.valueOf(CommandRegistry.tabComplete(allowed, "/deop Self", null)));
+            expectEquals(allowed, "deop.success removes from ops.json", "/deop SelftestOp",
+                    "Made SelftestOp no longer a server operator");
+            check("deop.persisted removal",
+                    !PermissionService.isOp("SelftestOp", PlayerBans.offlineUuid("SelftestOp")),
+                    "isOp still true");
+            expectEquals(allowed, "deop.not op -> nothing changed", "/deop SelftestOp",
+                    "Nothing changed. The player isn't an operator");
+          } catch (java.io.IOException ioEx) {
+            check("ops.temp io", false, ioEx.toString());
+          }
+        } finally {
+            PermissionService.install(previousOps);
+            if (opsTempDir != null) {
+                try {
+                    Files.deleteIfExists(opsTempDir.resolve("ops.json"));
+                    Files.deleteIfExists(opsTempDir);
+                } catch (java.io.IOException ignored) {
+                    // 临时目录清理失败不影响断言
+                }
+            }
+        }
+
+        // ---------------- 7e 玩法命令（effect / experience / xp / enchant / tellraw） ----------------
+        expectContains(allowed, "effect.missing action -> usage", "/effect", "Usage: /effect ");
+        expectContains(allowed, "effect.unknown action", "/effect explode",
+                "Unknown effect action: explode");
+        expectContains(allowed, "effect.give missing args -> usage", "/effect give",
+                "Usage: /effect ");
+        expectContains(allowed, "effect.unknown effect", "/effect give Nobody notaneffect",
+                "Unknown effect: notaneffect");
+        expectContains(allowed, "effect.instant rejected explicitly",
+                "/effect give Nobody instant_health",
+                "Unable to apply instant effect instant_health: no live instant-effect settlement");
+        expectContains(allowed, "effect.invalid duration", "/effect give Nobody speed 0",
+                "Invalid duration: 0");
+        expectContains(allowed, "effect.invalid amplifier", "/effect give Nobody speed 10 300",
+                "Invalid amplifier: 300");
+        expectContains(allowed, "effect.invalid hideParticles",
+                "/effect give Nobody speed 10 1 maybe",
+                "Expected true or false for hideParticles: maybe");
+        expectContains(allowed, "effect.player not found", "/effect give Nobody speed",
+                "Player not found: Nobody");
+        expectContains(allowed, "effect.clear console needs target", "/effect clear",
+                "You must specify a player when running /effect clear from the console.");
+        expectContains(allowed, "effect.clear player not found", "/effect clear Nobody",
+                "Player not found: Nobody");
+
+        expectContains(allowed, "experience.missing action -> usage", "/experience",
+                "Usage: /experience ");
+        expectContains(allowed, "experience.unknown action", "/experience explode ProbeA",
+                "Unknown experience action: explode");
+        expectContains(allowed, "experience.missing amount -> usage", "/experience add ProbeA",
+                "Usage: /experience ");
+        expectContains(allowed, "experience.invalid amount", "/experience add ProbeA abc",
+                "Invalid amount: abc");
+        expectContains(allowed, "experience.unknown type", "/experience add ProbeA 10 bogus",
+                "Unknown experience type: bogus");
+        expectContains(allowed, "experience.set negative amount", "/experience set ProbeA -5",
+                "Invalid amount: -5 (expected >= 0)");
+        expectContains(allowed, "experience.player not found", "/experience add ProbeA 10",
+                "Player not found: ProbeA");
+        expectContains(allowed, "xp.alias dispatched (query missing type -> usage)",
+                "/xp query ProbeA", "Usage: /experience ");
+        expectContains(allowed, "xp.alias query unknown type", "/xp query ProbeA bogus",
+                "Unknown experience type: bogus");
+        expectContains(allowed, "xp.alias player not found", "/xp query ProbeA points",
+                "Player not found: ProbeA");
+
+        expectContains(allowed, "enchant.missing args -> usage", "/enchant",
+                "Usage: /enchant <player> <enchantment> [level]");
+        expectContains(allowed, "enchant.unknown enchantment", "/enchant Nobody notanenchant",
+                "Unknown enchantment: notanenchant");
+        expectContains(allowed, "enchant.level above max (real registry max 5)",
+                "/enchant Nobody sharpness 6",
+                "6 is higher than the maximum level of 5 supported by that enchantment");
+        expectContains(allowed, "enchant.level below 1", "/enchant Nobody sharpness 0",
+                "Invalid enchantment level: 0 (expected 1..5)");
+        expectContains(allowed, "enchant.player not found", "/enchant Nobody sharpness 2",
+                "Player not found: Nobody");
+
+        expectContains(allowed, "tellraw.missing args -> usage", "/tellraw",
+                "Usage: /tellraw <player> <json text component>");
+        expectContains(allowed, "tellraw.no player found", "/tellraw Nobody {\"text\":\"hi\"}",
+                "No player was found");
+
+        // 参数补全（命令表查找 → 执行器 tabComplete；与 /help 同源）
+        check("tab.gamerule rule [advance_time]",
+                list("advance_time").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule adv", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule adv", null)));
+        check("tab.gamerule advance_time value [true]",
+                list("true").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule advance_time t", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed,
+                        "/gamerule advance_time t", null)));
+        check("tab.experience action [add]",
+                list("add").equals(
+                        CommandRegistry.tabComplete(allowed, "/experience a", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/experience a", null)));
+        check("tab.xp action [query]",
+                list("query").equals(CommandRegistry.tabComplete(allowed, "/xp q", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/xp q", null)));
+        check("tab.experience type [points]",
+                list("points").equals(CommandRegistry.tabComplete(
+                        allowed, "/experience query ProbeA p", null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/experience query ProbeA p", null)));
+        check("tab.banlist [ips]",
+                list("ips").equals(CommandRegistry.tabComplete(allowed, "/banlist i", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/banlist i", null)));
+        check("tab.whitelist [reload, remove]",
+                list("reload", "remove").equals(
+                        CommandRegistry.tabComplete(allowed, "/whitelist re", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/whitelist re", null)));
+        check("tab.save-all [flush]",
+                list("flush").equals(CommandRegistry.tabComplete(allowed, "/save-all f", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/save-all f", null)));
+        check("tab.effect action [give]",
+                list("give").equals(CommandRegistry.tabComplete(allowed, "/effect g", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/effect g", null)));
+        check("tab.effect name [speed]",
+                list("speed").equals(CommandRegistry.tabComplete(
+                        allowed, "/effect give Nobody sp", null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/effect give Nobody sp", null)));
+        check("tab.enchant name [sharpness]",
+                list("sharpness").equals(CommandRegistry.tabComplete(
+                        allowed, "/enchant Nobody sha", null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/enchant Nobody sha", null)));
+        clear(allowed);
+        dispatch(allowed, "/help setblock");
+        check("help.topic setblock usage",
+                allowed.containsMatching("Usage: /setblock <x> <y> <z> <block>[state] [replace|destroy|keep]"),
+                String.valueOf(allowed.messages));
+        clear(allowed);
+        dispatch(allowed, "/help fill");
+        check("help.topic fill usage",
+                allowed.containsMatching("Usage: /fill <x1> <y1> <z1> <x2> <y2> <z2>"),
+                String.valueOf(allowed.messages));
+        clear(allowed);
+        dispatch(allowed, "/help banlist");
+        check("help.topic banlist usage",
+                allowed.containsMatching("Usage: /banlist [ips|players]"),
+                String.valueOf(allowed.messages));
+
+        // 新命令权限拒绝（统一由 BuiltinCommandAdapter 检查；命令体不得执行）
+        final TestSender deniedNew = new TestSender("DeniedNew", false, server);
+        for (final String[] probe : new String[][] {
+                {"/setblock 0 0 0 stone", "setblock"},
+                {"/fill 0 0 0 1 1 1 stone", "fill"},
+                {"/kick Nobody", "kick"},
+                {"/ban Nobody", "ban"},
+                {"/ban-ip 203.0.113.7", "ban-ip"},
+                {"/pardon Nobody", "pardon"},
+                {"/pardon-ip 203.0.113.7", "pardon-ip"},
+                {"/banlist", "banlist"},
+                {"/whitelist list", "whitelist"},
+                {"/op Nobody", "op"},
+                {"/deop Nobody", "deop"},
+                {"/save-all", "save-all"},
+                {"/stop", "stop"},
+                {"/plugins", "plugins"},
+                {"/version", "version"},
+                {"/reload", "reload"},
+                {"/effect give Nobody speed", "effect"},
+                {"/experience add Nobody 1", "experience"},
+                {"/enchant Nobody sharpness", "enchant"},
+                {"/tellraw Nobody {\"text\":\"x\"}", "tellraw"}}) {
+            clear(deniedNew);
+            dispatch(deniedNew, probe[0]);
+            check("perm.deny " + probe[1] + " (exact message, body not executed)",
+                    deniedNew.last() != null && deniedNew.last().startsWith(
+                            "I'm sorry, but you do not have permission to perform this command."),
+                    String.valueOf(deniedNew.last()));
+        }
 
         // ---------------- 8 未知命令语义保持 ----------------
         clear(allowed);
@@ -376,6 +688,24 @@ public final class CommandExecutionSelfTest {
 
     private static void clear(final TestSender sender) {
         sender.messages.clear();
+    }
+
+    /** 分发一条命令并断言最后一条消息包含给定片段（便于覆盖大量参数错误路径）。 */
+    private static void expectContains(final TestSender sender, final String name,
+                                       final String command, final String fragment) {
+        clear(sender);
+        dispatch(sender, command);
+        check(name, sender.last() != null && sender.last().contains(fragment),
+                "cmd=" + command + " got=" + sender.last());
+    }
+
+    /** 分发一条命令并断言最后一条消息精确等于给定文本。 */
+    private static void expectEquals(final TestSender sender, final String name,
+                                     final String command, final String expected) {
+        clear(sender);
+        dispatch(sender, command);
+        check(name, expected.equals(sender.last()),
+                "cmd=" + command + " got=" + sender.last());
     }
 
     private static List<String> list(final String... values) {

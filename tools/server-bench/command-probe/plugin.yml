@@ -1,0 +1,13 @@
+name: CommandStateProbe
+version: '1.0.0'
+main: probe.CommandStateProbe
+api-version: '1.21'
+description: read-only in-host state probe for the command probe
+commands:
+  cmdstate:
+    description: read-only in-host command state query
+    usage: /cmdstate <block|effect|xp|hand|op> ...
+    permission: cmdstate.probe
+permissions:
+  cmdstate.probe:
+    default: op

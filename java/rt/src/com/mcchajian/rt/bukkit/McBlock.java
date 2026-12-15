@@ -148,6 +148,36 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
 
     @Override
     public void setType(final Material type, final boolean applyPhysics) {
+        setBlockState(BukkitBridge.stateOfMaterial(type), applyPhysics);
+    }
+
+    /**
+     * 当前方块的真实注册表 state id（与 {@link #getType()} 同一读源：挂载 store 时读
+     * {@link StoreView#getState}，否则读 64³ 覆盖层）。供命令层（{@code /setblock}、
+     * {@code /fill}）在写前读取被替换/过滤的精确方块状态。
+     *
+     * @return 0..65535 的 state id
+     */
+    public int rawStateId() {
+        return stateId();
+    }
+
+    /**
+     * 以<b>精确 state id</b> 写方块（{@code /setblock}、{@code /fill} 的属性方块写入路径；
+     * {@link #setType(Material, boolean)} 是它按默认 state 的特例）。
+     *
+     * <p>语义与 {@code setType} 完全一致：先派发 {@link BlockPlaceEvent}（被取消则不写），
+     * 再走 {@link StoreView#setState}（挂载真实存档）或 {@link WorldView#setState}（64³
+     * 覆盖层）；store 接受且状态确有变化时登记 Block Update(0x08) 广播。
+     *
+     * @param state 精确 state id（u16；非法值直接拒绝，不写）
+     * @param applyPhysics 物理标志（本运行时当前无独立物理开关，保留参数语义）
+     * @return true = 事件未取消且写入被接受；false = 事件取消/越界/未装载/被拒绝
+     */
+    public boolean setBlockState(final int state, final boolean applyPhysics) {
+        if (state < 0 || (state & ~0xFFFF) != 0) {
+            return false;
+        }
         // P6b：先触发 BlockPlaceEvent；被取消则不写（世界保持写前值）。
         // P8a：事件语义完全不变——只在"未取消"之后分流写入目标。
         final SimplePluginManager pm = BukkitBridge.pluginManager();
@@ -155,10 +185,9 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
             final BlockPlaceEvent event = new BlockPlaceEvent(this, this, BukkitBridge.player());
             pm.call(event);
             if (event.isCancelled()) {
-                return;
+                return false;
             }
         }
-        final int state = BukkitBridge.stateOfMaterial(type);
         if (StoreView.isAttached()) {
             // P8a/P15：已挂载真实存档镜像。事件语义（上面的 BlockPlaceEvent）完全不变；
             // "未取消之后"走 StoreView.setState 直写快路径——命中已分配段时 0 JNI（直写同一块
@@ -169,7 +198,7 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
             if (queued == 0) {
                 // 未挂载 / 越界 / C++ 侧没接住：世界未变，记录一次丢弃（与旧 storeSet==0 同义）。
                 StoreView.noteDrop();
-                return;
+                return false;
             }
             // A2：store 已接受的一次"插件直写" → 广播 Block Update(0x08)。
             // 同值写不广播（Paper setBlockState 只在真的变化时 sendBlockUpdated），
@@ -177,9 +206,9 @@ public class McBlock implements Block, BlockBehavior.NeighborStates {
             if (previous != state) {
                 broadcastBlockUpdate(x, y, z, state);
             }
-            return;
+            return true;
         }
-        WorldView.setState(x, y, z, state);
+        return WorldView.setState(x, y, z, state);
     }
 
     @Override

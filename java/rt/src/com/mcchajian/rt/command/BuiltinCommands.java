@@ -68,6 +68,27 @@ public final class BuiltinCommands {
     /** effect 的 action 字面量（give / clear 之后的参数需要效果注册表，不补）。 */
     private static final List<String> EFFECT_ACTIONS = immutable("clear", "give");
 
+    /** experience / xp 的 action 字面量。 */
+    private static final List<String> EXPERIENCE_ACTIONS = immutable("add", "query", "set");
+
+    /** experience / xp 的计量单位字面量。 */
+    private static final List<String> EXPERIENCE_TYPES = immutable("points", "levels");
+
+    /** banlist 的子类型字面量。 */
+    private static final List<String> BANLIST_TYPES = immutable("ips", "players");
+
+    /** whitelist 的 action 字面量（在线/离线玩家名需要玩家数据源，不补）。 */
+    private static final List<String> WHITELIST_ACTIONS =
+            immutable("on", "off", "list", "add", "remove", "reload");
+
+    /** save-all 的参数字面量。 */
+    private static final List<String> SAVE_ALL_ARGS = immutable("flush");
+
+    /** 已实现写行为的 gamerule 名（完整规则表来自 level.dat，由执行器现场枚举）。 */
+    private static final List<String> GAMERULE_IMPLEMENTED =
+            immutable("advance_time", "doDaylightCycle", "max_block_modifications",
+                    "commandModificationBlockLimit");
+
     private BuiltinCommands() {
     }
 
@@ -146,12 +167,23 @@ public final class BuiltinCommands {
                     return TIME_ACTIONS;
                 case "effect":
                     return EFFECT_ACTIONS;
+                case "experience":
+                case "xp":
+                    return EXPERIENCE_ACTIONS;
+                case "banlist":
+                    return BANLIST_TYPES;
+                case "whitelist":
+                    return WHITELIST_ACTIONS;
+                case "save-all":
+                    return SAVE_ALL_ARGS;
+                case "gamerule":
+                    return GAMERULE_IMPLEMENTED;
                 default:
                     return Collections.emptyList();
             }
         }
+        final String first = args[0] == null ? "" : args[0].toLowerCase(Locale.ENGLISH);
         if (level == 2) {
-            final String first = args[0] == null ? "" : args[0].toLowerCase(Locale.ENGLISH);
             if ("time".equals(cmd)) {
                 if ("set".equals(first)) {
                     return TIME_SET_VALUES;
@@ -159,6 +191,17 @@ public final class BuiltinCommands {
                 if ("query".equals(first)) {
                     return TIME_QUERY_VALUES;
                 }
+            }
+            if (("experience".equals(cmd) || "xp".equals(cmd))
+                    && ("add".equals(first) || "set".equals(first) || "query".equals(first))) {
+                // 第 2 个参数是目标玩家；查询第 2 参数固定为实体，不在这里猜玩家名。
+                return Collections.emptyList();
+            }
+            if ("gamerule".equals(cmd)
+                    && ("advance_time".equals(first) || "dodaylightcycle".equals(first)
+                            || "minecraft:advance_time".equals(first)
+                            || "minecraft:dodaylightcycle".equals(first))) {
+                return immutable("true", "false");
             }
         }
         return Collections.emptyList();
