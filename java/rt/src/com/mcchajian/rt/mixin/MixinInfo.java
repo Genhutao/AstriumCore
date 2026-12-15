@@ -21,6 +21,9 @@ public final class MixinInfo {
     private final List<InjectSpec> injects;
     private final List<ModifyVariableSpec> modifyVariables;
     private final List<ShadowMember> shadows;
+    private final List<AccessorSpec> accessors;
+    /** True when the mixin class itself is an interface (real Mixin uses interface mixins for @Accessor/@Invoker). */
+    private final boolean mixinInterface;
     /** 真实 Sponge 注解 mixin：超出支持子集/目标缺失时按"跳过该 mixin"降级，不阻塞模组加载。 */
     private final boolean tolerant;
 
@@ -40,6 +43,19 @@ public final class MixinInfo {
               List<ModifyVariableSpec> modifyVariables,
               List<ShadowMember> shadows,
               boolean tolerant) {
+        this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
+                new ArrayList<AccessorSpec>(), false, tolerant);
+    }
+
+    MixinInfo(String mixinFqn,
+              String sourceEntry,
+              List<String> targets,
+              List<InjectSpec> injects,
+              List<ModifyVariableSpec> modifyVariables,
+              List<ShadowMember> shadows,
+              List<AccessorSpec> accessors,
+              boolean mixinInterface,
+              boolean tolerant) {
         this.mixinFqn = mixinFqn;
         this.mixinInternalName = mixinFqn.replace('.', '/');
         this.sourceEntry = sourceEntry;
@@ -47,7 +63,19 @@ public final class MixinInfo {
         this.injects = Collections.unmodifiableList(new ArrayList<InjectSpec>(injects));
         this.modifyVariables = Collections.unmodifiableList(new ArrayList<ModifyVariableSpec>(modifyVariables));
         this.shadows = Collections.unmodifiableList(new ArrayList<ShadowMember>(shadows));
+        this.accessors = Collections.unmodifiableList(new ArrayList<AccessorSpec>(accessors));
+        this.mixinInterface = mixinInterface;
         this.tolerant = tolerant;
+    }
+
+    /** True when the mixin class is an interface (may be implemented by the target class). */
+    public boolean mixinInterface() {
+        return mixinInterface;
+    }
+
+    /** {@code @Accessor}/{@code @Invoker} declarations, in source order. */
+    public List<AccessorSpec> accessors() {
+        return accessors;
     }
 
     /** True when the mixin is written against real Sponge annotations (tolerant skip policy). */
@@ -242,6 +270,73 @@ public final class MixinInfo {
             return "@ModifyVariable(handler=" + handlerName + handlerDesc + ", method=" + methodName
                     + (methodDesc.isEmpty() ? "" : methodDesc) + ", at=" + at
                     + ", index=" + index + ", require=" + require + ")";
+        }
+    }
+
+    /**
+     * One {@code @Accessor} / {@code @Invoker} declaration. The mixin method is rewritten in
+     * place to access a target field/method; {@link #resolved()} is filled in by the
+     * transformer once the target shadow class is available (used when the mixin class itself
+     * is loaded afterwards by a mod class loader).
+     */
+    public static final class AccessorSpec {
+
+        private final String methodName;
+        private final String methodDesc;
+        private final boolean isStatic;
+        private final boolean isInvoker;
+        private final String memberName;
+        private final String rawValue;
+        private volatile Object resolved;
+
+        AccessorSpec(String methodName, String methodDesc, boolean isStatic, boolean isInvoker,
+                     String rawValue, String memberName) {
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.isStatic = isStatic;
+            this.isInvoker = isInvoker;
+            this.rawValue = rawValue == null ? "" : rawValue;
+            this.memberName = memberName;
+        }
+
+        public String methodName() {
+            return methodName;
+        }
+
+        public String methodDesc() {
+            return methodDesc;
+        }
+
+        public boolean isStatic() {
+            return isStatic;
+        }
+
+        public boolean isInvoker() {
+            return isInvoker;
+        }
+
+        /** Target field/method name (explicit annotation value or derived from the method name). */
+        public String memberName() {
+            return memberName;
+        }
+
+        /** Raw annotation {@code value()} (empty when derived). */
+        public String rawValue() {
+            return rawValue;
+        }
+
+        Object resolved() {
+            return resolved;
+        }
+
+        void resolved(Object value) {
+            this.resolved = value;
+        }
+
+        @Override
+        public String toString() {
+            return (isInvoker ? "@Invoker" : "@Accessor") + "(" + memberName + ") "
+                    + methodName + methodDesc + (isStatic ? " static" : "");
         }
     }
 

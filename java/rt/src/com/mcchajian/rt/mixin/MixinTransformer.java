@@ -114,6 +114,11 @@ public final class MixinTransformer {
                 }
             }
         }
+        // @Accessor / @Invoker (Sponge gen package): merge real getstatic/putstatic/
+        // getfield/putfield + invokestatic/invokevirtual methods into the target. Unresolved
+        // declarations throw UnsupportedMixinFeatureException; the binder then drops the
+        // tolerant mixin with an explicit skip note (never leaves a broken accessor).
+        AccessorSupport.applyToTarget(classNode, applications);
 
         for (Map.Entry<MethodNode, InsnList> entry : headHooks.entrySet()) {
             entry.getKey().instructions.insert(entry.getValue());

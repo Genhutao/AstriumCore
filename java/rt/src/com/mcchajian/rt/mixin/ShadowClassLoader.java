@@ -345,7 +345,27 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     value = block;
                 } else if ("shell".equals(kind)) {
                     final Class<?> shellCls = Class.forName(named, true, defined.getClassLoader());
-                    value = shellCls.getDeclaredConstructor().newInstance();
+                    if (shellCls.isInterface()
+                            && "net.minecraft.class_2385".equals(shellCls.getName())) {
+                        // WritableRegistry interface -> real MappedRegistry shell (writable registry
+                        // used by Fabric BuiltInRegistriesAccessor.getWRITABLE_REGISTRY)
+                        final Class<?> mapCls = Class.forName("net.minecraft.class_2370", true,
+                                defined.getClassLoader());
+                        value = mapCls.getDeclaredConstructor().newInstance();
+                    } else if (shellCls.isInterface()
+                            && "net.minecraft.class_2941".equals(shellCls.getName())) {
+                        // EntityDataSerializer interface: use the concrete ShadowEntityDataSerializer
+                        // (wrapping a real StreamCodec shadow object) from extra-src.
+                        final ClassLoader cl = defined.getClassLoader();
+                        final Class<?> serCls = Class.forName("net.minecraft.ShadowEntityDataSerializer", true, cl);
+                        final Class<?> scCls = Class.forName("net.minecraft.class_10185$_1", true, cl);
+                        value = serCls.getConstructor(Class.forName("net.minecraft.class_9139", true, cl))
+                                .newInstance(scCls.getDeclaredConstructor().newInstance());
+                    } else {
+                        value = shellCls.getDeclaredConstructor().newInstance();
+                    }
+                } else if ("map".equals(kind)) {
+                    value = new java.util.HashMap<Object, Object>();
                 } else if ("tool".equals(kind)) {
                     value = newToolMaterial(defined, named);
                 } else if ("grc".equals(kind)) {

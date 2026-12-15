@@ -1347,3 +1347,55 @@ net/minecraft/world/level/block/state/properties/BlockSetType#register:(Lnet/min
 # Block.builtInRegistryHolder -> Holder.Reference shell whose key is a synthetic ResourceKey
 # ("minecraft:block_<identity>"); value is not bound (real block registry keys not tracked).
 net/minecraft/core/Holder$Reference#key:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:this.field_36452
+
+# ============================================================================
+#  group: java_native: round4u crude identity map / entity data serializer shells
+# ============================================================================
+# CrudeIncrementalIntIdentityHashBiMap iterator/size/isEmpty -> empty views (Fabric tracked-data
+# registry iterates EntityDataSerializers.SERIALIZERS during init; entries not stored).
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#iterator:()Ljava/util/Iterator;	java_native	expr:java.util.Collections.emptyIterator()
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#size:()I	java_native	expr:0
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#isEmpty:()Z	java_native	expr:true
+
+# ============================================================================
+#  group: java_native: round4v writable registry register / time range
+# ============================================================================
+# MappedRegistry.register(ResourceKey, value, RegistrationInfo) -> real registration attempted on
+# the real-shadow managed registry if it is one; otherwise no-op. Returns Holder.Reference shell
+# (value not bound). Real storage/duplicate/lifecycle checks are not emulated.
+net/minecraft/core/MappedRegistry#register:(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;Lnet/minecraft/core/RegistrationInfo;)Lnet/minecraft/core/Holder$Reference;	java_native	stmts:return new net.minecraft.class_6880.class_6883();
+# TimeUtil.rangeOfSeconds(min,max) -> real UniformInt shell with the given bounds.
+net/minecraft/util/TimeUtil#rangeOfSeconds:(II)Lnet/minecraft/util/valueproviders/UniformInt;	java_native	stmts:return new net.minecraft.class_6019(arg0, arg1);
+
+# ============================================================================
+#  group: java_native: round4w targeting conditions
+# ============================================================================
+# TargetingConditions factories/chain setters -> real shell; predicate/selector state not tracked.
+net/minecraft/world/entity/ai/targeting/TargetingConditions#forCombat:()Lnet/minecraft/world/entity/ai/targeting/TargetingConditions;	java_native	stmts:return new net.minecraft.class_4051(false);
+net/minecraft/world/entity/ai/targeting/TargetingConditions#forNonCombat:()Lnet/minecraft/world/entity/ai/targeting/TargetingConditions;	java_native	stmts:return new net.minecraft.class_4051(true);
+net/minecraft/world/entity/ai/targeting/TargetingConditions#range:(D)Lnet/minecraft/world/entity/ai/targeting/TargetingConditions;	java_native	expr:this
+net/minecraft/world/entity/ai/targeting/TargetingConditions#selector:(Lnet/minecraft/world/entity/ai/targeting/TargetingConditions$Selector;)Lnet/minecraft/world/entity/ai/targeting/TargetingConditions;	java_native	expr:this
+net/minecraft/world/entity/ai/targeting/TargetingConditions#ignoreLineOfSight:()Lnet/minecraft/world/entity/ai/targeting/TargetingConditions;	java_native	expr:this
+net/minecraft/world/entity/ai/targeting/TargetingConditions#ignoreInvisibilityTesting:()Lnet/minecraft/world/entity/ai/targeting/TargetingConditions;	java_native	expr:this
+net/minecraft/world/entity/ai/targeting/TargetingConditions#copy:()Lnet/minecraft/world/entity/ai/targeting/TargetingConditions;	java_native	stmts:return new net.minecraft.class_4051(false);
+
+# EntityDimensions.withEyeHeight(float) / withAttachments(EntityAttachments) -> new dimension shell
+# with the requested eye height / attachments carried over.
+net/minecraft/world/entity/EntityDimensions#withEyeHeight:(F)Lnet/minecraft/world/entity/EntityDimensions;	java_native	stmts:net.minecraft.class_4048 d = new net.minecraft.class_4048(this.comp_2185, this.comp_2186, false); d.comp_2187 = arg0; d.comp_2189 = this.comp_2189; return d;
+net/minecraft/world/entity/EntityDimensions#withAttachments:(Lnet/minecraft/world/entity/EntityAttachments;)Lnet/minecraft/world/entity/EntityDimensions;	java_native	stmts:net.minecraft.class_4048 d = new net.minecraft.class_4048(this.comp_2185, this.comp_2186, false); d.comp_2187 = this.comp_2187; d.comp_2188 = arg0; d.comp_2189 = this.comp_2189; return d;
+
+# SpawnPlacements.register(...) -> no-op (modded spawn placement predicates/types are not tracked
+# by the C++ mob spawner; natural spawn uses the mob subsystem's own rules).
+net/minecraft/world/entity/SpawnPlacements#register:(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/entity/SpawnPlacementType;Lnet/minecraft/world/level/levelgen/Heightmap$Types;Lnet/minecraft/world/entity/SpawnPlacements$SpawnPredicate;)V	java_native	stmts:return;
+
+# Loot condition/function record types: identity hashCode/equals/toString (mods put them in maps/
+# sets during init; structural record equality not needed for identity-based registries).
+net/minecraft/world/level/storage/loot/predicates/LootItemConditionType#hashCode:()I	java_native	expr:System.identityHashCode(this)
+net/minecraft/world/level/storage/loot/predicates/LootItemConditionType#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0
+net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#hashCode:()I	java_native	expr:System.identityHashCode(this)
+net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0
+
+# MobSpawnSettings.SpawnerData record accessors (graveyard spawn definitions read them).
+net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData#type:()Lnet/minecraft/world/entity/EntityType;	java_native	expr:this.comp_3488
+net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData#minCount:()I	java_native	expr:this.comp_3489
+net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData#maxCount:()I	java_native	expr:this.comp_3490

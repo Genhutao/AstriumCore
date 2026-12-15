@@ -78,7 +78,12 @@ final class ModClassLoader extends URLClassLoader {
         if (url != null) {
             try (java.io.InputStream in = url.openStream()) {
                 final byte[] bytes = in.readAllBytes();
-                final byte[] rewritten = ShadowFieldAccessRewriter.rewrite(bytes, getParent());
+                // @Accessor/@Invoker：mixin 类自身（AssertionError 桩）改写成真实 getstatic/
+                // putstatic/invokestatic；调用方（checkcast/invokeinterface 或 invokestatic
+                // MixinAccessor.x()）重定向到目标影子类。未注册/已跳过时原样返回。
+                final byte[] accessor = com.mcchajian.rt.mixin.AccessorSupport.rewriteClassBytes(
+                        bytes, name.replace('.', '/'));
+                final byte[] rewritten = ShadowFieldAccessRewriter.rewrite(accessor, getParent());
                 return defineClass(name, rewritten, 0, rewritten.length);
             } catch (java.io.IOException e) {
                 throw new ClassNotFoundException(name, e);

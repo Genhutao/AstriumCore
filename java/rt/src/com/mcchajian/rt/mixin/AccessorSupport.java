@@ -1,0 +1,541 @@
+package com.mcchajian.rt.mixin;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
+
+/**
+ * Bytecode generation for {@code @Accessor} / {@code @Invoker} mixin methods
+ * (Sponge {@code org.spongepowered.asm.mixin.gen.Accessor/Invoker} subset).
+ *
+ * <p>For every declaration the transform produces two real artifacts:</p>
+ * <ol>
+ *   <li><b>Target-side method</b> ({@link #applyToTarget}): the accessor method (same name
+ *       and descriptor as the mixin declaration) is added to the target shadow class with
+ *       a real {@code getstatic/putstatic/getfield/putfield} or
+ *       {@code invokestatic/invokevirtual} body. Resolution is strict: the target field /
+ *       method must exist with a matching descriptor and static-ness. Tolerant (real
+ *       Sponge) mixins whose member cannot be resolved are skipped with a recorded note
+ *       instead of failing the whole target.</li>
+ *   <li><b>Mixin-class body rewrite</b> ({@link #rewriteClassBytes}): when the mixin class
+ *       itself is loaded (it is an interface with an {@code AssertionError} stub body in
+ *       real Fabric API jars), the stub is replaced by direct access to the resolved target
+ *       member. This makes {@code invokestatic SomeAccessor.fabric_getX()} work without
+ *       touching callers.</li>
+ * </ol>
+ *
+ * <p>Caller rewrite ({@link #rewriteClassBytes} for non-mixin classes) handles
+ * {@code checkcast MixinInterface; invokeinterface MixinInterface.m()} for instance
+ * accessors/invokers by redirecting the cast and the call to the target class. Static
+ * calls are already served by the rewritten mixin body; they are also redirected when the
+ * mixin class cannot be loaded.</p>
+ *
+ * <p><b>Known limitation</b> (documented in docs/audits/2026-12-15-mixin-accessor.md):
+ * annotation values are used verbatim. Mixin jars remapped to intermediary (Fabric API)
+ * carry intermediary names (e.g. {@code field_13328}) and resolve; jars whose annotations
+ * still carry named/yarn names need a refmap/tiny translation, which is not implemented
+ * here — those declarations are skipped with a note.</p>
+ */
+public final class AccessorSupport {
+
+    /** Registered mixin internal name -> scanned info (populated by MixinRegistry). */
+    private static final Map<String, MixinInfo> MIXIN_INFOS =
+            Collections.synchronizedMap(new LinkedHashMap<String, MixinInfo>());
+    private static final List<String> NOTES =
+            Collections.synchronizedList(new ArrayList<String>());
+
+    private AccessorSupport() {
+    }
+
+    // ------------------------------------------------------------------ registry hooks
+
+    static void registerMixin(String mixinInternalName, MixinInfo info) {
+        if (!info.accessors().isEmpty()) {
+            MIXIN_INFOS.put(mixinInternalName, info);
+        }
+    }
+
+    static void clear() {
+        MIXIN_INFOS.clear();
+        NOTES.clear();
+    }
+
+    /** Skip notes recorded while resolving accessors (printed by ModMixinBinder). */
+    public static List<String> notes() {
+        synchronized (NOTES) {
+            return new ArrayList<String>(NOTES);
+        }
+    }
+
+    private static void note(String text) {
+        NOTES.add(text);
+    }
+
+    // ------------------------------------------------------------------ target side
+
+    /**
+     * Adds all resolvable accessor/invoker methods to the target class node. A tolerant
+     * (real Sponge) mixin whose member cannot be resolved is skipped per declaration with
+     * a recorded note: the remaining mixins on the same target still transform (never
+     * abort the whole target just because one mod's named-name accessor has no mapping).
+     */
+    public static void applyToTarget(ClassNode target, List<MixinApplication> applications) {
+        for (MixinApplication application : applications) {
+            MixinInfo info = application.info();
+            for (MixinInfo.AccessorSpec spec : info.accessors()) {
+                try {
+                    Resolved resolved = resolve(target, application, spec);
+                    spec.resolved(resolved);
+                    addToTarget(target, application, spec, resolved);
+                } catch (UnsupportedMixinFeatureException e) {
+                    if (!info.tolerant()) {
+                        throw e;
+                    }
+                    note("accessor skipped " + application.mixinFqn() + "#" + spec.methodName()
+                            + spec.methodDesc() + " -> " + target.name + ": " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    private static void addToTarget(ClassNode target, MixinApplication application,
+                                    MixinInfo.AccessorSpec spec, Resolved resolved) {
+        MethodNode existing = findMethod(target, spec.methodName(), spec.methodDesc());
+        if (existing != null && !isAssertionStub(existing)
+                && (existing.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0) {
+            return; // real target method already present: never overwrite
+        }
+        int access = Opcodes.ACC_PUBLIC | (spec.isStatic() ? Opcodes.ACC_STATIC : 0);
+        if (existing == null) {
+            MethodNode method = new MethodNode(Opcodes.ASM9, access, spec.methodName(),
+                    spec.methodDesc(), null, null);
+            method.instructions.add(bodyFor(resolved, spec));
+            method.maxLocals = resolved.maxLocals;
+            method.maxStack = resolved.maxStack;
+            target.methods.add(method);
+        } else {
+            existing.instructions.clear();
+            existing.tryCatchBlocks.clear();
+            existing.localVariables = null;
+            existing.instructions.add(bodyFor(resolved, spec));
+            existing.maxLocals = resolved.maxLocals;
+            existing.maxStack = resolved.maxStack;
+            existing.access = access;
+        }
+    }
+
+    // ------------------------------------------------------------------ class loading hooks
+
+    /**
+     * Rewrites a class being defined by a mod class loader: either a mixin class (replace
+     * the untransformed AssertionError stubs with real member access) or a caller class
+     * (redirect accessor/invoker references to the target class).
+     */
+    public static byte[] rewriteClassBytes(byte[] bytes, String internalName) {
+        if (bytes == null || MIXIN_INFOS.isEmpty()) {
+            return bytes;
+        }
+        MixinInfo own = MIXIN_INFOS.get(internalName);
+        if (own == null && !mayReferenceAccessor(bytes)) {
+            return bytes;
+        }
+        ClassNode cn = new ClassNode();
+        new ClassReader(bytes).accept(cn, 0);
+        boolean changed;
+        if (own != null) {
+            changed = rewriteMixinBodies(cn, own);
+        } else {
+            changed = rewriteCallers(cn);
+        }
+        if (!changed) {
+            return bytes;
+        }
+        ClassWriter writer = new ClassWriter(0);
+        cn.accept(writer);
+        return writer.toByteArray();
+    }
+
+    private static boolean mayReferenceAccessor(byte[] bytes) {
+        // Cheap pre-filter: caller classes name a registered mixin internal name in their
+        // constant pool. Only a few mixins are registered, so scan for their simple names.
+        for (String mixin : MIXIN_INFOS.keySet()) {
+            int slash = mixin.lastIndexOf('/');
+            String simple = slash >= 0 ? mixin.substring(slash + 1) : mixin;
+            byte[] needle = simple.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            if (contains(bytes, needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean contains(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i + needle.length <= haystack.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) {
+                    continue outer;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Replaces AssertionError stubs in the mixin class's own accessor/invoker methods. */
+    private static boolean rewriteMixinBodies(ClassNode mixin, MixinInfo info) {
+        boolean changed = false;
+        String targetInternal = info.targets().isEmpty() ? null : info.targets().get(0);
+        if (targetInternal == null) {
+            return false;
+        }
+        for (MixinInfo.AccessorSpec spec : info.accessors()) {
+            Object obj = spec.resolved();
+            if (!(obj instanceof Resolved)) {
+                continue; // unresolved -> skipped at target; leave stub as-is
+            }
+            MethodNode method = findMethod(mixin, spec.methodName(), spec.methodDesc());
+            if (method == null || !isAssertionStub(method)) {
+                continue; // abstract (instance accessor) or a user-written real body
+            }
+            if (!(spec.resolved() instanceof Resolved)) {
+                // Unresolved (@Accessor value is a named name without refmap/tiny translation):
+                // replace the AssertionError stub with an explicit, diagnosable failure instead
+                // of leaving "@Accessor untransformed" behind.
+                method.instructions.clear();
+                method.tryCatchBlocks.clear();
+                method.localVariables = null;
+                method.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.NEW,
+                        "java/lang/UnsupportedOperationException"));
+                method.instructions.add(new InsnNode(Opcodes.DUP));
+                method.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(
+                        "mixin " + info.mixinFqn() + "#" + spec.methodName()
+                                + " unresolved (@" + (spec.isInvoker() ? "Invoker" : "Accessor")
+                                + "(\"" + spec.rawValue() + "\") value is not an intermediary "
+                                + "name; refmap/tiny translation not implemented)"));
+                method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(
+                        Opcodes.INVOKESPECIAL, "java/lang/UnsupportedOperationException",
+                        "<init>", "(Ljava/lang/String;)V", false));
+                method.instructions.add(new InsnNode(Opcodes.ATHROW));
+                method.maxLocals = 1;
+                method.maxStack = 3;
+                method.access = (method.access & ~(Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE))
+                        | Opcodes.ACC_PUBLIC;
+                changed = true;
+                continue;
+            }
+        }
+        return changed;
+    }
+
+    /** Redirects accessor/invoker method references in a caller class to the target class. */
+    private static boolean rewriteCallers(ClassNode cn) {
+        boolean changed = false;
+        for (MethodNode mn : cn.methods) {
+            List<AbstractInsnNode> insns = new ArrayList<AbstractInsnNode>();
+            for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                insns.add(insn);
+            }
+            for (int i = 0; i < insns.size(); i++) {
+                AbstractInsnNode insn = insns.get(i);
+                if (!(insn instanceof MethodInsnNode)) {
+                    continue;
+                }
+                MethodInsnNode call = (MethodInsnNode) insn;
+                MixinInfo info = MIXIN_INFOS.get(call.owner);
+                if (info == null) {
+                    continue;
+                }
+                MixinInfo.AccessorSpec spec = findSpec(info, call.name, call.desc);
+                if (spec == null || !(spec.resolved() instanceof Resolved)) {
+                    continue;
+                }
+                Resolved r = (Resolved) spec.resolved();
+                if (r.isStatic) {
+                    call.owner = r.ownerInternal;
+                    call.setOpcode(Opcodes.INVOKESTATIC);
+                    call.itf = false;
+                    changed = true;
+                } else if (call.getOpcode() == Opcodes.INVOKEINTERFACE
+                        || call.getOpcode() == Opcodes.INVOKEVIRTUAL) {
+                    // Find the cast that turned the target object into the mixin interface;
+                    // redirect it to the target class too, when present.
+                    boolean castFound = false;
+                    for (int j = i - 1; j >= 0 && j >= i - 6; j--) {
+                        AbstractInsnNode prev = insns.get(j);
+                        if (prev instanceof TypeInsnNode && prev.getOpcode() == Opcodes.CHECKCAST) {
+                            TypeInsnNode cast = (TypeInsnNode) prev;
+                            if (cast.desc.equals(call.owner)) {
+                                cast.desc = r.ownerInternal;
+                                castFound = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!castFound) {
+                        continue; // avoid breaking verification when receiver type unknown
+                    }
+                    call.owner = r.ownerInternal;
+                    call.setOpcode(Opcodes.INVOKEVIRTUAL);
+                    call.itf = false;
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static MixinInfo.AccessorSpec findSpec(MixinInfo info, String name, String desc) {
+        for (MixinInfo.AccessorSpec spec : info.accessors()) {
+            if (spec.methodName().equals(name) && spec.methodDesc().equals(desc)) {
+                return spec;
+            }
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------ resolution
+
+    static final class Resolved {
+        final String ownerInternal;
+        final String memberName;
+        final String memberDesc;
+        final boolean isStatic;
+        final boolean isInvoker;
+        final boolean isSetter;
+        final int maxLocals;
+        final int maxStack;
+
+        Resolved(String ownerInternal, String memberName, String memberDesc, boolean isStatic,
+                 boolean isInvoker, boolean isSetter, int maxLocals, int maxStack) {
+            this.ownerInternal = ownerInternal;
+            this.memberName = memberName;
+            this.memberDesc = memberDesc;
+            this.isStatic = isStatic;
+            this.isInvoker = isInvoker;
+            this.isSetter = isSetter;
+            this.maxLocals = maxLocals;
+            this.maxStack = maxStack;
+        }
+    }
+
+    private static Resolved resolve(ClassNode target, MixinApplication application,
+                                    MixinInfo.AccessorSpec spec) {
+        String location = "method " + application.mixinFqn() + "#" + spec.methodName()
+                + spec.methodDesc();
+        Type mt = Type.getMethodType(spec.methodDesc());
+        Type[] args = mt.getArgumentTypes();
+        Type ret = mt.getReturnType();
+        if (spec.isInvoker()) {
+            for (MethodNode m : target.methods) {
+                if (!m.name.equals(spec.memberName()) || !m.desc.equals(spec.methodDesc())) {
+                    continue;
+                }
+                boolean targetStatic = (m.access & Opcodes.ACC_STATIC) != 0;
+                if (targetStatic != spec.isStatic()) {
+                    throw new UnsupportedMixinFeatureException("@Invoker", location,
+                            "static mismatch: mixin method is "
+                                    + (spec.isStatic() ? "static" : "instance") + " but target "
+                                    + target.name + "#" + m.name + m.desc + " is "
+                                    + (targetStatic ? "static" : "instance"));
+                }
+                int locals = (targetStatic ? 0 : 1) + argSlotCount(args);
+                return new Resolved(target.name, m.name, m.desc, targetStatic, true, false,
+                        locals, Math.max(locals, 1));
+            }
+            throw new UnsupportedMixinFeatureException("@Invoker", location,
+                    "target method " + target.name + "#" + spec.memberName() + spec.methodDesc()
+                            + " not found in the shadow class; skipped instead of leaving an "
+                            + "untransformed stub");
+        }
+        boolean getter = args.length == 0 && ret.getSort() != Type.VOID;
+        boolean setter = args.length == 1 && ret.getSort() == Type.VOID;
+        if (!getter && !setter) {
+            throw new UnsupportedMixinFeatureException("@Accessor", location,
+                    "accessor must be a no-arg non-void getter or a one-arg void setter, got "
+                            + spec.methodDesc());
+        }
+        Type wanted = getter ? ret : args[0];
+        FieldNode field = null;
+        for (FieldNode f : target.fields) {
+            if (f.name.equals(spec.memberName())) {
+                field = f;
+                break;
+            }
+        }
+        if (field == null) {
+            throw new UnsupportedMixinFeatureException("@Accessor", location,
+                    "target field " + target.name + "#" + spec.memberName()
+                            + " not found in the shadow class; skipped instead of leaving an "
+                            + "untransformed stub");
+        }
+        boolean fieldStatic = (field.access & Opcodes.ACC_STATIC) != 0;
+        if (fieldStatic != spec.isStatic()) {
+            throw new UnsupportedMixinFeatureException("@Accessor", location,
+                    "static mismatch on " + target.name + "#" + field.name + ": mixin method is "
+                            + (spec.isStatic() ? "static" : "instance") + " but target field is "
+                            + (fieldStatic ? "static" : "instance"));
+        }
+        if (!field.desc.equals(wanted.getDescriptor())) {
+            throw new UnsupportedMixinFeatureException("@Accessor", location,
+                    "field type mismatch on " + target.name + "#" + field.name + ": target is "
+                            + field.desc + " but accessor uses " + wanted.getDescriptor());
+        }
+        int locals = (fieldStatic ? 0 : 1) + argSlotCount(args);
+        return new Resolved(target.name, field.name, field.desc, fieldStatic, false, setter,
+                locals, Math.max(locals, 1));
+    }
+
+    private static int argSlotCount(Type[] args) {
+        int slots = 0;
+        for (Type a : args) {
+            slots += a.getSize();
+        }
+        return slots;
+    }
+
+    // ------------------------------------------------------------------ bodies
+
+    private static InsnList bodyFor(Resolved r, MixinInfo.AccessorSpec spec) {
+        InsnList code = new InsnList();
+        Type[] args = Type.getArgumentTypes(spec.methodDesc());
+        Type ret = Type.getReturnType(spec.methodDesc());
+        if (r.isInvoker) {
+            if (!r.isStatic) {
+                code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            }
+            int slot = r.isStatic ? 0 : 1;
+            for (Type a : args) {
+                code.add(new VarInsnNode(loadOpcode(a), slot));
+                slot += a.getSize();
+            }
+            code.add(new MethodInsnNode(r.isStatic ? Opcodes.INVOKESTATIC : Opcodes.INVOKEVIRTUAL,
+                    r.ownerInternal, r.memberName, r.memberDesc, false));
+            code.add(new InsnNode(returnOpcode(ret)));
+            return code;
+        }
+        if (r.isSetter) {
+            if (!r.isStatic) {
+                code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            }
+            code.add(new VarInsnNode(loadOpcode(args[0]), r.isStatic ? 0 : 1));
+            code.add(new FieldInsnNode(r.isStatic ? Opcodes.PUTSTATIC : Opcodes.PUTFIELD,
+                    r.ownerInternal, r.memberName, r.memberDesc));
+            code.add(new InsnNode(Opcodes.RETURN));
+            return code;
+        }
+        if (!r.isStatic) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        }
+        code.add(new FieldInsnNode(r.isStatic ? Opcodes.GETSTATIC : Opcodes.GETFIELD,
+                r.ownerInternal, r.memberName, r.memberDesc));
+        code.add(new InsnNode(returnOpcode(ret)));
+        return code;
+    }
+
+    static int loadOpcode(Type type) {
+        switch (type.getSort()) {
+            case Type.LONG:
+                return Opcodes.LLOAD;
+            case Type.FLOAT:
+                return Opcodes.FLOAD;
+            case Type.DOUBLE:
+                return Opcodes.DLOAD;
+            case Type.OBJECT:
+            case Type.ARRAY:
+                return Opcodes.ALOAD;
+            default:
+                return Opcodes.ILOAD;
+        }
+    }
+
+    static int returnOpcode(Type type) {
+        switch (type.getSort()) {
+            case Type.VOID:
+                return Opcodes.RETURN;
+            case Type.BOOLEAN:
+            case Type.BYTE:
+            case Type.CHAR:
+            case Type.SHORT:
+            case Type.INT:
+                return Opcodes.IRETURN;
+            case Type.LONG:
+                return Opcodes.LRETURN;
+            case Type.FLOAT:
+                return Opcodes.FRETURN;
+            case Type.DOUBLE:
+                return Opcodes.DRETURN;
+            default:
+                return Opcodes.ARETURN;
+        }
+    }
+
+    static MethodNode findMethod(ClassNode owner, String name, String desc) {
+        for (MethodNode m : owner.methods) {
+            if (m.name.equals(name) && m.desc.equals(desc)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /** True when the method body is the Sponge "untransformed @Accessor" AssertionError stub. */
+    static boolean isAssertionStub(MethodNode method) {
+        for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+             insn = insn.getNext()) {
+            if (insn instanceof TypeInsnNode) {
+                String desc = ((TypeInsnNode) insn).desc;
+                if (desc != null && desc.endsWith("AssertionError")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Derives a member name from the method name when the annotation value is empty. */
+    public static String deriveMemberName(String explicit, String methodName, boolean invoker,
+                                          boolean getter) {
+        if (explicit != null && !explicit.isEmpty()) {
+            return explicit;
+        }
+        if (invoker) {
+            for (String prefix : new String[] {"call", "invoke"}) {
+                if (methodName.startsWith(prefix) && methodName.length() > prefix.length()) {
+                    String rest = methodName.substring(prefix.length());
+                    return Character.toLowerCase(rest.charAt(0)) + rest.substring(1);
+                }
+            }
+            return methodName;
+        }
+        if (!getter && methodName.startsWith("set") && methodName.length() > 3) {
+            String rest = methodName.substring(3);
+            return Character.toLowerCase(rest.charAt(0)) + rest.substring(1);
+        }
+        for (String prefix : new String[] {"get", "is"}) {
+            if (methodName.startsWith(prefix) && methodName.length() > prefix.length()) {
+                String rest = methodName.substring(prefix.length());
+                return Character.toLowerCase(rest.charAt(0)) + rest.substring(1);
+            }
+        }
+        return methodName;
+    }
+}

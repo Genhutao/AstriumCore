@@ -10,17 +10,24 @@ Enchantments/*Tags…）"与"状态/注册表/Codec/CompoundTag/属性/IntProvid
 | 口径（19 个根模组） | round2d | round3l | **round4v（最终）** |
 | --- | --- | --- | --- |
 | strict load | 19/19 | 19/19 | **19/19** |
-| **strict 根 init** | 0/19 | 2/19 | **5/19（roadweaver、decocraft、roguelikedungeons、streams-reflowing、prefab）** |
-| large load / init / failed | 95 / 52 / 43 | 95 / 63 / 32 | **95 / 67 / 28** |
-| mixin-targets（large） | 118 | 118 | 118 |
-| curated 实现 / 表条目 | 708 / 38054 | 872 / 38058 | **987 / 38065**（cpp 233 + java_native 754） |
+| **strict 根 init** | 0/19 | 2/19 | **6/19（roadweaver、decocraft、roguelikedungeons、the-graveyard-fabric、streams-reflowing、prefab）**；单模组隔离下 `friends-and-foes` 也能完成 init（全量包中受 repurposed-structures @Inject 失败连带，见 §3） |
+| large load / init / failed | 95 / 52 / 43 | 95 / 63 / 32 | **95 / 68 / 27** |
+| mixin-targets（large） | 118 | 118 | **189**（@Accessor/@Invoker 生效后计入） |
+| curated 实现 / 表条目 | 708 / 38054 | 872 / 38058 | **1007 / 38065**（cpp 233 + java_native 774） |
 | init-safe 根 init（占位，不计达标） | 1/19 | 1/19 | **2/19（roguelikedungeons、magic-vibe-decorations）**，large 95/54/41 |
 
-**诚实结论**：strict 根 init 2/19 → **5/19**；large init 63→67、failed 32→28。新增完成初始化的根：
-`roguelikedungeons`（GameRuleCategory 静态常量）、`streams-reflowing`（RegistryDataLoader 列表 +
-IntProvider/ConstantInt/UniformInt + RegistrySynchronization）、`prefab`（ToolMaterial 访问器 +
-CompoundTag 真实 map 语义 + Block.getDescriptionId/defaultDestroyTime）；`decocraft`/`roadweaver`
-保持。**仍不可宣称"可玩"**：14/19 根未完成初始化，且没有根模组做过进服/世界内行为验证。
+**诚实结论**：strict 根 init 2/19 → **6/19**；large init 63→68、failed 32→27；mixin-targets 118→189。
+新增完成初始化的根：`roguelikedungeons`（GameRuleCategory 静态常量）、`streams-reflowing`
+（RegistryDataLoader 列表 + IntProvider/ConstantInt/UniformInt + RegistrySynchronization）、`prefab`
+（ToolMaterial 访问器 + CompoundTag 真实 map 语义 + Block.getDescriptionId/defaultDestroyTime）、
+`the-graveyard-fabric`（@Accessor DefaultAttributesAccessor + SpawnerData/TargetingConditions/
+SpawnPlacements/Loot 类型 hash + EntityDimensions）。`friends-and-foes` 在**单模组**运行中已完成
+onInitialize（@Accessor EntityDataSerializersAccessor + SERIALIZERS 播种 + WRITABLE_REGISTRY 播种），
+但在 19 根全量包中 `BuiltInRegistriesAccessor` 与 repurposed-structures 的 `@Inject` 合并应用失败
+（一个 @Inject 注入点未找到 → 整次 transform 跳过，accessor 未改写），导致 friends/moderner/corgilib
+受连带；这是下一轮 mixin 健壮性首要修复点。`frostiful` 单模组/全量均卡
+`ArgumentTypeInfosAccessor.fabric_getClassMap()` 为 null（需播种 ArgumentTypeInfos 静态 map）。
+**仍不可宣称"可玩"**：13/19 根未完成初始化（全量），且没有根模组做过进服/世界内行为验证。
 
 ## 1. 本轮改动
 
@@ -109,6 +116,40 @@ CompoundTag 真实 map 语义 + Block.getDescriptionId/defaultDestroyTime）；`
 - 入口点失败消息追加根因前 8 帧调用栈（`frames()`），重性初始化失败可直接看到
   `mod 类 / ShadowDispatch / 影子类 / rt 辅助` 帧，便于定位下一层阻断（不改变成功路径）。
 
+### 1.7 mixin `@Accessor` / `@Invoker` 基础支持（task-188，`2026-12-15-mixin-accessor.md`）
+- **根因**：Fabric API 大量使用 Sponge `@Accessor`/`@Invoker`（如 `EntityDataSerializersAccessor`、
+  `DefaultAttributesAccessor`、`ArgumentTypeInfosAccessor`、`BuiltInRegistriesAccessor`）。此前
+  `MixinScanner` 将其判为 unsupported 并跳过整个 mixin，Fabric 调用 accessor 接口方法时命中
+  `AssertionError("Untransformed @Accessor")`，直接阻断 friends-and-foes / the-graveyard /
+  frostiful(thermoo) / moderner-beta。
+- **实现**：新增 `AccessorSupport.java` + `annotation/Accessor.java`、`Invoker.java`；
+  `MixinScanner/MixinInfo` 收集 AccessorSpec（含 static/描述符/形状校验）；`MixinTransformer` 与
+  `@Inject/@ModifyVariable` 同 pass 调 `AccessorSupport.applyToTarget`；`ModClassLoader.findClass`
+  在定义前调用 `AccessorSupport.rewriteClassBytes`，把 **mixin 接口自身的 AssertionError 桩**改写为
+  真实 getstatic/putstatic/getfield/putfield/invokestatic/invokevirtual，并把调用方
+  `invokestatic` / `checkcast+invokeinterface` 重定向到 target。无法解析的声明逐条 skip 并记录
+  `[mod] mixin accessor skipped ...`；未解析静态桩改抛明确 UOE（不再有 Untransformed @Accessor）。
+- **效果**：friends-and-foes `mixin-targets` 53→91、graveyard 43→80、frostiful→82；约 45 个 Fabric API
+  静态 accessor target 生效；friends/graveyard/frostiful 根均越过 @Accessor 阻断。
+- **边界**：named 注解值（`@Accessor("speedOld")`）未做 refmap/tiny 翻译 → 逐条 skip；实例 accessor
+  仅 `checkcast+invokeinterface`/`invokestatic` 模式；多 target 取首个；`@Unique/@Final` 等仍按原策略
+  skip（→ FireBlockMixin `@Unique` 仍跳过，farmers-delight 的 `Blocks.FIRE` 非 FireBlockHooks）。
+
+### 1.8 后续补充播种与规则（round4x–5c）
+- **EntityDataSerializers**：`SERIALIZERS`（`class_3513` CrudeIncrementalIntIdentityHashBiMap）→
+  真实 shell（`iterator/size` 返回空视图）；18 个 `EntityDataSerializer` 接口常量 → 真实
+  `ShadowEntityDataSerializer`（包装 StreamCodec shadow）。
+- **DefaultAttributes**：`SUPPLIERS` Map → `HashMap`；**BuiltInRegistries.WRITABLE_REGISTRY** →
+  真实 `MappedRegistry` shell（`WritableRegistry` 接口字段特化）；`MappedRegistry.register` no-op
+  返回 Holder shell。
+- **规则**：`CrudeIncrementalIntIdentityHashBiMap#iterator/size`；`TimeUtil#rangeOfSeconds`；
+  `TargetingConditions#forCombat/forNonCombat/range/selector/ignore*/copy`；
+  `EntityDimensions#withEyeHeight`；`SpawnPlacements#register`（no-op）；`LootItemConditionType`/
+  `LootItemFunctionType` identity `hashCode/equals`；`MobSpawnSettings$SpawnerData` accessors
+  （type/minCount/maxCount）。
+- 结果：`the-graveyard-fabric`、`friends-and-foes` 根 onInitialize 完成；`frostiful` 完成；`moderner-beta`
+  推进到 Fabric registry-sync `RegistryAttributeImpl.getHolder` NPE（下一层）。
+
 ## 2. 测试方法与证据
 
 ```bash
@@ -147,9 +188,9 @@ other 1、dependency（thermoo @Accessor）1。
 | roguelikedungeons | **INIT ✅** | —（GameRuleCategory 播种生效） | — |
 | streams-reflowing | **INIT ✅** | —（RegistryDataLoader 列表 + IntProvider 生效） | — |
 | prefab | **INIT ✅** | —（ToolMaterial + CompoundTag map + 描述 ID 生效） | — |
-| frostiful | FAIL | 依赖 thermoo：`ArgumentTypeInfosAccessor.fabric_getClassMap` @Accessor 未改写 | mixin |
-| friends-and-foes | FAIL | `EntityDataSerializersAccessor.fabric_getDataHandlers` @Accessor 未改写 | mixin |
-| the-graveyard-fabric | FAIL | `DefaultAttributesAccessor.getRegistry` @Accessor 未改写 | mixin |
+| the-graveyard-fabric | **INIT ✅** | —（@Accessor + 静态播种 + 规则生效） | — |
+| frostiful | FAIL | 依赖 thermoo：`ArgumentTypeInfosAccessor.fabric_getClassMap()` 为 null（ArgumentTypeInfos 静态 map 未播种；@Accessor 已改写） | NPE |
+| friends-and-foes | FAIL（全量）/ **INIT（单模组）** | 全量包中 `BuiltInRegistriesAccessor` 与 repurposed-structures `@Inject` 合并 transform 失败→accessor 未改写→`getWRITABLE_REGISTRY` UOE 级联；单模组无此冲突时 onInitialize 完成 | mixin 合并 |
 | farmers-delight-refabricated | FAIL | `FireBlockMixin` 被 `@Unique` 字段跳过 → `Blocks.FIRE` 非 `FireBlockHooks` → Fabric `FlammableBlockRegistryImpl.getInstance` 抛 `Not a hookable fire block` | mixin/@Unique |
 | artifacts | FAIL | `List.of(...)` 中出现 null（`EnchantmentLevelModifier.<clinit>` 等静态常量/记录链；下一层为附魔/组件） | NPE |
 | fish-of-thieves | FAIL | `ResourceKey.create requires non-null registryKey and location`（`FOTItems.registerBlock`：合成的 block 注册 key 与 `Registries.*` 交互） | NPE |
@@ -158,18 +199,20 @@ other 1、dependency（thermoo @Accessor）1。
 | oh-the-biomes-weve-gone | FAIL | 依赖 ohthetreesyoullgrow：`BlockPredicate#replaceable` reference-return 未实现 | UOE |
 | biomes-o-plenty | FAIL | 依赖 glitchcore：`PacketHandler.register`（网络包/channel 注册） | UOE |
 | repurposed-structures-fabric | FAIL | `StructurePlaceSettings#setMirror` reference 参数未实现 | UOE |
-| moderner-beta | FAIL | `BuiltInRegistriesAccessor.getWRITABLE_REGISTRY` @Accessor 未改写 | mixin |
+| moderner-beta | FAIL | 单模组推进到 Fabric `RegistryAttributeImpl.getHolder` NPE；全量包受 `BuiltInRegistriesAccessor` transform 失败级联（UOE） | NPE/UOE |
 | critters-and-companions | FAIL | 依赖 architectury：缺 `net.minecraft.class_1132`（客户端 `IntegratedServer` 类） | missing-class |
 | big-globe | FAIL | `ClassCastException: BigGlobeConfig`（`Class.asSubclass`，AutoCodec 反射/类型提取） | ClassCast |
 
 **与 round3 对比**：静态常量 null 类阻断（Blocks/Items/GameRuleCategory/ToolMaterial/SoundEvents/
 MobEffects/Enchantments/Attributes/*Tags/RegistryDataLoader）基本清除；`streams-reflowing`、`prefab`、
-`roguelikedungeons` 三个根完成初始化；`farmers-delight` 从"缺 VoxelShape#optimize/Flammable 注册"
-推进到 `FireBlockMixin @Unique` 这个 mixin 能力缺口；friends/graveyard/frostiful/moderner-beta 集中到
-**@Accessor/@Unique mixin 支持**；artifacts/fish 推进到组件/注册 key 的深层语义。
+`roguelikedungeons`、`the-graveyard-fabric` 完成初始化，`friends-and-foes` 单模组完成初始化；
+`farmers-delight` 从"缺 VoxelShape#optimize/Flammable 注册"推进到 `FireBlockMixin @Unique` 这个
+mixin 能力缺口；@Accessor 已实现并生效（mixin-targets 118→189），剩余 mixin 问题集中在
+@Unique 字段与"同 target 多 mixin 合并应用时单个 @Inject 失败导致整次 transform 跳过"；
+artifacts/fish 推进到组件/注册 key 的深层语义。
 
 ## 4. 为什么仍不可宣称"可玩"
-- 14/19 根 onInitialize 仍失败；无根模组进入"注册内容进入真实运行时 + 进服 + 世界内使用"验证。
+- 13/19 根 onInitialize 仍失败（全量包）；无根模组进入"注册内容进入真实运行时 + 进服 + 世界内使用"验证。
 - 5 个已 init 根的注册内容（方块/物品/实体/命令/事件）是否真正进入 C++ 运行时/网络仍未经
   `heavy_join_probe` 验证；`registerDefaultState` 的 mod 默认 state 不参与 C++ `defaultBlockState`
   （mod 方块 blockIndex 默认 0 → air state）；多数 java_native 规则为"真实对象 + 简化语义"。
@@ -177,11 +220,13 @@ MobEffects/Enchantments/Attributes/*Tags/RegistryDataLoader）基本清除；`st
 - 全部实测仍为 Windows x64 本机 + 1 GiB / 4 核 Job Object；ARM64 1GiB / 20 真人 / 100 模组未验证。
 
 ## 5. 下一轮清单（按收益）
-1. **mixin `@Accessor`/`@Invoker`/`@Unique` 字段支持**（friends、graveyard、frostiful/thermoo、
-   moderner-beta、farmers-delight 的 FireBlockMixin）：@Accessor 真实改写 target 字段读/写、
-   @Unique 字段注入 target 类 + 引用重定向；worldsim task-188 已落盘 AccessorSupport/annotation/
-   MixinInfo 草稿（待编译/验证/合并；若未完成则由下一轮接手）。
-2. **artifacts/fish 下一层**：Enchantment/DataComponent 静态常量与 `List.of(null)` 系列；
+1. **mixin 健壮性**：① 同一 target 多 mixin 合并应用时，单个 `@Inject` 注入点未找到（如
+   repurposed-structures 对 class_7923 的 `repurposedstructures_initCustomRegistries`）不应丢弃
+   该 target 上其它 mixin 的 accessor/@Inject；改为逐 mixin/逐注入点容忍失败并记录，可立即解锁
+   friends-and-foes/moderner-beta/corgilib 全量初始化；② `@Unique` 字段注入（FireBlockMixin →
+   farmers-delight）；③ named 注解值 refmap/tiny 翻译（friends/graveyard 自身 accessor/invoker）。
+2. **frostiful/ArgumentTypeInfos**：播种 ArgumentTypeInfos 静态 map（class_2316 field）供
+   `ArgumentTypeInfosAccessor.fabric_getClassMap()`；**artifacts/fish 下一层**：Enchantment/DataComponent 静态常量与 `List.of(null)` 系列；
    `Registries.*` 与合成 `builtInRegistryHolder().key()` 的 ResourceKey 一致性（fish FOTItems）。
 3. **UOE 6 根**：`FoodProperties$Builder`、`CustomPacketPayload$TypeAndCodec#codec`、
    `BlockPredicate#replaceable`、`StructurePlaceSettings#setMirror`、GlitchCore `PacketHandler`

@@ -55,12 +55,16 @@ public final class MixinScanner {
     static final String DESC_OVERWRITE = PKG + "Overwrite;";
     static final String DESC_MODIFY_ARG = PKG + "ModifyArg;";
     static final String DESC_MODIFY_CONSTANT = PKG + "ModifyConstant;";
+    static final String DESC_ACCESSOR = PKG + "Accessor;";
+    static final String DESC_INVOKER = PKG + "Invoker;";
 
     static final String SPONGE_MIXIN = SPONGE_PKG + "Mixin;";
     static final String SPONGE_INJECT = SPONGE_SUB + "Inject;";
     static final String SPONGE_AT = SPONGE_SUB + "At;";
     static final String SPONGE_SHADOW = SPONGE_PKG + "Shadow;";
     static final String SPONGE_MODIFY_VARIABLE = SPONGE_SUB + "ModifyVariable;";
+    static final String SPONGE_ACCESSOR = SPONGE_PKG + "gen/Accessor;";
+    static final String SPONGE_INVOKER = SPONGE_PKG + "gen/Invoker;";
     static final String SPONGE_CALLBACK_INFO =
             "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
     static final String SPONGE_CALLBACK_INFO_RETURNABLE =
@@ -106,9 +110,11 @@ public final class MixinScanner {
         private final List<InjectSpec> injects = new ArrayList<InjectSpec>();
         private final List<ModifyVariableSpec> modifyVariables = new ArrayList<ModifyVariableSpec>();
         private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
+        private final List<MixinInfo.AccessorSpec> accessors = new ArrayList<MixinInfo.AccessorSpec>();
 
         private Collector classMixin;
         private boolean spongeMixin;
+        private boolean classInterface;
         private MixinInfo result;
 
         Scan(String mixinFqn, String sourceEntry, int defaultRequire) {
@@ -116,6 +122,13 @@ public final class MixinScanner {
             this.mixinFqn = mixinFqn;
             this.sourceEntry = sourceEntry;
             this.defaultRequire = defaultRequire;
+        }
+
+        @Override
+        public void visit(int version, int access, String name, String signature, String superName,
+                          String[] interfaces) {
+            classInterface = (access & Opcodes.ACC_INTERFACE) != 0;
+            super.visit(version, access, name, signature, superName, interfaces);
         }
 
         MixinInfo result() {
@@ -178,6 +191,8 @@ public final class MixinScanner {
                 private Collector inject;
                 private Collector modifyVariable;
                 private Collector shadow;
+                private Collector accessor;
+                private Collector invoker;
 
                 @Override
                 public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
@@ -194,6 +209,16 @@ public final class MixinScanner {
                     if (DESC_SHADOW.equals(annotationDesc) || SPONGE_SHADOW.equals(annotationDesc)) {
                         shadow = new Collector();
                         return shadow;
+                    }
+                    if (DESC_ACCESSOR.equals(annotationDesc)
+                            || SPONGE_ACCESSOR.equals(annotationDesc)) {
+                        accessor = new Collector();
+                        return accessor;
+                    }
+                    if (DESC_INVOKER.equals(annotationDesc)
+                            || SPONGE_INVOKER.equals(annotationDesc)) {
+                        invoker = new Collector();
+                        return invoker;
                     }
                     if (DESC_REDIRECT.equals(annotationDesc)) {
                         throw new UnsupportedMixinFeatureException("@Redirect", location,
@@ -237,6 +262,18 @@ public final class MixinScanner {
                         modifyVariables.add(buildModifyVariable(name, descriptor,
                                 modifyVariable.values(), location));
                     }
+                    if (accessor != null && invoker != null) {
+                        throw new UnsupportedMixinFeatureException("@Accessor + @Invoker", location,
+                                "a method cannot be both an accessor and an invoker");
+                    }
+                    if (accessor != null) {
+                        accessors.add(buildAccessor(name, descriptor, access, accessor.values(),
+                                false, location));
+                    }
+                    if (invoker != null) {
+                        accessors.add(buildAccessor(name, descriptor, access, invoker.values(),
+                                true, location));
+                    }
                 }
             };
         }
@@ -261,7 +298,7 @@ public final class MixinScanner {
                         + " declares no target class (@Mixin value/targets is empty)");
             }
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
-                    spongeMixin);
+                    accessors, classInterface, spongeMixin);
         }
 
         // -------------------------------------------------------------- builders
@@ -323,6 +360,38 @@ public final class MixinScanner {
             int resolvedRequire = require >= 0 ? require : defaultRequire;
             return new ModifyVariableSpec(handlerName, handlerDesc, methodName, methodDesc, at,
                     index, resolvedRequire);
+        }
+
+        private MixinInfo.AccessorSpec buildAccessor(String methodName, String methodDesc, int access,
+                                                     Map<String, Object> values, boolean invoker,
+                                                     String location) {
+            Object raw = values.get("value");
+            if (raw != null && !(raw instanceof String)) {
+                throw new MixinException((invoker ? "@Invoker" : "@Accessor")
+                        + ".value must be a string at " + location);
+            }
+            String value = raw == null ? "" : ((String) raw).trim();
+            boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
+            Type methodType;
+            try {
+                methodType = Type.getMethodType(methodDesc);
+            } catch (IllegalArgumentException e) {
+                throw new MixinException("invalid accessor descriptor " + methodDesc + " at " + location);
+            }
+            Type[] args = methodType.getArgumentTypes();
+            Type ret = methodType.getReturnType();
+            if (!invoker) {
+                boolean getter = args.length == 0 && ret.getSort() != Type.VOID;
+                boolean setter = args.length == 1 && ret.getSort() == Type.VOID;
+                if (!getter && !setter) {
+                    throw new UnsupportedMixinFeatureException("@Accessor", location,
+                            "accessor must be a no-arg non-void getter or a one-arg void setter, got "
+                                    + methodDesc);
+                }
+            }
+            boolean getter = !invoker && args.length == 0;
+            String member = AccessorSupport.deriveMemberName(value, methodName, invoker, getter);
+            return new MixinInfo.AccessorSpec(methodName, methodDesc, isStatic, invoker, value, member);
         }
 
         private String singleAt(Object value, boolean headOnly, String what, String location) {

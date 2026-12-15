@@ -363,10 +363,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
   （Blocks 1147/ToolMaterial/GameRuleCategory/Attributes/SoundEvents/MobEffects/Potions/Enchantments/
   Instruments/JukeboxSongs/Items/EntityType/ParticleTypes/*Tags 640 TagKey/RegistryDataLoader）+
   StateDefinition/CompoundTag/Registry/Attribute/IntProvider/Item.Properties 等 java_native
-  （curated 987）+ 真实根注册表 + extra-src 具体实现后，**strict 根 init 2/19 → 5/19**
-  （roadweaver、decocraft、roguelikedungeons、streams-reflowing、prefab）；large 95 loaded /
-  67 init / 28 failed、mixin 118（基线 51/44；round3 63/32）。剩余 14 根：mixin @Accessor/@Unique 3、
-  UOE 6、NPE 2、依赖缺类 1、ClassCast 1、other 1。**仍不可宣称"重型模组可玩"**；未进服验证；
+  （curated 987）+ 真实根注册表 + extra-src 具体实现后，**strict 根 init 2/19 → 6/19**
+  （roadweaver、decocraft、roguelikedungeons、the-graveyard-fabric、streams-reflowing、prefab；
+  friends-and-foes 单模组可 init，全量包受 repurposed-structures @Inject 失败连带）；large 95 loaded /
+  68 init / 27 failed、mixin-targets 189（@Accessor 生效；基线 51/44、mixin 118）。剩余 13 根：
+  UOE 7、NPE 3、other 1、依赖缺类 1、ClassCast 1（另 @Unique/FireBlockMixin、ArgumentTypeInfos map 待补）。**仍不可宣称"重型模组可玩"**；未进服验证；
   100 模组/ARM64 1GiB/20 真人未实测。
 - **命令/红石第三轮（`2026-12-16-gameplay-round3.md`）**：命令 48→58（bossbar/scoreboard/team/damage/
   clone/execute/random/locate/spreadplayers/item；自测 218/218、协议探针 380/380）；红石绊线/绊线钩、

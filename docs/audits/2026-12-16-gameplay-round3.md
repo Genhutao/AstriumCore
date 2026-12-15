@@ -62,13 +62,15 @@
   Block/StateDefinition/注册表 codec/CompoundTag/Attribute/IntProvider/Item.Properties 等大量
   `java_native` 规则 + `StringRepresentable$StringRepresentableCodec.fieldOf` 外部父类方法补齐 +
   独立/真实注册表根查询。strict 根 init 在 round3 的 2/19（roadweaver、decocraft）基础上推进到
-  **5/19（roadweaver、decocraft、roguelikedungeons、streams-reflowing、prefab）**，large
-  95 loaded / 65+ init / ≤30 failed（以 round4 文档最终数字为准）。
-- 剩余根阻断：Fabric `@Accessor` mixin（friends-and-foes、the-graveyard、thermoo/frostiful 的
-  ArgumentTypeInfosAccessor）与 `@Unique` 字段（farmers-delight 的 FireBlockMixin→Blocks.FIRE 非
-  FireBlockHooks）；artifacts/fish/biomes-o-plenty/oh-the-biomes/cc-tweaked/repurposed-structures/
-  moderner-beta 的下一层注册表/载具/结构/数据包 codec 语义；critters 依赖 architectury 需客户端类
-  `class_1132`；big-globe AutoCodec ClassCast。
+  **6/19（roadweaver、decocraft、roguelikedungeons、the-graveyard-fabric、streams-reflowing、prefab）**，
+  large 95 loaded / 68 init / 27 failed、mixin-targets 189（@Accessor 生效）；单模组隔离下
+  friends-and-foes 也完成 onInitialize。
+- 剩余根阻断：同 target 多 mixin 合并应用时单个 @Inject 失败丢弃整次 transform（repurposed-structures
+  对 class_7923 → BuiltInRegistriesAccessor 未改写 → friends/moderner/corgilib 全量级联；单模组 friends
+  可 init）；`@Unique` 字段（FireBlockMixin→farmers-delight 的 Blocks.FIRE 非 FireBlockHooks）；
+  ArgumentTypeInfos 静态 map（frostiful/thermoo）；artifacts/fish/biomes-o-plenty/oh-the-biomes/
+  cc-tweaked/repurposed-structures 的下一层注册表/载具/结构/数据包 codec 语义；critters 依赖
+  architectury 需客户端类 `class_1132`；big-globe AutoCodec ClassCast。
 
 ## 4. 玩法仍缺的主要缺口（下一轮起）
 

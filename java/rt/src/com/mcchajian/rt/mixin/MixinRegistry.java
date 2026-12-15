@@ -208,9 +208,17 @@ public final class MixinRegistry implements Closeable {
             list.add(new MixinApplication(mixinFqn, target, info));
         }
         mixins.add(info);
+        // @Accessor/@Invoker：注册到全局表，供 ModClassLoader 改写调用方/混入类自身字节码。
+        AccessorSupport.registerMixin(info.mixinInternalName(), info);
         notes.add("mixin " + mixinFqn + " -> " + info.targets() + " (" + info.injects().size()
                 + " @Inject, " + info.modifyVariables().size() + " @ModifyVariable, "
-                + info.shadows().size() + " @Shadow)");
+                + info.shadows().size() + " @Shadow, " + info.accessors().size()
+                + " @Accessor/@Invoker)");
+        for (String extra : AccessorSupport.notes()) {
+            if (!notes.contains(extra)) {
+                notes.add(extra);
+            }
+        }
     }
 
     /** Applications bound to a target class internal name (empty list when none). */
@@ -288,7 +296,15 @@ public final class MixinRegistry implements Closeable {
 
     /** Diagnostic notes collected while registering jars. */
     public List<String> notes() {
-        return Collections.unmodifiableList(notes);
+        // Include @Accessor/@Invoker resolution notes recorded during target transforms
+        // (binder prints notes after finishRegistration, so they are visible there).
+        List<String> merged = new ArrayList<String>(notes);
+        for (String extra : AccessorSupport.notes()) {
+            if (!merged.contains(extra)) {
+                merged.add(extra);
+            }
+        }
+        return Collections.unmodifiableList(merged);
     }
 
     /** 追加诊断/降级记录（由模组接线层登记跳过原因）。 */
@@ -328,6 +344,7 @@ public final class MixinRegistry implements Closeable {
             sb.append(application.mixinFqn()).append("(inject=")
                     .append(application.info().injects().size())
                     .append(", modifyVariable=").append(application.info().modifyVariables().size())
+                    .append(", accessor=").append(application.info().accessors().size())
                     .append(')');
         }
         return sb.toString();
@@ -343,6 +360,7 @@ public final class MixinRegistry implements Closeable {
             }
         }
         classLoaders.clear();
+        AccessorSupport.clear();
     }
 
     // ------------------------------------------------------------------ helpers

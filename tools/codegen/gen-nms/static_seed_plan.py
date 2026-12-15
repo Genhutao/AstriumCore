@@ -49,6 +49,13 @@ TARGETS = {
     "net/minecraft/world/item/enchantment/Enchantments": ("holder_enchant", None),
     "net/minecraft/world/item/Instruments": ("holder_instrument", None),
     "net/minecraft/world/item/JukeboxSongs": ("holder_jukeboxsong", None),
+    # EntityDataSerializers static serializers + CrudeIncrementalIntIdentityHashBiMap (Fabric
+    # tracked-data registry accessor reads them); DefaultAttributes SUPPLIERS map.
+    "net/minecraft/network/syncher/EntityDataSerializers": ("shell", None),
+    "net/minecraft/world/entity/ai/attributes/DefaultAttributes": ("map", "Ljava/util/Map;"),
+    # BuiltInRegistries.WRITABLE_REGISTRY (Fabric builtin registry accessor + mods register into it):
+    # field type WritableRegistry (interface, official Ljz;) -> seeded with a real MappedRegistry shell.
+    "net/minecraft/core/registries/BuiltInRegistries": ("shell", "Ljz;"),
 }
 
 # Classes whose static constants are instances of a concrete shadow class (field type):
