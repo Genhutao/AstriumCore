@@ -56,7 +56,11 @@
 // 只需要用它按 (class, member, descriptor) 找到 Entity.getX/getY/getZ 的 (methodId,
 // sigHash)，再走与 Java ShadowDispatch 完全相同的 JNI 入口做"影子层读回坐标"。
 // 生成物不存在时（干净工作区）模块仍可编译：能力降级为明确失败，不伪造坐标。
-#if defined(__has_include)
+// 私有构建通过 /DMC_SHADOW_DISPATCH_TABLE_OVERRIDE /I<dir> 提供生成物；此时
+// __has_include 看不到相对路径，必须认 override 宏，否则宿主影子表会被编译成 0 项。
+#if defined(MC_SHADOW_DISPATCH_TABLE_OVERRIDE)
+#  define ASTRIUM_HAVE_SHADOW_TABLE 1
+#elif defined(__has_include)
 #  if __has_include("../../../tools/codegen/gen-nms/out/cpp/shadow_dispatch_table.h")
 #    define ASTRIUM_HAVE_SHADOW_TABLE 1
 #  endif
@@ -65,7 +69,11 @@
 #  define ASTRIUM_HAVE_SHADOW_TABLE 0
 #endif
 #if ASTRIUM_HAVE_SHADOW_TABLE
-#  include "../../../tools/codegen/gen-nms/out/cpp/shadow_dispatch_table.h"
+#  if defined(MC_SHADOW_DISPATCH_TABLE_OVERRIDE)
+#    include "shadow_dispatch_table.h"
+#  else
+#    include "../../../tools/codegen/gen-nms/out/cpp/shadow_dispatch_table.h"
+#  endif
 #endif
 
 // ---------------------------------------------------------------- ABI 布局冻结

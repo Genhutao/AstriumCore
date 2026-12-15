@@ -1,0 +1,301 @@
+# 功能完善性实测审计（无完整 Minecraft 客户端）— 2026-12-15
+
+> 目标：不启动完整 Minecraft GUI 客户端，用协议级机器人、宿主内置自测、插件/模组加载矩阵和持久化重连，
+> 实测「原版功能是否可用 / 模组插件加载后是否可用 / 自有插件模组生态是否完善」，并修复能明确修复的缺口。
+
+## 0. 结论摘要（先看这里）
+
+| 范围 | 结论 | 关键数据 |
+| --- | --- | --- |
+| 原版联机核心链路 | **可用（headless 协议实测）** | 状态查询/登录/49 区块/双人可见/聊天/近战/放拆块/3 类容器 GUI/命令 45 项检查全部 PASS；另 36 项非 OP 权限检查 PASS |
+| 原版持久化 | **可用** | 玩家 NBT（Pos/Inventory/playerGameType）写回并重连恢复；世界 hash 从 `0x993B81BCC9028257` 变为 `0xD2F9AE6A1B5C8FE3`（9/9 检查 PASS） |
+| 内置功能自测 | **已测项通过** | 背包 90/90、ItemMeta 88/0、BlockBehavior 57/57、配方 17/17、命令 37/37、聊天 93/93、BossBar 34/34、计分板 70/70、权限 54/54、调度 18/18、资源包 23/23、Tab 裁剪 12/12 等 |
+| **完整原版生存玩法** | **不完整（明确缺口）** | 无动态地形生成/流体/自然刷怪与生物 AI；红石仅线/灯/拉杆/按钮/火把/红石块等，10 类红石行为明确未实现；86 个内置命令名仅 18 个真实执行器；熔炉烧炼 UOE；大量 Bukkit API 仍为 UOE（静态统计 1,062 个抛出点） |
+| Bukkit 插件加载与加载后可用性 | **样例级可用** | 3 个样例插件 loaded=3/enabled=3；另编 ListenerProbe：join/chat/place/break 事件、config、plugin.yml 命令、权限拒绝/放行全部实测通过 |
+| Fabric/Forge/NeoForge 模组 | **样例级可用，真实重型模组不可用** | 样例 5 个发现→4 加载/初始化（1 客户端侧跳过），1 个 Mixin target 实际应用；真实重型 Fabric 包：19 个主模组 **0/19 加载**，20 个嵌套库加载，75 项失败，`mixin-targets=0` |
+| 100 模组 / 20 玩家 / ARM64 / 64GB 目标 | **未实测，不能宣称达成** | 重型包 32 个真实制品只完成加载筛选；当前所有实测为 Windows x64 本机 + 回环/协议代理；1GiB/4 核仅作为限额验证口径 |
+| 自有生态（Astrium 原生插件 / AstriumClient 模组） | **SDK/样例级可用** | 原生插件矩阵：正常加载、坏插件隔离、事件、热重载、批处理、玩家事件 7/7；AstriumClient 模组加载器 14/14 通过 |
+
+**一句话**：当前版本已经能作为「原版核心联机 + 持久化 + 样例插件/模组 + 自有 SDK」的 headless 运行时使用；
+但距离「完整原版 + 100 个真实模组 + 20 人 + ARM64 1GiB 盒子」仍有关键缺口，最大缺口是 **真实 Fabric 模组
+（loader 兼容版本 0.16.9 vs 官方 1.21.11 模组要求的 ≥0.17.3/0.18/0.19）** 与 **原版生存内容（世界生成/流体/生物/红石元件/命令）**。
+
+---
+
+## 1. 环境与口径
+
+- 分支/基线：`protocol-393-play-verifier`，审计基线提交 `2763933`；构建 `build/lite-host/check39/final/mcchajian_host.exe`
+  （Windows x64 MSVC RelWithDebInfo，12 逻辑 CPU 机器；重载/限额测试使用 4 核 + 1 GiB Job Object，与既有性能测试一致）。
+- **不启动完整 Minecraft 客户端**：使用 `tools/server-bench/functional_probe.py`（纯 Python 协议 774 客户端）、
+  `persistence_probe.py`、各语言自测入口、`--plugins`/`--mods` 宿主加载矩阵；所有探针在 `build/**` 的**一次性世界副本**上运行，
+  主仓库 `fixtures/world-20261209` 保持 clean。
+- 证据目录（均被 `.gitignore` 忽略，可由本文命令复现）：
+  - `build/functional-probe-listener/`：OP 模式 45/45（含 ListenerProbe 事件/命令、3 类容器 GUI、近战、额外命令）
+  - `build/functional-probe-nonop/`：非 OP 模式 36/36（权限拒绝、非 OP 放块/拆块）
+  - `build/persistence-probe/`：9/9（玩家数据、世界写回、重连）
+  - `build/selftest-matrix/`：各内置 Java 自测日志；`build/astrium-mods-test.log`：AstriumClient 模组 14/14
+  - `build/plugin-mod-current/`：样例插件/模组矩阵；`build/heavy-screen-current.log` + `build/heavy-pack/screen-csde1d84/`：真实重型包
+  - `build/panic` 等旧证据不在本轮范围；本报告只引用本轮重跑结果与仍存在的代码事实。
+- 历史文档：`docs/全量可用性校验清单.md`（2026-12-11 的 117 项矩阵，88 PASS/15 PARTIAL/11 FAIL/3 UOE）与
+  `docs/audits/2026-12-14-lite-limits.md`（重型包 0/19 主模组）、`docs/audits/2026-12-11-redstone.md`（红石范围与 10 条否决）。
+
+---
+
+## 2. 原版功能实测
+
+### 2.1 协议级双人机器人（无客户端）
+
+`functional_probe.py`：真实协议 774 握手（handshake→login→config→play），压缩阈值 256，双机器人 ProbeA/ProbeB，
+跑在 4×4 预载世界的副本上，`--plugins` 同时加载 DemoPlugin、DemoGradle、ListenerProbe。
+
+**OP 模式：45/45 检查 PASS**（`build/functional-probe-listener/result.json`）：
+
+- 状态：MOTD、协议 774、max-players=8。
+- 登录/视界：Join Game、49 个 Chunk Data、Sync Position、KeepAlive 应答（`keepalive_answered>=1`）、双人 Player Info/Add Entity。
+- 聊天：公开聊天经 `Player Chat(0x3F)` 送达 2 人；`/msg` 私聊定向送达且不广播（目标收到 `ProbeA whispers to you...`，发送者收到回执）。
+- 原版命令（协议回执实测）：`/help`、`/list`、`/seed`、`/time set day`（并收到 `Set Time 0x6F`）、`/gamemode survival|creative`、
+  `/tp 8.5 100 8.5`（收到 Sync Position + 回应 teleport confirm）、未知命令明确 `Unknown command`；
+  另测 `/weather clear`、`/difficulty hard|normal`、`/gamerule advance_time true`、`/worldborder get`、`/give ProbeB stone 1`、
+  `/clear ProbeB`、`/kill ProbeB` 全部按预期回执。
+- 插件命令/权限：`/demo-plugin`、`/demo-plugin reload`、`/demo-gradle`、`/lp-probe` 均成功；OP 下 reload 返回“配置已重载”。
+- 方块交互：创造模式槽 36 放物品→`Set Equipment` 同步；`Use Item On` 在 (8,101,8) 放 STONE（state=1），收到 `Block Changed Ack(0x04)`
+  与 `Block Update(0x08)`；`Player Action` 拆块回到 air(state=0)，收到 ack + Block Update(0x08)。
+- 容器 GUI：箱子 `Open Window type=2 / 63 slots`；工作台 `type=12 / 46 slots`；熔炉 `type=14 / 39 slots`；均收到 `Container Set Content(0x12)`，
+  关闭窗口有对应路径（箱子还发 `block.chest.close` 音效）；箱子点击收到 `0x12` 权威重同步（`click_pids=[18,43,111]`，18=0x12）。
+- 近战：A 对 B 发 `Use Entity(0x19, ATTACK)`；B 收到 `Damage Event(0x19)`、`Hurt Animation(0x29)`、`Entity Velocity(0x63)` 击退，
+  服务端日志 `health=20.000->19.000 result=HIT`，并派发 `EntityDamageEvent`（cancelled=0）。
+
+**非 OP 模式：36/36 检查 PASS**（`build/functional-probe-nonop/result.json`）：
+
+- `/give`、`/clear`、`/gamemode`、`/time`、`/tp`、`/seed` 等返回 `you do not have permission`；`/tp` 未产生传送；
+- 插件 `demo-plugin reload` 返回 `你没有权限执行该命令。`；`/lp-probe`（default: true）与 `/demo-plugin` 等公开命令仍可用；
+- 非 OP 玩家在出生点地面正常放 STONE 并拆除（不依赖 OP 传送）。
+
+### 2.2 持久化与重连（`persistence_probe.py`，9/9 PASS）
+
+1. 首轮：A 登录→`/tp 8.5 -59 8.5`→放 REDSTONE_BLOCK 于 `(8,-59,8)`（state=11109）→`/gamemode survival`→断开→宿主优雅退出。
+2. 玩家存档 NBT（`world/playerdata/35deb110-...dat`，gzip NBT 解出）：
+   - `Pos=[8.5,-59.0,8.5]`、`playerGameType=0`、`Health=20.0`；
+   - `Inventory=[{Slot:0,id:"minecraft:redstone_block",count:1},{Slot:1,id:"minecraft:iron_pickaxe",count:1}]`。
+3. 世界写回：宿主日志 `dirty=14 written=14 sections=313`，`WorldHashProbe` 哈希由原始 `0x993B81BCC9028257`
+   变为 `0xD2F9AE6A1B5C8FE3`（区块 `(0,0)` 的 y=-59 方块确实落盘）。
+4. 第二轮重启并重连同一玩家：Sync Position 恢复为 `[8.5,-59,8.5]`；`Player Abilities(0x3E)` flags=0（生存）；
+   初始 `Container Set Content(0x12)` 中 slot 36 为 `item 719 (redstone_block) ×1`、slot 37 为铁镐。
+
+结论：玩家数据、背包、游戏模式、世界方块写回与重连恢复均实测可用。**未测**：多世界/跨维度、区块卸载重载、
+箱子内容物区块持久化（见 §4）。
+
+### 2.3 内置自测（无客户端）
+
+| 自测 | 结果 | 覆盖/备注 |
+| --- | --- | --- |
+| `MCCHAJIAN_NET_SELFTEST=1`（需 `--net-port`） | **PASS**（7/7 子项） | SHA-1、AES-128 block、AES-CFB8、zlib 往返、帧压缩、RSA 往返、RSA 篡改拒绝 |
+| `MCCHAJIAN_INVENTORY_SELFTEST=1` | **90/90 PASS** | 背包槽位/同步/桥接/越界拒绝/摘要 |
+| `MCCHAJIAN_INVENTORY_SELFTEST=1` + `ITEMSTACK` | **88 passed / 0 failed** | ItemMeta/PDC/序列化/线缆 golden/持久化 |
+| `MCCHAJIAN_BLOCKBEHAVIOR_SELFTEST=1`（默认 64³ 世界，非 store-attach） | **57/57 PASS** | 方块行为/碰撞/包围盒/isSolid 等 |
+| `MCCHAJIAN_RECIPE_SELFTEST=1` | **17/17 PASS** | 1470 条配方；类型分布 706 shaped/320 shapeless/254 stonecutting/73 smelting…；getRecipesFor 22.98 ns/op |
+| `CommandExecutionSelfTest` | **37/37 PASS** | 18 个真实执行器、86 个已知命令名、权限拒绝文案、参数错误、`/help`、补全、性能 |
+| `CommandSelfTest` | **35/35 PASS** | 命令桥/编码边界 |
+| `BossSelfTest` | **34/34 PASS** | BossBar 注册/移除/广播 |
+| `ScoreboardSelfTest` | **70/70 PASS** | 计分板/队伍/重发（无客户端时 0 连接不崩） |
+| `ChatSelfTest` | **93/93 PASS** | 聊天组件/线缆/事件语义 |
+| `MessageSelfTest` | **57/57 PASS** | 私聊定向/回执/不泄露第三方 |
+| `SchedulerSelfTest` | **18/18 PASS** | 调度器取消/关闭/Future |
+| `ResourcePackSelfTest` | **23/23 PASS** | URL/emoji/UTF-8/varint |
+| `NamespacedKeySelfTest` | **19/19 PASS** | 键合法性/随机键/工厂 |
+| `PermissionSelfTest` | **54/54 PASS** | ops.json 写回/重启生效、permissions.yml 组/继承/负权限、Attachment、ns/op 热路径 |
+| `TabTrimSelfTest` | **12/12 PASS** | Tab 补全裁剪与性能 |
+| `MixinSelfTest`（独立 JVM） | **25 项 PASS；case 3 harness error（不计 PASS）** | case 1/2（手写最小 Mixin/回调/取消/ModifyVariable）通过；case 3 真实影子类实例化依赖宿主 native `ShadowMemory`，独立 JVM 报 `nativeAlloc` 错误；宿主样例模组 Mixin 另有实测（§3.2） |
+| `MCCHAJIAN_REG_SELFTEST=1` | 参考输出 | base/fnv/len=29671、default grass_block=9、state 0/10/29670 名称；无 PASS 计数，不作为通过项 |
+
+### 2.4 原版缺口（实测 + 代码事实）
+
+以下是**明确不完整**的部分，不能把上面的“核心链路 PASS”当成“原版完整”：
+
+1. **命令**：`/help` 实测列出 87 项（含插件/别名），内置自测为 86 个已知命令名、**18 个真实执行器**；其余为显式 `UnimplementedCommand`。
+   实测 `/gamerule keepInventory true` 回执 `No live executor for game rule keepInventory`；`/gamerule` 仅支持 `advance_time`。
+   `/summon`、`/setblock`、`/effect`、`/enchant`、`/fill`、`/clone`、`/data`、`/particle`、`/recipe` 等未实现。
+2. **世界生成/流体/生物**：只加载预置 `--store-attach` 区域；未加载区块发全 air；无动态地形/结构生成；无流体 tick 模拟；
+   无自然刷怪、生物 AI/寻路；实体池只有玩家/掉落物/测试实体路径。完整生存世界不可用。
+3. **红石**：线/灯/拉杆/按钮/火把/红石块/可选源（中继器/比较器等仅作为信号源）有引擎；`docs/audits/2026-12-11-redstone.md`
+   明确的 10 条否决仍有效：中继器/比较器电平+延迟+锁存、观察者朝向检测+脉冲、活塞推方块实体、准连接性、线完整爬墙/跨台阶、
+   与流体/光照交互、失去支撑掉落、`PlayerInteractEvent`/`BlockRedstoneEvent`、state 级光照发射。红石是 **PARTIAL**，不是完整原版红石。
+4. **容器/合成/熔炉**：箱子/工作台/熔炉 GUI 打开与槽数已实测（2/63、12/46、14/39），箱子点击有 0x12 重同步；
+   熔炉明确 `tick NOT implemented (UOE)`——没有 block-entity/槽位移动模型，燃料/输入无法进炉，`Container Set Data(0x13)` 永不产生，
+   “GUI 打开但烧不了”；工作台合成产物/配方消耗未做端到端验证；箱子内容物跨重启持久化未验证。
+5. **战斗**：基础玩家近战（1 点伤害、Damage/Hurt/击退、EntityDamageEvent）已实测；无生物战斗/AI、护甲/附魔/暴击/火焰/摔落等完整伤害模型。
+6. **Bukkit/Paper API 广度**：静态缺口审计当前统计 **UOE 原始 1,178 / 代码 1,110 / 抛出点 1,062**，集中在 `McWorld`(312)、
+   `McPlayer`(258)、`McServer`(130)、`McEntity`(69)、`McItem`(68)、`McBlock`(29) 等；大量插件 API 会明确抛 UOE 而不是静默假实现。
+7. **UI/协议**：BossBar/计分板/聊天/资源包自测通过，但本轮没有真实客户端截图/渲染验证（用户要求尽量不开客户端）；真实客户端仅历史证据。
+
+---
+
+## 3. 模组/插件加载完善性与加载后可用性
+
+### 3.1 Bukkit/Paper 插件（`--plugins`，jar + plugin.yml）
+
+- 样例矩阵（`build/plugin-mod-current/plugins.log`）：3 个 jar，`loaded=3 enabled=3 failed=0`；
+  WorldHashProbe 哈希 `blocks=262144 fnv=0x993B81BCC9028257`（与原始世界一致）；插件请求优雅退出。
+- **ListenerProbe（本轮新增夹具）**：`tools/server-bench/bukkit-listener-probe/`
+  - 加载：`[plugin] name=ListenerProbe ... main=probe.ListenerProbe api=1.21`，`commands=1`、`permissions=1/1` 注册；
+  - 配置：`saveDefaultConfig()` + `getConfig()` → `LP_ENABLE config=cfg-ok`；
+  - 事件：`LP_JOIN McPlayer`、`LP_JOIN ProbeA`、`LP_JOIN ProbeB`、`LP_CHAT ProbeA:functional-probe-public-chat`、
+    `LP_PLACE ProbeA STONE`、`LP_BREAK ProbeA AIR` —— 说明 join/chat/place/break 监听器真实派发；
+  - 命令：`/lp-probe` → `LP_CMD lp-probe args=0 marker=cfg-ok`（plugin.yml 命令 + default:true 权限）；
+  - 权限：`/demo-plugin reload` OP 成功 / 非 OP 返回 `你没有权限执行该命令。`。
+- 既有 DemoPlugin/DemoGradle：命令 + `reloadConfig` 热重载（`/demo-plugin reload` → `配置已重载。`）实测可用。
+- 结论：**单个样例/中小插件的加载、启停、配置、命令、权限、常见事件可用**。
+  未验证：Paper 专有 API、完整 Bukkit 事件全集、插件依赖加载顺序/软依赖、复杂 GUI/物品栏事务、Vault/经济等第三方生态。
+
+### 3.2 Fabric / Forge / NeoForge 样例模组（`--mods`，影子层）
+
+样例矩阵（`build/plugin-mod-current/mods.log`、`combined.log`）：
+
+- `discovered=5 skipped=1 loaded=4 initialized=4 failed=0 jar-errors=0 mixin-targets=1`；
+- clientmod 因 `environment=client` 跳过；mymod(Fabric)、forgeexample/forgeruntime(Forge)、neomod(NeoForge) 加载并初始化；
+- Forge/NeoForge runtime：`api-classes=85 minimal-api=38 lifecycle=FMLCommonSetupEvent,FMLDedicatedServerSetupEvent,FMLLoadCompleteEvent buses=mod+game`；
+- Fabric：`surface=42 classes events=19 generated=13`，`fabric-hooks bound=10`；
+- 样例 Fabric Mixin 真实应用：`MixinTreeNodePosition -> net/minecraft/advancements/TreeNodePosition`，`handlers=1 targets=1`，
+  `[mymod] target TreeNodePosition.getX() -> 0`；入口 `onInitialize()`/`onInitializeServer()` 被调用。
+- 与 3 个 Bukkit 插件组合加载/退出无冲突（`combined.log`：`plugin-requested shutdown complete`）。
+
+**结论（样例级）**：影子层能让简单 Fabric/Forge/Neo 模组的发现、依赖解析、入口调用、Mixin 目标转换/回调、Forge 生命周期总线
+跑起来；但它是兼容层/API 子集，不是完整 Fabric/Forge 运行时。样例 `lifecycle-fired=0` 表示样例模组未注册 Fabric API 生命周期回调，
+不代表 Fabric API 全量可用。
+
+### 3.3 真实重型 Fabric 模组包（32 个真实制品 / 19 个 ≥200 类主模组）
+
+`build/heavy-pack/screened.json` 的 32 个制品（含 19 个根模组与 13 个依赖），用当前构建重跑 `screen_heavy.py`（1 GiB / 4 核限额）：
+
+| 子集 | 根模组 | 闭包 jar | 发现（含嵌套） | 跳过 | 加载/初始化 | 失败 | Mixin targets | 峰值 RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| big-globe | 1 | 2 | 46 | 7 | 1 / 1 | 38 | 0 | 117 MiB |
+| cc-tweaked | 1 | 2 | 50 | 7 | 5 / 5 | 38 | 0 | 116 MiB |
+| farmers-delight-refabricated | 1 | 2 | 45 | 7 | 0 / 0 | 38 | 0 | 115 MiB |
+| roguelikedungeons | 1 | 2 | 45 | 7 | 0 / 0 | 38 | 0 | 114 MiB |
+| biomes-o-plenty | 1 | 4 | 50 | 7 | 3 / 3 | 40 | 0 | 116 MiB |
+| **large（19 个主模组 + 依赖）** | **19** | **32** | **110** | **15** | **20 / 20** | **75** | **0** | **125 MiB** |
+
+- `large` 加载成功的 20 个 id 全是**非根库/嵌套依赖**（cloth-config、cobalt、netty、mixinconstraints 等）；**19 个根模组 0 个加载**。
+- 75 项失败的直接原因集中在依赖版本门：
+  `'fabricloader' 需要 >=0.17.3 / >=0.18 / >=0.18.2 / >=0.18.3 / >=0.19 / >=0.19.3 / >=0.19.5，实际 0.16.9`；
+  fabric-api 及其子模块失败后，依赖它们的根模组（bigglobe、biomesoplenty、artifacts、computercraft、farmersdelight 等）级联失败。
+- 宿主退出正常（`G1-OK`），**不是崩溃**，而是明确的依赖拒绝；但**真实重型模组不可玩**，且 `mixin-targets=0` 表示这些模组没有进入 Mixin 应用阶段。
+- `ModLoader.FABRIC_LOADER_VERSION = "0.16.9"`；官方 1.21.11 Fabric API 0.139.4/0.141.7 正式包要求 ≥0.17.3，部分模组要求 ≥0.19.x。
+  **没有通过改版本号/忽略依赖伪造“加载成功”**；要真正可用必须补齐对应 Fabric Loader/API、Mixin/AW、注册表/网络/资源加载接口后逐项验证。
+- 因此：**“100 个大模组”当前不可用/未验证**；32 个真实制品中主模组 0/19，不能宣称 100 模组支持。ARM64 1GiB 盒子、64GB 存储、
+  20 真人玩家同样未在本轮实测（历史基准仅 Windows x64 回环代理、4 核限额）。
+
+### 3.4 自有生态
+
+**Astrium 原生插件（C ABI `.dll`，`--astrium-plugins`）**：
+
+- SDK 样例矩阵（`build/sdk-matrix/`）：good 加载 2 个（hello + tick_stats），`loaded=2 failed=0 total=2`；
+  mixed 1 good + 4 bad（bad-abi/noexports/init/dll 等）隔离，`loaded=1 failed=4 total=1`；
+  demo 插件放块事件 `BlockPlaceEvent cancelled=1`、取消/回滚、破坏事件；batch API、reload、bench 全部 exit 0。
+- 玩家事件：修复 clean worktree 影子表问题后 `run-player-events.ps1` **7/7 PASS**（`bound=... layout_bytes=1216` 动态容量断言）。
+- 性能（样例）：dispatch empty 1.86 ns、dll 3.08 ns、marginal 2.65 ns；batch AVX2 连续 0.711 ns；commit 57.775 ns（样例微基准，非全链路）。
+- 结论：自有原生插件 SDK 在样例/接口矩阵层面健康；坏插件拒绝/隔离、热重载、事件/批处理均有实测；仍属小规模样例生态。
+
+**AstriumClient 模组（`astrium.mod.json` + Java agent）**：
+
+- `scripts/test-astrium-mods.py`：**14/14 PASS**（`build/astrium-mods-test.log`）：callback-scopes、two-real-jars、
+  nested-real-mod-and-library、ready-mods-ordered-by-id、missing-dependency、version-mismatch、cycle、entrypoint-failure、
+  invalid-entrypoint、duplicate-id、invalid-nested-jar、no-external-config、example-explicitly-disabled、explicit-empty-directory。
+- 结论：自有客户端模组加载器/依赖/嵌套/隔离/清理路径完备；本轮不启动官方客户端，未做“进服后客户端内模组行为”的实时验证。
+
+---
+
+## 4. 本轮修复与新增
+
+| 项目 | 问题（实测） | 修复 | 验证 |
+| --- | --- | --- | --- |
+| clean worktree 影子派发表 | `host.cpp` 仅 `__has_include("../../../tools/.../shadow_dispatch_table.h")`；干净工作树即使传 `-ShadowDispatchTableDir` 也编不进去，`shadow_position` 不可用（`snapshot_errors=3`） | include 改为遵循 `MC_SHADOW_DISPATCH_TABLE_OVERRIDE`（`#include "shadow_dispatch_table.h"`） | 重新构建 check39；`run-player-events.ps1` 7/7 PASS |
+| `run-player-events.ps1` 容量断言 | 硬编码 `bound=.../64`，与新动态容量/新布局不一致 | 改为 `bound=[1-9][0-9]*/[0-9]+ layout_bytes=1216` 动态断言 | 7/7 PASS |
+| `PermissionSelfTest` 夹具 | `mapper` 组写 `default: false`，但用例要求未分组玩家自动获得其负权限；与 `PermissionsYml` 文档契约（default:false 仅供 `getGroup` 查询）矛盾，53/54 FAIL | 夹具改为 `default: true` 以真实覆盖“映射写法负权限注入 Permissible”路径，并注释原因 | 54/54 PASS |
+| 缺口门禁 allowlist | 5 个新命令 `aliases()` 返回 `List.of()` 未登记，`verify-gap.ps1` FAIL（静默假值未登记=5） | allowlist 增补 5 条（无别名是 Bukkit `getAliases` 契约真实值） | 门禁 **PASS**：FAIL 0 / WARN 5 / INFO 3；未登记静默假值 0 |
+| 新增协议探针 | 缺无客户端功能实测 | `tools/server-bench/functional_probe.py`（OP 45 项 / 非 OP 36 项检查，含容器 GUI、战斗、权限、插件事件、命令） | 两轮均 PASS |
+| 新增持久化探针 | 缺玩家/世界写回与重连实测 | `tools/server-bench/persistence_probe.py`（NBT 解包、WorldHashProbe、重连） | 9/9 PASS |
+| 新增插件夹具 | 样例插件无监听器，无法证明“加载后事件可用” | `tools/server-bench/bukkit-listener-probe/`（join/chat/place/break + config + 命令/权限） | ListenerProbe 日志 + `/lp-probe` 实测 PASS |
+
+> 注：本轮**没有**改 `FABRIC_LOADER_VERSION`、没有放宽依赖校验、没有伪造重型模组加载结果；没有实现新的原版玩法子系统。
+> 所有测试世界都在 `build/**` 一次性副本；主仓库 `fixtures/world-20261209` 的 `level.dat` 已核对恢复（`git -C J:/MC-chajian status` clean）。
+
+---
+
+## 5. 可用性判定与建议优先级
+
+**可以宣称**：
+
+- 原版核心联机链路（状态/登录/配置/区块/双人可见/聊天/私聊/基础命令/权限/加密压缩/KeepAlive）在协议 774 headless 客户端下实测可用；
+- 玩家存档、世界方块写回、背包/位置/游戏模式重连恢复实测可用；
+- 箱子/工作台/熔炉 GUI 打开、槽数、关闭、箱子点击重同步实测可用（熔炉烧炼除外）；
+- 样例 Bukkit 插件（含监听器/配置/命令/权限）与样例 Fabric/Forge/NeoForge 模组（含 1 个 Mixin target）加载后可用；
+- Astrium 原生插件 SDK 与 AstriumClient 模组加载器样例矩阵通过。
+
+**不能宣称**：
+
+- 完整原版生存（世界生成/流体/生物 AI/红石完整元件/完整命令/熔炉合成）；
+- 100 个真实重型模组可用（当前主模组 0/19，Fabric loader 0.16.9 门禁）；
+- ARM64 1GiB 设备、64GB 存储、20 真人玩家下的最终性能/稳定性（仅 Windows x64 代理数据与限额验证）；
+- 真实 Minecraft 客户端画面/UI 渲染体验（本轮无 GUI 客户端）。
+
+**建议优先级**：
+
+1. **P0 模组兼容性**：对齐 Fabric Loader 0.19.x / Fabric API 0.141.x（或明确只支持某子集并给出可验证清单）；补齐 Mixin/AW/
+   注册表同步/网络/资源加载后再跑重型包；目标先用 5 个真实主模组（cc-tweaked、farmers-delight、biomes-o-plenty、
+   big-globe、artifacts）做到“加载 + 进服 + 核心玩法”可验证，再谈 100 模组。
+2. **P1 原版生存内容**：动态区块生成/流式加载、流体 tick、自然刷怪与生物 AI、完整红石元件（中继器/比较器/观察者/活塞）、
+   命令补齐（setblock/summon/fill/effect/gamerule 等）。
+3. **P1 容器**：熔炉 block-entity/烧炼/进度同步；工作台合成端到端；箱子内容物持久化与点击事务；容器反作弊/回滚验证。
+4. **P2 插件 API**：按真实插件调用频次收敛 `McWorld`/`McPlayer`/`McServer`/`McEntity` UOE；补 Bukkit 事件全集与常见插件依赖场景。
+5. **P2 目标平台验证**：ARM64 1GiB/64GB eMMC 真机、20 真人玩家、100 模组组合压力；当前不能以 x64 回环数据替代。
+
+---
+
+## 6. 复现命令（PowerShell，仓库根）
+
+```powershell
+# 1) 协议级功能探针（OP：45 项；非 OP：36 项；使用一次性世界副本）
+python -B tools/server-bench/functional_probe.py `
+  --host build/lite-host/check39/final/mcchajian_host.exe `
+  --region J:/MC-chajian/fixtures/world-20261209/region `
+  --plugins build/listener-plugin/plugins --out build/functional-probe-listener --mode op --seconds 65
+python -B tools/server-bench/functional_probe.py `
+  --host build/lite-host/check39/final/mcchajian_host.exe `
+  --region J:/MC-chajian/fixtures/world-20261209/region `
+  --plugins build/listener-plugin/plugins --out build/functional-probe-nonop --mode nonop --seconds 65
+
+# 2) 持久化/重连（9 项）
+python -B tools/server-bench/persistence_probe.py `
+  --host build/lite-host/check39/final/mcchajian_host.exe `
+  --region J:/MC-chajian/fixtures/world-20261209/region `
+  --plugins build/probe-plugins `
+  --world-probe-jar build/plugin-mod-current/plugins/WorldHashProbe.jar `
+  --out build/persistence-probe --seconds 12
+
+# 3) 样例插件/模组矩阵：见 build/plugin-mod-current 与 build/sdk-matrix；重型包：
+python -B tools/server-bench/screen_heavy.py `
+  J:/MC-chajian/tools/codegen/gen-nms/classes-real-named `
+  build/lite-host/check39/final/mcchajian_host.exe --pinned
+
+# 4) 静态缺口门禁
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gap.ps1
+```
+
+内置自测的逐项命令见 `build/selftest-matrix/*.log` 头部注释；`ListenerProbe` 构建见
+`tools/server-bench/bukkit-listener-probe/README.md`。
+
+---
+
+## 7. 证据清单（本机 `build/`，未入库）
+
+- `build/functional-probe-listener/result.json`、`host.log`（OP 45/45；插件事件/命令/容器/战斗/额外命令）
+- `build/functional-probe-nonop/result.json`、`host.log`（非 OP 36/36；权限拒绝与地面放拆块）
+- `build/persistence-probe/result.json`、`host1.log`、`host2.log`、`world-hash/host.log`
+- `build/selftest-matrix/*.log`（net/inventory/itemmeta/blockbehavior/recipe/command/boss/scoreboard/chat/message/scheduler/resourcepack/namespacedkey/permission/tabtrim/mixin）
+- `build/astrium-mods-test.log`（14/14）
+- `build/sdk-matrix/`（Astrium 原生插件矩阵）、`build/sdk-player-events3.log`（7/7）
+- `build/plugin-mod-current/`（plugins/mods/combined 日志）
+- `build/heavy-screen-current.log`、`build/heavy-pack/screen-csde1d84/`（heavy large/各子集 screen.log）
+- `build/gap-audit/gap-report.md`（UOE/静默假值/空实现/债务；门禁 PASS）

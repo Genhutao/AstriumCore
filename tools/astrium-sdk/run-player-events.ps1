@@ -91,13 +91,13 @@ $sync1 = $target | Where-Object { $_ -match 'sync tick=2 id=1001 .*pos=\(12\.50,
 $sync2 = $target | Where-Object { $_ -match 'sync tick=3 id=1001 .*pos=\(13\.50,64\.25,8\.75\)' } | Select-Object -First 1
 $sync3 = $target | Where-Object { $_ -match 'sync tick=4 id=1001 .*pos=\(14\.50,64\.50,9\.75\).*shadow_get_xyz=\(14\.50,64\.50,9\.75\) shadow_ok=1' } | Select-Object -First 1
 $sync2Shadow = $sync2 -match 'shadow_get_xyz=\(13\.50,64\.25,8\.75\) shadow_ok=1'
-$bound = $target | Where-Object { $_ -match 'entity_sync bound=[1-9][0-9]*/64 layout_bytes=1216' } | Select-Object -First 1
+$bound = $target | Where-Object { $_ -match 'entity_sync bound=[1-9][0-9]*/[0-9]+ layout_bytes=1216' } | Select-Object -First 1
 
 Check 'join-event' ($null -ne $join -and $null -ne $evJoin) 'PLAYER_JOIN id=1001 name=SelftestPlayer'
 Check 'leave-event' ($null -ne $leave -and $null -ne $evLeave) 'PLAYER_LEAVE id=1001 name=SelftestPlayer'
 Check 'pool-position' ($null -ne $sync1 -and $null -ne $sync2) 'pos 12.50,64.00,7.25 -> 13.50,64.25,8.75'
 Check 'tick-position-publication' ($sync2Shadow -and $null -ne $sync3) 'post-sync move appears in both views on the next tick'
-Check 'entity-bound' ($null -ne $bound) 'entity_sync bound>=1 layout_bytes=1216'
+Check 'entity-bound' ($null -ne $bound) 'entity_sync bound>=1/<capacity> layout_bytes=1216'
 
 $shadow = $target | Where-Object {
     $_ -match 'sync tick=2 id=1001 .*bound=1 shadow_get_xyz=\(12\.50,64\.00,7\.25\) shadow_ok=1'

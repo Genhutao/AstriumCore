@@ -1,0 +1,13 @@
+name: ListenerProbe
+version: '1.0.0'
+main: probe.ListenerProbe
+api-version: '1.21'
+description: listener probe
+commands:
+  lp-probe:
+    description: probe command
+    usage: /lp-probe
+    permission: lp.probe
+permissions:
+  lp.probe:
+    default: true

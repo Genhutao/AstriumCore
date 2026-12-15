@@ -277,6 +277,36 @@
       "method": "getEffectivePermissions",
       "value": "return java.util.Collections.emptySet();",
       "justification": "TabTrimSelfTest 的测试替身没有权限附件，所以有效权限集合确实为空（空集是真实值，不是占位假值）；权限判定由 hasPermission 的真实默认值语义单独实现。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/AdvancementCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/DifficultyCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/GameRuleCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/WeatherCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表），不是静默假值。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/WorldBorderCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：Bukkit Command#getAliases 契约的真实值（空表），不是静默假值。"
     }
   ],
   "empty_impls": [

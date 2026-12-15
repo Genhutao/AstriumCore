@@ -431,8 +431,10 @@ public final class PermissionSelfTest {
                 + "    default: false\n"
                 + "    permissions:\n"
                 + "      - bukkit.command.give\n"
+                // 映射写法的组必须是 default:true 才会注入未显式分组的 Permissible；
+                // default:false 组按契约只供 getGroup 查询，不自动应用。
                 + "  mapper:\n"
-                + "    default: false\n"
+                + "    default: true\n"
                 + "    permissions:\n"
                 + "      bukkit.command.help: false\n");
         final PermissionsYml groups = PermissionService.reloadPermissionsYml();

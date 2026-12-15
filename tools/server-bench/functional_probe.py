@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""Headless protocol-774 functional probe for vanilla/plugin/basic-command behavior.
+
+No Minecraft GUI client is launched.  A minimal pure-Python Play client speaks the
+same offline login/config/play handshake as tools/server-bench/mixed_observer.py,
+then exercises: STATUS, JOIN/chunks/keepalive, two-player visibility, public/private
+chat, built-in commands, plugin commands + permissions, block place/break, and
+creative-slot inventory sync.  Results are written as JSON for audit evidence.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import io
+import json
+import os
+import queue
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zlib
+from pathlib import Path
+
+PROTOCOL = 774
+
+
+def vi(n: int) -> bytes:
+    n &= 0xFFFFFFFF
+    out = bytearray()
+    while n >= 128:
+        out.append(128 | (n & 127))
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def read_vi(data: bytes, off: int = 0):
+    value = 0
+    for shift in range(0, 35, 7):
+        if off >= len(data):
+            raise EOFError('varint')
+        b = data[off]
+        off += 1
+        value |= (b & 127) << shift
+        if b < 128:
+            return value, off
+    raise ValueError('bad varint')
+
+
+def mcstr(s: str) -> bytes:
+    b = s.encode('utf8')
+    return vi(len(b)) + b
+
+
+def pack_block_pos(x: int, y: int, z: int) -> int:
+    return (((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF))
+
+
+def unpack_block_pos(packed: int):
+    u = packed & 0xFFFFFFFFFFFFFFFF
+    x = u >> 38
+    if x >= (1 << 25):
+        x -= 1 << 26
+    z = ((u << 26) & 0xFFFFFFFFFFFFFFFF) >> 38
+    if z >= (1 << 25):
+        z -= 1 << 26
+    y = ((u << 52) & 0xFFFFFFFFFFFFFFFF) >> 52
+    if y >= (1 << 11):
+        y -= 1 << 12
+    return x, y, z
+
+
+def offline_uuid(name: str) -> bytes:
+    d = bytearray(hashlib.md5(('OfflinePlayer:' + name).encode('utf8')).digest())
+    d[6] = (d[6] & 0x0F) | 0x30
+    d[8] = (d[8] & 0x3F) | 0x80
+    return bytes(d)
+
+
+def nbt_texts(body: bytes):
+    """Best-effort extract of NBT/string text from a 0x77 payload."""
+    out = []
+    i = 0
+    while True:
+        j = body.find(b'text', i)
+        if j < 0:
+            break
+        k = j + 4
+        if k + 2 <= len(body):
+            n = struct.unpack('>H', body[k:k + 2])[0]
+            if 0 < n <= 4096 and k + 2 + n <= len(body):
+                try:
+                    out.append(body[k + 2:k + 2 + n].decode('utf8'))
+                except UnicodeDecodeError:
+                    pass
+                i = k + 2 + n
+                continue
+        i = j + 1
+    # Also keep a printable fallback so raw UTF-8 payloads remain observable.
+    s = body.decode('utf8', errors='ignore')
+    if s and s not in out:
+        out.append(s)
+    return out
+
+
+def body_has(body: bytes, text: str) -> bool:
+    return text.encode('utf8') in body
+
+
+class Bot(threading.Thread):
+    def __init__(self, port: int, index: int, name: str, log: list):
+        super().__init__(daemon=True)
+        self.port = port
+        self.index = index
+        self.name = name
+        self.log = log
+        self.packets = []
+        self.inbox = queue.Queue()
+        self.sock = None
+        self.send_lock = threading.Lock()
+        self.threshold = None
+        self.state = 'login'
+        self.pos = None
+        self.entity_id = None
+        self.chunks = 0
+        self.error = None
+        self.ready = threading.Event()
+        self.stop_evt = threading.Event()
+        self.trace = []
+
+    def send_raw(self, payload: bytes):
+        frame = payload
+        if self.threshold is not None:
+            frame = (vi(len(payload)) + zlib.compress(payload, 6)
+                     if len(payload) >= self.threshold else b'\0' + payload)
+        with self.send_lock:
+            self.sock.sendall(vi(len(frame)) + frame)
+
+    def send(self, pid: int, body: bytes = b''):
+        self.send_raw(vi(pid) + body)
+
+    def run(self):
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                try:
+                    self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=1)
+                    break
+                except (ConnectionRefusedError, TimeoutError):
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError('host not ready')
+            self.sock.settimeout(0.2)
+            name = self.name.encode()
+            self.send(0, vi(PROTOCOL) + mcstr('localhost') + struct.pack('>HB', self.port, 2))
+            self.send(0, vi(len(name)) + name + offline_uuid(self.name))
+            buf = b''
+            while not self.stop_evt.is_set():
+                try:
+                    chunk = self.sock.recv(65536)
+                except (TimeoutError, socket.timeout):
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                while buf:
+                    try:
+                        size, off = read_vi(buf)
+                    except EOFError:
+                        break  # incomplete outer VarInt
+                    if size <= 0 or size > 8 * 1024 * 1024:
+                        raise ValueError('frame size')
+                    if len(buf) < off + size:
+                        break  # incomplete frame body
+                    raw = buf[off:off + size]
+                    buf = buf[off + size:]
+                    self.handle_frame(raw)
+                    if self.stop_evt.is_set():
+                        break
+        except Exception as exc:  # noqa: BLE001 - reported through JSON
+            self.error = repr(exc)
+            self.ready.set()
+
+    def handle_frame(self, raw: bytes):
+        declared = 0
+        off = 0
+        if self.threshold is not None:
+            declared, off = read_vi(raw)
+        if declared:
+            data = zlib.decompress(raw[off:])
+            if len(data) != declared:
+                raise ValueError('compressed length')
+            payload = data
+        else:
+            payload = raw[off:] if self.threshold is not None else raw
+        pid, poff = read_vi(payload)
+        body = payload[poff:]
+        self.trace.append((self.state, pid, len(body)))
+        if self.state == 'login':
+            if pid == 3:
+                self.threshold, _ = read_vi(body)
+            elif pid == 2:
+                self.send(3)
+                self.state = 'config'
+            elif pid == 0:
+                self.error = 'login disconnect: ' + body[:120].decode('utf8', errors='replace')
+                self.stop_evt.set()
+            return
+        if self.state == 'config':
+            if pid == 0x0E:
+                self.send(0x07, b'\0')
+            elif pid == 3:
+                self.send(3)
+                self.state = 'play'
+            elif pid == 4:
+                self.send(4, body)
+            return
+
+        # PLAY: only Sync Position starts with the teleport-id VarInt.  Chunk Data
+        # starts with raw big-endian chunk coordinates, so never parse it as VarInt.
+        rid = read_vi(body)[0] if pid == 0x46 else -1
+        self.packets.append((pid, body, rid))
+        if pid == 0x46:  # Synchronize Player Position
+            self.send(0, vi(rid))
+            self.pos = struct.unpack('>ddd', body[1:25])
+            self.ready.set()
+        elif pid == 0x2B:  # Keep Alive
+            self.send(0x1B, body)
+        elif pid == 0x0B:  # Chunk Batch Finished
+            self.send(0x0A, struct.pack('>f', 10.0))
+        elif pid == 0x30:  # Join Game
+            self.entity_id = struct.unpack('>i', body[:4])[0]
+        elif pid == 0x2C:
+            self.chunks += 1
+
+    def wait_packet(self, pred, timeout=4.0, start=0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            for p in self.packets[start:]:
+                if pred(p):
+                    return p
+            time.sleep(0.02)
+        return None
+
+    def wait_text(self, text, timeout=4.0, start=0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            for p in self.packets[start:]:
+                if p[0] in (0x77, 0x3F, 0x21) and body_has(p[1], text):
+                    return p
+            time.sleep(0.02)
+        return None
+
+    # ---- serverbound helpers ----
+    def command(self, cmd: str):
+        self.send(0x06, mcstr(cmd))
+
+    def chat(self, text: str):
+        # 774 Chat: String + i64 timestamp + i64 salt + bool hasSignature +
+        # LastSeenMessages.Update(offset VarInt, 3-byte fixed bitset, u8 checksum)
+        self.send(0x08, mcstr(text) + struct.pack('>qq', 0, 0) + b'\0' +
+                  vi(0) + b'\0\0\0' + b'\0')
+
+    def move(self, x: float, y: float, z: float):
+        self.send(0x1D, struct.pack('>dddB', x, y, z, 1))
+
+    def creative_slot(self, slot: int, count: int, item_id: int):
+        body = struct.pack('>h', slot) + vi(count)
+        if count > 0:
+            body += vi(item_id) + vi(0) + vi(0)
+        self.send(0x37, body)
+
+    def use_item_on(self, x: int, y: int, z: int, face: int, seq: int):
+        body = (vi(0) + struct.pack('>q', pack_block_pos(x, y, z)) + vi(face) +
+                struct.pack('>fff', 0.5, 1.0, 0.5) + b'\0\0' + vi(seq))
+        self.send(0x3F, body)
+
+    def player_action(self, action: int, x: int, y: int, z: int, face: int, seq: int):
+        body = vi(action) + struct.pack('>q', pack_block_pos(x, y, z)) + bytes([face]) + vi(seq)
+        self.send(0x28, body)
+
+    def window_click(self, window: int, state: int, slot: int, button: int, mode: int, seq: int):
+        # Serverbound Container Click 0x11: window u8? check parser when used.
+        self.send(0x11, bytes([window]) + vi(state) + struct.pack('>h', slot) +
+                  bytes([button]) + vi(mode) + vi(0) + b'\0' + vi(seq))
+
+    def container_close(self, window_id: int):
+        self.send(0x12, vi(window_id))
+
+    def close(self):
+        self.stop_evt.set()
+        try:
+            if self.sock:
+                self.sock.close()
+        except OSError:
+            pass
+        self.join(timeout=2)
+
+
+def status_query(port: int):
+    with socket.create_connection(('127.0.0.1', port), timeout=3) as s:
+        host = '127.0.0.1'
+        hs = b'\x00' + vi(PROTOCOL) + mcstr(host) + struct.pack('>HB', port, 1)
+        s.sendall(vi(len(hs)) + hs + vi(1) + b'\x00')
+        f = s.makefile('rb')
+
+        def rv():
+            val = 0
+            for shift in range(0, 35, 7):
+                b = f.read(1)[0]
+                val |= (b & 127) << shift
+                if b < 128:
+                    return val
+            raise ValueError
+        n = rv()
+        raw = f.read(n)
+        pid, off = read_vi(raw)
+        ln, off2 = read_vi(raw, off)
+        return json.loads(raw[off2:off2 + ln].decode('utf8'))
+
+
+def item_id(name: str) -> int:
+    """Resolve an item registry id from the generated Java table (single source)."""
+    src = Path(__file__).resolve().parents[2] / 'java/rt/src/com/mcchajian/rt/inventory/ItemRegistryIds.java'
+    text = src.read_text('utf8')
+    names = re.findall(r'"([A-Z0-9_]+)"', re.search(r'NAMES = \{(.*?)\};', text, re.S).group(1))
+    ids = [int(x) for x in re.findall(r'-?\d+', re.search(r'IDS = \{(.*?)\};', text, re.S).group(1))]
+    return ids[names.index(name)]
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--host', type=Path, required=True)
+    ap.add_argument('--region', type=Path, required=True)
+    ap.add_argument('--plugins', type=Path)
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--mode', choices=['nonop', 'op'], default='op')
+    ap.add_argument('--seconds', type=int, default=20)
+    args = ap.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parents[2]
+    classes = f'{root}/java/rt/build/classes;{root}/java/demo/build/classes'
+    port = free_port()
+    env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
+    env['ASTRIUM_LITE'] = '0'
+    deps_dir = out / 'tools/codegen'
+    deps_dir.mkdir(parents=True, exist_ok=True)
+    (deps_dir / 'deps-cp.txt').write_bytes((root / 'tools/codegen/deps-cp.txt').read_bytes())
+    if args.plugins:
+        shutil_dir = out / 'plugins'
+        shutil_dir.mkdir(exist_ok=True)
+        for jar in args.plugins.glob('*.jar'):
+            (shutil_dir / jar.name).write_bytes(jar.read_bytes())
+    # Always run on a disposable copy: the host writes level.dat/region on shutdown.
+    world = out / 'world'
+    if world.exists():
+        shutil.rmtree(world)
+    (world / 'region').parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(args.region, world / 'region')
+    fixture_root = args.region.parent
+    for name in ('level.dat', 'data'):
+        src = fixture_root / name
+        if src.is_dir():
+            shutil.copytree(src, world / name)
+        elif src.exists():
+            (world / name).write_bytes(src.read_bytes())
+    cmd = [str(args.host), '40', '--fast', '--no-probe', '--net-port', str(port),
+           '--bind-ip', '127.0.0.1', '--store-attach', str(world / 'region'),
+           '--store-area', '4', '--hold-seconds', str(args.seconds),
+           '--classes', classes, '--max-players', '8', '--motd', 'ProbeMOTD',
+           '--world-time', '6000']
+    if args.plugins:
+        cmd += ['--plugins', str(out / 'plugins')]
+    # ops.json for both probe identities (or intentionally empty for nonop).
+    ops = []
+    if args.mode == 'op':
+        for name in ('ProbeA', 'ProbeB'):
+            ops.append({'uuid': str(uuid.UUID(bytes=offline_uuid(name))), 'name': name,
+                        'level': 4, 'bypassesPlayerLimit': False})
+    (out / 'ops.json').write_text(json.dumps(ops), encoding='utf8')
+    env['MCCHAJIAN_OPS_JSON'] = str(out / 'ops.json')
+    log_path = out / 'host.log'
+    with log_path.open('wb') as log:
+        proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT)
+    result = {'mode': args.mode, 'checks': {}, 'host_exit': None}
+    failed = []
+    try:
+        # STATUS probe (wait for listener startup)
+        st = None
+        for _ in range(150):
+            try:
+                st = status_query(port)
+                break
+            except OSError:
+                time.sleep(0.05)
+        if st is None:
+            raise RuntimeError('host listener did not start')
+        result['status'] = st
+        result['checks']['status_protocol_774'] = st.get('version', {}).get('protocol') == 774
+        result['checks']['status_motd'] = 'ProbeMOTD' in json.dumps(st.get('description'), ensure_ascii=False)
+        result['checks']['status_max_players'] = st.get('players', {}).get('max') == 8
+
+        a = None
+        for _attempt in range(40):
+            a = Bot(port, 1, 'ProbeA', result)
+            a.start()
+            if a.ready.wait(3):
+                break
+            if a.error and '正在启动' in a.error:
+                a.close()
+                time.sleep(0.15)
+                continue
+            raise RuntimeError('ProbeA failed to reach PLAY: ' + str(a.error) + ' trace=' + str(a.trace[-12:]))
+        else:
+            raise RuntimeError('ProbeA failed to reach PLAY: ' + str(a.error) + ' trace=' + str(a.trace[-12:]))
+        # Wait for chunk batch / sync.
+        for _ in range(200):
+            if a.chunks >= 16:
+                break
+            time.sleep(0.05)
+        time.sleep(0.5)
+        result['checks']['join'] = a.entity_id is not None and a.pos is not None
+        result['checks']['chunks_received'] = a.chunks >= 16
+        result['entity_id'] = a.entity_id
+        result['chunks'] = a.chunks
+
+        b = None
+        for _attempt in range(20):
+            b = Bot(port, 2, 'ProbeB', result)
+            b.start()
+            if b.ready.wait(3):
+                break
+            if b.error and '正在启动' in b.error:
+                b.close()
+                time.sleep(0.15)
+                continue
+            raise RuntimeError('ProbeB failed to reach PLAY: ' + str(b.error))
+        else:
+            raise RuntimeError('ProbeB failed to reach PLAY: ' + str(b.error))
+        time.sleep(1.5)
+
+        # Basic combat: A attacks B with Use Entity(0x19) mouse=1 (ATTACK).
+        st_b = len(b.packets)
+        st_a = len(a.packets)
+        a.send(0x19, vi(b.entity_id) + vi(1) + b'\x00')
+        time.sleep(0.9)
+        combat_b = [p[0] for p in b.packets[st_b:]]
+        combat_a = [p[0] for p in a.packets[st_a:]]
+        result['combat_pids_b'] = combat_b
+        result['combat_pids_a'] = combat_a
+        result['checks']['combat_hurt_or_damage'] = (0x29 in combat_b or 0x19 in combat_b)
+        result['checks']['combat_health_sync'] = (0x66 in combat_b or 0x61 in combat_b
+                                                  or 0x42 in combat_b)
+
+        # Two-player visibility
+        result['checks']['player_info_b'] = any(
+            p[0] == 0x44 and (body_has(p[1], 'ProbeA') or body_has(p[1], 'ProbeB'))
+            for p in b.packets)
+        result['checks']['player_info_a'] = any(
+            p[0] == 0x44 and (body_has(p[1], 'ProbeA') or body_has(p[1], 'ProbeB'))
+            for p in a.packets)
+        # Add Entity for the other player (type 155 is player; verify presence of any Add Entity after second join)
+        result['checks']['add_entity_seen'] = any(p[0] == 0x01 for p in a.packets) and \
+            any(p[0] == 0x01 for p in b.packets)
+
+        # Public chat
+        start = len(b.packets)
+        a.chat('functional-probe-public-chat')
+        got = b.wait_text('functional-probe-public-chat', 4.0, start)
+        result['checks']['public_chat_delivered'] = got is not None
+        result['public_chat_packet'] = got[0] if got else None
+
+        # Private message
+        start_b = len(b.packets)
+        a.command('msg ProbeB functional-probe-private')
+        got_priv = b.wait_text('functional-probe-private', 4.0, start_b)
+        result['checks']['private_msg_delivered'] = got_priv is not None
+
+        # Built-in commands
+        is_op = args.mode == 'op'
+        cmd_results = {}
+        for label, cmdline, expect in [
+            ('help', 'help', 'Available commands'),
+            ('list', 'list', 'ProbeA'),
+            ('seed', 'seed', 'Seed: [' if is_op else 'permission'),
+            ('time', 'time set day', 'Set the time to 1000' if is_op else 'permission'),
+            ('gamemode_survival', 'gamemode survival', 'Survival' if is_op else 'permission'),
+            ('gamemode_creative', 'gamemode creative', 'Creative' if is_op else 'permission'),
+            ('tp', 'tp 8.5 100 8.5', 'Teleported' if is_op else 'permission'),
+            ('unknown', 'definitely-not-a-command', 'Unknown command'),
+        ]:
+            st = len(a.packets)
+            a.command(cmdline)
+            time.sleep(0.35)
+            texts = []
+            for p in a.packets[st:]:
+                if p[0] in (0x77, 0x3F, 0x21):
+                    texts.extend(nbt_texts(p[1]))
+            joined = ' | '.join(texts)
+            ok = (expect in joined) if expect else bool(joined)
+            cmd_results[label] = {'ok': ok, 'text': joined[:400]}
+            result['checks']['cmd_' + label] = ok
+        result['commands'] = cmd_results
+        result['checks']['time_packet_6f'] = any(p[0] == 0x6F for p in a.packets)
+        tp_sync = [p for p in a.packets if p[0] == 0x46]
+        result['tp_sync_positions'] = [list(struct.unpack('>ddd', p[1][1:25])) for p in tp_sync]
+        if is_op:
+            result['checks']['tp_sync_position'] = any(
+                abs(x - 8.5) < 0.01 and abs(y - 100.0) < 0.01 and abs(z - 8.5) < 0.01
+                for x, y, z in result['tp_sync_positions'])
+        else:
+            result['checks']['tp_denied_nonop'] = not any(
+                abs(x - 8.5) < 0.01 and abs(y - 100.0) < 0.01 and abs(z - 8.5) < 0.01
+                for x, y, z in result['tp_sync_positions'])
+
+        # Plugin commands (when plugins supplied)
+        if args.plugins:
+            plugin_cmds = [
+                ('plugin_demo', 'demo-plugin', 'DemoPlugin'),
+                ('plugin_demo_reload', 'demo-plugin reload',
+                 '配置已重载' if is_op else '权限'),
+                ('plugin_gradle', 'demo-gradle', 'DemoGradle'),
+            ]
+            if (out / 'plugins' / 'ListenerProbe.jar').exists():
+                plugin_cmds.append(('plugin_listener', 'lp-probe', 'LP_CMD'))
+            for label, cmdline, expect in plugin_cmds:
+                st = len(a.packets)
+                a.command(cmdline)
+                time.sleep(0.4)
+                texts = []
+                for p in a.packets[st:]:
+                    if p[0] in (0x77, 0x3F, 0x21):
+                        texts.extend(nbt_texts(p[1]))
+                joined = ' | '.join(texts)
+                result['checks']['cmd_' + label] = expect in joined
+                result['commands'][label] = {'ok': expect in joined, 'text': joined[:400]}
+
+        # Block place + break (creative).
+        # OP mode: /tp moved A to (8.5,100,8.5); a follow-up Move Player Pos confirms
+        # the server-side position (vanilla client does this on the next tick).
+        # Non-OP: /tp is denied, so place onto the ground near spawn at (0,-59,0).
+        if is_op:
+            a.move(8.5, 100.0, 8.5)
+            time.sleep(0.35)
+            place_hit = (8, 100, 8)
+            place_expect = (8, 101, 8)
+        else:
+            place_hit = (0, -60, 0)
+            place_expect = (0, -59, 0)
+        st = len(a.packets)
+        a.creative_slot(36, 1, item_id('STONE'))
+        time.sleep(0.4)
+        creative_resp = [p[0] for p in a.packets[st:] if p[0] in (0x12, 0x14, 0x6A, 0x67, 0x64)]
+        result['checks']['creative_slot_sync'] = bool(creative_resp)
+        result['creative_response_pids'] = creative_resp
+
+        st = len(a.packets)
+        a.use_item_on(*place_hit, 1, 1)  # face UP
+        time.sleep(0.5)
+        blocks = []
+        for p in a.packets[st:]:
+            if p[0] in (0x08, 0x52):
+                blocks.append((p[0], p[1].hex()))
+        result['place_responses'] = blocks
+        place_ok = any(p[0] == 0x08 and len(p[1]) > 8 for p in a.packets[st:])
+        result['checks']['place_block_update'] = place_ok
+        if place_ok:
+            # decode first 0x08: i64 pos + VarInt state
+            body = next(p[1] for p in a.packets[st:] if p[0] == 0x08)
+            x, y, z = unpack_block_pos(struct.unpack('>q', body[:8])[0])
+            state, _ = read_vi(body, 8)
+            result['placed_at'] = [x, y, z, state]
+            result['checks']['placed_at_expected'] = (x, y, z) == place_expect and state != 0
+            st = len(a.packets)
+            a.player_action(0, *place_expect, 1, 2)  # START_DESTROY_BLOCK (creative)
+            time.sleep(0.5)
+            ack = [p for p in a.packets[st:] if p[0] == 0x04]
+            brk = [p for p in a.packets[st:] if p[0] == 0x08]
+            result['break_responses'] = [(p[0], p[1].hex()) for p in a.packets[st:] if p[0] in (0x04, 0x08, 0x52)]
+            result['checks']['break_block_update'] = bool(brk)
+            result['checks']['break_ack'] = bool(ack)
+            if brk:
+                body = brk[0][1]
+                bx, by, bz = unpack_block_pos(struct.unpack('>q', body[:8])[0])
+                bstate, _ = read_vi(body, 8)
+                result['broken_at'] = [bx, by, bz, bstate]
+                result['checks']['broken_at_expected_air'] = (bx, by, bz) == place_expect and bstate == 0
+
+        # Container GUIs: chest / crafting table / furnace open, window type/slot count,
+        # close, and block cleanup.  (Furnace progress itself remains unimplemented.)
+        def container_round(label, item_name, place_seq, open_seq, expect_type, expect_slots, expect_title):
+            a.creative_slot(36, 1, item_id(item_name))
+            time.sleep(0.3)
+            st = len(a.packets)
+            a.use_item_on(*place_hit, 1, place_seq)
+            time.sleep(0.4)
+            placed = None
+            for p in a.packets[st:]:
+                if p[0] == 0x08:
+                    body = p[1]
+                    x, y, z = unpack_block_pos(struct.unpack('>q', body[:8])[0])
+                    state, _ = read_vi(body, 8)
+                    if (x, y, z) == place_expect and state != 0:
+                        placed = state
+                        break
+            st = len(a.packets)
+            a.use_item_on(*place_expect, 1, open_seq)
+            time.sleep(0.55)
+            openp = None
+            contentp = None
+            for p in a.packets[st:]:
+                if p[0] == 0x39 and openp is None:
+                    openp = p[1]
+                elif p[0] == 0x12 and contentp is None:
+                    contentp = p[1]
+            info = {'placed': bool(placed)}
+            if openp is not None:
+                wid, off = read_vi(openp)
+                wtype, off = read_vi(openp, off)
+                try:
+                    tlen, off = read_vi(openp, off)
+                    title = openp[off:off + tlen].decode('utf8', errors='replace')
+                except Exception:
+                    title = ''
+                info.update(window_id=wid, type=wtype, title=title)
+                if label == 'chest' and contentp is not None:
+                    # Click hotbar slot 0 (network slot 54): PICKUP, cursor predicted empty.
+                    cstate = read_vi(contentp)[0]
+                    cstate = read_vi(contentp, read_vi(contentp)[1])[0]
+                    st_click = len(a.packets)
+                    a.send(0x11, vi(wid) + vi(cstate) + struct.pack('>h', 54) + b'\x00'
+                           + vi(0) + vi(0) + b'\x00')
+                    time.sleep(0.45)
+                    info['click_pids'] = [p[0] for p in a.packets[st_click:]]
+                    result['checks']['chest_click_responded'] = any(
+                        pid in (0x14, 0x12) for pid in info['click_pids'])
+                a.container_close(wid)
+                time.sleep(0.25)
+            if contentp is not None:
+                wid, off = read_vi(contentp)
+                state, off = read_vi(contentp, off)
+                count, off = read_vi(contentp, off)
+                info.update(content_window=wid, state=state, slots=count)
+            info['type_ok'] = info.get('type') == expect_type
+            info['slots_ok'] = info.get('slots') == expect_slots
+            info['title_ok'] = expect_title in info.get('title', '')
+            result['checks']['gui_' + label] = (info['placed'] and info.get('type_ok', False)
+                                                and info.get('slots_ok', False))
+            result[label] = info
+            # Break the placed container so the next round starts from air.
+            if placed:
+                a.player_action(0, *place_expect, 1, place_seq + 50)
+                time.sleep(0.35)
+
+        container_round('chest', 'CHEST', 10, 11, 2, 63, 'container.chest')
+        container_round('crafting_table', 'CRAFTING_TABLE', 20, 21, 12, 46, 'container.crafting')
+        container_round('furnace', 'FURNACE', 30, 31, 14, 39, 'container.furnace')
+
+        # Additional built-in commands and explicit unimplemented-rule behavior (OP only).
+        if is_op:
+            for label, cmdline, expect in [
+                ('weather', 'weather clear', 'Set the weather to clear'),
+                ('difficulty_hard', 'difficulty hard', 'set to Hard'),
+                ('difficulty_normal', 'difficulty normal', 'set to Normal'),
+                ('gamerule_advance_time', 'gamerule advance_time true',
+                 'Gamerule advance_time is now set to: true'),
+                ('gamerule_keepinventory', 'gamerule keepInventory true',
+                 'No live executor'),
+                ('worldborder_get', 'worldborder get', 'The world border is currently'),
+                ('give_b', 'give ProbeB stone 1', 'Gave 1 stone to ProbeB'),
+                ('clear_b', 'clear ProbeB', 'Cleared the inventory of ProbeB'),
+                ('kill_b', 'kill ProbeB', 'Killed ProbeB'),
+            ]:
+                st = len(a.packets)
+                a.command(cmdline)
+                time.sleep(0.38)
+                texts = []
+                for p in a.packets[st:]:
+                    if p[0] in (0x77, 0x3F, 0x21):
+                        texts.extend(nbt_texts(p[1]))
+                joined = ' | '.join(texts)
+                print('CMD', label, 'expect=', expect, 'got=', joined[:180])
+                ok = expect in joined
+                result['checks']['cmd_' + label] = ok
+                result['commands'][label] = {'ok': ok, 'text': joined[:400]}
+
+        result['keepalive_answered'] = sum(1 for p in a.packets if p[0] == 0x2B)
+        result['bot_errors'] = {'a': a.error, 'b': b.error}
+        result['pid_counts_a'] = dict(collections.Counter(p[0] for p in a.packets))
+        result['pid_counts_b'] = dict(collections.Counter(p[0] for p in b.packets))
+    finally:
+        try:
+            if 'a' in locals():
+                a.close()
+            if 'b' in locals():
+                b.close()
+        except Exception:
+            pass
+        if args.seconds:
+            try:
+                proc.wait(timeout=args.seconds + 15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        result['host_exit'] = proc.returncode
+    failed = [k for k, v in result['checks'].items() if not v]
+    result['failed'] = failed
+    result['pass'] = not failed
+    (out / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf8')
+    print(json.dumps({k: v for k, v in result.items() if k != 'commands'}, ensure_ascii=False))
+    return 0 if not failed else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

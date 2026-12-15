@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "date": "2026-12-15",
+  "branch": "protocol-393-play-verifier",
+  "baseline_commit": "2763933",
+  "host_build": "build/lite-host/check39/final/mcchajian_host.exe",
+  "client_gui_used": false,
+  "scope": "functional completeness audit without full Minecraft client",
+  "overall": {
+    "vanilla_core_protocol": "usable_headless",
+    "vanilla_complete_survival": "incomplete",
+    "persistence": "pass",
+    "sample_bukkit_plugins": "usable",
+    "sample_fabric_forge_neoforge_mods": "usable_sample_only",
+    "real_heavy_fabric_mods": "not_usable",
+    "astrium_native_plugins": "usable_sample_matrix",
+    "astriumclient_mods": "pass_loader_matrix",
+    "target_arm64_1gib_64gb_100mods_20players": "not_validated"
+  },
+  "protocol_probes": {
+    "functional_probe_op": {
+      "checks": 45,
+      "failed": [],
+      "evidence": "build/functional-probe-listener/result.json"
+    },
+    "functional_probe_nonop": {
+      "checks": 36,
+      "failed": [],
+      "evidence": "build/functional-probe-nonop/result.json"
+    },
+    "persistence_probe": {
+      "checks": 9,
+      "failed": [],
+      "playerdata": {
+        "pos": [8.5, -59.0, 8.5],
+        "inventory": [
+          {"slot": 0, "id": "minecraft:redstone_block", "count": 1},
+          {"slot": 1, "id": "minecraft:iron_pickaxe", "count": 1}
+        ],
+        "playerGameType": 0
+      },
+      "world_hash": {
+        "before": "0x993B81BCC9028257",
+        "after": "0xD2F9AE6A1B5C8FE3"
+      },
+      "evidence": "build/persistence-probe/result.json"
+    }
+  },
+  "selftests": [
+    {"name": "net_selftest", "result": "PASS", "detail": "7/7 subitems", "evidence": "build/selftest-matrix/net2.log"},
+    {"name": "inventory", "result": "PASS", "detail": "90/90"},
+    {"name": "itemmeta", "result": "PASS", "detail": "88 passed / 0 failed", "evidence": "build/selftest-matrix/itemmeta2.log"},
+    {"name": "blockbehavior", "result": "PASS", "detail": "57/57", "evidence": "build/selftest-matrix/blockbehavior2.log"},
+    {"name": "recipe", "result": "PASS", "detail": "17/17, 1470 recipes"},
+    {"name": "command_execution", "result": "PASS", "detail": "37/37, 18 implemented / 86 known names"},
+    {"name": "command", "result": "PASS", "detail": "35/35"},
+    {"name": "boss", "result": "PASS", "detail": "34/34"},
+    {"name": "scoreboard", "result": "PASS", "detail": "70/70"},
+    {"name": "chat", "result": "PASS", "detail": "93/93"},
+    {"name": "message", "result": "PASS", "detail": "57/57"},
+    {"name": "scheduler", "result": "PASS", "detail": "18/18"},
+    {"name": "resourcepack", "result": "PASS", "detail": "23/23"},
+    {"name": "namespacedkey", "result": "PASS", "detail": "19/19"},
+    {"name": "permission", "result": "PASS", "detail": "54/54 after fixture fix"},
+    {"name": "tabtrim", "result": "PASS", "detail": "12/12"},
+    {"name": "mixin_standalone", "result": "PARTIAL", "detail": "25 checks PASS in case1/2; case3 harness error (native ShadowMemory requires host); not counted PASS"}
+  ],
+  "plugins": {
+    "sample": {"loaded": 3, "enabled": 3, "failed": 0, "evidence": "build/plugin-mod-current/plugins.log"},
+    "listener_probe": {
+      "enabled": true,
+      "events": ["PlayerJoinEvent", "AsyncPlayerChatEvent", "BlockPlaceEvent", "BlockBreakEvent"],
+      "config": "cfg-ok",
+      "command": "/lp-probe -> LP_CMD lp-probe args=0 marker=cfg-ok",
+      "permission_denied_nonop": "/demo-plugin reload",
+      "evidence": "build/functional-probe-listener/host.log"
+    }
+  },
+  "mods": {
+    "sample_matrix": {
+      "discovered": 5,
+      "skipped": 1,
+      "loaded": 4,
+      "initialized": 4,
+      "failed": 0,
+      "mixin_targets": 1,
+      "fabric_api_surface_classes": 42,
+      "fabric_hooks_bound": 10,
+      "forge_api_classes": 85,
+      "forge_minimal_api": 38,
+      "evidence": "build/plugin-mod-current/mods.log"
+    },
+    "heavy_fabric": {
+      "artifacts": 32,
+      "root_mods": 19,
+      "root_mods_loaded": 0,
+      "non_root_loaded": 20,
+      "failed_items": 75,
+      "mixin_targets": 0,
+      "peak_rss_mib": 125,
+      "root_cause": "fabricloader 0.16.9 declared; real 1.21.11 Fabric API/mod requirements >=0.17.3 (many >=0.18 / >=0.19)",
+      "evidence": "build/heavy-screen-current.log; build/heavy-pack/screen-csde1d84/large/screen.log"
+    },
+    "astriumclient": {
+      "tests": 14,
+      "passed": 14,
+      "evidence": "build/astrium-mods-test.log"
+    },
+    "astrium_native_sdk": {
+      "good_loaded": 2,
+      "mixed_good": 1,
+      "mixed_bad_rejected": 4,
+      "player_events": "7/7",
+      "evidence": "build/sdk-matrix/; build/sdk-player-events3.log"
+    }
+  },
+  "known_gaps": {
+    "commands": {"implemented_executors": 18, "known_names": 86, "placeholders": 68, "example": "/gamerule keepInventory true -> No live executor"},
+    "world": ["no dynamic terrain/structure generation", "no fluid simulation", "no natural mob spawning or AI", "preloaded --store-attach only"],
+    "redstone": ["wires/lamp/lever/button/torch/redstone_block supported", "10 documented exclusions: repeater/comparator logic+delay+latch, observer, piston, quasi-connectivity, full wall/step wire, fluid/light interaction, support drops, Bukkit redstone events, state-level light emission"],
+    "containers": ["chest/crafting/furnace GUIs open (2/63, 12/46, 14/39)", "chest click resyncs 0x12", "furnace tick UOE: no smelting/progress", "crafting end-to-end and chest content persistence not verified"],
+    "combat": ["basic player melee verified 20->19, Damage Event, Hurt Animation, knockback, EntityDamageEvent", "no mob AI/combat, armor/enchant/crit/fire/fall model"],
+    "bukkit_api": {"uoe_raw": 1178, "uoe_throw_sites": 1062, "top": ["McWorld", "McPlayer", "McServer", "McEntity", "McItem", "McBlock"]},
+    "target_validation": ["ARM64 1GiB/64GB eMMC not tested", "100 real mods not tested/usable", "20 real clients not tested", "Windows x64 loopback proxy only"]
+  },
+  "fixes_landed": [
+    "host.cpp shadow dispatch table include honors MC_SHADOW_DISPATCH_TABLE_OVERRIDE; run-player-events 7/7",
+    "run-player-events.ps1 dynamic player-slot bound assertion",
+    "PermissionSelfTest mapper group fixture default:true (matches documented semantics); 54/54",
+    "gap-audit allowlist: 5 command aliases registered; verify-gap PASS FAIL=0",
+    "new tools/server-bench/functional_probe.py, persistence_probe.py, bukkit-listener-probe fixture"
+  ]
+}
