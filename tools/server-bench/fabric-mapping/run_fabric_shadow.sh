@@ -147,7 +147,7 @@ def grab(name, pat):
     m = re.search(name + pat, head)
     return m.group(1) if m else '?'
 print(grab('MC_SHADOW_TABLE_FINGERPRINT', r'\s*=\s*0x([0-9A-Fa-f]+)ULL'),
-      grab('MC_SHADOW_TABLE_COUNT', r'\s+(\d+)u'),
+      grab('MC_SHADOW_TABLE_COUNT', r'\s*=\s*(\d+)u'),
       grab('MC_SHADOW_TABLE_LAYOUT_FINGERPRINT', r'\s*=\s*0x([0-9A-Fa-f]+)ULL'))
 PY
 )
