@@ -119,6 +119,10 @@ public final class MixinTransformer {
             // 每个注入点先暂存 hook，全部校验通过后才并入全局表 → 失败的注入点不留半截字节码。
             try {
                 validateShadows(application, classNode);
+                if (application.inlineSource != null && SpawnGroupWeaver.candidate(application.info(), application.inlineSource)) {
+                    SpawnGroupWeaver.apply(classNode, application.inlineSource);
+                    continue;
+                }
             } catch (MixinException e) {
                 if (!application.info().tolerant()) {
                     throw e;

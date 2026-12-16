@@ -680,6 +680,32 @@ public final class ShadowValuesProbe {
         }
     }
 
+    private static void spawnGroups() {
+        var groups = class_1311.values();
+        require(groups.length == 8 && groups[7] == class_1311.field_17715, "vanilla category count");
+        String[] names = {"monster", "creature", "ambient", "axolotls", "underground_water_creature",
+                "water_creature", "water_ambient", "misc"};
+        int[] caps = {70, 10, 15, 5, 5, 5, 20, -1};
+        Codec<class_1311> codec = class_1311.field_24655;
+        for (int i = 0; i < groups.length; ++i) {
+            var value = groups[i];
+            require(value.ordinal() == i && value.method_6133().equals(names[i]) && value.method_15434().equals(names[i])
+                    && value.method_6134() == caps[i] && value.method_6136() == (i != 0)
+                    && value.method_6135() == (i == 1 || i == 7) && value.method_27919() == (i == 6 ? 64 : 128)
+                    && value.method_27920() == 32, "spawn category " + i);
+            var name = new JsonPrimitive(names[i]);
+            var id = new JsonPrimitive(i);
+            require(codec.encodeStart(JsonOps.INSTANCE, value).getOrThrow().equals(name)
+                    && codec.parse(JsonOps.INSTANCE, name).getOrThrow() == value
+                    && codec.encodeStart(JsonOps.COMPRESSED, value).getOrThrow().equals(id)
+                    && codec.parse(JsonOps.COMPRESSED, id).getOrThrow() == value, "spawn codec " + i);
+        }
+        rejects(IllegalArgumentException.class, () -> class_1311.valueOf("FRIENDSANDFOES_GLARES"));
+        require(codec.parse(JsonOps.INSTANCE, new JsonPrimitive("friendsandfoes:glares")).error().isPresent()
+                && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(8)).error().isPresent()
+                && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(-1)).error().isPresent(), "no implicit extensions");
+    }
+
     private static void identityMaps() {
         var map = class_3513.method_37913(1);
         var sparse = new String("equal");
@@ -792,7 +818,7 @@ public final class ShadowValuesProbe {
 
     public static void check() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
         uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
-        identityMaps(); trackedData();
+        spawnGroups(); identityMaps(); trackedData();
         network(); properties(); records(); placement(); loot(); blockTypes(); registration();
         System.out.println("[shadow-values] PASS checks=" + checked);
     }

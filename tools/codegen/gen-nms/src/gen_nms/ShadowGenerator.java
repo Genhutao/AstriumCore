@@ -3163,6 +3163,8 @@ public final class ShadowGenerator {
 
         // ---- enum-bridged constants: declaration order == server ordinal order ----------------
         if (enumShell) {
+            boolean mobCategories = emitHierarchy && "net/minecraft/class_1311".equals(targetName)
+                    && "net/minecraft/world/entity/MobCategory".equals(c.canonicalName);
             for (int i = 0; i < enumConstants.size(); i++) {
                 if (i > 0) {
                     sb.append(", ");
@@ -3171,9 +3173,30 @@ public final class ShadowGenerator {
                     sb.append('\n').append(pad).append("    ");
                 }
                 sb.append(sanitizeIdent(enumConstants.get(i).name(ns)));
+                if (mobCategories) {
+                    // MobCategory 1.21.11: constructor shape is also the @Shadow contract
+                    // for extensions. Key by field, not by an assumed declaration order.
+                    sb.append(switch (enumConstants.get(i).name(ns)) {
+                        case "field_6302" -> "(\"monster\", 70, false, false, 128)";
+                        case "field_6294" -> "(\"creature\", 10, true, true, 128)";
+                        case "field_6303" -> "(\"ambient\", 15, true, false, 128)";
+                        case "field_34447" -> "(\"axolotls\", 5, true, false, 128)";
+                        case "field_30092" -> "(\"underground_water_creature\", 5, true, false, 128)";
+                        case "field_6300" -> "(\"water_creature\", 5, true, false, 128)";
+                        case "field_24460" -> "(\"water_ambient\", 20, true, false, 64)";
+                        case "field_17715" -> "(\"misc\", -1, true, true, 128)";
+                        default -> throw new IllegalStateException("unexpected MobCategory field: " + enumConstants.get(i).name(ns));
+                    });
+                }
                 stats.fields++;
             }
             sb.append(";\n\n");
+            if (mobCategories) {
+                sb.append(pad).append("    private class_1311(String name, int max, boolean friendly, boolean persistent, int distance) {\n");
+                sb.append(pad).append("        field_6304 = name; field_6297 = max; field_6298 = friendly; field_6295 = persistent;\n");
+                sb.append(pad).append("        field_24461 = 32; field_24462 = distance;\n");
+                sb.append(pad).append("    }\n");
+            }
             sb.append(pad).append("    /**\n");
             sb.append(pad).append("     * Restore an enum constant from its ordinal (the dispatch ABI\n");
             sb.append(pad).append("     * carries bridged enum values as int ordinals in both directions).\n");
@@ -3577,6 +3600,7 @@ public final class ShadowGenerator {
                 case "net/minecraft/class_2945.field_33378" -> "254";
                 case "net/minecraft/class_2943.field_48265", "net/minecraft/class_2943.field_48266" -> null;
                 case "net/minecraft/class_2379.field_48452" -> "net.minecraft.class_2943.field_13316.codec()";
+                case "net/minecraft/class_1311.field_24655" -> "net.minecraft.ShadowEnumValues.categoryCodec(values())";
                 case "net/minecraft/class_5242.field_24318" -> "new com.mojang.brigadier.exceptions.SimpleCommandExceptionType(new com.mojang.brigadier.LiteralMessage(\"argument.uuid.invalid\"))";
                 case "net/minecraft/class_5242.field_24319" -> "java.util.Arrays.asList(\"dd12be42-52a9-4a91-a8a1-11c01849e498\")";
                 case "net/minecraft/class_5242.field_24320" -> "java.util.regex.Pattern.compile(\"^([-A-Fa-f0-9]+)\")";

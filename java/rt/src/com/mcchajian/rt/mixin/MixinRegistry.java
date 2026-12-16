@@ -233,7 +233,8 @@ public final class MixinRegistry implements Closeable {
                 list = new ArrayList<MixinApplication>();
                 applications.put(target, list);
             }
-            list.add(new MixinApplication(mixinFqn, target, info));
+            list.add(new MixinApplication(mixinFqn, target, info,
+                    SpawnGroupWeaver.candidate(info, bytes) ? bytes : null));
         }
         mixins.add(info);
         // @Accessor/@Invoker：注册到全局表，供 ModClassLoader 改写调用方/混入类自身字节码。

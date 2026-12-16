@@ -1,8 +1,35 @@
 package net.minecraft;
 
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+
 /** 1.21.11 values indexed by the server jar's enum declaration order, not wire ID. */
 final class ShadowEnumValues {
     private ShadowEnumValues() {}
+
+    /** Capture after enum extensions, using the same name/ordinal split as StringRepresentable. */
+    static Codec<class_1311> categoryCodec(class_1311[] categories) {
+        var names = new java.util.HashMap<String, class_1311>();
+        for (var category : categories) {
+            if (names.put(category.method_15434(), category) != null) {
+                throw new IllegalArgumentException("duplicate spawn category: " + category.method_15434());
+            }
+        }
+        var text = Codec.stringResolver(class_1311::method_15434, names::get);
+        var ids = Codec.INT.comapFlatMap(id -> id >= 0 && id < categories.length
+                ? DataResult.success(categories[id])
+                : DataResult.<class_1311>error(() -> "Unknown spawn category id: " + id), class_1311::ordinal);
+        return new Codec<>() {
+            @Override public <T> DataResult<Pair<class_1311, T>> decode(DynamicOps<T> ops, T value) {
+                return (ops.compressMaps() ? ids : text).decode(ops, value);
+            }
+            @Override public <T> DataResult<T> encode(class_1311 value, DynamicOps<T> ops, T prefix) {
+                return (ops.compressMaps() ? ids : text).encode(value, ops, prefix);
+            }
+        };
+    }
 
     private static final String[] DIRECTIONS = {"down", "up", "north", "south", "west", "east"};
     private static final String[] AXES = {"x", "y", "z"};

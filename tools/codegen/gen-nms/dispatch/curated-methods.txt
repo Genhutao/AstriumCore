@@ -2163,3 +2163,12 @@ net/minecraft/network/VarLong#hasContinuationBit:(B)Z	java_native	expr:(arg0 & 1
 net/minecraft/network/VarLong#getByteSize:(J)I	java_native	stmts:int size = 1; while ((arg0 & ~127L) != 0) { ++size; arg0 >>>= 7; } return size;
 net/minecraft/network/VarLong#read:(Lio/netty/buffer/ByteBuf;)J	java_native	stmts:long value = 0L; for (int i = 0; ; ++i) { int b = arg0.readUnsignedByte(); if (i == 10) throw new RuntimeException("VarLong too big"); value |= (long)(b & 127) << (i * 7); if (b < 128) return value; }
 net/minecraft/network/VarLong#write:(Lio/netty/buffer/ByteBuf;J)Lio/netty/buffer/ByteBuf;	java_native	stmts:while ((arg1 & ~127L) != 0) { arg0.writeByte(((int)arg1 & 127) | 128); arg1 >>>= 7; } return arg0.writeByte((int)arg1);
+
+# MobCategory values may be extended in the loaded enum by an active mod.
+net/minecraft/world/entity/MobCategory#getName:()Ljava/lang/String;	java_native	expr:this.field_6304
+net/minecraft/world/entity/MobCategory#getSerializedName:()Ljava/lang/String;	java_native	expr:this.field_6304
+net/minecraft/world/entity/MobCategory#getMaxInstancesPerChunk:()I	java_native	expr:this.field_6297
+net/minecraft/world/entity/MobCategory#isFriendly:()Z	java_native	expr:this.field_6298
+net/minecraft/world/entity/MobCategory#isPersistent:()Z	java_native	expr:this.field_6295
+net/minecraft/world/entity/MobCategory#getDespawnDistance:()I	java_native	expr:this.field_24462
+net/minecraft/world/entity/MobCategory#getNoDespawnDistance:()I	java_native	expr:this.field_24461
