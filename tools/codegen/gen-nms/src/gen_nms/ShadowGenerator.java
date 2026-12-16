@@ -3192,7 +3192,12 @@ public final class ShadowGenerator {
             sb.append(pad).append("    }\n\n");
         }
 
-        if (emitHierarchy && "net/minecraft/class_2960".equals(targetName)
+        if (emitHierarchy && "net/minecraft/class_5242".equals(targetName)
+                && "net/minecraft/commands/arguments/UuidArgument".equals(c.canonicalName)) {
+            sb.append(pad).append("    @Override public java.util.UUID parse(com.mojang.brigadier.StringReader reader) throws com.mojang.brigadier.exceptions.CommandSyntaxException { return method_27644(reader); }\n");
+        } else if (emitHierarchy && "net/minecraft/class_9329".equals(targetName)) {
+            sb.append(pad).append("    @Override public boolean test(net.minecraft.class_9473 getter) { return method_57868(getter); }\n");
+        } else if (emitHierarchy && "net/minecraft/class_2960".equals(targetName)
                 && "net/minecraft/resources/Identifier".equals(c.canonicalName)) {
             sb.append(pad).append("    @Override public int compareTo(net.minecraft.class_2960 rhs) { return this.method_12833(rhs); }\n");
         } else if (emitHierarchy && targetName.startsWith("net/minecraft/class_")
@@ -3248,6 +3253,13 @@ public final class ShadowGenerator {
                 sb.append(pad).append("        setField_1217(this.field_1217 = com.google.common.collect.Sets.newIdentityHashSet());\n");
             } else if ("net/minecraft/class_9323$class_9324".equals(targetName)) {
                 sb.append(pad).append("        setField_49587(this.field_49587 = new it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap());\n");
+            } else if ("net/minecraft/class_9463$class_9464$class_9465".equals(targetName)) {
+                sb.append(pad).append("        setField_50148(this.field_50148 = (source, ignored) -> class_2315.method_10010(source, 0.7, new class_243(0, 0.1, 0)));\n");
+                sb.append(pad).append("        setField_50149(this.field_50149 = 6.0F);\n");
+                sb.append(pad).append("        setField_50150(this.field_50150 = 1.1F);\n");
+                sb.append(pad).append("        setField_50151(this.field_50151 = java.util.OptionalInt.empty());\n");
+            } else if ("net/minecraft/class_9329$class_9330".equals(targetName)) {
+                sb.append(pad).append("        setField_49599(this.field_49599 = new java.util.ArrayList());\n");
             } else if ("net/minecraft/class_9326$class_9327".equals(targetName)) {
                 sb.append(pad).append("        setField_49593(this.field_49593 = new it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap());\n");
             } else if ("net/minecraft/class_1792$class_1793".equals(targetName)) {
@@ -3291,6 +3303,18 @@ public final class ShadowGenerator {
                         sb.append(spec.paramTypes[ci]).append(" arg").append(ci);
                     }
                     sb.append(") {\n");
+                    // The short overloads delegate. Replaying only their direct putfields loses the hit and level.
+                    if ("net/minecraft/class_3965".equals(targetName) && spec.paramTypes.length < 6) {
+                        sb.append(pad).append("        this(false, arg0, arg1, arg2, arg3, ")
+                                .append(spec.paramTypes.length == 5 ? "arg4" : "false").append(");\n")
+                                .append(pad).append("    }\n\n");
+                        continue;
+                    }
+                    if ("net/minecraft/class_1838".equals(targetName) && spec.paramTypes.length == 3) {
+                        sb.append(pad).append("        this(arg0.method_73183(), arg0, arg1, arg0.method_5998(arg1), arg2);\n")
+                                .append(pad).append("    }\n\n");
+                        continue;
+                    }
                     sb.append(pad).append("        super(").append(instanceBytes)
                             .append(parentIntReal ? ", true" : "").append(");\n");
                     for (String assign : spec.assigns) {
@@ -3309,6 +3333,24 @@ public final class ShadowGenerator {
                         }
                     }
                     // These constructors derive fields and validate values, not just store arguments.
+                    switch (targetName) {
+                        case "net/minecraft/class_3965" -> sb.append(pad).append("        setField_1329(this.field_1329 = arg1);\n");
+                        case "net/minecraft/class_2965" -> {
+                            sb.append(pad).append("        if (!(arg0 instanceof class_9463 item)) throw new IllegalArgumentException(\"Expected ProjectileItem\");\n");
+                            sb.append(pad).append("        setField_50243(this.field_50243 = item);\n");
+                            sb.append(pad).append("        setField_50244(this.field_50244 = item.method_58653());\n");
+                        }
+                        case "net/minecraft/class_1914", "net/minecraft/class_9306",
+                             "net/minecraft/class_3853$class_4161", "net/minecraft/class_3853$class_4164",
+                             "net/minecraft/class_3853$class_4165", "net/minecraft/class_3853$class_4166" -> {
+                            sb.append(pad).append("        ShadowTrades.init(this");
+                            for (int i = 0; i < spec.paramTypes.length; ++i) sb.append(", arg").append(i);
+                            sb.append(");\n");
+                        }
+                        case "net/minecraft/class_9329" -> sb.append(pad).append("        setField_49598(this.field_49598 = java.util.List.copyOf(arg0));\n");
+                        case "net/minecraft/class_9298" -> sb.append(pad).append("        setComp_2416(this.comp_2416 = arg0);\n");
+                        case "net/minecraft/class_9298$class_8751" -> sb.append(pad).append("        setComp_1838(this.comp_1838 = arg0); setComp_1839(this.comp_1839 = arg1);\n");
+                    }
                     if ("net/minecraft/class_1799".equals(targetName) && "net/minecraft/world/item/ItemStack".equals(c.canonicalName)) {
                         int argc = spec.paramTypes.length;
                         boolean empty = "java.lang.Void".equals(spec.paramTypes[0]);
@@ -3514,6 +3556,30 @@ public final class ShadowGenerator {
                 }
             }
             final String codecInit = switch (targetName + "." + fname) {
+                case "net/minecraft/class_5242.field_24318" -> "new com.mojang.brigadier.exceptions.SimpleCommandExceptionType(new com.mojang.brigadier.LiteralMessage(\"argument.uuid.invalid\"))";
+                case "net/minecraft/class_5242.field_24319" -> "java.util.Arrays.asList(\"dd12be42-52a9-4a91-a8a1-11c01849e498\")";
+                case "net/minecraft/class_5242.field_24320" -> "java.util.regex.Pattern.compile(\"^([-A-Fa-f0-9]+)\")";
+                case "net/minecraft/class_9329.field_49597" -> "new net.minecraft.class_9329(java.util.List.of())";
+                case "net/minecraft/class_9298.field_49362" -> "new net.minecraft.class_9298(java.util.List.of())";
+                case "net/minecraft/class_9298.field_53798" -> "160";
+                case "net/minecraft/class_1646.field_18526" -> "com.google.common.collect.ImmutableMap.of(class_1802.field_8229, 4, class_1802.field_8567, 1, class_1802.field_8179, 1, class_1802.field_8186, 1)";
+                case "net/minecraft/class_1646.field_30602" -> "12";
+                case "net/minecraft/class_1794.field_8023" -> "net.minecraft.ShadowTilling.defaults()";
+                case "net/minecraft/class_2741.field_17586" -> "class_2758.method_11867(\"level\", 0, 8)";
+                case "net/minecraft/class_3962.field_17565" -> "class_2741.field_17586";
+                case "net/minecraft/class_3962.field_17566" -> "net.minecraft.ShadowCompost.defaults()";
+                case "net/minecraft/class_3962.field_31071" -> "8";
+                case "net/minecraft/class_3962.field_31072" -> "0";
+                case "net/minecraft/class_3962.field_31073" -> "7";
+                case "net/minecraft/class_2741.field_12525" -> "class_2754.method_11850(\"facing\", class_2350.class)";
+                case "net/minecraft/class_2741.field_12522" -> "class_2746.method_11825(\"triggered\")";
+                case "net/minecraft/class_2315.field_10918" -> "class_2741.field_12525";
+                case "net/minecraft/class_2315.field_10920" -> "class_2741.field_12522";
+                case "net/minecraft/class_2315.field_10919" -> "new java.util.IdentityHashMap<>()";
+                case "net/minecraft/class_9463$class_9464.field_50147" -> "class_9463.class_9464.method_58663().method_58664()";
+                case "net/minecraft/class_3853.field_17067" -> "net.minecraft.ShadowTradeTables.standard()";
+                case "net/minecraft/class_3853.field_45128" -> "net.minecraft.ShadowTradeTables.experimental()";
+                case "net/minecraft/class_3853.field_17724" -> "net.minecraft.ShadowTradeTables.wandering()";
                 case "net/minecraft/class_39.field_667" -> "net.minecraft.ShadowLootFields.LOCATIONS";
                 case "net/minecraft/class_39.field_600" -> "net.minecraft.ShadowLootFields.LOCATION_VIEW";
                 case "net/minecraft/class_173.field_1178" -> "net.minecraft.ShadowLootContexts.REGISTRY";
@@ -3688,13 +3754,15 @@ public final class ShadowGenerator {
             if (c.deprecated || m.deprecated) {
                 sb.append(pad).append("    ").append("@Deprecated\n");
             }
-            // Preserve this SAM: mods install real lambdas in the shared interaction maps.
-            boolean cauldronAction = isInterface && "net/minecraft/class_5620".equals(targetName)
-                    && "interact".equals(mname) && !m.isStatic;
+            // Preserve SAMs: mods install real factories in the gameplay tables.
+            boolean abstractAction = isInterface && !m.isStatic && (
+                    ("net/minecraft/class_5620".equals(targetName) && "interact".equals(mname)) ||
+                    ("net/minecraft/class_9463$class_9466".equals(targetName) && "getDispensePosition".equals(mname)) ||
+                    ("net/minecraft/class_3853$class_1652".equals(targetName) && "method_7246".equals(mname)));
             sb.append(pad).append("    public ");
             if (m.isStatic) {
                 sb.append("static ");
-            } else if (isInterface && !cauldronAction) {
+            } else if (isInterface && !abstractAction) {
                 sb.append("default ");
             }
             if (typeParams != null && !typeParams.isEmpty()) {
@@ -3712,11 +3780,17 @@ public final class ShadowGenerator {
                     sb.append(p).append(" arg").append(i);
                 }
             }
-            if (cauldronAction) {
+            if (abstractAction) {
                 sb.append(");\n");
                 continue;
             }
-            sb.append(") {\n");
+            sb.append("net/minecraft/class_5242".equals(targetName) && "method_27644".equals(mname)
+                    ? ") throws com.mojang.brigadier.exceptions.CommandSyntaxException {\n" : ") {\n");
+            // Block.defaultBlockState retains the owner. A mod block has no vanilla block index,
+            // so never round-trip its identity through the numeric fallback (which could become air).
+            if ("net/minecraft/class_4970$class_4971".equals(targetName) && "method_26204".equals(mname)) {
+                sb.append(pad).append("        if (this.field_24739 instanceof net.minecraft.class_2248 owner) return owner;\n");
+            }
             MethodDispatch dispatchInfo = methodDispatch == null ? null : methodDispatch.get(m.constName);
             if (dispatchInfo != null) {
                 // C category (or a curated A/B override): the body is one thin dispatch call into
@@ -4015,7 +4089,12 @@ public final class ShadowGenerator {
         }
         // Mappings omit JDK supertypes and compiler bridges. Preserve these contracts for
         // intermediary code using natural-order maps, the registry iterator and worldgen filters.
-        if (emitHierarchy && "net/minecraft/class_2960".equals(c.name(ns))
+        if (emitHierarchy && "net/minecraft/class_5242".equals(c.name(ns))
+                && "net/minecraft/commands/arguments/UuidArgument".equals(c.canonicalName)) {
+            implementsList.add("com.mojang.brigadier.arguments.ArgumentType<java.util.UUID>");
+        } else if (emitHierarchy && "net/minecraft/class_9329".equals(c.name(ns))) {
+            implementsList.add("java.util.function.Predicate<net.minecraft.class_9473>");
+        } else if (emitHierarchy && "net/minecraft/class_2960".equals(c.name(ns))
                 && "net/minecraft/resources/Identifier".equals(c.canonicalName)) {
             implementsList.add("java.lang.Comparable<net.minecraft.class_2960>");
         } else if (emitHierarchy && (("net/minecraft/class_2378".equals(c.name(ns))
@@ -5673,6 +5752,9 @@ public final class ShadowGenerator {
                 || "net/minecraft/core/HolderSet$Named".equals(cn)
                 || "net/minecraft/core/HolderSet$Direct".equals(cn)
                 || "net/minecraft/world/level/block/entity/BlockEntityType".equals(cn)
+                || "net/minecraft/world/phys/HitResult".equals(cn)
+                || "net/minecraft/world/phys/BlockHitResult".equals(cn)
+                || "net/minecraft/world/item/context/UseOnContext".equals(cn)
                 || "net/minecraft/world/phys/Vec3".equals(cn)
                 || "net/minecraft/world/entity/EntityType$Builder".equals(cn)
                 || "net/minecraft/core/component/DataComponentType$Builder$SimpleType".equals(cn)
@@ -5680,7 +5762,10 @@ public final class ShadowGenerator {
                 || "net/minecraft/world/level/storage/loot/entries/LootPoolEntryContainer".equals(cn)
                 || "net/minecraft/world/level/storage/loot/functions/SequenceFunction".equals(cn)) {
             setter = field.startsWith("field_") ? "setField_" + field.substring(6) : null;
-        } else if ("net/minecraft/world/item/equipment/ArmorMaterial".equals(cn)
+        } else if ("net/minecraft/core/dispenser/BlockSource".equals(cn)
+                || "net/minecraft/world/item/ProjectileItem$DispenseConfig".equals(cn)
+                || "net/minecraft/world/level/gameevent/GameEvent$Context".equals(cn)
+                || "net/minecraft/world/item/equipment/ArmorMaterial".equals(cn)
                 || "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData".equals(cn)
                 || "net/minecraft/world/level/storage/loot/entries/LootPoolEntryType".equals(cn)
                 || "net/minecraft/world/level/storage/loot/functions/LootItemFunctionType".equals(cn)

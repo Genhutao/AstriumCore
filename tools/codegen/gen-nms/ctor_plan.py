@@ -461,7 +461,10 @@ def main():
             if not ok:
                 skipped_ctors += 1
                 continue
-            if len(jtypes) == 0 or len(jtypes) > 8:
+            # MerchantOffer's full copy path has ten parameters, and the
+            # dual-input provider factory has nine. Keep the usual cap elsewhere.
+            limit = {'net/minecraft/class_1914': 10, 'net/minecraft/class_3853$class_4164': 9}.get(inter, 8)
+            if not 0 < len(jtypes) <= limit:
                 continue
             # Single-param (int)/(long) real ctors (e.g. ColorRGBA(int rgba), Weapon(int),
             # BlockPos(long packed)) are kept: the shadow generator disambiguates its own

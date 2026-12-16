@@ -121,6 +121,12 @@ fi
 "$PY" "$(winpath "$ROOT/tools/codegen/gen-nms/tooltip_order.py")" "$(winpath "$MERGED_TINY")" \
   "$(winpath "$SERVER_JAR")" "$OUT_ROOT_W/source-intermediary/net/minecraft/ShadowTooltipOrder.java"
 
+# Decode fixed-price listings and preserve positional boundaries for Fabric's append-only API.
+"$PY" -B "$(winpath "$ROOT/tools/codegen/gen-nms/trade_plan.py")" "$(winpath "$MERGED_TINY")" \
+  "$(winpath "$SERVER_JAR")" "$OUT_ROOT_W/source-intermediary/net/minecraft/ShadowTradeTables.java"
+"$PY" -B "$(winpath "$ROOT/tools/codegen/gen-nms/compost_plan.py")" "$(winpath "$MERGED_TINY")" \
+  "$(winpath "$SERVER_JAR")" "$OUT_ROOT_W/source-intermediary/net/minecraft/ShadowCompost.java"
+
 # ------------------------------------------------------------------ [4] javac full tree
 say "[4/6] javac full tree (4376 sources, --release 21)"
 "$PY" - "$OUT_ROOT_W" <<'PY'

@@ -59,9 +59,7 @@ TARGETS = {
     "net/minecraft/core/registries/BuiltInRegistries": ("shell", "Ljz;"),
     # BlockPos.ZERO (biomeswevegone BWGSandSet / worldgen helpers read it): origin pos shell.
     "net/minecraft/core/BlockPos": ("pos", None),
-    # DispenserBlock.DISPENSER_REGISTRY (fish-of-thieves reads it and calls registerBehavior):
-    # seed a real mutable Map (IdentityHashMap/HashMap) so Map.get/put never NPE.
-    "net/minecraft/world/level/block/DispenserBlock": ("map", "Ljava/util/Map;"),
+    # DispenserBlock uses a generated IdentityHashMap, shared by registration and reads.
 }
 
 # Registries.* (class_7924): static ResourceKey<Registry<T>> constants.  Real values are

@@ -1,8 +1,11 @@
 package com.mcchajian.rt.mod;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -129,7 +132,14 @@ public final class FabricLoaderBridge {
     }
 
     public static Path getConfigDir() {
-        return configDir;
+        // Fabric provides an existing directory on first access. Some mods open
+        // their JSON file directly, and never populate their settings if that fails.
+        final Path dir = configDir;
+        try {
+            return Files.isDirectory(dir) ? dir : Files.createDirectories(dir);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot create Fabric config directory: " + dir, e);
+        }
     }
 
     public static String getRawGameVersion() {

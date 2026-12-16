@@ -72,7 +72,7 @@ TARGETS = {
         'items': ['computercraft:disk', 'computercraft:pocket_computer_normal'],
         'entities': [],
         'commands': ['computercraft dump'],
-        'command_expect': {'computercraft dump': 'registered'},
+        'command_expect': {'computercraft dump': 'usable'},
         'command_tokens': ['computercraft'],
         'javadoc': 'CommandComputerCraft.register; normal computer, drive, disk and pocket computer',
     },

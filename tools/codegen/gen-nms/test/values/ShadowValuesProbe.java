@@ -452,8 +452,236 @@ public final class ShadowValuesProbe {
         require(maps.parse(JsonOps.INSTANCE, JsonParser.parseString("{\"minecraft:damage\":-1}")).error().isPresent(), "reject invalid damage");
     }
 
-    public static void check() {
-        vanillaValues(); interactions(); vibrations(); stacks();
+    private static void uuid() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        com.mojang.brigadier.arguments.ArgumentType<java.util.UUID> arg = class_5242.method_27643();
+        String text = "dd12be42-52a9-4a91-a8a1-11c01849e498";
+        require(arg.getExamples().contains(text), "UUID examples");
+        var id = java.util.UUID.fromString(text);
+        var reader = new com.mojang.brigadier.StringReader("x " + text.toUpperCase(java.util.Locale.ROOT) + " next");
+        reader.setCursor(2);
+        require(arg.parse(reader).equals(id) && reader.getRemaining().equals(" next"), "UUID reader cursor");
+        for (var bad : List.of("-", "0aa", "no", "")) {
+            var invalid = new com.mojang.brigadier.StringReader("x " + bad);
+            invalid.setCursor(2);
+            try { arg.parse(invalid); throw new AssertionError("invalid UUID accepted"); }
+            catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+                require(e.getCursor() == 2 && invalid.getCursor() == 2 && e.getInput().equals("x " + bad)
+                        && e.getType() == class_5242.field_24318, "UUID failure context");
+            }
+        }
+        var dispatcher = new com.mojang.brigadier.CommandDispatcher<Object>();
+        dispatcher.register(com.mojang.brigadier.builder.LiteralArgumentBuilder.literal("machine").then(
+                com.mojang.brigadier.builder.RequiredArgumentBuilder.argument("id", arg)
+                        .executes(ctx -> id.equals(class_5242.method_27645(ctx, "id")) ? 77 : -1)));
+        require(dispatcher.execute("machine " + text, new Object()) == 77, "Brigadier UUID dispatch");
+    }
+
+    private static void trades() {
+        var normal = class_3853.field_17067;
+        var experimental = class_3853.field_45128;
+        var wandering = class_3853.field_17724;
+        require(normal.size() == 13 && experimental.size() == 2 && wandering.size() == 3, "trade table sizes");
+        rejects(UnsupportedOperationException.class, () -> experimental.put(class_3852.field_17056, Map.of()));
+        var pools = new java.util.ArrayList<class_3853.class_1652[]>();
+        for (var table : List.of(normal, experimental)) {
+            for (Object profession : table.values()) {
+                var levels = (it.unimi.dsi.fastutil.ints.Int2ObjectMap)profession;
+                require(levels.size() == 5, "profession levels");
+                for (int i = 1; i <= 5; ++i) pools.add((class_3853.class_1652[])levels.get(i));
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            var pool = (org.apache.commons.lang3.tuple.Pair)wandering.get(i);
+            var entries = (class_3853.class_1652[])pool.getLeft();
+            require(entries.length == new int[]{6,15,73}[i] && pool.getRight().equals(i == 2 ? 5 : 2), "trader pool " + i);
+            pools.add(entries);
+        }
+        int fixed = 0, dynamic = 0;
+        for (var pool : pools) for (var listing : pool) {
+            class_1914 o;
+            try { o = listing.method_7246(null, null, null); }
+            catch (UnsupportedOperationException e) {
+                if (!e.getMessage().startsWith("Dynamic trade not implemented: ")) throw e;
+                ++dynamic;
+                continue;
+            }
+            var a = o.method_19272();
+            var b = o.method_8247().method_7972();
+            require(!a.method_7960() && !o.method_8250().method_7960() && o.method_8248() > 0
+                    && o.method_16953(a, b) && a.method_7960() && b.method_7960(), "fixed quote " + fixed);
+            ++fixed;
+        }
+        require(fixed == 349 && dynamic == 111, "unresolved dynamic listings must not quote");
+        var farmer = (it.unimi.dsi.fastutil.ints.Int2ObjectMap)normal.get(class_3852.field_17056);
+        var level1 = (class_3853.class_1652[])farmer.get(1);
+        var wheat = level1[0].method_7246(null, null, null);
+        var empty = class_1799.field_8037;
+        var emerald = class_1802.field_8687;
+        require(level1.length == 5 && wheat.method_8246().method_7909() == class_1802.field_8861
+                && wheat.method_8246().method_7947() == 20 && wheat.method_8248() == 16 && wheat.method_19279() == 2
+                && wheat.method_8250().method_7909() == emerald && wheat.method_8256(), "20 wheat for emerald");
+        var tooFew = new class_1799(class_1802.field_8861, 19);
+        require(!wheat.method_16953(tooFew, empty) && tooFew.method_7947() == 19, "no partial payment");
+        tooFew.method_7933(2);
+        require(!wheat.method_16953(tooFew, new class_1799(emerald)) && tooFew.method_7947() == 21, "reject extra input");
+        require(wheat.method_16953(tooFew, empty) && tooFew.method_7947() == 1 && wheat.method_8249() == 0, "take != increaseUses");
+        wheat.method_8244();
+        require(wheat.method_8249() == 1 && wheat.getField_9147() == 1 && wheat.method_21834(), "uses and shadow slot");
+        wheat.method_8254(); wheat.method_19274();
+        require(wheat.method_8255() && wheat.method_21725() == 16 && wheat.method_19272().method_7947() == 36, "demand");
+        wheat.method_19273(-200);
+        require(wheat.method_19272().method_7947() == 1 && wheat.method_8246().method_7947() == 20, "price floor");
+        wheat.method_8245(400);
+        require(wheat.method_19272().method_7947() == 64, "price cap");
+        var copy = wheat.method_53881(); copy.method_8250().method_7939(0); copy.method_19275(); copy.method_19276();
+        require(wheat.method_19277() == 200 && wheat.method_8255() && !wheat.method_8250().method_7960()
+                && !copy.method_21834() && copy.method_19277() == 0 && copy.method_21725() == 16, "independent copy");
+        var bread = level1[4].method_7246(null, null, null);
+        require(bread.method_8250().method_7909() == class_1802.field_8229 && bread.method_18019().method_7947() == 6, "bread output");
+        var stews = (class_3853.class_1652[])farmer.get(4);
+        for (int i = 1; i <= 6; i++) {
+            var stew = stews[i].method_7246(null, null, null).method_18019();
+            var effects = (class_9298)stew.method_58694(class_9334.field_49652);
+            var entry = (class_9298.class_8751)effects.comp_2416().get(0);
+            require(stew.method_7909() == class_1802.field_8766 && entry.comp_1838() != null
+                    && entry.comp_1839() == new int[]{100,160,140,120,280,7}[i-1], "stew effect " + i);
+        }
+        var damage = class_9334.field_49629;
+        var builder = class_9329.method_57862().method_57872(damage, 3);
+        rejects(IllegalArgumentException.class, () -> builder.method_57872(damage, 4));
+        var predicate = builder.method_57871();
+        builder.method_57872(class_9334.field_50071, 12);
+        require(predicate.equals(class_9329.method_66877(damage, 3)) && !predicate.method_57867(), "frozen exact predicate");
+        var cost = new class_9306(class_1802.field_8861, 2).method_57554(b -> ((class_9329.class_9330)b).method_57872(damage, 3));
+        var two = new class_1914(new class_9306(emerald), Optional.of(cost), new class_1799(class_1802.field_8229, 3), 6, 5, 0.05F);
+        var a = new class_1799(emerald, 2); var b = cost.comp_2427().method_7972();
+        require(b.method_58694(damage).equals(3) && predicate.test(b) && cost.getComp_2425() == 2, "component patch");
+        b.method_57379(damage, 4);
+        require(!two.method_16953(a, b) && a.method_7947() == 2 && b.method_7947() == 2, "reject wrong secondary component");
+        b.method_57379(damage, 3);
+        require(two.method_16953(a, b) && a.method_7947() == 1 && b.method_7960(), "two-input take");
+    }
+
+    private static final class ActionObserver extends class_1937 {
+        final class_2338 pos = new class_2338(-7, 64, 9);
+        class_2680 above;
+        class_2680 result;
+        int events;
+        @Override public class_2680 method_8320(class_2338 where) {
+            require(where.method_10263() == -7 && where.method_10264() == 65 && where.method_10260() == 9, "air above");
+            return above;
+        }
+        @Override public boolean method_8652(class_2338 p, class_2680 target, int flags) {
+            require(p == pos && flags == 11, "tilling update flags/pos");
+            result = target;
+            return true;
+        }
+        @Override public void method_43276(class_6880 event, class_2338 p, class_5712.class_7397 ctx) {
+            require(event != null && event == class_5712.field_28733 && p == pos && ctx.comp_713() == null
+                    && ctx.comp_714() == result && ctx.getComp_714() == result, "tilling event context");
+            ++events;
+        }
+    }
+
+    private static void farming() {
+        var foods = class_1646.field_18526;
+        require(foods.equals(Map.of(class_1802.field_8229, 4, class_1802.field_8567, 1,
+                class_1802.field_8179, 1, class_1802.field_8186, 1)) && class_1646.field_30602 == 12, "vanilla food points");
+        rejects(UnsupportedOperationException.class, () -> foods.put(class_1802.field_8687, 1));
+        var compost = class_3962.field_17566;
+        require(compost.size() == 115 && compost.defaultReturnValue() == -1F && compost.getFloat(class_1802.field_8687) == -1F,
+                "compost defaults");
+        var chances = new java.util.HashMap<Float, Integer>();
+        for (Object value : compost.values()) chances.merge((Float)value, 1, Integer::sum);
+        require(chances.equals(Map.of(0.3F, 45, 0.5F, 11, 0.65F, 46, 0.85F, 11, 1F, 2)), "compost histogram");
+        require(compost.getFloat(class_1802.field_8317) == 0.3F && compost.getFloat(class_1802.field_8229) == 0.85F
+                && compost.getFloat(class_1802.field_8741) == 1F, "compost vanilla prices");
+        var custom = new class_1792();
+        class_3962.method_17753(0.2F, custom);
+        compost.removeFloat(class_1802.field_8741);
+        class_3962.method_17758();
+        require(compost.getFloat(class_1802.field_8741) == 1F && compost.removeFloat(custom) == 0.2F, "compost re-bootstrap");
+        require(class_3962.field_17565 == class_2741.field_17586 && class_3962.field_17565.method_11898().size() == 9,
+                "compost levels");
+        var cost = new class_9306(class_1802.field_8861, 2);
+        var same = new class_9306(cost.comp_2424(), 2, cost.comp_2426(), cost.comp_2427());
+        require(cost.equals(same) && same.equals(cost) && cost.hashCode() == same.hashCode()
+                && cost.toString().contains("count=2") && !cost.equals(new class_9306(cost.comp_2424(), 2, cost.comp_2426())),
+                "cost record includes prototype identity");
+        var world = new ActionObserver();
+        var loc = new class_243(-6.5, 65, 9.5);
+        var hit = new class_3965(loc, class_2350.field_11036, world.pos, true);
+        var down = hit.method_17779(class_2350.field_11033);
+        var miss = class_3965.method_17778(loc, class_2350.field_11033, world.pos).method_62876();
+        require(miss.method_17783() == class_239.class_240.field_1333 && miss.method_62877() && !miss.method_17781()
+                && hit.method_17783() == class_239.class_240.field_1332 && !hit.method_62877() && down.method_17781()
+                && hit.method_29328(world.pos.method_10084()).method_17777().method_10264() == 65, "hit copies");
+        var stack = new class_1799(custom);
+        var upCtx = new class_1838(world, null, class_1268.field_5808, stack, hit);
+        var downCtx = new class_1838(world, null, class_1268.field_5808, stack, down);
+        require(upCtx.method_17698() == loc && upCtx.method_20287() == class_1268.field_5808 && upCtx.method_17699()
+                && upCtx.method_8041() == stack && upCtx.getField_17543() == hit && hit.getField_1329() == loc, "use context");
+        var actions = class_1794.field_8023;
+        require(actions.size() == 5, "vanilla tillables");
+        for (var soil : List.of(class_2246.field_10219, class_2246.field_10194, class_2246.field_10566,
+                class_2246.field_10253, class_2246.field_28685)) {
+            var pair = (com.mojang.datafixers.util.Pair<java.util.function.Predicate<class_1838>,
+                    java.util.function.Consumer<class_1838>>)actions.get(soil);
+            boolean rooted = soil == class_2246.field_28685;
+            world.above = class_2246.field_10566.method_9564();
+            require(pair.getFirst().test(upCtx) == rooted && pair.getFirst().test(downCtx) == rooted, "obstructed tilling");
+            for (var air : List.of(class_2246.field_10124, class_2246.field_10243, class_2246.field_10543)) {
+                world.above = air.method_9564();
+                require(pair.getFirst().test(upCtx) && pair.getFirst().test(downCtx) == rooted, "tilling face");
+            }
+            if (!rooted) {
+                world.result = null;
+                pair.getSecond().accept(upCtx);
+                require(world.result.method_26204() == (soil == class_2246.field_10253 ? class_2246.field_10566 : class_2246.field_10362),
+                        "tilling target");
+            }
+        }
+        require(world.events == 4, "block change count");
+    }
+
+    private static final class Projectile extends class_1792 implements class_9463 {
+        final class_9464 config = class_9464.method_58663().method_58665(2.5F).method_58669(0.8F)
+                .method_58666(1002).method_58667((source, face) -> source.method_53906()).method_58664();
+        @Override public class_9464 method_58653() { return config; }
+    }
+
+    private static void dispenser() {
+        var config = class_9463.class_9464.field_50147;
+        require(config.comp_2545() == 6F && config.comp_2546() == 1.1F && config.comp_2547().isEmpty(), "default dispense");
+        var projectile = new Projectile();
+        var notProjectile = new class_1792();
+        rejects(IllegalArgumentException.class, () -> class_2315.method_58681(notProjectile));
+        require(!class_2315.field_10919.containsKey(notProjectile), "bad registration must not publish");
+        class_2315.method_58681(projectile);
+        var behavior = (class_2965)class_2315.field_10919.get(projectile);
+        var custom = behavior.getField_50244();
+        require(behavior.getField_50243() == projectile && custom == projectile.config && custom.comp_2545() == 2.5F
+                && custom.comp_2546() == 0.8F && custom.comp_2547().orElseThrow() == 1002, "projectile override");
+        var pos = new class_2338(-5, 62, 16);
+        var state = new class_2680();
+        var source = new class_2342(null, pos, state, null);
+        rejects(IllegalArgumentException.class, () -> state.method_11654(class_2315.field_10918));
+        state.setField_24738(state.field_24738 = new it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap());
+        int[][] axes = {{0,-1,0}, {0,1,0}, {0,0,-1}, {0,0,1}, {-1,0,0}, {1,0,0}};
+        for (var dir : class_2350.values()) {
+            int[] normal = axes[dir.ordinal()];
+            state.field_24738.put(class_2315.field_10918, dir);
+            var v = config.comp_2544().getDispensePosition(source, dir);
+            var c = custom.comp_2544().getDispensePosition(source, dir);
+            require(Math.abs(v.method_10216() - (-4.5 + normal[0] * 0.7)) < 1e-10
+                    && Math.abs(v.method_10214() - (62.6 + normal[1] * 0.7)) < 1e-10
+                    && Math.abs(v.method_10215() - (16.5 + normal[2] * 0.7)) < 1e-10
+                    && c.method_10216() == -4.5 && c.method_10214() == 62.5 && c.method_10215() == 16.5, "face " + dir.ordinal());
+        }
+    }
+
+    public static void check() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
         network(); properties(); records(); placement(); loot(); blockTypes(); registration();
         System.out.println("[shadow-values] PASS checks=" + checked);
     }
