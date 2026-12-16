@@ -982,12 +982,27 @@ Status update_entity(const Edit& edit, Entry& next) {
     return Status::ok;
 }
 
-}  // namespace
+// 仅沿 type 指向的方向查找，不扫描周围的同名方块。left 顺时针找 right；
+// right 逆时针找 left。相邻 single、同侧、异向、异类和未加载的邻块都不拼接。
+ChestLayout chest_layout_locked(const mc_chunk_store* store, Position pos, Kind kind) {
+    if ((kind != Kind::chest && kind != Kind::trapped_chest) || !loaded(store, pos)) return {};
+    const auto state = mc_store_get(store, pos.x, pos.y, pos.z);
+    if (kind_of_state(state) != kind) return {};
+    const ChestLayout single{kind, pos, std::nullopt};
+    const bool left = state_prop_is(state, "type", "left");
+    if (!left && !state_prop_is(state, "type", "right")) return single;
+    int dx, dy, dz;
+    if (!facing_delta(state, &dx, &dy, &dz) || dy != 0) return single;
+    const Position partner{pos.x + (left ? -dz : dz), pos.y, pos.z + (left ? dx : -dx)};
+    if (!loaded(store, partner)) return single;
+    const auto other = mc_store_get(store, partner.x, partner.y, partner.z);
+    int ox, oy, oz;
+    if (kind_of_state(other) != kind || !state_prop_is(other, "type", left ? "right" : "left") ||
+        !facing_delta(other, &ox, &oy, &oz) || ox != dx || oy != dy || oz != dz) return single;
+    return left ? ChestLayout{kind, partner, pos} : ChestLayout{kind, pos, partner};
+}
 
-Status read(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out) {
-    out = {};
-    if (!loaded(store, pos) || entity_id(kind) == nullptr) return Status::invalid;
-    std::lock_guard guard(repository_mutex);
+Status read_locked(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out) {
     if (kind_of_state(mc_store_get(store, pos.x, pos.y, pos.z)) != kind) return Status::stale;
     auto& entries = repository[store][chunk_of(pos)];
     auto it = entries.find(pos);
@@ -998,14 +1013,7 @@ Status read(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out)
     return it->second.status;
 }
 
-Status commit(const mc_chunk_store* store, Position pos, Revision expected,
-              std::span<const SlotEdit> slots, const FurnaceTimers* timers) {
-    const Edit edit{pos, expected, slots, timers};
-    return commit_many(store, std::span(&edit, 1));
-}
-
-Status commit_many(const mc_chunk_store* store, std::span<const Edit> edits) {
-    std::lock_guard guard(repository_mutex);
+Status commit_many_locked(const mc_chunk_store* store, std::span<const Edit> edits) {
     std::set<Position> seen;
     struct Candidate {
         Position position;
@@ -1043,6 +1051,79 @@ Status commit_many(const mc_chunk_store* store, std::span<const Edit> edits) {
     mc::worldsave::mark_dirty_chunks(dirty_chunks);
     for (auto& candidate : candidates) *candidate.current = std::move(candidate.next);
     return Status::ok;
+}
+
+}  // namespace
+
+Status read(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out) {
+    out = {};
+    if (!loaded(store, pos) || entity_id(kind) == nullptr) return Status::invalid;
+    std::lock_guard guard(repository_mutex);
+    return read_locked(store, pos, kind, out);
+}
+
+Status commit(const mc_chunk_store* store, Position pos, Revision expected,
+              std::span<const SlotEdit> slots, const FurnaceTimers* timers) {
+    const Edit edit{pos, expected, slots, timers};
+    return commit_many(store, std::span(&edit, 1));
+}
+
+Status commit_many(const mc_chunk_store* store, std::span<const Edit> edits) {
+    std::lock_guard guard(repository_mutex);
+    return commit_many_locked(store, edits);
+}
+
+Status read_chest(const mc_chunk_store* store, Position hit, Kind kind, ChestBinding& binding,
+                  Snapshot& first, std::optional<Snapshot>& second) {
+    binding = {};
+    second.reset();
+    std::lock_guard guard(repository_mutex);
+    const auto layout = chest_layout_locked(store, hit, kind);
+    if (layout.kind == Kind::none) return Status::stale;
+    auto status = read_locked(store, layout.first, kind, first);
+    if (status != Status::ok) return status;
+    if (layout.second) {
+        status = read_locked(store, *layout.second, kind, second.emplace());
+        if (status != Status::ok) return status;
+    }
+    binding = {layout, {first.incarnation, second ? second->incarnation : 0},
+                       {first.revision, second ? second->revision : 0}};
+    return Status::ok;
+}
+
+bool chest_current(const mc_chunk_store* store, const ChestBinding& binding) {
+    std::lock_guard guard(repository_mutex);
+    const auto& layout = binding.layout;
+    if (layout.kind == Kind::none || chest_layout_locked(store, layout.first, layout.kind) != layout)
+        return false;
+    const auto matches = [&](Position pos, int i) {
+        const Entry* entry = find_entry(store, pos);
+        return entry && entry->status == Status::ok &&
+               entry->snapshot.incarnation == binding.incarnations[i] &&
+               entry->snapshot.revision == binding.revisions[i];
+    };
+    return matches(layout.first, 0) && (!layout.second || matches(*layout.second, 1));
+}
+
+Status commit_chest(const mc_chunk_store* store, const ChestBinding& binding,
+                    std::span<SlotEdit> slots) {
+    const auto& layout = binding.layout;
+    const int count = layout.second ? 2 * kMaxSlots : kMaxSlots;
+    for (const auto& edit : slots) {
+        if (edit.slot < 0 || edit.slot >= count) return Status::invalid;
+    }
+    const auto split = std::partition(slots.begin(), slots.end(),
+        [](const SlotEdit& edit) { return edit.slot < kMaxSlots; });
+    const auto n = static_cast<std::size_t>(split - slots.begin());
+    for (auto& edit : slots.subspan(n)) edit.slot -= kMaxSlots;
+    const Edit edits[] = {{layout.first, binding.revisions[0], slots.first(n)},
+                          {layout.second.value_or(Position{}), binding.revisions[1], slots.subspan(n)}};
+    // 属性变更未必使实体换代，必须在发布两半的同一把锁内再检查连接关系。
+    // revision 由仓库全局单调分配，替换同类型实体也不能复用旧 revision。
+    std::lock_guard guard(repository_mutex);
+    if (layout.kind == Kind::none || chest_layout_locked(store, layout.first, layout.kind) != layout)
+        return Status::stale;
+    return commit_many_locked(store, std::span(edits).first(layout.second ? 2 : 1));
 }
 
 Kind kind_of_state(std::uint32_t state) {

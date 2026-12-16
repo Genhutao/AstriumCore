@@ -1326,6 +1326,23 @@ struct StonecutterWindow {
     int selected = -1;
 };
 
+// 菜单可跨两个实体，但实体的 NBT 槽号仍是各自的 0..26。所有 Java 源槽、
+// 组件身份和线上菜单地址使用同一套平铺索引，直至提交时才切分。
+static_assert(container_slots::kMaxTopSlots == 2 * mc::containers::kMaxSlots);
+struct StoredWindow {
+    mc::containers::Snapshot storage;
+    std::optional<mc::containers::Snapshot> second;
+    mc::containers::ChestBinding chest;
+    container_slots::Snapshot descriptors;
+    std::array<std::vector<std::uint8_t>, container_slots::kMaxTopSlots> patches;
+
+    int top_count() const { return storage.slot_count + (second ? second->slot_count : 0); }
+    const mc::containers::Stack& top(int index) const {
+        return index < storage.slot_count ? storage.slots[index]
+                                          : second->slots[index - storage.slot_count];
+    }
+};
+
 struct InventoryClickRequest {
     int entity_id = 0;
     mc::containers::Stack* cursor = nullptr;
@@ -1334,10 +1351,10 @@ struct InventoryClickRequest {
     StonecutterWindow* cutter = nullptr;
     std::unique_ptr<mc_itemdrop_batch> next_input_drop;
     std::unique_ptr<mc_itemdrop_batch> overflow_drop;
-    const mc::containers::Snapshot* storage = nullptr;
+    const StoredWindow* view = nullptr;
     const mc_chunk_store* store = nullptr;
     mc::containers::Position position{};
-    std::optional<std::array<mc::containers::SlotEdit, mc::containers::kMaxSlots>> slot_edits;
+    std::optional<std::array<mc::containers::SlotEdit, container_slots::kMaxTopSlots>> slot_edits;
     std::size_t slot_edit_count = 0;
     container_slots::Snapshot snapshot;
     container_slots::Click click;
@@ -1367,7 +1384,8 @@ bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
         if (change.after.empty()) return true;
         const auto source = change.after_source;
         if (source.owner == container_slots::Owner::top) {
-            target = request.storage->slots[source.index];
+            if (!request.view || source.index < 0 || source.index >= request.view->top_count()) return false;
+            target = request.view->top(source.index);
         } else if (source.owner == container_slots::Owner::cursor && request.cursor) {
             target = *request.cursor;
         } else if (source.owner == container_slots::Owner::player) {
@@ -1440,13 +1458,13 @@ jboolean JNICALL prepare_inventory_click(JNIEnv* env, jclass, jlong token, jint 
 jbyteArray JNICALL read_inventory_click_top_payload(JNIEnv* env, jclass, jlong token,
                                                        jint source_slot, jint item_id, jint identity) {
     const auto* request = current_inventory_click(token);
-    if (request == nullptr || !request->ready || request->committed || request->storage == nullptr ||
-        source_slot < -1 || source_slot >= request->storage->slot_count ||
+    if (request == nullptr || !request->ready || request->committed || request->view == nullptr ||
+        source_slot < -1 || source_slot >= request->view->top_count() ||
         (source_slot == -1 && !request->cursor)) return nullptr;
     const auto& descriptor = source_slot == -1 ? request->snapshot.cursor : request->snapshot.top[source_slot];
     if (descriptor.item_id != item_id || descriptor.count <= 0 || identity <= 0 ||
         descriptor.component_identity != static_cast<std::uint64_t>(identity)) return nullptr;
-    const auto& payload = source_slot == -1 ? request->cursor->payload : request->storage->slots[source_slot].payload;
+    const auto& payload = source_slot == -1 ? request->cursor->payload : request->view->top(source_slot).payload;
     if (payload.empty() || payload.size() > 2 * 1024 * 1024) return nullptr;
     const auto size = static_cast<jsize>(payload.size());
     const auto result = env->NewByteArray(size);
@@ -1473,11 +1491,15 @@ jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
             cutter.input_drop = std::move(request->next_input_drop);
         }
         if (request->overflow_drop) request->overflow_drop->publish();
-    } else if (request->storage && request->commit_storage) {
+    } else if (request->view && request->commit_storage) {
+        const auto& chest = request->view->chest;
         try {
-            if (mc::containers::commit(request->store, request->position, request->storage->revision,
-                    std::span(*request->slot_edits).first(request->slot_edit_count)) !=
-                mc::containers::Status::ok) return JNI_FALSE;
+            const auto edits = std::span(*request->slot_edits).first(request->slot_edit_count);
+            const auto status = chest.layout.kind != mc::containers::Kind::none
+                ? mc::containers::commit_chest(request->store, chest, edits)
+                : mc::containers::commit(request->store, request->position,
+                                         request->view->storage.revision, edits);
+            if (status != mc::containers::Status::ok) return JNI_FALSE;
         } catch (const std::exception& e) {
             log_net_hot("container click commit failed: %s", e.what());
             return JNI_FALSE;
@@ -1487,6 +1509,10 @@ jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
         // connection thread; queue for the tick thread's pump.
         mc_redstone_queue_container_change(request->position.x, request->position.y,
                                            request->position.z);
+        if (chest.layout.second) {
+            const auto& other = request->position == chest.layout.first ? *chest.layout.second : chest.layout.first;
+            mc_redstone_queue_container_change(other.x, other.y, other.z);
+        }
     }
     request->committed = true;
     return JNI_TRUE;
@@ -9916,12 +9942,6 @@ void build_container_window_slots(const mc::net::PlayInventoryItem* inv,
 }
 
 // ---------------------------------------------------------------------------
-struct StoredWindow {
-    mc::containers::Snapshot storage;
-    container_slots::Snapshot descriptors;
-    std::array<std::vector<std::uint8_t>, mc::containers::kMaxSlots> patches;
-};
-
 struct PlayRuntime {
     mc::net::PlayKeepAlive keep_alive;
     mc::net::PlayClientInformation client_information;
@@ -9954,6 +9974,7 @@ struct PlayRuntime {
     mc::containers::Kind stored_window_kind = mc::containers::Kind::none;
     mc::containers::Revision stored_window_incarnation = 0;
     mc::containers::Revision stored_window_revision = 0;
+    mc::containers::ChestBinding chest_binding;
     // Crafting table has no block entity: its 10 top slots (result + 3x3 grid) live
     // in the connection-local window state; recipe matching is native (crafting_rules).
     bool stored_crafting_window = false;
@@ -10593,17 +10614,8 @@ std::int32_t refresh_runtime_gamemode(PlayRuntime& runtime, std::uint64_t conn_i
     return runtime.gamemode;
 }
 
-/**
- * A3：打开箱子 GUI（Open Window 0x39 + Window Items 0x12 + Block Action 0x07）。
- *
- * <p>槽序（1.21.11 ChestMenu / Paper 抓包实测）：窗口 0..26 = 箱子容器槽（本轮
- * 空）、27..53 = 玩家主背包（本地槽 9..35）、54..62 = 快捷栏（本地槽 0..8，
- * 抓包里 slot54 = 创造栏 stone x64）。容器槽内容为 0（本运行时不持久化箱子物品）。
- *
- * @return true = 三个包已写出；false = 背包桥未就绪/发送失败（调用方仍然消费
- *         本次右键、不放块 —— 绝不因为 GUI 失败退化成"在箱子上放方块"）。
- */
-// Encode allocated, server-owned snapshots outside the repository lock.
+// 仓库锁外编码独立快照。双箱窗口 0..26 = RIGHT、27..53 = LEFT，
+// 54..80 = 主背包、81..89 = 快捷栏；其他窗口继续采用自身的容器槽数。
 bool encode_stored_window(StoredWindow& view) {
     if (!inventory_jni_ensure()) return false;
     auto& jni = inventory_jni();
@@ -10645,15 +10657,16 @@ bool encode_stored_window(StoredWindow& view) {
             descriptors.menu = container_slots::MenuKind::chest;
         }
     }
-    descriptors.top_count = view.storage.slot_count;
+    descriptors.top_count = view.top_count();
+    if (descriptors.top_count < 0 || descriptors.top_count > container_slots::kMaxTopSlots) return false;
     // Reset cached top descriptors/patches: an emptied slot must not keep the previous
     // stack in descriptors.top (otherwise the resync frame shows a ghost item).
-    for (int slot = 0; slot < mc::containers::kMaxSlots; ++slot) {
+    for (int slot = 0; slot < descriptors.top_count; ++slot) {
         descriptors.top[slot] = container_slots::Stack{};
         view.patches[slot].clear();
     }
     const auto encode = [&](int index) {
-        const auto& stack = view.storage.slots[index];
+        const auto& stack = view.top(index);
         if (stack.count == 0) return true;
         if (stack.payload.size() > 2 * 1024 * 1024 || env->PushLocalFrame(3) < 0) return false;
         struct LocalFrame {
@@ -10697,7 +10710,7 @@ bool encode_stored_window(StoredWindow& view) {
             // Equality of the full disk payload is sufficient for equality of the components.
             description.component_identity = static_cast<std::uint64_t>(index + 1);
             for (int previous = 0; previous < index; ++previous) {
-                const auto& other = view.storage.slots[previous];
+                const auto& other = view.top(previous);
                 if (stack.id == other.id && stack.payload == other.payload) {
                     description.component_identity = descriptors.top[previous].component_identity;
                     break;
@@ -10706,7 +10719,7 @@ bool encode_stored_window(StoredWindow& view) {
         }
         return true;
     };
-    for (int slot = 0; slot < view.storage.slot_count; ++slot) {
+    for (int slot = 0; slot < descriptors.top_count; ++slot) {
         if (!encode(slot)) {
             inventory_jni_note_exception(env, "encodeStoredStack");
             return false;
@@ -10722,13 +10735,14 @@ bool encode_menu_cursor(const mc::containers::Stack& cursor, StoredWindow& view)
     view.storage.slots[0] = cursor;
     if (!encode_stored_window(view)) return false;
     auto& descriptor = view.descriptors.top[0];
-    if (!cursor.payload.empty()) descriptor.component_identity = mc::containers::kMaxSlots + 1;
+    if (!cursor.payload.empty()) descriptor.component_identity = container_slots::kMaxTopSlots + 1;
     return !descriptor.empty();
 }
 
 // 在提交前为临时输入、光标和快捷取出尾数预留掉落实体。失败则整个事务不生效。
 bool reserve_menu_drops(InventoryClickRequest& request) {
-    if (!request.cutter && request.snapshot.menu != container_slots::MenuKind::brewing) return true;
+    if (!request.cutter && request.snapshot.menu != container_slots::MenuKind::brewing &&
+        request.snapshot.menu != container_slots::MenuKind::chest) return true;
     const auto& p = request.position;
     const auto reserve = [&](auto& batch, const mc_itemdrop_batch_entry& drop) {
         batch = std::make_unique<mc_itemdrop_batch>();
@@ -10817,9 +10831,11 @@ bool settle_menu_items(PlayRuntime& runtime) {
 bool append_stored_window(WriteBuffer& frame, int entity, int window, int state,
                           const StoredWindow& contents, const mc::net::PlayInventoryItem* inv,
                           const mc::containers::Stack* cursor = nullptr) {
-    mc::net::PlayInventoryItem items[mc::net::kPlayChestWindowSlots] = {};
-    std::int32_t local_slots[mc::net::kPlayChestWindowSlots];
-    const auto storage_slots = contents.storage.slot_count;
+    constexpr int max_window_slots = container_slots::kMaxTopSlots + 36;
+    mc::net::PlayInventoryItem items[max_window_slots] = {};
+    std::int32_t local_slots[max_window_slots];
+    const auto storage_slots = contents.top_count();
+    if (storage_slots < 0 || storage_slots > container_slots::kMaxTopSlots) return false;
     const auto window_slots = storage_slots + 36;
     build_container_window_slots(inv, storage_slots, window_slots, items, local_slots);
     for (int slot = 0; slot < storage_slots; ++slot) {
@@ -10894,14 +10910,11 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     }
     runtime.next_window_id = (window_id >= 100) ? 1 : (window_id + 1);
 
-    constexpr std::int32_t kContainerSlots = mc::net::kPlayChestContainerSlots;
-    constexpr std::int32_t kWindowSlots = mc::net::kPlayChestWindowSlots;
     const auto kind = mc::containers::kind_of_state(chest_state);
     StoredWindow contents;
-    const auto status = mc::containers::read(mc_store_current(), {use.x, use.y, use.z},
-                                             kind, contents.storage);
-    if (status != mc::containers::Status::ok || contents.storage.slot_count != kContainerSlots ||
-        !encode_stored_window(contents)) {
+    const auto status = mc::containers::read_chest(mc_store_current(), {use.x, use.y, use.z}, kind,
+                                                   contents.chest, contents.storage, contents.second);
+    if (status != mc::containers::Status::ok || !encode_stored_window(contents)) {
         log_net_hot("play conn=%llu chest unavailable: position=(%d,%d,%d) storage status=%d",
                     static_cast<unsigned long long>(conn_index), use.x, use.y, use.z,
                     static_cast<int>(status));
@@ -10909,13 +10922,20 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     }
 
     WriteBuffer frame;
-    mc::net::append_play_open_window_chest(frame, window_id,
-                                           mc::net::kPlayMenuTypeGeneric9x3);
-    append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
-    // 箱子开合动画/音效事件：blockId = 200（raw block registry id，见 blocks.json
-    // chest.id 与 Paper 抓包），b0=1 b1=1（ChestBlockEntity 的 open 事件参数）。
-    mc::net::append_play_block_action(frame, use.x, use.y, use.z, 1, 1,
-                                     mc::net::kPlayChestBlockRegistryId);
+    constexpr std::int32_t kGeneric9x6 = 5;  // MenuType.java: generic_9x1..generic_9x6
+    const auto type = contents.second ? kGeneric9x6 : mc::net::kPlayMenuTypeGeneric9x3;
+    mc::net::append_play_open_window(frame, window_id, type,
+                                      contents.second ? "container.chestDouble" : "container.chest");
+    if (!append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv)) return false;
+    // 774 Block Action 用原版注册顺序，不是 mc_reg_* 内部按名称排序的索引。
+    constexpr std::int32_t kTrappedChestBlockRegistryId = 468;
+    const auto block_id = kind == mc::containers::Kind::trapped_chest
+        ? kTrappedChestBlockRegistryId : mc::net::kPlayChestBlockRegistryId;
+    const auto action = [&](mc::containers::Position p) {
+        mc::net::append_play_block_action(frame, p.x, p.y, p.z, 1, 1, block_id);
+    };
+    action(contents.chest.layout.first);
+    if (contents.chest.layout.second) action(*contents.chest.layout.second);
     // 开箱音效（本轮补包 sound_effect 0x73）：Paper 抓包实测顺序是
     // `block_place → sound_effect(block.chest.open, 0.5, 方块中心) → open_window`，
     // 所以声音帧在 Open Window 帧**之前**发出；位置 = 箱子方块中心，广播给所有 PLAY
@@ -10926,7 +10946,10 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     const bool sent = play_slot_send_frame(runtime.slot, frame);
     if (sent) {
         // 登记箱子窗口（关箱时用同一 windowId 匹配 + 同一箱子位置发 block.chest.close）。
+        clear_furnace_window(runtime);
+        runtime.stored_crafting_window = false;
         runtime.open_window_kind = kOpenWindowChest;
+        runtime.chest_binding = contents.chest;
         runtime.stored_window_kind = kind;
         runtime.stored_window_incarnation = contents.storage.incarnation;
         runtime.stored_window_revision = contents.storage.revision;
@@ -10941,11 +10964,10 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
                 "blockId=%d b0=1 b1=1 -> %s",
                 static_cast<unsigned long long>(conn_index), use.x, use.y, use.z,
                 chest_state, static_cast<unsigned>(mc::net::kPlayClientboundOpenWindow),
-                window_id, static_cast<int>(mc::net::kPlayMenuTypeGeneric9x3),
+                window_id, type,
                 static_cast<unsigned>(mc::net::kPlayClientboundContainerSetContent),
-                static_cast<int>(kWindowSlots),
-                static_cast<unsigned>(mc::net::kPlayClientboundBlockAction),
-                static_cast<int>(mc::net::kPlayChestBlockRegistryId),
+                contents.top_count() + 36,
+                static_cast<unsigned>(mc::net::kPlayClientboundBlockAction), block_id,
                 sent ? "sent" : "send failed");
     return sent;
 }
@@ -11385,6 +11407,7 @@ bool handle_play_container_close(std::uint64_t conn_index,
         window_id != runtime.open_window_id) {
         return true;   // 非本连接登记的窗口（含背包 0）：只消费关窗，不发包/音效
     }
+    const bool return_chest_cursor = runtime.open_window_kind == kOpenWindowChest && runtime.menu_cursor.count > 0;
     if (!settle_menu_items(runtime)) {
         log_net("container close deferred: cannot return cursor; preserving the open transaction");
         return true;
@@ -11422,7 +11445,7 @@ bool handle_play_container_close(std::uint64_t conn_index,
                 static_cast<unsigned>(mc::net::kPlayClientboundSoundEffect),
                 runtime.open_window_x, runtime.open_window_y, runtime.open_window_z,
                 static_cast<unsigned long long>(sent));
-    return true;
+    return !return_chest_cursor || inventory_send_container_sync(runtime.slot, conn_index, "chest close");
 }
 
 // ---------------------------------------------------------------------------
@@ -11909,7 +11932,7 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
     request.cutter = cutter;
     request.options.allow_drop = cutter && click.slot == 1 && click.mode == 1;
     if (view) {
-        request.storage = &view->storage;
+        request.view = view;
         request.store = store;
         request.position = position;
         request.snapshot = view->descriptors;
@@ -11917,6 +11940,9 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
             request.options.brewing_slot = [](int slot, int id) noexcept {
                 return mc::brewing::may_place(slot, furnace_item_name_by_id(id));
             };
+        }
+        if (view->storage.kind == mc::containers::Kind::brewing_stand || view->second) {
+            // 双箱沿用已验证的 NBT 往返路径，不能把另一半的带组件物品降级为原型。
             request.options.allow_potion_payloads = jni.player_potion_payload &&
                 jni.return_menu_cursor && jni.container_top_payload_registered;
         }
@@ -11991,6 +12017,7 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
 
 bool close_stored_window(PlayRuntime& runtime) {
     const bool cutter = runtime.open_window_kind == kOpenWindowStonecutter;
+    const bool return_chest_cursor = runtime.open_window_kind == kOpenWindowChest && runtime.menu_cursor.count > 0;
     if (!settle_menu_items(runtime)) return false;
     WriteBuffer payload;
     payload.append_varint(runtime.open_window_id);
@@ -12007,8 +12034,8 @@ bool close_stored_window(PlayRuntime& runtime) {
     clear_furnace_window(runtime);
     if (!play_slot_send_frame(runtime.slot, frame)) return false;
     // 失效关窗路径在同步锁内；退还后同步背包，不能再次申请同一把锁。
-    return !cutter || inventory_send_container_sync_locked(runtime.slot, runtime.slot->conn_index,
-                                                           "stonecutter invalidated");
+    return (!cutter && !return_chest_cursor) || inventory_send_container_sync_locked(
+        runtime.slot, runtime.slot->conn_index, cutter ? "stonecutter invalidated" : "chest invalidated");
 }
 
 // Recompute the crafting result slot (index 0) from grid slots 1..9 (row-major 3x3).
@@ -12191,11 +12218,21 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
             != runtime.stored_window_kind) {
         return close_stored_window(runtime);
     }
-    if (!click && mc::containers::block_generation(store, pos) == runtime.stored_window_revision) {
+    const bool chest = runtime.open_window_kind == kOpenWindowChest;
+    if (!click && (chest ? mc::containers::chest_current(store, runtime.chest_binding)
+                         : mc::containers::block_generation(store, pos) == runtime.stored_window_revision)) {
         return true;
     }
     StoredWindow contents;
     const auto read = [&] {
+        if (chest) {
+            // 用点击坐标重新解析。另一半消失、换代或方向变化均使原菜单失效，
+            // 不能把原 54 槽窗口悄悄切到剩下的 27 槽或另一对实体。
+            return mc::containers::read_chest(store, pos, runtime.stored_window_kind, contents.chest,
+                        contents.storage, contents.second) == mc::containers::Status::ok &&
+                   contents.chest.layout == runtime.chest_binding.layout &&
+                   contents.chest.incarnations == runtime.chest_binding.incarnations;
+        }
         return mc::containers::read(store, pos, runtime.stored_window_kind, contents.storage) ==
                    mc::containers::Status::ok &&
                contents.storage.incarnation == runtime.stored_window_incarnation;
@@ -12218,15 +12255,15 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
     const InventoryEntityScope scope(runtime.slot->entity_id);
     if (click) {
         container_tx::PreparedClick prepared;
-        // Revision is refreshed from the authoritative block entity above; furnace ticks
-        // (and other players on a shared chest) legitimately advance it without changing
-        // this connection's menu state id, so only the state id gates acceptance.
-        const bool committed = (runtime.open_window_kind == kOpenWindowChest ||
+        // 箱子 stateId 只证明客户端收过本连接的帧。其他人写任一半后，在
+        // 本连接轮询刷新前到达的旧点击也必须拒绝，不能对新槽内容重新解释。
+        const bool stale_chest = chest && contents.chest.revisions != runtime.chest_binding.revisions;
+        const bool committed = (chest ||
                                 runtime.open_window_kind == kOpenWindowFurnace ||
                                 runtime.open_window_kind == kOpenWindowBrewing ||
                                 runtime.open_window_kind == kOpenWindowHopper ||
                                 runtime.open_window_kind == kOpenWindowDispenser) &&
-            !slots_changed && click->state_id == runtime.window_state_id &&
+            !stale_chest && !slots_changed && click->state_id == runtime.window_state_id &&
             refresh_runtime_gamemode(runtime, runtime.slot->conn_index) != 3 &&
             click->mode >= 0 && click->mode <= 2 &&
             apply_menu_click(runtime.slot->entity_id, *click, prepared, &contents, store, pos,
@@ -12248,7 +12285,8 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
                         static_cast<unsigned long long>(contents.storage.revision),
                         static_cast<unsigned long long>(runtime.stored_window_revision));
         }
-        if (mc::containers::block_generation(store, pos) != contents.storage.revision) {
+        if (chest ? !mc::containers::chest_current(store, contents.chest)
+                  : mc::containers::block_generation(store, pos) != contents.storage.revision) {
             contents = {};
             if (!read() || !encode_stored_window(contents)) return close_stored_window(runtime);
         }
@@ -12262,6 +12300,7 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
     if (!play_slot_send_frame(runtime.slot, frame)) return false;
     runtime.window_state_id = state;
     runtime.stored_window_revision = contents.storage.revision;
+    if (chest) runtime.chest_binding = contents.chest;
     if (brewing) std::copy_n(contents.storage.slots.begin(), BREWING_SLOT_COUNT, runtime.brewing_slots.begin());
     if (runtime.open_window_kind == kOpenWindowFurnace) {
         update_furnace_window_state(runtime, state);

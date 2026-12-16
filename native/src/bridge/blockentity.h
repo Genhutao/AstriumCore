@@ -211,6 +211,26 @@ Status commit(const mc_chunk_store* store, Position position, Revision expected,
 // The dirty writer persists changes through its existing per-region atomic commit.
 Status commit_many(const mc_chunk_store* store, std::span<const Edit> edits);
 
+// 菜单顺序由 ChestBlock.getBlockType 决定，不由点击位置决定。两个独立的
+// 27 槽实体保留各自的生命周期和 NBT；连接只需留存这个版本凭据。
+struct ChestLayout {
+    Kind kind = Kind::none;
+    Position first{};                 // single 或 RIGHT（菜单 0..26）
+    std::optional<Position> second;   // LEFT（菜单 27..53）
+    bool operator==(const ChestLayout&) const = default;
+};
+struct ChestBinding {
+    ChestLayout layout;
+    std::array<Revision, 2> incarnations{};
+    std::array<Revision, 2> revisions{};
+};
+Status read_chest(const mc_chunk_store* store, Position hit, Kind kind, ChestBinding& binding,
+                  Snapshot& first, std::optional<Snapshot>& second);
+bool chest_current(const mc_chunk_store* store, const ChestBinding& binding);
+// 消费菜单编辑缓冲：原地按半箱切分并重映射为实体本地槽号。空编辑半同样参与 CAS。
+Status commit_chest(const mc_chunk_store* store, const ChestBinding& binding,
+                    std::span<SlotEdit> slots);
+
 Kind kind_of_state(std::uint32_t state);
 
 // Generation for an event proposal. Zero means this coordinate has no repository entry.
