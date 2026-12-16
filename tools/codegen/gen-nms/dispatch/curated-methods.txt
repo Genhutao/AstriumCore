@@ -2215,3 +2215,73 @@ net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates:(Lnet/min
 net/minecraft/world/entity/ai/village/poi/PoiTypes#hasPoi:(Lnet/minecraft/world/level/block/state/BlockState;)Z	java_native	expr:net.minecraft.class_7477.field_39301.containsKey(arg0)
 net/minecraft/world/entity/ai/village/poi/PoiTypes#forState:(Lnet/minecraft/world/level/block/state/BlockState;)Ljava/util/Optional;	java_native	expr:java.util.Optional.ofNullable(net.minecraft.class_7477.field_39301.get(arg0))
 net/minecraft/world/entity/ai/village/poi/PoiTypes#register:(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/util/Set;II)Lnet/minecraft/world/entity/ai/village/poi/PoiType;	java_native	stmts:var poi = new net.minecraft.class_4158(arg2, arg3, arg4); var holder = net.minecraft.class_2378.method_47984(arg0, arg1, poi); net.minecraft.class_7477.method_43990(holder, arg2); return poi;
+
+# Attribute modifier records, effect templates, durations and potion contents (1.21.11).
+net/minecraft/world/effect/MobEffect$AttributeTemplate#id:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.comp_2182
+net/minecraft/world/effect/MobEffect$AttributeTemplate#amount:()D	java_native	expr:this.comp_2183
+net/minecraft/world/effect/MobEffect$AttributeTemplate#operation:()Lnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;	java_native	expr:this.comp_2184
+net/minecraft/world/effect/MobEffect$AttributeTemplate#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_1291.class_8634 other && this.comp_2184 == other.comp_2184 && java.lang.Double.compare(this.comp_2183, other.comp_2183) == 0 && java.util.Objects.equals(this.comp_2182, other.comp_2182)
+net/minecraft/world/effect/MobEffect$AttributeTemplate#hashCode:()I	java_native	expr:31 * (31 * java.util.Objects.hashCode(this.comp_2182) + java.lang.Double.hashCode(this.comp_2183)) + java.util.Objects.hashCode(this.comp_2184)
+net/minecraft/world/effect/MobEffect$AttributeTemplate#toString:()Ljava/lang/String;	java_native	expr:"AttributeTemplate[id=" + this.comp_2182 + ", amount=" + this.comp_2183 + ", operation=" + this.comp_2184 + "]"
+net/minecraft/world/entity/ai/attributes/AttributeModifier#id:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.comp_2447
+net/minecraft/world/entity/ai/attributes/AttributeModifier#amount:()D	java_native	expr:this.comp_2449
+net/minecraft/world/entity/ai/attributes/AttributeModifier#operation:()Lnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;	java_native	expr:this.comp_2450
+net/minecraft/world/entity/ai/attributes/AttributeModifier#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_1322 other && this.comp_2450 == other.comp_2450 && java.lang.Double.compare(this.comp_2449, other.comp_2449) == 0 && java.util.Objects.equals(this.comp_2447, other.comp_2447)
+net/minecraft/world/entity/ai/attributes/AttributeModifier#hashCode:()I	java_native	expr:31 * (31 * java.util.Objects.hashCode(this.comp_2447) + java.lang.Double.hashCode(this.comp_2449)) + java.util.Objects.hashCode(this.comp_2450)
+net/minecraft/world/entity/ai/attributes/AttributeModifier#toString:()Ljava/lang/String;	java_native	expr:"AttributeModifier[id=" + this.comp_2447 + ", amount=" + this.comp_2449 + ", operation=" + this.comp_2450 + "]"
+net/minecraft/world/effect/MobEffect$AttributeTemplate#create:(I)Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;	java_native	expr:new net.minecraft.class_1322(this.comp_2182, this.comp_2183 * (double)(arg0 + 1), this.comp_2184)
+net/minecraft/world/entity/ai/attributes/AttributeModifier#is:(Lnet/minecraft/resources/Identifier;)Z	java_native	expr:arg0.equals(this.comp_2447)
+net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation#id:()I	java_native	expr:this.field_6329
+net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation#getSerializedName:()Ljava/lang/String;	java_native	expr:this.field_45743
+net/minecraft/world/effect/MobEffect#addAttributeModifier:(Lnet/minecraft/core/Holder;Lnet/minecraft/resources/Identifier;DLnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;)Lnet/minecraft/world/effect/MobEffect;	java_native	stmts:this.field_5885.put(arg0, new net.minecraft.class_1291.class_8634(arg1, arg2, arg3)); return this;
+net/minecraft/world/effect/MobEffect#createModifiers:(ILjava/util/function/BiConsumer;)V	java_native	stmts:this.field_5885.forEach((holder, template) -> arg1.accept(holder, ((net.minecraft.class_1291.class_8634)template).method_52522(arg0)));
+net/minecraft/world/effect/MobEffect#setBlendDuration:(I)Lnet/minecraft/world/effect/MobEffect;	java_native	expr:this.method_66223(arg0, arg0, arg0)
+net/minecraft/world/effect/MobEffect#setBlendDuration:(III)Lnet/minecraft/world/effect/MobEffect;	java_native	stmts:this.setField_55650(this.field_55650 = arg0); this.setField_55651(this.field_55651 = arg1); this.setField_55652(this.field_55652 = arg2); return this;
+net/minecraft/world/effect/MobEffect#getBlendInDurationTicks:()I	java_native	expr:this.field_55650
+net/minecraft/world/effect/MobEffect#getBlendOutDurationTicks:()I	java_native	expr:this.field_55651
+net/minecraft/world/effect/MobEffect#getBlendOutAdvanceTicks:()I	java_native	expr:this.field_55652
+net/minecraft/world/effect/MobEffect#getColor:()I	java_native	expr:this.field_5886
+net/minecraft/world/effect/MobEffect#getCategory:()Lnet/minecraft/world/effect/MobEffectCategory;	java_native	expr:this.field_18270
+net/minecraft/world/effect/MobEffect#isBeneficial:()Z	java_native	expr:this.field_18270 == net.minecraft.class_4081.field_18271
+net/minecraft/world/effect/MobEffect#isInstantenous:()Z	java_native	expr:false
+net/minecraft/world/effect/MobEffect#shouldApplyEffectTickThisTick:(II)Z	java_native	expr:false
+net/minecraft/world/effect/InstantenousMobEffect#isInstantenous:()Z	java_native	expr:true
+net/minecraft/world/effect/InstantenousMobEffect#shouldApplyEffectTickThisTick:(II)Z	java_native	expr:arg0 >= 1
+net/minecraft/world/effect/MobEffectInstance#getEffect:()Lnet/minecraft/core/Holder;	java_native	expr:this.field_5896
+net/minecraft/world/effect/MobEffectInstance#getDuration:()I	java_native	expr:this.field_5895
+net/minecraft/world/effect/MobEffectInstance#getAmplifier:()I	java_native	expr:this.field_5893
+net/minecraft/world/effect/MobEffectInstance#isAmbient:()Z	java_native	expr:this.field_5892
+net/minecraft/world/effect/MobEffectInstance#isVisible:()Z	java_native	expr:this.field_5890
+net/minecraft/world/effect/MobEffectInstance#showIcon:()Z	java_native	expr:this.field_5889
+net/minecraft/world/effect/MobEffectInstance#is:(Lnet/minecraft/core/Holder;)Z	java_native	expr:this.field_5896.equals(arg0)
+net/minecraft/world/effect/MobEffectInstance#isInfiniteDuration:()Z	java_native	expr:this.field_5895 == -1
+net/minecraft/world/effect/MobEffectInstance#endsWithin:(I)Z	java_native	expr:!this.method_48559() && this.field_5895 <= arg0
+net/minecraft/world/effect/MobEffectInstance#hasRemainingDuration:()Z	java_native	expr:this.field_5895 > 0 || this.method_48559()
+net/minecraft/world/effect/MobEffectInstance#isShorterDurationThan:(Lnet/minecraft/world/effect/MobEffectInstance;)Z	java_native	expr:!this.method_48559() && (this.field_5895 < arg0.field_5895 || arg0.method_48559())
+net/minecraft/world/effect/MobEffectInstance#mapDuration:(Lit/unimi/dsi/fastutil/ints/Int2IntFunction;)I	java_native	expr:!this.method_48559() && this.field_5895 != 0 ? arg0.applyAsInt(this.field_5895) : this.field_5895
+net/minecraft/world/effect/MobEffectInstance#withScaledDuration:(F)Lnet/minecraft/world/effect/MobEffectInstance;	java_native	expr:net.minecraft.ShadowEffects.scaled(this, arg0)
+net/minecraft/world/effect/MobEffectInstance#setDetailsFrom:(Lnet/minecraft/world/effect/MobEffectInstance;)V	java_native	stmts:net.minecraft.ShadowEffects.copyDetails(this, arg0);
+net/minecraft/world/effect/MobEffectInstance#update:(Lnet/minecraft/world/effect/MobEffectInstance;)Z	java_native	expr:net.minecraft.ShadowEffects.update(this, arg0)
+net/minecraft/world/effect/MobEffectInstance#asDetails:()Lnet/minecraft/world/effect/MobEffectInstance$Details;	java_native	expr:net.minecraft.ShadowEffects.details(this)
+net/minecraft/world/effect/MobEffectInstance#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || arg0 instanceof net.minecraft.class_1293 other && this.field_5895 == other.field_5895 && this.field_5893 == other.field_5893 && this.field_5892 == other.field_5892 && this.field_5890 == other.field_5890 && this.field_5889 == other.field_5889 && this.field_5896.equals(other.field_5896)
+net/minecraft/world/effect/MobEffectInstance#hashCode:()I	java_native	expr:net.minecraft.ShadowEffects.hash(this)
+net/minecraft/world/effect/MobEffectInstance$Details#amplifier:()I	java_native	expr:this.comp_2292
+net/minecraft/world/effect/MobEffectInstance$Details#duration:()I	java_native	expr:this.comp_2293
+net/minecraft/world/effect/MobEffectInstance$Details#ambient:()Z	java_native	expr:this.comp_2294
+net/minecraft/world/effect/MobEffectInstance$Details#showParticles:()Z	java_native	expr:this.comp_2295
+net/minecraft/world/effect/MobEffectInstance$Details#showIcon:()Z	java_native	expr:this.comp_2296
+net/minecraft/world/effect/MobEffectInstance$Details#hiddenEffect:()Ljava/util/Optional;	java_native	expr:this.comp_2297
+net/minecraft/world/item/alchemy/Potion#getEffects:()Ljava/util/List;	java_native	expr:this.field_8955
+net/minecraft/world/item/alchemy/Potion#name:()Ljava/lang/String;	java_native	expr:this.field_8954
+net/minecraft/world/item/alchemy/Potion#hasInstantEffects:()Z	java_native	stmts:for (Object value : this.field_8955) if (((net.minecraft.class_1291)((net.minecraft.class_1293)value).method_5579().comp_349()).method_5561()) return true; return false;
+
+# Preserve both job-site predicates supplied by the registrant.
+net/minecraft/world/entity/npc/villager/VillagerProfession#name:()Lnet/minecraft/network/chat/Component;	java_native	expr:this.comp_818
+net/minecraft/world/entity/npc/villager/VillagerProfession#heldJobSite:()Ljava/util/function/Predicate;	java_native	expr:this.comp_819
+net/minecraft/world/entity/npc/villager/VillagerProfession#acquirableJobSite:()Ljava/util/function/Predicate;	java_native	expr:this.comp_820
+net/minecraft/world/entity/npc/villager/VillagerProfession#requestedItems:()Lcom/google/common/collect/ImmutableSet;	java_native	expr:this.comp_821
+net/minecraft/world/entity/npc/villager/VillagerProfession#secondaryPoi:()Lcom/google/common/collect/ImmutableSet;	java_native	expr:this.comp_822
+net/minecraft/world/entity/npc/villager/VillagerProfession#workSound:()Lnet/minecraft/sounds/SoundEvent;	java_native	expr:this.comp_823
+net/minecraft/world/entity/npc/villager/VillagerProfession#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || arg0 instanceof net.minecraft.class_3852 other && java.util.Objects.equals(this.comp_818, other.comp_818) && java.util.Objects.equals(this.comp_819, other.comp_819) && java.util.Objects.equals(this.comp_820, other.comp_820) && java.util.Objects.equals(this.comp_821, other.comp_821) && java.util.Objects.equals(this.comp_822, other.comp_822) && java.util.Objects.equals(this.comp_823, other.comp_823)
+net/minecraft/world/entity/npc/villager/VillagerProfession#hashCode:()I	java_native	expr:31 * (31 * (31 * (31 * (31 * (java.util.Objects.hashCode(this.comp_818)) + java.util.Objects.hashCode(this.comp_819)) + java.util.Objects.hashCode(this.comp_820)) + java.util.Objects.hashCode(this.comp_821)) + java.util.Objects.hashCode(this.comp_822)) + java.util.Objects.hashCode(this.comp_823)
+net/minecraft/world/entity/npc/villager/VillagerProfession#toString:()Ljava/lang/String;	java_native	expr:"VillagerProfession[name=" + this.comp_818 + ", heldJobSite=" + this.comp_819 + ", acquirableJobSite=" + this.comp_820 + ", requestedItems=" + this.comp_821 + ", secondaryPoi=" + this.comp_822 + ", workSound=" + this.comp_823 + "]"

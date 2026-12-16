@@ -59,6 +59,60 @@ public final class Groups {
         require(states.size() == 264 && (bound == 0 || bound == 264), "partial registration");
         System.out.println("[spawn-groups] hives=11 states=264 crab=12 indexed=" + bound);
     }
+    static class_2960 key(String path) {
+        return class_2960.method_60654("friendsandfoes:" + path);
+    }
+    static void effects() throws Exception {
+        var config = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(
+                java.nio.file.Path.of("config", "friendsandfoes.json"))).getAsJsonObject();
+        int amount = config.get("reachingStatusEffectModifier").getAsInt();
+        int secondsReach = config.get("crabPotionOfReachingDuration").getAsInt();
+        int secondsGlide = config.get("penguinPotionOfGlidingDuration").getAsInt();
+        var seen = new java.util.HashSet<class_1291>();
+        for (String name : new String[]{"reach", "glide", "penguins_glide"}) {
+            var holder = (class_6880)class_7923.field_41174.method_10223(key(name)).orElseThrow();
+            var effect = (class_1291)holder.comp_349();
+            boolean reach = name.equals("reach");
+            require(seen.add(effect) && effect.method_5573() && effect.method_18792() == class_4081.field_18271
+                    && effect.method_5556() == (reach ? 16685131 : 7624580), "effect " + name);
+            if (name.equals("penguins_glide")) continue;
+            if (reach) for (int level = 0; level < 2; ++level) {
+                var mods = new java.util.HashMap<Object, Object>();
+                effect.method_55650(level, mods::put);
+                var modifier = (class_1322)mods.get(class_5134.field_47758);
+                require(mods.size() == 1 && modifier != null && modifier.method_60718(key("effect.reach"))
+                        && modifier.comp_2449() == amount * (level + 1) && modifier.comp_2450() == class_1322.class_1323.field_6328,
+                        "reach modifier level " + level);
+            }
+            int seconds = reach ? secondsReach : secondsGlide;
+            String base = reach ? "reaching" : "gliding";
+            for (String prefix : new String[]{"", "long_", "strong_"}) {
+                var id = key(prefix + base);
+                var potion = (class_1842)class_7923.field_41179.method_17966(id).orElseThrow();
+                require(base.equals(potion.method_63990()) && potion.method_8049().size() == 1 && !potion.method_8050(), "potion " + id);
+                var instance = (class_1293)potion.method_8049().get(0);
+                // FriendsAndFoesPotions uses a different multiplier for long gliding, truncating before ticks.
+                int duration = switch (prefix) {
+                    case "strong_" -> seconds / 2;
+                    case "long_" -> reach ? seconds * 2 : (int)(seconds * 2.66666666667D);
+                    default -> seconds;
+                };
+                require(instance.method_5579().comp_349() == effect && instance.method_5584() == duration * 20
+                        && instance.method_5578() == (prefix.equals("strong_") ? 1 : 0) && !instance.method_5591()
+                        && instance.method_5581() && instance.method_5592(), "potion instance " + id);
+            }
+        }
+        System.out.println("[spawn-groups] effects=3 potions=6 reach=" + amount + "/" + (amount*2)
+                + " seconds=" + secondsReach + "/" + secondsGlide);
+    }
+    static void profession() {
+        var job = (class_3852)class_7923.field_41195.method_17966(key("beekeeper")).orElseThrow();
+        require(job.comp_818() != null && job.comp_818() == job.getComp_818() && job.comp_819() != null && job.comp_820() != null
+                && job.comp_819() == job.getComp_819() && job.comp_820() == job.getComp_820() && job.comp_819() != job.comp_820()
+                && job.comp_821().equals(java.util.Set.of(class_1802.field_20414)) && job.comp_822().isEmpty()
+                && job.comp_823() != null && job.comp_823() == job.getComp_823(), "profession values");
+        System.out.println("[spawn-groups] profession=beekeeper requested=honeycomb secondary=0");
+    }
     public static void test() throws Exception {
         var groups = class_1311.values();
         require(groups.length == 10 && groups[0] == class_1311.field_6302 && groups[7] == class_1311.field_17715
@@ -85,6 +139,8 @@ public final class Groups {
                     && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(i)).getOrThrow() == g, "category codecs " + i);
         }
         hives();
+        effects();
+        profession();
         groups[8] = null;
         require(class_1311.values()[8] != null && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(10)).error().isPresent()
                 && codec.parse(JsonOps.INSTANCE, new JsonPrimitive("friendsandfoes:missing")).error().isPresent(), "bounds");
@@ -146,6 +202,8 @@ def main():
     if (host.returncode or 'G1-OK' not in text or '[mod] compat-stub' in text or 'groups-check' not in initialized
             or 'AddCustomSpawnGroupMixin' not in text or '[spawn-groups] PASS vanilla=8 extra=2' not in text
             or failed - {'friendsandfoes'} or not re.search(r'^\[mod\] summary .* jar-errors=0 ', text, re.M)
+            or '[spawn-groups] effects=3 potions=6 reach=1/2 seconds=180/180' not in text
+            or '[spawn-groups] profession=beekeeper requested=honeycomb secondary=0' not in text
             or not 0 <= entry < observed < text.find('[mod] init id=groups-check ')
             or (root and 'crab=12 indexed=264' not in text)
             or (args.require_root and not root)):

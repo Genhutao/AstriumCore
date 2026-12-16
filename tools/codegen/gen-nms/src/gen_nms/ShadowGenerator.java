@@ -3208,6 +3208,7 @@ public final class ShadowGenerator {
 
         // ---- enum-bridged constants: declaration order == server ordinal order ----------------
         if (enumShell) {
+            boolean operations = emitHierarchy && "net/minecraft/class_1322$class_1323".equals(targetName);
             boolean mobCategories = emitHierarchy && "net/minecraft/class_1311".equals(targetName)
                     && "net/minecraft/world/entity/MobCategory".equals(c.canonicalName);
             for (int i = 0; i < enumConstants.size(); i++) {
@@ -3218,6 +3219,14 @@ public final class ShadowGenerator {
                     sb.append('\n').append(pad).append("    ");
                 }
                 sb.append(sanitizeIdent(enumConstants.get(i).name(ns)));
+                if (operations) {
+                    sb.append(switch (enumConstants.get(i).name(ns)) {
+                        case "field_6328" -> "(\"add_value\", 0)";
+                        case "field_6330" -> "(\"add_multiplied_base\", 1)";
+                        case "field_6331" -> "(\"add_multiplied_total\", 2)";
+                        default -> throw new IllegalStateException("unexpected AttributeModifier.Operation");
+                    });
+                }
                 if (mobCategories) {
                     // MobCategory 1.21.11: constructor shape is also the @Shadow contract
                     // for extensions. Key by field, not by an assumed declaration order.
@@ -3236,6 +3245,9 @@ public final class ShadowGenerator {
                 stats.fields++;
             }
             sb.append(";\n\n");
+            if (operations) {
+                sb.append(pad).append("    private class_1323(String name, int id) { field_45743 = name; field_6329 = id; }\n");
+            }
             if (mobCategories) {
                 sb.append(pad).append("    private class_1311(String name, int max, boolean friendly, boolean persistent, int distance) {\n");
                 sb.append(pad).append("        field_6304 = name; field_6297 = max; field_6298 = friendly; field_6295 = persistent;\n");
@@ -3376,6 +3388,22 @@ public final class ShadowGenerator {
                         sb.append(spec.paramTypes[ci]).append(" arg").append(ci);
                     }
                     sb.append(") {\n");
+                    if ("net/minecraft/class_1293".equals(targetName) && spec.paramTypes.length < 7) {
+                        String args = switch (spec.paramTypes.length) {
+                            case 1 -> "net.minecraft.class_1293".equals(spec.paramTypes[0])
+                                    ? "arg0.field_5896, arg0.field_5895, arg0.field_5893, arg0.field_5892, arg0.field_5890, arg0.field_5889, null"
+                                    : "arg0, 0, 0";
+                            case 2 -> "int".equals(spec.paramTypes[1]) ? "arg0, arg1, 0"
+                                    : "arg0, arg1.comp_2293, arg1.comp_2292, arg1.comp_2294, arg1.comp_2295, arg1.comp_2296, ShadowEffects.hidden(arg0, arg1)";
+                            case 3 -> "arg0, arg1, arg2, false, true";
+                            case 5 -> "arg0, arg1, arg2, arg3, arg4, arg4";
+                            case 6 -> "arg0, arg1, arg2, arg3, arg4, arg5, null";
+                            default -> throw new IllegalStateException("unexpected MobEffectInstance constructor");
+                        };
+                        sb.append(pad).append("        this(").append(args).append(");\n")
+                                .append(pad).append("    }\n\n");
+                        continue;
+                    }
                     // The short overloads delegate. Replaying only their direct putfields loses the hit and level.
                     if ("net/minecraft/class_3965".equals(targetName) && spec.paramTypes.length < 6) {
                         sb.append(pad).append("        this(false, arg0, arg1, arg2, arg3, ")
@@ -3432,6 +3460,15 @@ public final class ShadowGenerator {
                         }
                         case "net/minecraft/class_9329" -> sb.append(pad).append("        setField_49598(this.field_49598 = java.util.List.copyOf(arg0));\n");
                         case "net/minecraft/class_4481" -> sb.append(pad).append("        ShadowBlockItems.hive(this, null);\n");
+                        case "net/minecraft/class_1291", "net/minecraft/class_1289" -> {
+                            sb.append(pad).append("        ShadowEffects.effect(this, arg0, arg1);\n");
+                            if (spec.paramTypes.length == 3) sb.append(pad).append("        setField_49790(this.field_49790 = effect -> arg2);\n");
+                        }
+                        case "net/minecraft/class_1293" -> {
+                            sb.append(pad).append("        setField_5893(this.field_5893 = Math.clamp(arg2, 0, 255));\n");
+                            sb.append(pad).append("        setField_47739(this.field_47739 = new class_9063());\n");
+                        }
+                        case "net/minecraft/class_1842" -> sb.append(pad).append("        setField_8955(this.field_8955 = java.util.List.of(arg1));\n");
                         case "net/minecraft/class_4158" -> sb.append(pad).append("        setComp_815(this.comp_815 = java.util.Set.copyOf(arg0)); setComp_816(arg1); setComp_817(arg2);\n");
                         case "net/minecraft/class_2689$class_2690" -> sb.append(pad).append("        setField_12318(arg0); setField_12319(this.field_12319 = new java.util.HashMap<>());\n");
                         case "net/minecraft/class_9298" -> sb.append(pad).append("        setComp_2416(this.comp_2416 = arg0);\n");
@@ -3643,7 +3680,15 @@ public final class ShadowGenerator {
                 case "net/minecraft/class_2945.field_33378" -> "254";
                 case "net/minecraft/class_2943.field_48265", "net/minecraft/class_2943.field_48266" -> null;
                 case "net/minecraft/class_2379.field_48452" -> "net.minecraft.class_2943.field_13316.codec()";
-                case "net/minecraft/class_1311.field_24655" -> "net.minecraft.ShadowEnumValues.categoryCodec(values())";
+                case "net/minecraft/class_1311.field_24655", "net/minecraft/class_1322$class_1323.field_45742" ->
+                        "net.minecraft.ShadowEnumValues.nameCodec(values())";
+                case "net/minecraft/class_1322$class_1323.field_48325" -> "id -> switch (id) { case 1 -> field_6330; case 2 -> field_6331; default -> field_6328; }";
+                case "net/minecraft/class_1322$class_1323.field_48326" -> "new ShadowEffects.OperationWire()";
+                // CODEC precedes MAP_CODEC in the generated field order. Build the pair together below.
+                case "net/minecraft/class_1322.field_46247", "net/minecraft/class_1322.field_49232" -> "null";
+                case "net/minecraft/class_1322.field_49233" -> "new ShadowEffects.ModifierWire()";
+                case "net/minecraft/class_1293.field_42106" -> "-1";
+                case "net/minecraft/class_1293.field_49015" -> "255";
                 case "net/minecraft/class_5242.field_24318" -> "new com.mojang.brigadier.exceptions.SimpleCommandExceptionType(new com.mojang.brigadier.LiteralMessage(\"argument.uuid.invalid\"))";
                 case "net/minecraft/class_5242.field_24319" -> "java.util.Arrays.asList(\"dd12be42-52a9-4a91-a8a1-11c01849e498\")";
                 case "net/minecraft/class_5242.field_24320" -> "java.util.regex.Pattern.compile(\"^([-A-Fa-f0-9]+)\")";
@@ -3791,7 +3836,12 @@ public final class ShadowGenerator {
         // Class initialization orders superclasses before their subclasses. Define only the
         // accessors declared by this class; never eagerly seed every class on server startup.
         if (emitHierarchy) {
+            if ("net/minecraft/class_1322".equals(targetName)) {
+                sb.append(pad).append("    static { field_49232 = ShadowEffects.modifierCodec(); field_46247 = field_49232.codec(); }\n");
+            }
             String slots = switch (targetName) {
+                case "net/minecraft/class_1322" -> "49232 46247 49233";
+                case "net/minecraft/class_1293" -> "42106 49014 49015";
                 case "net/minecraft/class_9275" -> "49284 49285 49286 49287";
                 case "net/minecraft/class_10706" -> "56298 56299 56300";
                 default -> null;
@@ -5944,6 +5994,8 @@ public final class ShadowGenerator {
         } else if ("net/minecraft/core/Vec3i".equals(cn) && field.startsWith("field_1117")) {
             setter = "setField_" + field.substring(6);
         } else if ("net/minecraft/world/item/SmithingTemplateItem".equals(cn)
+                || "net/minecraft/world/effect/MobEffectInstance".equals(cn)
+                || "net/minecraft/world/item/alchemy/Potion".equals(cn)
                 || "net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap".equals(cn)
                 || "net/minecraft/util/context/ContextKey".equals(cn)
                 || "net/minecraft/core/MappedRegistry".equals(cn)
@@ -5961,6 +6013,10 @@ public final class ShadowGenerator {
                 || "net/minecraft/world/level/storage/loot/functions/SequenceFunction".equals(cn)) {
             setter = field.startsWith("field_") ? "setField_" + field.substring(6) : null;
         } else if ("net/minecraft/core/dispenser/BlockSource".equals(cn)
+                || "net/minecraft/world/effect/MobEffect$AttributeTemplate".equals(cn)
+                || "net/minecraft/world/entity/npc/villager/VillagerProfession".equals(cn)
+                || "net/minecraft/world/effect/MobEffectInstance$Details".equals(cn)
+                || "net/minecraft/world/entity/ai/attributes/AttributeModifier".equals(cn)
                 || "net/minecraft/network/syncher/EntityDataAccessor".equals(cn)
                 || "net/minecraft/world/item/ProjectileItem$DispenseConfig".equals(cn)
                 || "net/minecraft/world/level/gameevent/GameEvent$Context".equals(cn)

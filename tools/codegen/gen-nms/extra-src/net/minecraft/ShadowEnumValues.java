@@ -10,22 +10,22 @@ final class ShadowEnumValues {
     private ShadowEnumValues() {}
 
     /** Capture after enum extensions, using the same name/ordinal split as StringRepresentable. */
-    static Codec<class_1311> categoryCodec(class_1311[] categories) {
-        var names = new java.util.HashMap<String, class_1311>();
-        for (var category : categories) {
-            if (names.put(category.method_15434(), category) != null) {
-                throw new IllegalArgumentException("duplicate spawn category: " + category.method_15434());
+    static <E extends Enum<E> & class_3542> Codec<E> nameCodec(E[] constants) {
+        var names = new java.util.HashMap<String, E>();
+        for (var constant : constants) {
+            if (names.put(constant.method_15434(), constant) != null) {
+                throw new IllegalArgumentException("duplicate enum constant: " + constant.method_15434());
             }
         }
-        var text = Codec.stringResolver(class_1311::method_15434, names::get);
-        var ids = Codec.INT.comapFlatMap(id -> id >= 0 && id < categories.length
-                ? DataResult.success(categories[id])
-                : DataResult.<class_1311>error(() -> "Unknown spawn category id: " + id), class_1311::ordinal);
+        var text = Codec.stringResolver(E::method_15434, names::get);
+        var ids = Codec.INT.comapFlatMap(id -> id >= 0 && id < constants.length
+                ? DataResult.success(constants[id])
+                : DataResult.<E>error(() -> "Unknown enum constant id: " + id), Enum::ordinal);
         return new Codec<>() {
-            @Override public <T> DataResult<Pair<class_1311, T>> decode(DynamicOps<T> ops, T value) {
+            @Override public <T> DataResult<Pair<E, T>> decode(DynamicOps<T> ops, T value) {
                 return (ops.compressMaps() ? ids : text).decode(ops, value);
             }
-            @Override public <T> DataResult<T> encode(class_1311 value, DynamicOps<T> ops, T prefix) {
+            @Override public <T> DataResult<T> encode(E value, DynamicOps<T> ops, T prefix) {
                 return (ops.compressMaps() ? ids : text).encode(value, ops, prefix);
             }
         };

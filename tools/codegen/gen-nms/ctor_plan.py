@@ -453,7 +453,12 @@ def main():
             jtypes = []
             ok = True
             for pd in pdescs:
-                jt = java_type(pd, classes)
+                # This record already requires Guava in both its fields and its accessors.
+                # Keep the generic foreign-type filter for classes without that dependency.
+                if inter == 'net/minecraft/class_3852' and pd == 'Lcom/google/common/collect/ImmutableSet;':
+                    jt = 'com.google.common.collect.ImmutableSet'
+                else:
+                    jt = java_type(pd, classes)
                 if jt is None:
                     ok = False
                     break

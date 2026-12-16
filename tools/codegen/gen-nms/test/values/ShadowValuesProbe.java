@@ -963,6 +963,98 @@ public final class ShadowValuesProbe {
         return new java.lang.ref.WeakReference<>(block);
     }
 
+    private static void effects() {
+        var effect = new class_1291(class_4081.field_18271, 0x456789);
+        require(effect.method_5573() && effect.method_18792() == class_4081.field_18271 && effect.method_5556() == 0x456789
+                && !effect.method_5561() && !effect.method_5552(20, 1) && effect.getField_50114().isEmpty(), "effect defaults");
+        require(effect.method_66222(8) == effect && effect.method_66224() == 8 && effect.method_66225() == 8 && effect.method_66226() == 8,
+                "shared blend duration");
+        require(effect.method_66223(3, 5, 7) == effect && effect.method_66224() == 3 && effect.method_66225() == 5
+                && effect.method_66226() == 7 && effect.getField_55651() == 5, "individual blend durations");
+        var attr = class_5134.field_47758;
+        var id = class_2960.method_60654("test:reach");
+        var add = class_1322.class_1323.field_6328;
+        require(effect.method_5566(attr, id, 0.25, add) == effect && attr != null, "attribute registration");
+        var mods = new java.util.HashMap<Object, Object>();
+        effect.method_55650(3, mods::put);
+        var mod = (class_1322)mods.get(attr);
+        require(mods.size() == 1 && mod.comp_2447() == id && mod.comp_2449() == 1.0 && mod.comp_2450() == add
+                && mod.getComp_2447() == id && mod.getComp_2449() == 1.0 && mod.method_60718(id), "scaled modifier");
+        var equal = new class_1322(class_2960.method_60654("test:reach"), 1.0, add);
+        require(mod.equals(equal) && mod.hashCode() == equal.hashCode() && !mod.equals(new class_1322(id, 1.5, add)), "modifier equality");
+        effect.method_5566(attr, id, -2.0, class_1322.class_1323.field_6330);
+        effect.method_5566(class_5134.field_23716, id, 0.5, class_1322.class_1323.field_6331);
+        mods.clear();
+        effect.method_55650(1, mods::put);
+        require(effect.getField_5885().size() == 2 && mods.size() == 2
+                && ((class_1322)mods.get(attr)).comp_2449() == -4.0
+                && ((class_1322)mods.get(class_5134.field_23716)).comp_2449() == 1.0 && mod.comp_2449() == 1.0,
+                "template replacement and independent levels");
+        String[] names = {"add_value", "add_multiplied_base", "add_multiplied_total"};
+        Codec<class_1322> fmt = class_1322.field_46247;
+        Codec<class_1322.class_1323> ops = class_1322.class_1323.field_45742;
+        ByteBuf bytes = Unpooled.directBuffer();
+        try {
+            for (int i = 0; i < names.length; ++i) {
+                var op = class_1322.class_1323.values()[i];
+                var value = new class_1322(id, 1.0, op);
+                require(op.method_56082() == i && op.method_15434().equals(names[i])
+                        && class_1322.class_1323.field_48325.apply(i) == op
+                        && ops.parse(JsonOps.COMPRESSED, new JsonPrimitive(i)).getOrThrow() == op, "operation id " + i);
+                var json = fmt.encodeStart(JsonOps.INSTANCE, value).getOrThrow().getAsJsonObject();
+                require(json.size() == 3 && json.get("id").getAsString().equals("test:reach")
+                        && json.get("operation").getAsString().equals(names[i]) && json.get("amount").getAsDouble() == 1
+                        && fmt.parse(JsonOps.INSTANCE, json).getOrThrow().equals(value), "modifier DFU " + i);
+                json.addProperty("operation", "bogus");
+                require(fmt.parse(JsonOps.INSTANCE, json).error().isPresent(), "unknown operation");
+                json.addProperty("operation", names[i]);
+                json.addProperty("id", "Bad:ID");
+                require(fmt.parse(JsonOps.INSTANCE, json).error().isPresent(), "invalid modifier id");
+                bytes.clear();
+                class_1322.field_49233.encode(bytes, value);
+                require(io.netty.buffer.ByteBufUtil.hexDump(bytes).equals("0a746573743a72656163683ff00000000000000" + i)
+                        && class_1322.field_49233.decode(bytes).equals(value) && !bytes.isReadable(), "modifier wire " + i);
+            }
+            bytes.clear().writeByte(127);
+            require(class_1322.class_1323.field_48326.decode(bytes) == add && class_1322.class_1323.field_48325.apply(-1) == add,
+                    "unknown operation wire fallback");
+            bytes.clear().writeByte(1).writeByte('X');
+            rejects(io.netty.handler.codec.DecoderException.class, () -> class_1322.field_49233.decode(bytes));
+        } finally { bytes.release(); }
+        var ref = class_6880.method_40223(effect);
+        var empty = new class_1293(ref);
+        require(empty.method_5579() == ref && empty.method_55654(ref) && empty.method_5584() == 0 && !empty.method_48562()
+                && empty.method_48558(n -> 5) == 0 && empty.method_5581() && empty.method_5592() && !empty.method_5591(), "zero-duration effect");
+        var infinite = new class_1293(ref, -1, -7, true, false);
+        require(infinite.method_48559() && infinite.method_48562() && !infinite.method_48557(Integer.MAX_VALUE)
+                && infinite.method_5578() == 0 && infinite.method_5591() && !infinite.method_5581() && !infinite.method_5592()
+                && infinite.method_66227(.5f).method_5584() == -1, "infinite duration");
+        var longEffect = new class_1293(ref, 121);
+        var shortEffect = new class_1293(ref, 4, 300, true, false, true);
+        require(shortEffect.getField_5893() == 255 && shortEffect.method_5578() == 255 && longEffect.method_48561(infinite)
+                && longEffect.method_66227(0.5f).method_5584() == 60 && shortEffect.method_66227(.1f).method_5584() == 1
+                && longEffect.method_48557(121) && !longEffect.method_48557(120), "duration bounds");
+        require(longEffect.method_5590(shortEffect) && longEffect.equals(shortEffect) && longEffect.hashCode() == shortEffect.hashCode()
+                && longEffect.getField_21830().method_5584() == 121 && longEffect.getField_21830().method_5578() == 0,
+                "stronger temporary effect");
+        require(!longEffect.method_5590(new class_1293(ref, 150, 0, true, false, true))
+                && longEffect.getField_21830().method_5584() == 150, "extend weaker hidden effect");
+        var details = longEffect.method_56668();
+        var restored = new class_1293(ref, details);
+        require(restored.equals(shortEffect) && restored.getField_21830().equals(longEffect.getField_21830())
+                && restored.getField_21830() != longEffect.getField_21830() && new class_1293(longEffect).getField_21830() == null,
+                "hidden details versus shallow effect copy");
+        var instant = new class_1289(class_4081.field_18271, 77);
+        require(instant.method_5561() && instant.method_5552(1, 0) && !instant.method_5552(0, 0) && instant.method_5556() == 77,
+                "instant effect");
+        var array = new class_1293[]{empty};
+        var potion = new class_1842("example", array);
+        array[0] = new class_1293(class_6880.method_40223(instant), 1);
+        require(potion.method_63990().equals("example") && potion.method_8049().equals(List.of(empty)) && !potion.method_8050()
+                && new class_1842("instant", array).method_8050(), "potion defensive copy");
+        rejects(UnsupportedOperationException.class, () -> potion.method_8049().clear());
+    }
+
     private static void blockLifetime() {
         var shell = temporaryBlock(false);
         var complete = temporaryBlock(true);
@@ -978,7 +1070,7 @@ public final class ShadowValuesProbe {
 
     public static void check() throws Exception {
         uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
-        spawnGroups(); identityMaps(); trackedData(); blockProperties(); blockItems(); blockLifetime();
+        spawnGroups(); identityMaps(); trackedData(); blockProperties(); blockItems(); blockLifetime(); effects();
         network(); properties(); records(); placement(); loot(); blockTypes(); registration();
         System.out.println("[shadow-values] PASS checks=" + checked);
     }
