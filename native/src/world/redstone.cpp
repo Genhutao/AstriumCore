@@ -280,12 +280,20 @@ constexpr uint32_t kMaxTorchToggles = 256;
 constexpr uint32_t kMaxTripwireTrack = 64;
 constexpr uint32_t kMaxAnim = 128;
 
+// 四种氧化程度，含涂蜡对应物。只存注册表布局，开关记忆来自方块自身的 powered。
+struct BulbDesc {
+    PropLayout layout;
+    int lit = -1, powered = -1;
+};
+
 struct World {
     bool ready = false;
     mc_chunk_store* store = nullptr;
 
     WireDesc wire;
     SimpleDesc lamp;
+    std::array<BulbDesc, 8> bulbs{};
+    uint8_t bulb_slot[kMetaBlocks] = {};  // 0 非铜灯，其余为 bulbs 下标 + 1。
     SimpleDesc torch;      // redstone_torch（立地，lit）
     TorchWallDesc wall_torch;
     FaceDesc lever;
@@ -413,13 +421,18 @@ inline bool is_trapdoor_state(uint32_t state) {
     return state != 0u && is_trapdoor_block(block_of(state));
 }
 
+inline const BulbDesc* bulb_for_block(uint32_t block) {
+    const uint8_t slot = block < kMetaBlocks ? g.bulb_slot[block] : 0u;
+    return slot == 0u ? nullptr : &g.bulbs[slot - 1u];
+}
+
 // vanilla isRedstoneConductor 的近似：默认 state 六面 FULL sturdy（≈ 全碰撞立方体）；
-// 特判：活塞/粘性活塞（pistonProperties isRedstoneConductor=never）、TNT。
+// 特判：活塞/粘性活塞、铜灯（Blocks.isRedstoneConductor=never）、TNT。
 // 诚实边界：isRedstoneConductor(Blocks::never) 的其它个别方块未穷举，见 redstone.h 遗留 4。
 inline bool is_conductor_state(uint32_t state) {
     if (state == 0u) return false;
     const uint32_t b = block_of(state);
-    if (b == g.piston.block || b == g.sticky_piston.block) return false;
+    if (b == g.piston.block || b == g.sticky_piston.block || bulb_for_block(b)) return false;
     if (g.meta_ok) {
         static int32_t tnt = -2;
         if (tnt == -2) tnt = mc_reg_find_block("tnt");
@@ -2591,7 +2604,21 @@ uint32_t rule_lamp(void* ctx, int x, int y, int z, uint32_t cur_state, uint32_t 
     (void)cause_new;
     const int64_t now = current_tick64();
     kind = effective_kind(x, y, z, kind, now, kLampKinds);
-    if (!is_lamp(cur_state)) return cur_state;
+    if (cur_state == 0u) return cur_state;
+    const uint32_t block = block_of(cur_state);
+    if (block != g.lamp.block) {
+        if (const BulbDesc* bulb = bulb_for_block(block); bulb && kind == 0u) {
+            // CopperBulbBlock.checkAndFlip：只在上升沿翻转；下降沿仅复位 powered。
+            // 同时返回两个属性的最终状态，避免中间态触发二次翻转或额外的光照更新。
+            const bool power = has_neighbor_signal(g.store, x, y, z);
+            const auto& l = bulb->layout;
+            if (power == prop_true(l, bulb->powered, cur_state)) return cur_state;
+            const bool lit = prop_true(l, bulb->lit, cur_state);
+            const uint32_t next = power ? prop_with_bool(l, bulb->lit, cur_state, !lit) : cur_state;
+            return prop_with_bool(l, bulb->powered, next, power);
+        }
+        return cur_state;
+    }
     if (kind != 0u && kind != MC_REDSTONE_KIND_LAMP_OFF_CHECK &&
         kind != MC_REDSTONE_KIND_LAMP_ON_CHECK) {
         return cur_state;
@@ -3244,6 +3271,7 @@ bool roundtrip_ok(const PropLayout& l) {
 // 起算，也不把 facing、waterlogged、powered 等无关属性混入读数。
 bool init_state_analog() {
     g_state_analog.fill(-1);
+    uint32_t bulb_count = 0;
     for (uint32_t b = 0; b < mc_reg_block_count(); ++b) {
         const char* raw = mc_reg_block_name(b);
         if (raw == nullptr) return false;
@@ -3253,7 +3281,7 @@ bool init_state_analog() {
             g.comparator_insulator[b] = name == "glass" || name.ends_with("_glass") ||
                 name.ends_with("_leaves") || name == "ice" || name == "frosted_ice" ||
                 name == "glowstone" || name == "sea_lantern" || name == "beacon" ||
-                name == "observer" || name.ends_with("copper_grate") || name.ends_with("copper_bulb");
+                name == "observer" || name.ends_with("copper_grate");
         }
         const char* property = nullptr;
         int constant = -1;
@@ -3280,6 +3308,18 @@ bool init_state_analog() {
         const int index = prop_index(layout, property);
         if (index < 0) return false;
         const auto prop = static_cast<uint32_t>(index);
+        if (name.ends_with("copper_bulb")) {
+            // 复用比较器的 lit 布局，另校验 powered；不依赖状态 ID 的排列或布尔值顺序。
+            const int power = prop_index(layout, "powered");
+            if (b >= kMetaBlocks || bulb_count >= g.bulbs.size() || power < 0) return false;
+            for (const int i : {index, power}) {
+                const auto p = static_cast<uint32_t>(i);
+                if (layout.nv[p] != 2u || value_digit(layout, p, "true") < 0 ||
+                    value_digit(layout, p, "false") < 0) return false;
+            }
+            g.bulbs[bulb_count++] = {layout, index, power};
+            g.bulb_slot[b] = static_cast<uint8_t>(bulb_count);
+        }
         for (uint32_t state = first; state <= last; ++state) {
             const char* label = mc_reg_prop_value_name(b, prop, digit_of(layout, prop, state));
             if (label == nullptr) return false;
@@ -3300,7 +3340,7 @@ bool init_state_analog() {
             g_state_analog[state] = static_cast<int8_t>(signal);
         }
     }
-    return true;
+    return bulb_count == g.bulbs.size();
 }
 
 bool init_wire(const char* name) {
@@ -3696,6 +3736,15 @@ void notify_analog_change(mc_chunk_store* store, int x, int y, int z, int64_t no
 void on_world_change_impl(int x, int y, int z, uint32_t old_state, uint32_t new_state,
                           bool placement_ticks) {
     if (!g.ready || g.store == nullptr) return;
+    // CopperBulbBlock.onPlace 也适用于 /setblock。普通六邻居通知不含自身，
+    // 新放入已有电源旁时只补一次本格检查（kind=0，走同一更新规则，不引入延迟类型）。
+    if (new_state != 0u) {
+        const uint32_t block = block_of(new_state);
+        if (const BulbDesc* bulb = bulb_for_block(block); bulb && block != block_of(old_state) &&
+            prop_true(bulb->layout, bulb->powered, new_state) != has_neighbor_signal(g.store, x, y, z)) {
+            (void)mc_world_updates_schedule_at(x, y, z, current_tick64(), 0u);
+        }
+    }
     // 六邻居更新到导体即停止；状态源变更或移除还要通知导体另一侧的比较器。
     // 空闲时宿主会跳过 updates_tick，不能以过期的引擎刻为两刻延迟的起点。
     if (state_analog_signal(old_state) != state_analog_signal(new_state)) {
