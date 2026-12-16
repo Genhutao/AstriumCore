@@ -545,7 +545,10 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     // Special blocks must be instances of their real subclasses for instanceof checks
                     // (e.g. Fabric FlammableBlockRegistry requires Blocks.FIRE instanceof FireBlock).
                     Class<?> implCls = fieldType;
-                    if ("FIRE".equals(named)) {
+                    if (("BEEHIVE".equals(named) || "BEE_NEST".equals(named))
+                            && fieldType.getName().equals("net.minecraft.class_2248")) {
+                        implCls = Class.forName("net.minecraft.class_4481", true, defined.getClassLoader()).asSubclass(fieldType);
+                    } else if ("FIRE".equals(named)) {
                         try {
                             implCls = Class.forName("net.minecraft.class_2358", true,
                                     defined.getClassLoader());

@@ -1887,6 +1887,39 @@ public final class ShadowGenerator {
      * field fallback when the real body only chains super(...)).
      */
     private static final Map<String, String> BLOCK_ENTITY_SUPPORT = new LinkedHashMap<>();
+    private static final Map<String, String> BLOCK_PROPERTIES = new LinkedHashMap<>();
+
+    private static final Map<String, Map<String, String>> PROPERTY_VALUES = new LinkedHashMap<>();
+
+    private static String enumPropertyInitializer(String[] row) {
+        if (row.length < 6 || !row[5].matches("net/minecraft/class_[0-9]+(\\$class_[0-9]+)*")) return null;
+        String type = row[5].replace('/', '.').replace('$', '.');
+        String args = "(\"" + row[4] + "\", " + type + ".class";
+        if (row.length == 6) return "class_2754.method_11850" + args + ")";
+        var constants = new java.util.StringJoiner(", ");
+        for (int i = 6; i < row.length; ++i) {
+            if (!row[i].matches("field_[0-9]+")) return null;
+            constants.add(type + "." + row[i]);
+        }
+        return "class_2754.method_11849" + args + ", new " + type + "[]{" + constants + "})";
+    }
+
+    private static void addBlockProperty(String line) {
+        String[] row = line.split("\t", -1);
+        if (row.length < 5 || !row[1].matches("net/minecraft/class_[0-9]+") || !row[2].matches("field_[0-9]+")
+                || !row[4].matches("[a-z0-9_]+")) throw new UsageException("invalid property: " + line);
+        String init = switch (row[3]) {
+            case "enum" -> enumPropertyInitializer(row);
+            case "alias" -> row.length == 5 && row[4].matches("field_[0-9]+") ? "class_2741." + row[4] : null;
+            case "bool" -> row.length == 5 ? "class_2746.method_11825(\"" + row[4] + "\")" : null;
+            case "int" -> row.length == 7 ? "class_2758.method_11867(\"" + row[4] + "\", "
+                    + Integer.parseInt(row[5]) + ", " + Integer.parseInt(row[6]) + ")" : null;
+            default -> null;
+        };
+        if (init == null || BLOCK_PROPERTIES.putIfAbsent(row[1] + "." + row[2], init) != null) {
+            throw new UsageException("invalid or duplicate property: " + line);
+        }
+    }
 
     private static void loadCtorPlan(Path path) throws IOException {
         if (!Files.isReadable(path)) {
@@ -1895,7 +1928,19 @@ public final class ShadowGenerator {
         Map<String, List<CtorSpec>> plan = new LinkedHashMap<String, List<CtorSpec>>();
         int ctors = 0;
         BLOCK_ENTITY_SUPPORT.clear();
+        BLOCK_PROPERTIES.clear();
+        PROPERTY_VALUES.clear();
         for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+            if (line.startsWith("#block-property\t")) addBlockProperty(line);
+            if (line.startsWith("#property-value\t")) {
+                String[] row = line.split("\t", -1);
+                if (row.length != 4 || !row[1].matches("net/minecraft/class_[0-9]+(\\$class_[0-9]+)*")
+                        || !row[2].matches("field_[0-9]+") || !row[3].matches("[a-z0-9_]+")
+                        || PROPERTY_VALUES.computeIfAbsent(row[1], k -> new LinkedHashMap<>())
+                                .putIfAbsent(row[2], row[3]) != null) {
+                    throw new UsageException("invalid or duplicate property value: " + line);
+                }
+            }
             if (line.startsWith("#block-entity\t")) {
                 String[] row = line.split("\t", -1);
                 if (row.length != 3 || !row[1].matches("field_[0-9]+")
@@ -3386,6 +3431,9 @@ public final class ShadowGenerator {
                             sb.append(");\n");
                         }
                         case "net/minecraft/class_9329" -> sb.append(pad).append("        setField_49598(this.field_49598 = java.util.List.copyOf(arg0));\n");
+                        case "net/minecraft/class_4481" -> sb.append(pad).append("        ShadowBlockItems.hive(this, null);\n");
+                        case "net/minecraft/class_4158" -> sb.append(pad).append("        setComp_815(this.comp_815 = java.util.Set.copyOf(arg0)); setComp_816(arg1); setComp_817(arg2);\n");
+                        case "net/minecraft/class_2689$class_2690" -> sb.append(pad).append("        setField_12318(arg0); setField_12319(this.field_12319 = new java.util.HashMap<>());\n");
                         case "net/minecraft/class_9298" -> sb.append(pad).append("        setComp_2416(this.comp_2416 = arg0);\n");
                         case "net/minecraft/class_9298$class_8751" -> sb.append(pad).append("        setComp_1838(this.comp_1838 = arg0); setComp_1839(this.comp_1839 = arg1);\n");
                     }
@@ -3459,16 +3507,10 @@ public final class ShadowGenerator {
                     } else if ("net/minecraft/class_2769$class_4933".equals(targetName)) {
                         sb.append(pad).append("        if (!arg0.method_11898().contains(arg1)) throw new IllegalArgumentException(\"Not a value of \" + arg0.method_11899() + \": \" + arg1);\n");
                     }
-                    if ("net/minecraft/world/level/block/Block".equals(c.canonicalName)) {
-                        // Real Block ctor builds stateDefinition from properties + the block's
-                        // createBlockStateDefinition override; that derivation is not reproduced,
-                        // so install a real (empty) StateDefinition shell in both the plain field
-                        // (mods read `Block.field_10647` directly) and the shadow slot (accessors).
-                        sb.append(pad).append("        if (this.field_10647 == null) {\n");
-                        sb.append(pad).append("            net.minecraft.class_2689 __shadowSd = new net.minecraft.class_2689();\n");
-                        sb.append(pad).append("            this.field_10647 = __shadowSd;\n");
-                        sb.append(pad).append("            this.setField_10647(__shadowSd);\n");
-                        sb.append(pad).append("        }\n");
+                    if ("net/minecraft/class_2248".equals(targetName)) {
+                        // Run the actual mod override for direct Block(Properties) subclasses.
+                        // Native registry wrappers use the no-argument / pointer constructors.
+                        sb.append(pad).append("        ShadowBlockItems.initialize(this, null);\n");
                     }
                     sb.append(pad).append("    }\n\n");
                 }
@@ -3593,6 +3635,7 @@ public final class ShadowGenerator {
                     continue;
                 }
             }
+            final String propertyInit = f.isStatic ? BLOCK_PROPERTIES.get(targetName + "." + fname) : null;
             final String codecInit = switch (targetName + "." + fname) {
                 case "net/minecraft/class_2359.field_34829", "net/minecraft/class_3513.field_29828",
                      "net/minecraft/class_9227.field_49052" -> "-1";
@@ -3610,16 +3653,24 @@ public final class ShadowGenerator {
                 case "net/minecraft/class_1646.field_18526" -> "com.google.common.collect.ImmutableMap.of(class_1802.field_8229, 4, class_1802.field_8567, 1, class_1802.field_8179, 1, class_1802.field_8186, 1)";
                 case "net/minecraft/class_1646.field_30602" -> "12";
                 case "net/minecraft/class_1794.field_8023" -> "net.minecraft.ShadowTilling.defaults()";
+                case "net/minecraft/class_9275.field_49284" -> "new class_9275(java.util.Map.of())";
+                case "net/minecraft/class_9275.field_49285" -> "ShadowBlockItems.codec()";
+                case "net/minecraft/class_9275.field_49287" -> "new ShadowBlockItems.PropertyWire()";
+                case "net/minecraft/class_9275.field_49286" -> "ShadowEntityDataSerializer.mapped(field_49287, v -> new class_9275((java.util.Map)v), v -> ((class_9275)v).comp_2381)";
+                case "net/minecraft/class_10706.field_56300" -> "new class_10706(java.util.List.of())";
+                case "net/minecraft/class_10706.field_56298" -> "ShadowBlockItems.beesCodec()";
+                case "net/minecraft/class_10706.field_56299" -> "new ShadowBlockItems.BeesWire()";
+                // Legacy plans omit #block-property. Explicit plan entries take precedence below.
                 case "net/minecraft/class_2741.field_17586" -> "class_2758.method_11867(\"level\", 0, 8)";
                 case "net/minecraft/class_3962.field_17565" -> "class_2741.field_17586";
+                case "net/minecraft/class_2741.field_12522" -> "class_2746.method_11825(\"triggered\")";
+                case "net/minecraft/class_2315.field_10920" -> "class_2741.field_12522";
                 case "net/minecraft/class_3962.field_17566" -> "net.minecraft.ShadowCompost.defaults()";
                 case "net/minecraft/class_3962.field_31071" -> "8";
                 case "net/minecraft/class_3962.field_31072" -> "0";
                 case "net/minecraft/class_3962.field_31073" -> "7";
-                case "net/minecraft/class_2741.field_12525" -> "class_2754.method_11850(\"facing\", class_2350.class)";
-                case "net/minecraft/class_2741.field_12522" -> "class_2746.method_11825(\"triggered\")";
+                case "net/minecraft/class_2741.field_12525" -> "class_2754.method_11849(\"facing\", class_2350.class, new class_2350[]{class_2350.field_11043, class_2350.field_11034, class_2350.field_11035, class_2350.field_11039, class_2350.field_11036, class_2350.field_11033})";
                 case "net/minecraft/class_2315.field_10918" -> "class_2741.field_12525";
-                case "net/minecraft/class_2315.field_10920" -> "class_2741.field_12522";
                 case "net/minecraft/class_2315.field_10919" -> "new java.util.IdentityHashMap<>()";
                 case "net/minecraft/class_9463$class_9464.field_50147" -> "class_9463.class_9464.method_58663().method_58664()";
                 case "net/minecraft/class_3853.field_17067" -> "net.minecraft.ShadowTradeTables.standard()";
@@ -3700,8 +3751,11 @@ public final class ShadowGenerator {
             if (f.isStatic) {
                 sb.append("static ");
             }
+            if ("net/minecraft/class_2248".equals(targetName) && "field_10646".equals(fname)) {
+                sb.append("volatile "); // publish the completed immutable state table with its default
+            }
             sb.append(type).append(' ').append(fname);
-            final String instInit = instanceFieldInitializer(c, f);
+            final String instInit = instanceFieldInitializer(c, f, targetName);
             if (f.isStatic && "net/minecraft/class_181".equals(targetName) && "net.minecraft.class_169".equals(type)) {
                 sb.append(" = net.minecraft.class_169.method_64964(\"").append(f.primaryName().toLowerCase(java.util.Locale.ROOT)).append("\")");
             } else if (f.isStatic && "net/minecraft/class_173".equals(targetName) && "net.minecraft.class_176".equals(type)) {
@@ -3715,6 +3769,8 @@ public final class ShadowGenerator {
                 sb.append(" = ").append(BLOCK_ENTITY_SUPPORT.get(fname));
             } else if (f.isStatic && "net/minecraft/class_10712".equals(targetName) && "field_56318".equals(fname)) {
                 sb.append(" = new net.minecraft.class_10712(false, it.unimi.dsi.fastutil.objects.ReferenceSortedSets.emptySet())");
+            } else if (propertyInit != null) {
+                sb.append(" = ").append(propertyInit);
             } else if (f.isStatic && codecInit != null) {
                 sb.append(" = ").append(codecInit);
             } else if (!f.isStatic && instInit != null) {
@@ -3725,11 +3781,40 @@ public final class ShadowGenerator {
             if (!isInterface && !enumShell) {
                 emitFieldAccessors(set, c, f, ns, sb, pad + "    ", type, fname, stats, classAccessorPlan,
                         layout);
+                if (propertyInit != null) {
+                    sb.append(pad).append("    static { setField_").append(fname.substring(6))
+                            .append("(").append(fname).append("); }\n");
+                }
             }
         }
 
         // Class initialization orders superclasses before their subclasses. Define only the
         // accessors declared by this class; never eagerly seed every class on server startup.
+        if (emitHierarchy) {
+            String slots = switch (targetName) {
+                case "net/minecraft/class_9275" -> "49284 49285 49286 49287";
+                case "net/minecraft/class_10706" -> "56298 56299 56300";
+                default -> null;
+            };
+            if (slots != null) for (String suffix : slots.split(" ")) {
+                sb.append(pad).append("    static { setField_").append(suffix).append("(field_").append(suffix).append("); }\n");
+            }
+        }
+        if (emitHierarchy && "net/minecraft/class_7477".equals(targetName)) {
+            // Some intermediary jars retain the named @Invoker selector. Keep the
+            // exact named descriptor as a forwarder to the mapped implementation.
+            sb.append(pad).append("    public static void registerBlockStates(class_6880 holder, java.util.Set states) { method_43990(holder, states); }\n");
+            sb.append(pad).append("    static { setField_39301(field_39301 = new java.util.concurrent.ConcurrentHashMap<>()); }\n");
+            for (FieldMapping f : c.fields) {
+                if (f.isStatic && "net.minecraft.class_5321".equals(set.fieldTypeText(f, ns))) {
+                    String field = sanitizeIdent(f.name(ns));
+                    sb.append(pad).append("    static { set").append(capitalize(field)).append('(').append(field)
+                            .append(" = method_43994(\"").append(f.primaryName().toLowerCase(java.util.Locale.ROOT)).append("\")); }\n");
+                }
+            }
+        } else if (emitHierarchy && "net/minecraft/class_4158".equals(targetName)) {
+            sb.append(pad).append("    static { setField_39277(field_39277 = holder -> false); }\n");
+        }
         if (emitHierarchy && "net/minecraft/class_2943".equals(targetName)) {
             sb.append(pad).append("    static { ShadowTrackedData.serializers(); }\n");
         } else if (emitHierarchy && "net/minecraft/class_2945".equals(targetName)) {
@@ -3852,6 +3937,10 @@ public final class ShadowGenerator {
             if ("net/minecraft/class_4970$class_4971".equals(targetName) && "method_26204".equals(mname)) {
                 sb.append(pad).append("        if (this.field_24739 instanceof net.minecraft.class_2248 owner) return owner;\n");
             }
+            boolean blockDefault = emitHierarchy && "net/minecraft/class_2248".equals(targetName) && "method_9564".equals(mname);
+            if (blockDefault) {
+                sb.append(pad).append("        if (this.field_10646 != null) return this.field_10646;\n");
+            }
             MethodDispatch dispatchInfo = methodDispatch == null ? null : methodDispatch.get(m.constName);
             if (dispatchInfo != null) {
                 // C category (or a curated A/B override): the body is one thin dispatch call into
@@ -3860,7 +3949,19 @@ public final class ShadowGenerator {
                 // refused here with a precise reason (never a silent 0/null/false).
                 stats.c++;
                 stats.dispatch++;
-                if (dispatchInfo.javaBody != null) {
+                if (enumShell && "method_15434".equals(mname) && PROPERTY_VALUES.containsKey(targetName)) {
+                    var names = PROPERTY_VALUES.get(targetName);
+                    sb.append(pad).append("        return switch (ordinal()) {\n");
+                    for (int i = 0; i < enumConstants.size(); i++) {
+                        var field = enumConstants.get(i).name(ns);
+                        var text = names.get(field);
+                        if (text == null) throw new UsageException("missing serialized name: " + targetName + "." + field);
+                        sb.append(pad).append("            case ").append(i).append(" -> ").append(javaStringLiteral(text)).append(";\n");
+                    }
+                    sb.append(pad).append("            default -> throw new IllegalStateException(name());\n")
+                            .append(pad).append("        };\n");
+                    stats.javaNative++;
+                } else if (dispatchInfo.javaBody != null) {
                     // java_native: ordinary Java body replicating the real bytecode (0 JNI).
                     stats.javaNative++;
                     for (String bodyLine : dispatchInfo.javaBody.split("\n")) {
@@ -3895,8 +3996,14 @@ public final class ShadowGenerator {
                             sb.append(pad).append("            return this;\n");
                             sb.append(pad).append("        }\n");
                         }
-                        sb.append(pad).append("        return ").append(dispatchInfo.refReturnSourceType)
-                                .append(".shadowOf(__shadowRef);\n");
+                        if (blockDefault) {
+                            // Keep a single native wrapper site for FireBlockWeaver.retainStateOwner.
+                            sb.append(pad).append("        var state = net.minecraft.class_2680.shadowOf(__shadowRef);\n")
+                                    .append(pad).append("        return this instanceof net.minecraft.class_4481 hive ? ShadowBlockItems.hive(hive, state) : state;\n");
+                        } else {
+                            sb.append(pad).append("        return ").append(dispatchInfo.refReturnSourceType)
+                                    .append(".shadowOf(__shadowRef);\n");
+                        }
                     } else if ("v".equals(dispatchInfo.helper)) {
                         sb.append(pad).append("        ").append(SHADOW_PKG).append(".ShadowDispatch.")
                                 .append(entry).append('(')
@@ -4089,6 +4196,15 @@ public final class ShadowGenerator {
         String flags = classAccessorPlan == null ? "GS" : classAccessorPlan.get(f.primaryName());
         boolean hasGetter = flags != null && flags.contains("G");
         boolean hasSetter = flags != null && flags.contains("S");
+        // Every edge of Block -> definition -> states -> Block must be owned by the
+        // ordinary Java field. A strong global handle on even one edge would prevent
+        // the Cleaner from reclaiming the entire graph, including native storage.
+        boolean mirror = !f.isStatic && switch (c.name(ns) + "." + fname) {
+            case "net/minecraft/class_2248.field_10646", "net/minecraft/class_2248.field_10647",
+                    "net/minecraft/class_2689.field_12317", "net/minecraft/class_2689.field_12315",
+                    "net/minecraft/class_2688.field_24739" -> true;
+            default -> false;
+        };
         if (hasGetter) {
             sb.append(pad).append("// field accessor skeleton (mapping has no getter)\n");
             if (readHelper(type) == null) {
@@ -4110,7 +4226,13 @@ public final class ShadowGenerator {
                 sb.append("static ");
             }
             sb.append("void ").append(setter).append('(').append(type).append(" value) {\n");
-            appendWriteBody(sb, pad + "    ", f.isStatic, type, slotRef, "value");
+            if (mirror) {
+                sb.append(pad).append("    ").append(SHADOW_PKG).append(".ShadowMemory.writeMirror(this, ")
+                        .append(slotRef).append(", value);\n");
+                sb.append(pad).append("    this.").append(fname).append(" = value;\n");
+            } else {
+                appendWriteBody(sb, pad + "    ", f.isStatic, type, slotRef, "value");
+            }
             sb.append(pad).append("}\n");
             stats.accessors++;
         }
@@ -5031,7 +5153,8 @@ public final class ShadowGenerator {
                                 || refObjects[index] == null) {
                             throw releasedRef(op, handle, slot, ptr);
                         }
-                        return refObjects[index];
+                        Object object = refObjects[index];
+                        return object instanceof Mirror mirror ? mirror.get() : object;
                     }
                 }
 
@@ -5113,6 +5236,16 @@ public final class ShadowGenerator {
                     } catch (Throwable t) {
                         throw rethrow(t);
                     }
+                }
+
+                // Only generated, field-backed cycle edges use this path. A raw user
+                // WeakReference stored by writeRef must still round-trip as itself.
+                private static final class Mirror extends java.lang.ref.WeakReference<Object> {
+                    Mirror(Object value) { super(value); }
+                }
+
+                public static void writeMirror(Object self, int slot, Object value) {
+                    writeRef(self, slot, value == null ? null : new Mirror(value));
                 }
 
                 /** Read a reference slot of one shadow object (0-JNI; only the slot access is raw). */
@@ -5768,12 +5901,13 @@ public final class ShadowGenerator {
      * derived state that the ctor plan cannot reproduce.  Currently Block.stateDefinition:
      * mods read {@code Block.field_10647} directly and immediately call {@code any()} (e.g.
      * farmers-delight AbstractStoveBlock/FriendsAndFoes), so every Block instance needs a real
-     * (empty) StateDefinition shell.  The property table itself is not built.
+     * StateDefinition even for generated subclasses that call the storage constructor.
      */
-    private static String instanceFieldInitializer(ClassMapping c, FieldMapping f) {
+    private static String instanceFieldInitializer(ClassMapping c, FieldMapping f, String targetName) {
         if ("net/minecraft/world/level/block/Block".equals(c.canonicalName)
                 && "stateDefinition".equals(f.primaryName())) {
-            return "new net.minecraft.class_2689()";
+            return "net/minecraft/class_2248".equals(targetName)
+                    ? "net.minecraft.ShadowBlockItems.shell(this)" : "new net.minecraft.world.level.block.state.StateDefinition()";
         }
         return null;
     }
@@ -5850,6 +5984,8 @@ public final class ShadowGenerator {
                 || "net/minecraft/core/component/DataComponentPatch$SplitResult".equals(cn)
                 || "net/minecraft/world/item/component/ItemAttributeModifiers".equals(cn)
                 || "net/minecraft/world/item/component/ItemLore".equals(cn)
+                || "net/minecraft/world/item/component/BlockItemStateProperties".equals(cn)
+                || "net/minecraft/world/item/component/Bees".equals(cn)
                 || "net/minecraft/world/item/component/UseEffects".equals(cn)
                 || "net/minecraft/world/item/component/SwingAnimation".equals(cn)
                 || "net/minecraft/world/item/component/TooltipDisplay".equals(cn)
@@ -5954,17 +6090,18 @@ public final class ShadowGenerator {
             return null;
         }
         if ("Ljava/util/Map;".equals(ft) || "java.util.Map".equals(ft)) {
-            return "new java.util.HashMap()";
+            return switch (name) {
+                case "CARPETS" -> "net.minecraft.ShadowBlockItems.equipmentByDye(\"_carpet\")";
+                case "HARNESSES" -> "net.minecraft.ShadowBlockItems.equipmentByDye(\"_harness\")";
+                default -> throw new UsageException("unexpected equipment map: " + name);
+            };
         }
         if (!("Lnet/minecraft/resources/ResourceKey;".equals(ft) || "net.minecraft.class_5321".equals(ft))) {
             return null;
         }
-        if ("ROOT_ID".equals(name)) {
-            return "new net.minecraft.class_5321(new net.minecraft.class_2960(\"minecraft\", \"root\"), "
-                    + "new net.minecraft.class_2960(\"minecraft\", \"equipment_asset\"))";
-        }
-        return "new net.minecraft.class_5321(new net.minecraft.class_2960(\"minecraft\", \"equipment_asset\"), "
-                + "new net.minecraft.class_2960(\"minecraft\", \"" + name.toLowerCase(java.util.Locale.ROOT) + "\"))";
+        // Fields are emitted alphabetically, so ROOT_ID can still be null here.
+        if ("ROOT_ID".equals(name)) return "net.minecraft.ShadowBlockItems.EQUIPMENT_ROOT";
+        return "net.minecraft.ShadowBlockItems.equipment(\"" + name.toLowerCase(java.util.Locale.ROOT) + "\")";
     }
 
     private static String tagKeyInitializer(ClassMapping c, FieldMapping f) {

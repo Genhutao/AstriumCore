@@ -79,6 +79,8 @@ fi
 say "[1b/6] real parameterized constructor plan from server jar bytecode"
 "$PY" "$(winpath "$CTOR_TOOL")" "$(winpath "$SERVER_JAR")" "$(winpath "$MERGED_TINY")" \
   "$(winpath "$OUT_ROOT/ctor-plan.tsv")" | tee "$OUT_ROOT/ctor-plan.log"
+"$PY" -B "$(winpath "$ROOT/tools/codegen/gen-nms/block_property_plan.py")" "$(winpath "$MERGED_TINY")" \
+  "$(winpath "$SERVER_JAR")" "$(winpath "$OUT_ROOT/ctor-plan.tsv")"
 
 # ------------------------------------------------------------------ [1c] static seed plan
 say "[1c/6] static seed plan (Blocks / ToolMaterial / GameRuleCategory)"

@@ -19,6 +19,10 @@ public final class ShadowComponents {
 
     /** The loader calls this in DataComponents registration order, before setting fields. */
     public static class_9331 type(String path) {
+        if (path.equals("block_state")) return new class_9331.class_9332.class_9333(
+                class_9275.field_49285, class_9275.field_49286, false);
+        if (path.equals("bees")) return new class_9331.class_9332.class_9333(
+                class_10706.field_56298, class_10706.field_56299, false);
         Codec<?> codec = switch (path) {
             case "creative_slot_lock", "map_post_processing" -> null; // transient
             case "max_stack_size" -> Codec.intRange(1, 99);

@@ -20,12 +20,44 @@ import com.google.gson.JsonPrimitive;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.JsonOps;
 import java.util.EnumSet;
-import net.minecraft.class_1311;
+import net.minecraft.*;
 
 @SuppressWarnings("unchecked")
 public final class Groups {
     static void require(boolean condition, String what) {
         if (!condition) throw new AssertionError(what);
+    }
+    static void hives() {
+        var states = new java.util.HashSet<class_2680>();
+        int bound = 0;
+        for (String wood : "acacia bamboo birch cherry crimson dark_oak jungle mangrove spruce pale_oak warped".split(" ")) {
+            var id = class_2960.method_60654("friendsandfoes:" + wood + "_beehive");
+            var hive = (class_4481)class_7923.field_41175.method_17966(id).orElseThrow();
+            var item = (class_1747)class_7923.field_41178.method_17966(id).orElseThrow();
+            var holder = (class_6880)class_7923.field_41128.method_10223(id).orElseThrow();
+            var poi = (class_4158)holder.comp_349();
+            var stack = new class_1799(item, 1);
+            var props = (class_9275)stack.method_58694(class_9334.field_49623);
+            var bees = (class_10706)stack.method_58694(class_9334.field_49624);
+            require(item.method_7711() == hive && stack.method_7914() == 64 && props.comp_2381().equals(java.util.Map.of("honey_level", "0"))
+                    && bees.comp_3585().isEmpty() && props.method_57415(hive.method_9564()) == hive.method_9564(), "item " + id);
+            require(poi.comp_816() == 1 && poi.comp_817() == 1 && poi.comp_815().size() == 24
+                    && poi.comp_815().equals(class_7477.method_43988(hive)), "POI " + id);
+            for (Object value : hive.method_9595().method_11662()) {
+                var state = (class_2680)value;
+                require(states.add(state) && state.method_26204() == hive && state.shadowStateId() == -1
+                        && poi.method_35159(state), "state " + id);
+                if (class_7477.method_46397(state)) {
+                    require(class_7477.method_43989(state).orElseThrow() == holder, "wrong POI holder " + id);
+                    ++bound;
+                }
+            }
+        }
+        var egg = (class_2248)class_7923.field_41175.method_17966(class_2960.method_60654("friendsandfoes:crab_egg")).orElseThrow();
+        require(egg.method_9595().method_11662().size() == 12 && egg.method_9564().method_11654(class_2741.field_12509).equals(1)
+                && egg.method_9564().method_11654(class_2741.field_12530).equals(0), "crab egg");
+        require(states.size() == 264 && (bound == 0 || bound == 264), "partial registration");
+        System.out.println("[spawn-groups] hives=11 states=264 crab=12 indexed=" + bound);
     }
     public static void test() throws Exception {
         var groups = class_1311.values();
@@ -52,6 +84,7 @@ public final class Groups {
                     && codec.encodeStart(JsonOps.COMPRESSED, g).getOrThrow().equals(new JsonPrimitive(i))
                     && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(i)).getOrThrow() == g, "category codecs " + i);
         }
+        hives();
         groups[8] = null;
         require(class_1311.values()[8] != null && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(10)).error().isPresent()
                 && codec.parse(JsonOps.INSTANCE, new JsonPrimitive("friendsandfoes:missing")).error().isPresent(), "bounds");
@@ -81,10 +114,12 @@ def main():
     src.write_text(PROBE, encoding='utf8')
     subprocess.run(['javac', '--release', '21', '-encoding', 'UTF-8', '-proc:none', '-cp',
                     os.pathsep.join([str(shadow), str(jar), cp]), '-d', str(wd), str(src)], check=True)
-    with zipfile.ZipFile(mods / 'groups-check.jar', 'w') as z:
+    # Depend on the same API and sort after the root. A direct dependency would suppress
+    # the observer on any later initialization error, losing the partial-registration check.
+    with zipfile.ZipFile(mods / 'zzz-groups-check.jar', 'w') as z:
         z.write(wd / 'spawncheck/Groups.class', 'spawncheck/Groups.class')
         z.writestr('fabric.mod.json', json.dumps({'schemaVersion': 1, 'id': 'groups-check', 'version': '1.0.0',
-                    'entrypoints': {'main': ['spawncheck.Groups::test']}}))
+                    'depends': {'fabric-api': '*'}, 'entrypoints': {'main': ['spawncheck.Groups::test']}}))
     env = {k: v for k, v in os.environ.items() if k.upper() in ('SYSTEMROOT', 'PATH', 'JAVA_HOME', 'WINDIR',
            'COMSPEC', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE')}
     env.update(ASTRIUM_LITE='1', MCCHAJIAN_SHADOW_CLASSES=str(shadow), MCCHAJIAN_SHADOW_DIR_INTERMEDIARY=str(shadow),
@@ -105,10 +140,14 @@ def main():
         if line.startswith(('[spawn-groups]', '[mod] FAILED', '[mod] summary')):
             print(line[:500], flush=True)
     root = 'friendsandfoes' in initialized
+    entry = text.find('[mod] init id=friendsandfoes ' if root else '[mod] FAILED id=friendsandfoes ')
+    observed = text.find('[spawn-groups] hives=11 states=264 crab=12 indexed=')
     print('strict root-init:', '1/1' if root else '0/1', flush=True)
     if (host.returncode or 'G1-OK' not in text or '[mod] compat-stub' in text or 'groups-check' not in initialized
             or 'AddCustomSpawnGroupMixin' not in text or '[spawn-groups] PASS vanilla=8 extra=2' not in text
             or failed - {'friendsandfoes'} or not re.search(r'^\[mod\] summary .* jar-errors=0 ', text, re.M)
+            or not 0 <= entry < observed < text.find('[mod] init id=groups-check ')
+            or (root and 'crab=12 indexed=264' not in text)
             or (args.require_root and not root)):
         raise SystemExit(f'failed: {log}')
 

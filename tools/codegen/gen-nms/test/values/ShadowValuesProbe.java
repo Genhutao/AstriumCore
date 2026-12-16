@@ -816,9 +816,169 @@ public final class ShadowValuesProbe {
         } finally { b.release(); }
     }
 
-    public static void check() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+    private static void blockProperties() throws ReflectiveOperationException {
+        int bools = 0, ints = 0, enums = 0;
+        for (var field : class_2741.class.getDeclaredFields()) {
+            if (!class_2769.class.isAssignableFrom(field.getType())) continue;
+            var property = (class_2769)field.get(null);
+            if (property instanceof class_2746) ++bools;
+            if (property instanceof class_2758) ++ints;
+            if (property instanceof class_2754) ++enums;
+            require(property != null && property.method_11898().size() > 1 && property == class_2741.class
+                    .getMethod("getF" + field.getName().substring(1)).invoke(null), "field/slot " + field);
+            int index = 0;
+            for (Object value : property.method_11898()) {
+                String name = property.method_11901((Comparable)value);
+                require(name.matches("[a-z0-9_]+") && property.method_11900(name).orElseThrow().equals(value)
+                        && property.method_64218((Comparable)value) == index++, "domain " + field + " " + name);
+            }
+        }
+        require(bools == 51 && ints == 32 && enums == 40, "all properties");
+        var north = class_2350.field_11043; var south = class_2350.field_11035;
+        var west = class_2350.field_11039; var east = class_2350.field_11034;
+        var up = class_2350.field_11036; var down = class_2350.field_11033;
+        require(class_2741.field_12525.method_11898().equals(List.of(north,east,south,west,up,down))
+                && class_2741.field_12545.method_11898().equals(List.of(down,north,south,west,east))
+                && class_2741.field_12481.method_11898().equals(List.of(north,south,west,east)), "direction order");
+        require(class_2741.field_12542.method_11898().size() == 6 && class_2741.field_12507.method_11898().size() == 10
+                && class_2741.field_12542.method_11900("south_west").isEmpty()
+                && class_2741.field_12507.method_11900("south_west").isPresent(), "rail shapes");
+        require(class_2310.field_10905 == class_2741.field_12489 && class_2465.field_11459 == class_2741.field_12496
+                && class_2482.field_11501 == class_2741.field_12485 && class_4481.field_20419 == class_2741.field_12481
+                && class_4481.getField_20420() == class_2741.field_20432, "cross-owner aliases");
+        var root = class_5321.method_29180(class_2960.method_60656("equipment_asset"));
+        require(class_10191.field_55214 == root, "equipment registry");
+        var names = "leather copper chainmail iron gold diamond turtle_scute netherite armadillo_scute elytra saddle trader_llama".split(" ");
+        var assets = List.of(class_10191.field_54134,class_10191.field_61365,class_10191.field_54135,class_10191.field_54136,
+                class_10191.field_54137,class_10191.field_54138,class_10191.field_54139,class_10191.field_54140,
+                class_10191.field_54141,class_10191.field_54142,class_10191.field_55981,class_10191.field_54144);
+        for (int i = 0; i < names.length; ++i) require(assets.get(i) == class_10191.method_65368(names[i])
+                && assets.get(i) == class_5321.method_29179(root, class_2960.method_60656(names[i])), "asset " + names[i]);
+        for (var dye : class_1767.values()) require(class_10191.field_54143.get(dye) == class_10191.method_65368(dye.method_15434() + "_carpet")
+                && class_10191.field_59750.get(dye) == class_10191.method_65368(dye.method_15434() + "_harness"), "dye asset");
+    }
+
+    static final class Eggs extends class_2248 {
+        Eggs() { super(new class_4970.class_2251()); }
+        @Override public void method_9515(class_2689.class_2690 builder) {
+            super.method_9515(builder);
+            builder.method_11667(new class_2769[]{class_2741.field_12530, class_2741.field_12509});
+        }
+    }
+
+    private static void blockItems() {
+        var facing = class_4481.field_20419; var honey = class_4481.field_20420;
+        var empty = class_9275.field_49284;
+        var zero = empty.method_57420(honey, 0);
+        var full = zero.method_57420(honey, 5).method_57420(facing, class_2350.field_11034);
+        require(empty == class_9275.getField_49284() && empty.method_57414() && empty.method_57418(honey) == null
+                && zero.method_57418(honey).equals(0) && full.method_57418(honey).equals(5) && !full.method_57414(), "immutable values");
+        require(full.comp_2381().equals(Map.of("facing", "east", "honey_level", "5"))
+                && full.getComp_2381() == full.comp_2381() && full.hashCode() == full.comp_2381().hashCode(), "properties map");
+        rejects(UnsupportedOperationException.class, () -> full.comp_2381().clear());
+        var invalid = new class_9275(Map.of("unknown", "a", "honey_level", "6", "facing", "up"));
+        require(invalid.method_57418(honey) == null && invalid.method_57418(facing) == null, "invalid text");
+        var owned = new class_4481(new class_4970.class_2251());
+        var blocks = List.of(class_2246.field_20421, class_2246.field_20422, owned);
+        var unique = new java.util.HashSet<class_2680>();
+        for (int i = 0; i < blocks.size(); ++i) {
+            var block = blocks.get(i);
+            var def = block.method_9595(); var states = def.method_11662(); var first = block.method_9564();
+            require(block instanceof class_4481 && def.method_11660() == block && block.getField_10647() == def && states.size() == 24
+                    && def.method_11664() == first && first == block.getField_10646() && block.method_9564() == first, "hive " + i);
+            require(def.method_11659().size() == 2 && def.method_11663("honey_level") == honey && def.method_11663("facing") == facing
+                    && def.method_11663("unknown") == null && invalid.method_57415(first) == first, "state definition");
+            require(full.method_57415(first) == states.get(23) && first.method_47968(class_2741.field_12509, 1) == first, "apply all");
+            rejects(IllegalArgumentException.class, () -> first.method_11657(honey, 6));
+            rejects(IllegalArgumentException.class, () -> first.method_11657(class_2741.field_12509, 1));
+            rejects(IllegalArgumentException.class, () -> first.method_11657(facing, class_2350.field_11036));
+            rejects(UnsupportedOperationException.class, () -> first.method_11656().clear());
+            for (int j = 0; j < 24; ++j) {
+                var state = (class_2680)states.get(j);
+                int expected = i == 2 ? -1 : 21566 + 24 * i + j;
+                require(state.shadowStateId() == expected && unique.add(state) && state.method_26204() == block, "state " + expected + " actual=" + state.shadowStateId());
+                require(state.method_11654(honey).equals(j % 6) && state.method_11654(facing) == facing.method_11898().get(j / 6)
+                        && state.method_28493(honey) == states.get(j / 6 * 6 + (j + 1) % 6), "cycle " + j);
+                require(empty.method_57419(facing, state).method_57419(honey, state).method_57415(first) == state, "canonical transition " + j);
+            }
+        }
+        var eggs = new Eggs();
+        require(eggs.method_9595().method_11662().size() == 12 && eggs.method_9564().method_11654(class_2741.field_12509).equals(1)
+                && eggs.method_9564().method_11654(class_2741.field_12530).equals(0), "mod override");
+        var builder = new class_2689.class_2690(eggs);
+        rejects(IllegalArgumentException.class, () -> builder.method_11667(new class_2769[]{honey, honey}));
+        rejects(IllegalArgumentException.class, () -> builder.method_11667(new class_2769[]{class_2746.method_11825("BAD")}));
+        var stateType = class_9334.field_49623; var beesType = class_9334.field_49624;
+        Codec<class_9275> codec = stateType.method_57876(); var wire = stateType.method_57878();
+        var json = JsonParser.parseString("{\"honey_level\":\"5\",\"facing\":\"east\"}");
+        require(codec == class_9275.field_49285 && wire == class_9275.field_49286 && codec.encodeStart(JsonOps.INSTANCE, full).getOrThrow().equals(json)
+                && full.equals(codec.parse(JsonOps.INSTANCE, json).getOrThrow()), "block component DFU");
+        require(codec.parse(JsonOps.INSTANCE, JsonParser.parseString("{\"honey_level\":5}")).error().isPresent(), "non-string value");
+        var bees = class_10706.field_56300; var beesWire = beesType.method_57878();
+        Codec<class_10706> beeCodec = beesType.method_57876();
+        require(bees.comp_3585().isEmpty() && bees.equals(beeCodec.parse(JsonOps.INSTANCE, JsonParser.parseString("[]")).getOrThrow())
+                && beeCodec.parse(JsonOps.INSTANCE, JsonParser.parseString("[{}]")).error().isPresent(), "bee data guard");
+        var b = Unpooled.directBuffer();
+        try {
+            wire.encode(b, full);
+            require(io.netty.buffer.ByteBufUtil.hexDump(b).equals("020b686f6e65795f6c6576656c013506666163696e670465617374")
+                    && full.equals(wire.decode(b)) && !b.isReadable(), "component wire");
+            b.clear().writeBytes(new byte[]{2,1,'x',1,'a',1,'x',1,'b'});
+            require(((class_9275)wire.decode(b)).comp_2381().equals(Map.of("x","b")), "wire last wins");
+            var utf = new class_9275(Map.of("é", "蜂巢")); wire.encode(b.clear(), utf);
+            require(utf.equals(wire.decode(b)) && !b.isReadable(), "UTF8 byte length");
+            rejects(io.netty.handler.codec.DecoderException.class, () -> wire.decode(b.clear().writeBytes(new byte[]{1,0,4,1})));
+            rejects(io.netty.handler.codec.DecoderException.class, () -> wire.decode(b.clear().writeBytes(new byte[]{-1,-1,-1,-1,15})));
+            rejects(io.netty.handler.codec.EncoderException.class, () -> wire.encode(b.clear(), new class_9275(Map.of("k", "a".repeat(32768)))));
+            rejects(io.netty.handler.codec.DecoderException.class, () -> class_8702.method_53012(b.clear().writeBytes(new byte[]{2,97,98}), 1));
+            beesWire.encode(b.clear(), bees);
+            require(b.readableBytes() == 1 && b.getByte(0) == 0 && bees.equals(beesWire.decode(b)) && !b.isReadable(), "empty bees wire");
+            rejects(io.netty.handler.codec.DecoderException.class, () -> beesWire.decode(b.clear().writeByte(1)));
+        } finally { b.release(); }
+        var item = new class_1747(owned, new class_1792.class_1793().method_7889(64).method_57349(stateType, zero).method_57349(beesType, bees));
+        var stack = new class_1799(item, 2); var copy = stack.method_7972();
+        require(copy.method_57379(stateType, full) == zero && copy.method_58694(stateType) == full && stack.method_58694(stateType) == zero
+                && item.method_57347().method_58694(beesType) == bees && copy.method_7914() == 64, "prototype and patch");
+        var states = class_7477.method_43988(owned);
+        require(states.size() == 24 && !class_7477.method_46397(owned.method_9564()) && !class_4158.field_39277.test(null), "unregistered POI");
+        var mutable = new java.util.HashSet<>(states);
+        var key = class_5321.method_29179(class_7924.field_41212, class_2960.method_60654("valuesprobe:hive"));
+        var poi = class_7477.method_43993(class_7923.field_41128, key, mutable, 2, 4);
+        mutable.clear();
+        var holder = class_7923.field_41128.method_10223(key.method_29177()).orElseThrow();
+        require(((class_6880)holder).comp_349() == poi && poi.comp_815().equals(states) && poi.getComp_815() == poi.comp_815()
+                && poi.comp_816() == 2 && poi.comp_817() == 4 && poi.getComp_817() == 4 && poi.equals(new class_4158(states, 2, 4)), "POI values");
+        for (Object candidate : states) {
+            var state = (class_2680)candidate;
+            require(poi.method_35159(state) && class_7477.method_46397(state) && class_7477.method_43989(state).orElseThrow() == holder, "POI lookup");
+        }
+        rejects(UnsupportedOperationException.class, () -> poi.comp_815().clear());
+        var overlap = new java.util.LinkedHashSet<>(List.of(eggs.method_9564(), owned.method_9564()));
+        rejects(IllegalStateException.class, () -> class_7477.method_43990(class_6880.method_40223(new class_4158(overlap, 1, 1)), overlap));
+        require(class_7477.method_43989(owned.method_9564()).orElseThrow() == holder && !class_7477.method_46397(eggs.method_9564()), "POI conflict");
+    }
+
+    private static java.lang.ref.WeakReference<class_2248> temporaryBlock(boolean fullDefinition) {
+        var block = fullDefinition ? new Eggs() : new class_2248();
+        return new java.lang.ref.WeakReference<>(block);
+    }
+
+    private static void blockLifetime() {
+        var shell = temporaryBlock(false);
+        var complete = temporaryBlock(true);
+        var alive = new Eggs().method_9564();
+        for (int i = 0; i < 8 && (!shell.refersTo(null) || !complete.refersTo(null)); ++i) System.gc();
+        require(shell.refersTo(null) && complete.refersTo(null), "retained block shell=" + !shell.refersTo(null)
+                + " full=" + !complete.refersTo(null));
+        var owner = alive.method_26204();
+        require(owner == alive.getField_24739() && owner.getField_10646() == alive
+                && owner.getField_10647().getField_12317() == owner && owner.getField_10647().getField_12315().size() == 12,
+                "live state retains owner and definition");
+    }
+
+    public static void check() throws Exception {
         uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
-        spawnGroups(); identityMaps(); trackedData();
+        spawnGroups(); identityMaps(); trackedData(); blockProperties(); blockItems(); blockLifetime();
         network(); properties(); records(); placement(); loot(); blockTypes(); registration();
         System.out.println("[shadow-values] PASS checks=" + checked);
     }
