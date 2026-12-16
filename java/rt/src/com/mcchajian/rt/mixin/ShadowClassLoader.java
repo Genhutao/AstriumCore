@@ -232,7 +232,9 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     // ------------------------------------------------------------------
     private static final java.util.Map<String, java.util.List<String[]>> STATIC_SEEDS =
             new java.util.LinkedHashMap<String, java.util.List<String[]>>();
-    private static boolean staticSeedsLoaded = false;
+    // instance-level: the named-tree loader must not poison the intermediary loader's seed load
+    // (named tree has no static-seeds.tsv; a shared static flag made all seeds silently skip).
+    private boolean staticSeedsLoaded = false;
 
     private volatile boolean throwablesLoaded = false;
 
@@ -431,9 +433,12 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     final Class<?> rkCls = Class.forName("net.minecraft.class_5321", true, cl);
                     final java.lang.reflect.Constructor<?> idCtor =
                             idCls.getConstructor(String.class, String.class);
-                    final Object regId = idCtor.newInstance("minecraft", regPath);
+                    // ROOT_ID = createRegistryKey(<regPath>): ResourceKey("minecraft:root", "minecraft:<regPath>")
+                    final boolean rootId = "ROOT_ID".equals(keyName);
+                    final Object regId = idCtor.newInstance("minecraft", rootId ? "root" : regPath);
                     final Object locId = idCtor.newInstance("minecraft",
-                            keyName.toLowerCase(java.util.Locale.ROOT));
+                            rootId ? regPath.toLowerCase(java.util.Locale.ROOT)
+                                    : keyName.toLowerCase(java.util.Locale.ROOT));
                     final Object rk = rkCls.getConstructor(idCls, idCls).newInstance(regId, locId);
                     try {
                         rkCls.getMethod("setField_25137", idCls).invoke(rk, regId);

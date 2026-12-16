@@ -25,10 +25,16 @@ import com.mcchajian.rt.bukkit.McPlayer;
  * 伪造播放状态）。包布局与 SoundSource ordinal 的真源见
  * {@code native/src/net/play_state.h} 的 {@code sound_effect(0x73)} 注释。
  *
- * <p><b>诚实边界（声音注册表）</b>：本运行时没有完整 sound 名字→numeric registry id
- * 表；这里仅内置 native 已固化验证的 10 个 sound id（block.chest.open 等）。其他声音名
- * 明确报 {@code Unknown sound}，不猜测 id。{@code minVolume} 只做 0..1 校验——0x73 包
- * 本身不带 minVolume，本实现按目标列表直接投递，不模拟距离衰减筛选。
+ * <p><b>声音注册表（第五轮补齐）</b>：{@link SoundRegistryIds} 收录 1.21.11（774）
+ * {@code BuiltInRegistries.SOUND_EVENT} 全量 1838 条 name→numeric id（数据源：
+ * {@code J:/MC-chajian/build/tmp/sound_dump/sound_ids.tsv}，由 {@code DumpSounds} 对
+ * Paper 1.21.11 服务端实际注册序导出；与 native {@code play_state.h} 已固化的 10 个常量
+ * 逐条核对一致）。名称可带或不带 {@code minecraft:} 前缀；未知名称明确报
+ * {@code Unknown sound}，不猜 id。
+ *
+ * <p><b>诚实边界</b>：{@code minVolume} 只做 0..1 校验——0x73 包本身不带 minVolume，
+ * 本实现按目标列表直接投递，不模拟距离衰减筛选；{@code playsound} 不做客户端附近的
+ * 可见性裁剪（Packet 直发目标列表）。
  *
  * <p>权限：{@code minecraft.command.playsound}（默认 OP）。
  */
@@ -37,23 +43,23 @@ public final class PlaysoundCommand implements BuiltinCommand {
     /** 774 clientbound sound_effect 包 ID（native play_state.h 实测冻结）。 */
     private static final int PACKET_SOUND_EFFECT = 0x73;
 
-    /** 已由 native 常量化验证的 sound 名 → 774 注册表数值 id（见 play_state.h:435-445）。 */
-    private static final Map<String, Integer> SOUND_IDS = new LinkedHashMap<>();
-    /** vanilla {@code playsound} source 字面量 → SoundSource ordinal（play_state.h:419-431）。 */
+    /** vanilla {@code playsound}/{@code stopsound} source 字面量（命令补全序）。 */
+    static final List<String> SOURCE_LITERALS = List.of(
+            "master", "music", "record", "weather", "block", "hostile", "neutral", "player",
+            "ambient", "voice", "ui");
+
+    /** vanilla source 字面量 → SoundSource ordinal（play_state.h:419-431）。 */
     private static final Map<String, Integer> SOURCE_IDS = new LinkedHashMap<>();
 
-    static {
-        SOUND_IDS.put("block.grass.break", Integer.valueOf(722));
-        SOUND_IDS.put("block.chest.open", Integer.valueOf(329));
-        SOUND_IDS.put("block.chest.close", Integer.valueOf(327));
-        SOUND_IDS.put("block.stone.break", Integer.valueOf(1535));
-        SOUND_IDS.put("block.stone.place", Integer.valueOf(1540));
-        SOUND_IDS.put("entity.player.attack.strong", Integer.valueOf(1244));
-        SOUND_IDS.put("entity.player.hurt", Integer.valueOf(1251));
-        SOUND_IDS.put("entity.zombie.hurt", Integer.valueOf(1807));
-        SOUND_IDS.put("entity.zombie.death", Integer.valueOf(1800));
-        SOUND_IDS.put("entity.skeleton.hurt", Integer.valueOf(1429));
+    /**
+     * 解析 source 字面量 → SoundSource ordinal；未知返回 null。
+     * 供 {@link StopsoundCommand} 共用同一份映射（不能猜 ordinal）。
+     */
+    static Integer sourceId(final String raw) {
+        return SOURCE_IDS.get(CommandSupport.lower(raw));
+    }
 
+    static {
         SOURCE_IDS.put("master", Integer.valueOf(0));
         SOURCE_IDS.put("music", Integer.valueOf(1));
         SOURCE_IDS.put("record", Integer.valueOf(2));
@@ -92,7 +98,7 @@ public final class PlaysoundCommand implements BuiltinCommand {
 
     @Override
     public String description() {
-        return "向目标玩家发送真实 sound_effect(0x73) 音效包（10 个已验证 sound id）";
+        return "向目标玩家发送真实 sound_effect(0x73) 音效包（1.21.11 sound 注册表 1838 条）";
     }
 
     @Override
@@ -102,13 +108,12 @@ public final class PlaysoundCommand implements BuiltinCommand {
             return CommandSupport.usage(sender, this);
         }
         final String soundToken = args[0];
-        final String soundName = stripNamespace(soundToken);
-        final Integer soundId = SOUND_IDS.get(soundName);
+        final String soundName = SoundRegistryIds.normalize(soundToken);
+        final Integer soundId = SoundRegistryIds.id(soundToken);
         if (soundId == null) {
             return CommandSupport.error(sender, "Unknown sound: " + soundToken
-                    + " (this runtime has no full sound-name registry; " + SOUND_IDS.size()
-                    + " verified sound ids are exposed: " + String.join(", ", SOUND_IDS.keySet())
-                    + ")");
+                    + " (1.21.11 sound registry snapshot has " + SoundRegistryIds.count()
+                    + " names; use tab completion)");
         }
         final String sourceName = CommandSupport.lower(args[1]);
         final Integer sourceId = SOURCE_IDS.get(sourceName);
@@ -273,11 +278,6 @@ public final class PlaysoundCommand implements BuiltinCommand {
         }
     }
 
-    private static String stripNamespace(final String token) {
-        final String lower = CommandSupport.lower(token);
-        return lower.startsWith("minecraft:") ? lower.substring("minecraft:".length()) : lower;
-    }
-
     private static Double parsePos(final String token, final double base, final boolean hasBase) {
         if (token == null || token.isEmpty()) {
             return null;
@@ -295,17 +295,13 @@ public final class PlaysoundCommand implements BuiltinCommand {
         return CommandSupport.parseDouble(token);
     }
 
-    private static List<String> soundNames() {
-        return new ArrayList<>(SOUND_IDS.keySet());
-    }
-
     @Override
     public List<String> tabComplete(final CommandSender sender, final String[] args) {
         if (args == null || args.length == 0) {
             return List.of();
         }
         if (args.length == 1) {
-            return soundNames();
+            return SoundRegistryIds.namesStartingWith(args[0], 100);
         }
         if (args.length == 2) {
             return List.of("master", "music", "record", "weather", "block", "hostile", "neutral",

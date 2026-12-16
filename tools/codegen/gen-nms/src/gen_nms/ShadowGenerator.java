@@ -3349,9 +3349,11 @@ public final class ShadowGenerator {
             final String codecInit = codecFieldInitializer(type);
             if (isInterface) {
                 final String tagInit = tagKeyInitializer(c, f);
+                final String rkInit = interfaceResourceKeyInitializer(c, f);
                 sb.append(pad).append("    public static ").append(type).append(' ').append(fname)
                         .append(" = ").append(tagInit != null ? tagInit
-                                : (codecInit != null ? codecInit : defaultValue(type))).append(";\n");
+                                : (rkInit != null ? rkInit
+                                : (codecInit != null ? codecInit : defaultValue(type)))).append(";\n");
                 stats.fields++;
                 continue;
             }
@@ -5482,6 +5484,35 @@ public final class ShadowGenerator {
      * implicitly final, so reflection seeding is impossible): TagKey.create(registryKey, id)
      * inlined as constructor calls with Identifier("minecraft", <name lower>).
      */
+    /**
+     * Interface constant classes whose real static fields are ResourceKeys / Maps cannot be seeded
+     * by reflection (interface fields are implicitly static final); emit inline initializers.
+     * EquipmentAssets (class_10191): ROOT_ID = createRegistryKey("equipment_asset"); LEATHER etc. =
+     * ResourceKey.create(ROOT_ID, "minecraft:<lower>"); CARPETS/HARNESSES = mutable Maps.
+     */
+    private static String interfaceResourceKeyInitializer(ClassMapping c, FieldMapping f) {
+        if (!"net/minecraft/world/item/equipment/EquipmentAssets".equals(c.canonicalName)) {
+            return null;
+        }
+        final String ft = fieldTypeTextSafe(f);
+        final String name = f.primaryName();
+        if (ft == null || name == null) {
+            return null;
+        }
+        if ("Ljava/util/Map;".equals(ft) || "java.util.Map".equals(ft)) {
+            return "new java.util.HashMap()";
+        }
+        if (!("Lnet/minecraft/resources/ResourceKey;".equals(ft) || "net.minecraft.class_5321".equals(ft))) {
+            return null;
+        }
+        if ("ROOT_ID".equals(name)) {
+            return "new net.minecraft.class_5321(new net.minecraft.class_2960(\"minecraft\", \"root\"), "
+                    + "new net.minecraft.class_2960(\"minecraft\", \"equipment_asset\"))";
+        }
+        return "new net.minecraft.class_5321(new net.minecraft.class_2960(\"minecraft\", \"equipment_asset\"), "
+                + "new net.minecraft.class_2960(\"minecraft\", \"" + name.toLowerCase(java.util.Locale.ROOT) + "\"))";
+    }
+
     private static String tagKeyInitializer(ClassMapping c, FieldMapping f) {
         final String regPath = TAG_REGISTRIES.get(c.canonicalName);
         final String ft = fieldTypeTextSafe(f);

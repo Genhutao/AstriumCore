@@ -140,3 +140,29 @@ java -cp "java/rt/build/classes;$(cat tools/codegen/deps-cp.txt)" `
 4. **artifacts**：`ArtifactProperties.addAttributeModifier:65` 的 `Optional.orElseThrow` 根因（打印具体缺失的 registry/attribute key），可能需 `BuiltInRegistries.ATTRIBUTE`/Holder 查找支持。
 5. **biomeswevegone**：`BlockPredicate#matchesTag` 返回实现（`BlockPredicate` 为接口/lambda 型；可 extra-src 实现 + 规则）。
 6. **farmers-delight**：`@Unique`/FireBlockMixin（lead）。
+
+
+## 7. 追加（lead，round7 种子/修复后最终全量 = final8）
+
+round6 之后 lead 又补：`Registries.*` 140 个 ResourceKey 种子（`registries_fields.tsv`，static-seed-plan
+fields 5739→5754）、`EquipmentAssets` 接口内联 ResourceKey/Map 常量（ROOT_ID/LEATHER…，解锁
+frostiful `FArmorMaterials`）、`DispenserBlock.DISPENSER_REGISTRY` Map 播种 + `registerBehavior`
+java_native、`TagKey.create` plain+slot 同步、`tagKeyCreate` plain 双写（解 fabric-convention-tags
+`duplicate key: TagKey[null/null]`）、`staticSeedsLoaded` 改实例级（named tree loader 不再抢占导致
+intermediary 种子全失效）、`rewriteDispenserBlock` 置空（避免覆盖 java_native 且 2 参 helper 与
+Runtime 3 参签名不匹配）、heavy-content 的 `EnvironmentAttribute` 真实语义（thermoo 双入口 init 成功）。
+
+**最终全量（final8；`build/heavy-pack/screen-xozmhyln`，`build/heavy-init/final8-strict.log`）**：
+- strict：`discovered=110 skipped=15 loaded=95 initialized=75 failed=20 jar-errors=0 mixin-targets=193`
+  （round6b：73/22 → **75/20**）；根 init **8/19**（roadweaver、decocraft、roguelikedungeons、
+  magic-vibe-decorations、the-graveyard-fabric、repurposed-structures-fabric、streams-reflowing、prefab）。
+- init-safe：95 loaded / **56 init** / 39 failed（round6b 55/40）；根 2/19（roguelikedungeons、
+  magic-vibe-decorations）。
+- 逐根变化：thermoo 双入口 init 成功、frostiful 越过 EnvironmentAttribute/EquipmentAssets →
+  新阻断 `ArmorType#getDurability(I)`（C++ dispatch 未实现）；fish 越过 SoundEvent/Consumable/
+  CustomData/Dispenser/TagKey → 新阻断 `Not a hookable fire block`（FireBlockHooks/@Unique，
+  设计见 `2026-12-15-mixin-unique-fire.md`，本轮未实现）；fabric-convention-tags-v1 解锁。
+  其余：farmers（同 fire）、biomes-o-plenty（GlitchCore PacketHandler）、oh-the-biomes
+  （`BlockPredicate#matchesTag`）、artifacts（`NoSuchElementException` Optional.orElseThrow）、
+  friends（tracked_data_handler）、critters（class_1132）、cc-tweaked（`EnumProperty#create`）、
+  moderner（registry-sync NPE）、big-globe（BigGlobeConfig ClassCast）。

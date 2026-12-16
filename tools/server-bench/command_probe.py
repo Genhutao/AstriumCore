@@ -193,6 +193,70 @@ def decode_sound_events(packets, start: int):
     return out
 
 
+def decode_stop_sounds(packets, start: int):
+    """Decode Stop Sound (0x75) -> [(flags, source, sound)].
+
+    Paper 1.21.11 ClientboundStopSoundPacket#write: u8 flags
+    (1=HAS_SOURCE, 2=HAS_SOUND) + optional VarInt(SoundSource ordinal)
+    + optional Identifier (VarInt length + UTF-8).  The whole body must be
+    consumed and no unknown flag bits may be set (strict wire check).
+    """
+    out = []
+    for pid, body, _rid in packets[start:]:
+        if pid != 0x75:
+            continue
+        try:
+            if not body:
+                continue
+            flags = body[0]
+            if flags & ~3:
+                continue
+            off = 1
+            source = None
+            sound = None
+            if flags & 1:
+                source, off = fp.read_vi(body, off)
+            if flags & 2:
+                n, off = fp.read_vi(body, off)
+                sound = body[off:off + n].decode('utf8')
+                off += n
+            if off != len(body):
+                continue
+            out.append((flags, source, sound))
+        except Exception:
+            continue
+    return out
+
+
+def decode_level_particles(packets, start: int):
+    """Decode Level Particles (0x2E) -> [(override, always, x, y, z, dx, dy, dz, speed, count, type_id)].
+
+    Paper 1.21.11 ClientboundLevelParticlesPacket#write: bool overrideLimiter,
+    bool alwaysShow, f64 x/y/z, f32 xDist/yDist/zDist, f32 maxSpeed, i32 count,
+    then ParticleTypes.STREAM_CODEC = VarInt(registryId) for SimpleParticleType
+    (no +1; no extra option bytes).  The whole body must be consumed.
+    """
+    out = []
+    for pid, body, _rid in packets[start:]:
+        if pid != 0x2E:
+            continue
+        try:
+            if len(body) < 47:
+                continue
+            override = body[0]
+            always = body[1]
+            x, y, z = struct.unpack('>ddd', body[2:26])
+            dx, dy, dz, speed = struct.unpack('>ffff', body[26:42])
+            count = struct.unpack('>i', body[42:46])[0]
+            ptype, off = fp.read_vi(body, 46)
+            if off != len(body):
+                continue
+            out.append((override, always, x, y, z, dx, dy, dz, speed, count, ptype))
+        except Exception:
+            continue
+    return out
+
+
 def decode_passengers(packets, start: int):
     """Decode Set Passengers (0x69) -> [(vehicle, [passenger...])]."""
     out = []
@@ -1269,6 +1333,174 @@ def main() -> int:
                  'Unknown sound source: bogus')
         p.expect('nonop.playsound', b, '/playsound block.chest.open block ProbeA',
                  'do not have permission')
+
+        # ================= 6i-3b. /stopsound（真实 0x75 Stop Sound 包） =================
+        # 真源：ids_result.txt:120 `0x75 clientbound/minecraft:stop_sound`；
+        # payload：u8 flags(1=source,2=sound) + 可选 VarInt(SoundSource) + 可选 Identifier(VarInt len+UTF8)
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('stopsound @a (all sounds)', a, '/stopsound @a',
+                 'Stopped all sounds for 2 player(s)')
+        sa = wait_until(lambda: [x for x in decode_stop_sounds(a.packets, st_a)
+                                 if x == (0, None, None)], 2.0)
+        sb = wait_until(lambda: [x for x in decode_stop_sounds(b.packets, st_b)
+                                 if x == (0, None, None)], 2.0)
+        p.check('stopsound 0x75 to ProbeA: flags=0 (payload exactly one 0x00 byte)',
+                bool(sa), decode_stop_sounds(a.packets, st_a)[:3])
+        p.check('stopsound 0x75 to ProbeB: flags=0', bool(sb),
+                decode_stop_sounds(b.packets, st_b)[:3])
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('stopsound ProbeB block (source only)', a, '/stopsound ProbeB block',
+                 "Stopped all 'block' sounds for 1 player(s)")
+        sb = wait_until(lambda: [x for x in decode_stop_sounds(b.packets, st_b)
+                                 if x == (1, 4, None)], 2.0)
+        time.sleep(0.2)
+        p.check('stopsound 0x75 source-only: ProbeB flags=1 source=4 (BLOCK), no sound', bool(sb),
+                decode_stop_sounds(b.packets, st_b)[:3])
+        p.check('stopsound 0x75 source-only targets ProbeB only (ProbeA gets none)',
+                not decode_stop_sounds(a.packets, st_a),
+                decode_stop_sounds(a.packets, st_a)[:3])
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('stopsound ProbeB * block.chest.open (sourceless sound)', a,
+                 '/stopsound ProbeB * block.chest.open',
+                 "Stopped sound 'minecraft:block.chest.open' for 1 player(s)")
+        sb = wait_until(lambda: [x for x in decode_stop_sounds(b.packets, st_b)
+                                 if x == (2, None, 'minecraft:block.chest.open')], 2.0)
+        time.sleep(0.2)
+        p.check('stopsound 0x75 * + sound: ProbeB flags=2 identifier=minecraft:block.chest.open',
+                bool(sb), decode_stop_sounds(b.packets, st_b)[:3])
+        p.check('stopsound 0x75 * + sound targets ProbeB only (ProbeA gets none)',
+                not decode_stop_sounds(a.packets, st_a),
+                decode_stop_sounds(a.packets, st_a)[:3])
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('stopsound @a block entity.player.hurt (source+sound)', a,
+                 '/stopsound @a block entity.player.hurt',
+                 "Stopped sound 'minecraft:entity.player.hurt' on source 'block' for 2 player(s)")
+        sa = wait_until(lambda: [x for x in decode_stop_sounds(a.packets, st_a)
+                                 if x == (3, 4, 'minecraft:entity.player.hurt')], 2.0)
+        sb = wait_until(lambda: [x for x in decode_stop_sounds(b.packets, st_b)
+                                 if x == (3, 4, 'minecraft:entity.player.hurt')], 2.0)
+        p.check('stopsound 0x75 source+sound to ProbeA: flags=3 source=4 sound=minecraft:entity.player.hurt',
+                bool(sa), decode_stop_sounds(a.packets, st_a)[:3])
+        p.check('stopsound 0x75 source+sound to ProbeB: same payload', bool(sb),
+                decode_stop_sounds(b.packets, st_b)[:3])
+        st_b = len(b.packets)
+        p.expect('stopsound ProbeB * minecraft:block.chest.close (explicit namespace)', a,
+                 '/stopsound ProbeB * minecraft:block.chest.close',
+                 "Stopped sound 'minecraft:block.chest.close' for 1 player(s)")
+        sb = wait_until(lambda: [x for x in decode_stop_sounds(b.packets, st_b)
+                                 if x == (2, None, 'minecraft:block.chest.close')], 2.0)
+        p.check('stopsound 0x75 explicit namespace kept verbatim in identifier', bool(sb),
+                decode_stop_sounds(b.packets, st_b)[:3])
+        p.expect('stopsound.unknown source', a, '/stopsound ProbeB bogus',
+                 'Unknown sound source: bogus')
+        p.expect('stopsound.invalid identifier (uppercase)', a, '/stopsound ProbeB * BadSound',
+                 'Invalid sound identifier: BadSound')
+        p.expect('stopsound.* without sound', a, '/stopsound ProbeB *',
+                 "Missing sound after '*'")
+        p.expect('stopsound.missing player', a, '/stopsound Nobody', 'Player not found: Nobody')
+        p.expect('nonop.stopsound', b, '/stopsound ProbeA', 'do not have permission')
+        cands = suggest(a, '/stopsound ProbeB b')
+        p.check('tab.stopsound source b -> block', cands == ['block'], cands)
+        cands = suggest(a, '/stopsound ProbeB block block.chest')
+        p.check('tab.stopsound sound block.chest -> close/locked/open',
+                cands is not None
+                and {'block.chest.close', 'block.chest.locked', 'block.chest.open'} <= set(cands),
+                cands)
+
+        # ================= 6i-3c. /particle（真实 0x2E Level Particles 包） =================
+        # 真源：ids_result.txt:49 `0x2E clientbound/minecraft:level_particles`；
+        # payload：bool overrideLimiter + bool alwaysShow + f64 x,y,z + f32 delta(3)
+        # + f32 speed + i32 count + VarInt(particle registry id)（SimpleParticleType 无 options）
+        # registry: build/tmp/particle_dump/particle_ids.tsv（flame=32, smoke=60, end_rod=20,
+        # happy_villager=43）
+        def _particles(bot, st, ptype):
+            return [x for x in decode_level_particles(bot.packets, st) if x[10] == ptype]
+
+        def _pt_close(rec, override, always, pos, delta, speed, count, ptype, tol=1e-6):
+            return (rec is not None and rec[0] == override and rec[1] == always
+                    and all(abs(rec[2 + i] - pos[i]) < tol for i in range(3))
+                    and all(abs(rec[5 + i] - delta[i]) < tol for i in range(3))
+                    and abs(rec[8] - speed) < 1e-5 and rec[9] == count and rec[10] == ptype)
+
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('particle flame 10 100 10 0 0 0 0 1', a,
+                 '/particle flame 10 100 10 0 0 0 0 1',
+                 'Displaying particle minecraft:flame for 2 player(s)')
+        sa = wait_until(lambda: _particles(a, st_a, 32), 2.0)
+        sb = wait_until(lambda: _particles(b, st_b, 32), 2.0)
+        p.check('particle 0x2E to ProbeA: flame id=32 force=0 always=0 pos=(10,100,10) delta=0 speed=0 count=1',
+                bool(sa) and _pt_close(sa[0], 0, 0, (10.0, 100.0, 10.0), (0.0, 0.0, 0.0),
+                                       0.0, 1, 32), sa[:1])
+        p.check('particle 0x2E to ProbeB: same payload (default viewers=all online)',
+                bool(sb) and bool(sa) and sb[0] == sa[0], (sa[:1], sb[:1]))
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('particle smoke ... force ProbeB', a,
+                 '/particle smoke 10 100 10 0.5 0.25 0.5 0.1 20 force ProbeB',
+                 'Displaying particle minecraft:smoke for 1 player(s)')
+        sb = wait_until(lambda: _particles(b, st_b, 60), 2.0)
+        time.sleep(0.2)
+        p.check('particle 0x2E force=1 always=0 smoke id=60 delta=(0.5,0.25,0.5) speed~0.1 count=20 to ProbeB',
+                bool(sb) and _pt_close(sb[0], 1, 0, (10.0, 100.0, 10.0),
+                                       (0.5, 0.25, 0.5), 0.1, 20, 60), sb[:1])
+        p.check('particle 0x2E force ProbeB only (ProbeA gets none)',
+                not _particles(a, st_a, 60), decode_level_particles(a.packets, st_a)[:3])
+        pos_a = a.pos
+        st_a = len(a.packets)
+        p.expect('particle end_rod ~ ~1 ~ 0 0 0 0 3 (player-relative position)', a,
+                 '/particle end_rod ~ ~1 ~ 0 0 0 0 3',
+                 'Displaying particle minecraft:end_rod for 2 player(s)')
+        sa = wait_until(lambda: _particles(a, st_a, 20), 2.0)
+        p.check('particle 0x2E ~ ~1 ~ resolves from sender ProbeA position',
+                bool(sa) and pos_a is not None
+                and _pt_close(sa[0], 0, 0, (pos_a[0], pos_a[1] + 1.0, pos_a[2]),
+                              (0.0, 0.0, 0.0), 0.0, 3, 20, tol=0.05), (sa[:1], pos_a))
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('particle happy_villager ... normal ProbeB', a,
+                 '/particle happy_villager 0 100 0 0 0 0 0 1 normal ProbeB',
+                 'Displaying particle minecraft:happy_villager for 1 player(s)')
+        sb = wait_until(lambda: _particles(b, st_b, 43), 2.0)
+        time.sleep(0.2)
+        p.check('particle 0x2E normal force=0 happy_villager id=43 to ProbeB only',
+                bool(sb) and _pt_close(sb[0], 0, 0, (0.0, 100.0, 0.0), (0.0, 0.0, 0.0),
+                                       0.0, 1, 43) and not _particles(a, st_a, 43), sb[:1])
+        pos_a = a.pos
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        p.expect('particle flame (short form: sender pos, delta 0, count 0)', a,
+                 '/particle flame', 'Displaying particle minecraft:flame for 2 player(s)')
+        sa = wait_until(lambda: _particles(a, st_a, 32), 2.0)
+        sb = wait_until(lambda: _particles(b, st_b, 32), 2.0)
+        p.check('particle 0x2E short form uses ProbeA position, delta=0, speed=0, count=0, force=0',
+                bool(sa) and pos_a is not None
+                and _pt_close(sa[0], 0, 0, (pos_a[0], pos_a[1], pos_a[2]),
+                              (0.0, 0.0, 0.0), 0.0, 0, 32, tol=0.05), (sa[:1], pos_a))
+        p.check('particle 0x2E short form broadcast to both bots', bool(sb), sb[:1])
+        p.expect('particle.unknown name', a, '/particle not_a_particle',
+                 'Unknown particle: not_a_particle')
+        p.expect('particle.complex type rejected', a, '/particle dust 0 100 0 0 0 0 0 1',
+                 "Particle 'dust' requires options; complex particle option encoding is not implemented")
+        p.expect('particle.local coords rejected', a, '/particle flame ^ ^ ^',
+                 'Local coordinates (^) are not supported by /particle')
+        p.expect('particle.invalid speed', a, '/particle flame 0 100 0 0 0 0 -1 1',
+                 'Invalid speed: -1')
+        p.expect('particle.invalid count', a, '/particle flame 0 100 0 0 0 0 0 -1',
+                 'Invalid count: -1')
+        p.expect('particle.invalid mode', a, '/particle flame 0 100 0 0 0 0 0 1 maybe',
+                 'Invalid particle mode: maybe')
+        p.expect('particle.missing viewer', a, '/particle flame 0 100 0 0 0 0 0 1 normal Nobody',
+                 'Player not found: Nobody')
+        p.expect('nonop.particle', b, '/particle flame', 'do not have permission')
+        cands = suggest(a, '/particle fla')
+        p.check('tab.particle fla -> flame', cands == ['flame'], cands)
+        cands = suggest(a, '/particle flame 0 100 0 0 0 0 0 1 f')
+        p.check('tab.particle mode f -> force', cands == ['force'], cands)
 
         # ================= 6i-4. /ride（真实乘客侧车 + 0x69 Set Passengers） =================
         st_a = len(a.packets)

@@ -3746,6 +3746,206 @@ public final class RealShadowRuntime {
         return registry instanceof java.util.Map ? registry : DISPENSER_REGISTRY;
     }
 
+    // ---------------------------------------------------------------------
+    // 9.6 EnvironmentAttribute / Builder（thermoo/frostiful 环境属性；真实 builder 链，非占位）
+    // ---------------------------------------------------------------------
+
+    /** EnvironmentAttribute.builder(AttributeType) → 真实 Builder（field_63718=type）。 */
+    public static Object environmentAttributeBuilder(final Object type) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> b = Class.forName("net.minecraft.class_12197$class_12198", true, cl);
+            final Object builder = b.getDeclaredConstructor().newInstance();
+            writePlainField(builder, "field_63718", type);
+            writeSlot(builder, "setField_63718", "field_63718",
+                    Class.forName("net.minecraft.class_12192", false, cl), type);
+            return builder;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: EnvironmentAttribute.builder failed: " + t, t);
+        }
+    }
+
+    /** Builder.defaultValue(Object) → 写 field_63719 并返回 this。 */
+    public static Object environmentAttributeBuilderDefault(final Object self, final Object value) {
+        writePlainField(self, "field_63719", value);
+        writeSlot(self, "setField_63719", "field_63719", Object.class, value);
+        return self;
+    }
+
+    /** Builder.valueRange(AttributeRange) → 写 field_63720 并返回 this。 */
+    public static Object environmentAttributeBuilderRange(final Object self, final Object range) {
+        writePlainField(self, "field_63720", range);
+        try {
+            writeSlot(self, "setField_63720", "field_63720",
+                    range == null ? Object.class : range.getClass(), range);
+        } catch (Throwable ignored) {
+            // plain field is the authoritative mirror for range
+        }
+        return self;
+    }
+
+    /** Builder 的三个布尔 toggle（syncable/gameplay/...）→ 按字段写并返回 this。 */
+    public static Object environmentAttributeBuilderFlag(final Object self, final String field,
+                                                           final String setter, final boolean value) {
+        try {
+            self.getClass().getField(field).setBoolean(self, value);
+        } catch (Throwable ignored) {
+            // slot path below
+        }
+        try {
+            self.getClass().getMethod(setter, boolean.class).invoke(self, value);
+        } catch (Throwable ignored) {
+            // best-effort
+        }
+        return self;
+    }
+
+    /** Builder.build() → 真实 EnvironmentAttribute（构造器 (type, default, range, flags)）。 */
+    public static Object environmentAttributeBuild(final Object self) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Object type = readField(self, "field_63718");
+            final Object def = readField(self, "field_63719");
+            final Object range = readField(self, "field_63720");
+            final boolean syncable = Boolean.TRUE.equals(readField(self, "field_63722"));
+            final boolean gameplay = Boolean.TRUE.equals(readField(self, "field_63723"));
+            final boolean persistent = Boolean.TRUE.equals(readField(self, "field_63721"));
+            final Class<?> attrCls = Class.forName("net.minecraft.class_12197", true, cl);
+            for (java.lang.reflect.Constructor<?> c : attrCls.getDeclaredConstructors()) {
+                if (c.getParameterCount() == 6) {
+                    c.setAccessible(true);
+                    final Object attr = c.newInstance(type, def, range, syncable, gameplay, persistent);
+                    // 同时写 plain 字段（生成类字段镜像）+ 槽，保证 accessor 双路径一致
+                    try {
+                        attrCls.getField("field_63712").set(attr, type);
+                        attrCls.getField("field_63713").set(attr, def);
+                        attrCls.getField("field_63714").set(attr, range);
+                        attrCls.getField("field_63715").setBoolean(attr, persistent);
+                        attrCls.getField("field_63716").setBoolean(attr, syncable);
+                        attrCls.getField("field_63717").setBoolean(attr, gameplay);
+                    } catch (Throwable ignored) {
+                        // plain mirrors optional
+                    }
+                    return attr;
+                }
+            }
+            throw new IllegalStateException("no 6-arg EnvironmentAttribute ctor");
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: EnvironmentAttribute.Builder.build failed: " + t, t);
+        }
+    }
+
+    /**
+     * EnvironmentAttribute.Builder 的 toggle 方法：按方法名/默认字段映射到 builder 的三个布尔字段
+     * （field_63722/63723/63721），写 plain+槽并返回 this（真实不可变构建链）。
+     */
+    public static Object environmentAttributeBuilderToggle0(final Object self) {
+        return envAttrBuilderToggle(self, "field_63722", "setField_63722");
+    }
+
+    public static Object environmentAttributeBuilderToggle1(final Object self) {
+        return envAttrBuilderToggle(self, "field_63723", "setField_63723");
+    }
+
+    public static Object environmentAttributeBuilderToggle2(final Object self) {
+        return envAttrBuilderToggle(self, "field_63721", "setField_63721");
+    }
+
+    private static Object envAttrBuilderToggle(final Object self, final String field,
+                                               final String setter) {
+        try {
+            self.getClass().getField(field).setBoolean(self, true);
+        } catch (Throwable ignored) {
+            // slot path below
+        }
+        try {
+            self.getClass().getMethod(setter, boolean.class).invoke(self, true);
+        } catch (Throwable ignored) {
+            // best-effort
+        }
+        return self;
+    }
+
+    public static Object envAttrFieldDefault(final Object attr) {
+        return envAttrFieldChecked(attr, "field_63713", "getField_63713");
+    }
+
+    public static Object envAttrFieldType(final Object attr) {
+        return envAttrFieldChecked(attr, "field_63712", "getField_63712");
+    }
+
+    /** plain 字段优先、槽 getter 兜底（生成类同时提供 public 字段与 getField_* 访问器）。 */
+    private static Object envAttrFieldChecked(final Object attr, final String field,
+                                              final String getter) {
+        if (attr == null) {
+            return null;
+        }
+        final Object plain = readField(attr, field);
+        if (plain != null) {
+            return plain;
+        }
+        final Object slot = callFieldGetter(attr, getter);
+        if (slot != null) {
+            return slot;
+        }
+        return envAttrField(attr, field);
+    }
+
+    public static boolean envAttrFlag(final Object attr) {
+        return envAttrBool(attr, "field_63716") || envAttrBool(attr, "field_63717")
+                || envAttrBool(attr, "field_63715");
+    }
+
+    public static Object envAttrSanitize(final Object attr, final Object value) {
+        return value;
+    }
+
+    public static Object envAttrValueCodec(final Object attr) {
+        try {
+            return Class.forName("com.mojang.serialization.Codec").getField("STRING").get(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static String envAttrToString(final Object attr) {
+        final Object type = envAttrFieldType(attr);
+        return "EnvironmentAttribute[" + (type == null ? "?" : type.getClass().getSimpleName())
+                + "@" + Integer.toHexString(System.identityHashCode(attr)) + "]";
+    }
+
+    /** EnvironmentAttribute 实例访问器（type/defaultValue/range/flags）。 */
+    public static Object envAttrField(final Object attr, final String field) {
+        if (attr == null) {
+            return null;
+        }
+        final Object plain = readField(attr, field);
+        if (plain != null) {
+            return plain;
+        }
+        try {
+            final String getter = "get" + Character.toUpperCase(field.charAt(0)) + field.substring(1);
+            final java.lang.reflect.Method m = attr.getClass().getMethod(getter);
+            return m.invoke(attr);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static boolean envAttrBool(final Object attr, final String field) {
+        final Object v = readField(attr, field);
+        if (v instanceof Boolean) {
+            return ((Boolean) v).booleanValue();
+        }
+        try {
+            final String getter = "get" + Character.toUpperCase(field.charAt(0)) + field.substring(1);
+            final Object r = attr.getClass().getMethod(getter).invoke(attr);
+            return Boolean.TRUE.equals(r);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** 创建 ArgumentType 真实壳（如 EntityArgument.player/entity 等静态工厂）：供命令构建期使用。 */
     public static Object newArgumentShell() {
         try {

@@ -20,6 +20,8 @@ bool valid_top_count(const Snapshot& snapshot) noexcept {
                    snapshot.top_count % 9 == 0;
         case MenuKind::crafting: return snapshot.top_count == 10;
         case MenuKind::furnace: return snapshot.top_count == 3;
+        case MenuKind::hopper: return snapshot.top_count == 5;
+        case MenuKind::dispenser: return snapshot.top_count == 9;
     }
     return false;
 }
@@ -301,6 +303,12 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
             else if (from.stack.smeltable) move_range(from, 0, 1, false);
             else if (from.stack.fuel) move_range(from, 1, 2, false);
             else between_player_rows();
+            return;
+        case MenuKind::hopper:
+        case MenuKind::dispenser:
+            // HopperMenu / DispenserMenu：容器槽与玩家背包互移（与 chest 同规则）。
+            if (slot < main_begin) move_range(from, main_begin, end, true);
+            else move_range(from, 0, main_begin, false);
             return;
     }
 }

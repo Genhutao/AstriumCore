@@ -48,6 +48,29 @@ int mc_container_set_slot(struct mc_chunk_store* store, int x, int y, int z, int
 int mc_container_get_slot(struct mc_chunk_store* store, int x, int y, int z, int slot,
                           char* item_out, int item_cap, int* count_out);
 
+// ---------------------------------------------------- 容器第二轮（task-193）
+// 带磁盘 NBT 载荷的槽位读写（药水等带组件物品；payload 为块实体 Items 里
+// 除 Slot/id/count 之外的 unnamed compound 序列化字节，空 = 原型物品）：
+//   mc_container_set_slot_nbt: payload_len<=0 / payload==NULL 等价无载荷；
+//     count=0 清空（忽略 payload）。返回 0 成功，<0 失败。
+//   mc_container_get_slot_nbt: payload_out 容量不足时返回 -2（payload_len_out 写
+//     实际长度；item/count 仍写出）；成功返回 0。
+int mc_container_set_slot_nbt(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                              const char* item, int count, const unsigned char* payload,
+                              int payload_len);
+int mc_container_get_slot_nbt(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                              char* item_out, int item_cap, int* count_out,
+                              unsigned char* payload_out, int payload_cap,
+                              int* payload_len_out);
+
+// 酿造台读取辅助（探针/宿主）：仅当坐标是 brewing_stand BE 时成功。
+//   mc_brewing_state: 写 BrewTime（0..20）与 Fuel（剩余酿造次数）；返回 0/-1。
+//   mc_brewing_potion: 读 slot 的 potion 状态（如 "minecraft:healing"；非药水返回 -1）。
+int mc_brewing_state(struct mc_chunk_store* store, int x, int y, int z, int* brew_time_out,
+                     int* fuel_out);
+int mc_brewing_potion(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                      char* potion_out, int cap);
+
 #ifdef __cplusplus
 }
 
@@ -73,7 +96,8 @@ enum class Kind {
     smoker,
     hopper,
     dispenser,
-    dropper
+    dropper,
+    brewing_stand
 };
 enum class Status { ok, absent, stale, invalid, unreadable, loot_pending };
 using Revision = std::uint64_t;
@@ -111,6 +135,9 @@ struct Snapshot {
     // 容器扩展（task-190）：
     int transfer_cooldown = 0;  // hopper: NBT TransferCooldown（服务端 tick 冷却）
     bool triggered = false;     // dispenser/dropper: NBT Triggered 兼容镜像（状态以方块状态为准）
+    // 容器第二轮（task-193）：brewing_stand 计时（NBT BrewTime / Fuel）。
+    int brew_time = 0;          // 剩余酿造 tick（20gt/次；0 = 未在酿造）
+    int brew_fuel = 0;          // 剩余可酿造次数（烈焰粉每次充能 20）
 };
 
 // One furnace tick result (after state), emitted by tick_furnaces() for network
@@ -170,6 +197,9 @@ struct Edit {
     // nullptr = 不改该字段（既有调用方逐字节不变）。
     const int* transfer_cooldown = nullptr;
     const bool* triggered = nullptr;
+    // task-193：brewing_stand 计时（BrewTime short / Fuel byte）。
+    const int* brew_time = nullptr;
+    const int* brew_fuel = nullptr;
 };
 
 // Read a matching authoritative block. Retain the returned revision for commit. Revisions are allocated by the repository and expire

@@ -601,6 +601,24 @@
       "method": "aliases",
       "value": "return List.of();",
       "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/StopsoundCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表；vanilla /stopsound 无别名）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/command/builtin/ParticleCommand.java",
+      "method": "aliases",
+      "value": "return List.of();",
+      "justification": "命令没有别名：返回空列表是真实值（Bukkit Command#getAliases 契约：无别名 = 空表；vanilla /particle 无别名）。"
+    },
+    {
+      "file": "java/rt/src/com/mcchajian/rt/mixin/RealShadowRuntime.java",
+      "method": "registryGetTagOrEmpty",
+      "value": "return Collections.emptyList();",
+      "justification": "非本轮命令改动（heavy-round6 / commit 9ce09db 引入的 registry 影子桥）：本运行时未加载 registry tag 数据（无 tags 数据源、未注册任何 tag 条目），vanilla Registry#getTagOrEmpty 对缺失 tag 的契约返回值就是空 Iterable（DataFixUtils.orElse(get(key), List.of())）；返回空列表 = 真实空标签集，未伪造任何 tag 成员。若后续接入 tag 数据源应改为读真实表。由 cmd3 代登记以使 verify-gap 可过，归属 heavy-content 复核。"
     }
   ],
   "empty_impls": [

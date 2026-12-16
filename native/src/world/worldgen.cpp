@@ -1,0 +1,695 @@
+// ============================================================================
+//  native/src/world/worldgen.cpp —— 确定性程序化 overworld 地形生成（P0）
+//  规格/边界见 worldgen.h 与 docs/audits/2026-12-16-worldgen-p0.md。
+//
+//  算法摘要（全部确定性、无全局可变状态、无 rand()）：
+//    · 噪声：splitmix64 哈希 → value noise（2D 双线性 / 3D 三线性 + smoothstep），
+//      fBm 叠加；所有采样都在世界坐标上（跨区块天然连续）。
+//    · 高度：h = round(70 + cont*46 + hills*30 + detail*5)，clamp [-60,150]，
+//      cont 波长 280 / hills 72 / detail 20。
+//    · 群系：h<63 → ocean（h<48 → deep_ocean）；63..65 → beach；h>=88 → hills
+//      (windswept_hills)；其余按湿度噪声（波长 140，阈值 -0.05）分 forest/plains。
+//    · 水体：h<63 时 y∈[h+1,63] 填 water（默认态 level=0 水源）。
+//    · 表层：基岩（y=-64 恒基岩，-63/-62/-61 概率 60%/35%/15%）→ 石头（含矿簇：
+//      coal_ore/iron_ore/copper_ore 按坐标哈希）→ 洞穴（3D 双噪声隧道：|n1|<0.07
+//      且 |n2|<0.07，仅 y∈[-56, h-8]，保护表层/基岩）→ 表层：
+//        land：h 草方块 / h-3..h-1 泥土；beach：沙；ocean：按 5 格斑块噪声沙/砾石。
+//    · 树：forest 3.0% / hills 0.8% / plains 0.4% 的列（只取本地 x,z∈[2,13] 保证
+//      树冠不出区块，跨区块不重不漏）长橡树：树干 4..6 高 + 3 层橡树叶。
+//
+//  非 vanilla 逐 seed 复刻：这是自研的可玩程序化地形，非 Mojang 算法。
+// ============================================================================
+#include "worldgen.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "leveldat.h"
+#include "mcchajian/registry/api.h"
+#include "mcchajian/registry/state.h"
+#include "nbt.h"
+#include "tags_data.h"
+
+namespace mc::worldgen {
+namespace {
+
+// ---------------------------------------------------------------- 确定性哈希
+inline std::uint64_t mix64(std::uint64_t z) noexcept {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+inline std::uint64_t rotl64(std::uint64_t v, int n) noexcept {
+    return (v << n) | (v >> (64 - n));
+}
+
+// 2D 格点哈希（与 vn2 的 lattice 坐标一一对应）。
+inline std::uint64_t hash2(std::uint64_t seed, std::int64_t x, std::int64_t z,
+                           std::uint64_t salt) noexcept {
+    std::uint64_t h = seed ^ (salt * 0xD6E8FEB86659FD93ULL);
+    h ^= mix64(static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL);
+    h = mix64(h + static_cast<std::uint64_t>(z) * 0xC2B2AE3D27D4EB4FULL);
+    return h;
+}
+
+// 3D 格点哈希（3D 噪声 / 每格随机：基岩、矿、树）。
+inline std::uint64_t hash3(std::uint64_t seed, std::int64_t x, std::int64_t y,
+                           std::int64_t z, std::uint64_t salt) noexcept {
+    std::uint64_t h = seed ^ (salt * 0xD6E8FEB86659FD93ULL);
+    h ^= mix64(static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL);
+    h ^= rotl64(mix64(static_cast<std::uint64_t>(y) * 0xC2B2AE3D27D4EB4FULL), 21);
+    h ^= mix64(static_cast<std::uint64_t>(z) * 0x165667B19E3779F9ULL);
+    return mix64(h);
+}
+
+inline double unit_signed(std::uint64_t h) noexcept {
+    // 高 53 位 → [-1, 1) 的 double（与 Python 原型一致）。
+    return static_cast<double>(h >> 11) * (2.0 / 9007199254740992.0) - 1.0;
+}
+
+inline double unit01(std::uint64_t h) noexcept {
+    return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+inline double smoothstep(double t) noexcept { return t * t * (3.0 - 2.0 * t); }
+
+double value_noise2(std::uint64_t seed, double x, double z, std::uint64_t salt) noexcept {
+    const double fx0 = std::floor(x);
+    const double fz0 = std::floor(z);
+    const std::int64_t ix = static_cast<std::int64_t>(fx0);
+    const std::int64_t iz = static_cast<std::int64_t>(fz0);
+    const double fx = x - fx0;
+    const double fz = z - fz0;
+    const double ux = smoothstep(fx);
+    const double uz = smoothstep(fz);
+    const double v00 = unit_signed(hash2(seed, ix, iz, salt));
+    const double v10 = unit_signed(hash2(seed, ix + 1, iz, salt));
+    const double v01 = unit_signed(hash2(seed, ix, iz + 1, salt));
+    const double v11 = unit_signed(hash2(seed, ix + 1, iz + 1, salt));
+    const double a = v00 + (v10 - v00) * ux;
+    const double b = v01 + (v11 - v01) * ux;
+    return a + (b - a) * uz;
+}
+
+double fbm2(std::uint64_t seed, double x, double z, int octaves, std::uint64_t salt) noexcept {
+    double total = 0.0;
+    double amplitude = 1.0;
+    double norm = 0.0;
+    double freq = 1.0;
+    for (int i = 0; i < octaves; ++i) {
+        total += amplitude * value_noise2(seed, x * freq, z * freq,
+                                          salt + static_cast<std::uint64_t>(i * 131));
+        norm += amplitude;
+        amplitude *= 0.5;
+        freq *= 2.0;
+    }
+    return total / norm;
+}
+
+double value_noise3(std::uint64_t seed, double x, double y, double z,
+                    std::uint64_t salt) noexcept {
+    const double fx0 = std::floor(x);
+    const double fy0 = std::floor(y);
+    const double fz0 = std::floor(z);
+    const std::int64_t ix = static_cast<std::int64_t>(fx0);
+    const std::int64_t iy = static_cast<std::int64_t>(fy0);
+    const std::int64_t iz = static_cast<std::int64_t>(fz0);
+    const double ux = smoothstep(x - fx0);
+    const double uy = smoothstep(y - fy0);
+    const double uz = smoothstep(z - fz0);
+    auto corner = [&](int dx, int dy, int dz) {
+        return unit_signed(hash3(seed, ix + dx, iy + dy, iz + dz, salt));
+    };
+    const double c000 = corner(0, 0, 0), c100 = corner(1, 0, 0);
+    const double c010 = corner(0, 1, 0), c110 = corner(1, 1, 0);
+    const double c001 = corner(0, 0, 1), c101 = corner(1, 0, 1);
+    const double c011 = corner(0, 1, 1), c111 = corner(1, 1, 1);
+    const double a = c000 + (c100 - c000) * ux;
+    const double b = c010 + (c110 - c010) * ux;
+    const double c = c001 + (c101 - c001) * ux;
+    const double d = c011 + (c111 - c011) * ux;
+    const double e = a + (b - a) * uy;
+    const double f = c + (d - c) * uy;
+    return e + (f - e) * uz;
+}
+
+// ---------------------------------------------------------------- 地形/群系
+inline double as_double(int v) noexcept { return static_cast<double>(v); }
+
+int height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
+    const double x = as_double(wx);
+    const double z = as_double(wz);
+    const double cont = fbm2(seed, x / 280.0, z / 280.0, 3, 1);
+    const double hills = fbm2(seed, x / 72.0, z / 72.0, 3, 2);
+    const double detail = fbm2(seed, x / 20.0, z / 20.0, 2, 3);
+    const double raw = 70.0 + cont * 46.0 + hills * 30.0 + detail * 5.0;
+    // round half up（确定性；不用 std::round 的银行家舍入）
+    long long h = static_cast<long long>(std::floor(raw + 0.5));
+    if (h < -60) h = -60;
+    if (h > 150) h = 150;
+    return static_cast<int>(h);
+}
+
+Biome biome_from_height(std::uint64_t seed, int wx, int wz, int h) noexcept {
+    if (h < kSeaLevel) {
+        return h < 48 ? Biome::DeepOcean : Biome::Ocean;
+    }
+    if (h <= 65) return Biome::Beach;
+    if (h >= 88) return Biome::Hills;
+    const double moisture =
+        fbm2(seed, as_double(wx) / 140.0, as_double(wz) / 140.0, 2, 6);
+    return moisture > -0.05 ? Biome::Forest : Biome::Plains;
+}
+
+// 简单洞穴：两条互相独立的 3D 噪声同时接近 0 形成隧道（约 5% 地下格）。
+bool is_cave(std::uint64_t seed, int wx, int y, int wz) noexcept {
+    const double x = as_double(wx);
+    const double yy = as_double(y);
+    const double z = as_double(wz);
+    const double n1 = value_noise3(seed, x / 28.0, yy / 16.0, z / 28.0, 101);
+    if (n1 <= -0.07 || n1 >= 0.07) return false;
+    const double n2 =
+        value_noise3(seed, (x + 37.0) / 28.0, (yy + 11.0) / 16.0, (z + 53.0) / 28.0, 202);
+    return n2 > -0.07 && n2 < 0.07;
+}
+
+// 海洋表层沙/砾石斑块（波长 5 格）。
+bool ocean_gravel(std::uint64_t seed, int wx, int wz) noexcept {
+    return value_noise2(seed, as_double(wx) / 5.0, as_double(wz) / 5.0, 60) > 0.1;
+}
+
+// 基岩渐变层：y=-64 恒定；-63/-62/-61 概率 60%/35%/15%。
+bool sparse_bedrock(std::uint64_t seed, int wx, int y, int wz) noexcept {
+    const double r = unit01(hash3(seed, wx, y, wz, 70));
+    if (y == -63) return r < 0.60;
+    if (y == -62) return r < 0.35;
+    if (y == -61) return r < 0.15;
+    return false;
+}
+
+// ---------------------------------------------------------------- 方块表
+struct BlockPalette {
+    std::uint16_t bedrock = 0;
+    std::uint16_t stone = 0;
+    std::uint16_t dirt = 0;
+    std::uint16_t grass = 0;
+    std::uint16_t sand = 0;
+    std::uint16_t gravel = 0;
+    std::uint16_t water = 0;
+    std::uint16_t coal_ore = 0;
+    std::uint16_t iron_ore = 0;
+    std::uint16_t copper_ore = 0;
+    std::uint16_t oak_log = 0;
+    std::uint16_t oak_leaves = 0;
+    bool ok = false;
+};
+
+std::uint16_t default_state_of(const char* name) {
+    const int idx = mc_reg_find_block(name);
+    if (idx < 0) return 0;
+    const std::uint32_t st = mc_reg_block_default_state(static_cast<std::uint32_t>(idx));
+    return st <= 0xFFFFu ? static_cast<std::uint16_t>(st) : 0;
+}
+
+std::uint16_t state_with(const char* name, const char* const* keys,
+                         const char* const* vals, std::uint32_t n,
+                         std::uint16_t fallback) {
+    const int idx = mc_reg_find_block(name);
+    if (idx < 0) return fallback;
+    const std::uint32_t st =
+        mc_reg_state_of(static_cast<std::uint32_t>(idx), keys, vals, n);
+    if (st != 0 && st <= 0xFFFFu) return static_cast<std::uint16_t>(st);
+    return fallback;
+}
+
+const BlockPalette& palette() {
+    static const BlockPalette p = [] {
+        BlockPalette out;
+        out.bedrock = default_state_of("bedrock");
+        out.stone = default_state_of("stone");
+        out.dirt = default_state_of("dirt");
+        out.grass = default_state_of("grass_block");
+        out.sand = default_state_of("sand");
+        out.gravel = default_state_of("gravel");
+        {
+            const char* keys[] = {"level"};
+            const char* vals[] = {"0"};
+            out.water = state_with("water", keys, vals, 1, default_state_of("water"));
+        }
+        out.coal_ore = default_state_of("coal_ore");
+        out.iron_ore = default_state_of("iron_ore");
+        out.copper_ore = default_state_of("copper_ore");
+        {
+            const char* keys[] = {"axis"};
+            const char* vals[] = {"y"};
+            out.oak_log = state_with("oak_log", keys, vals, 1, default_state_of("oak_log"));
+        }
+        {
+            const char* keys[] = {"distance", "persistent", "waterlogged"};
+            const char* vals[] = {"1", "false", "false"};
+            out.oak_leaves = state_with("oak_leaves", keys, vals, 3,
+                                        default_state_of("oak_leaves"));
+        }
+        // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
+        out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
+                 out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
+        return out;
+    }();
+    return p;
+}
+
+std::uint16_t stone_or_ore(std::uint64_t seed, int wx, int y, int wz,
+                           const BlockPalette& p) noexcept {
+    const double r = unit01(hash3(seed, wx, y, wz, 80));
+    if (p.coal_ore != 0 && y < 96 && r < 0.0055) return p.coal_ore;
+    if (p.iron_ore != 0 && y < 64 && r < 0.0090) return p.iron_ore;
+    if (p.copper_ore != 0 && y >= -16 && y < 96 && r < 0.0120) return p.copper_ore;
+    return p.stone;
+}
+
+// ---------------------------------------------------------------- 群系 wire id
+struct BiomeWireIds {
+    std::uint32_t ids[kBiomeCount] = {35, 13, 3, 40, 21, 62}; // vanilla 字典序回退
+};
+
+const BiomeWireIds& biome_wire_ids() {
+    static const BiomeWireIds resolved = [] {
+        BiomeWireIds out{};
+        const std::size_t count = mc::net::tags_generated_core_registry_count();
+        const mc::net::GeneratedRegistry* regs =
+            mc::net::tags_generated_core_registries();
+        const mc::net::GeneratedRegistry* biome_reg = nullptr;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (std::strcmp(regs[i].key, "minecraft:worldgen/biome") == 0) {
+                biome_reg = &regs[i];
+                break;
+            }
+        }
+        for (int b = 0; b < kBiomeCount; ++b) {
+            const char* key = biome_key(static_cast<Biome>(b));
+            std::uint32_t found = 0xFFFFFFFFu;
+            if (biome_reg != nullptr) {
+                for (std::size_t i = 0; i < biome_reg->entry_count; ++i) {
+                    if (std::strcmp(biome_reg->entries[i], key) == 0) {
+                        found = static_cast<std::uint32_t>(i);
+                        break;
+                    }
+                }
+            }
+            out.ids[b] = found == 0xFFFFFFFFu ? BiomeWireIds{}.ids[b] : found;
+        }
+        return out;
+    }();
+    return resolved;
+}
+
+// ---------------------------------------------------------------- 树
+struct TreeCell {
+    int x;
+    int y;
+    int z;
+};
+
+double tree_chance(Biome biome) noexcept {
+    switch (biome) {
+        case Biome::Forest: return 0.030;
+        case Biome::Hills: return 0.008;
+        case Biome::Plains: return 0.004;
+        default: return 0.0;
+    }
+}
+
+bool is_trunk_cell(const std::vector<TreeCell>& trunks, int x, int y, int z) noexcept {
+    for (const auto& c : trunks) {
+        if (c.x == x && c.y == y && c.z == z) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// ============================================================================
+//  公开接口
+// ============================================================================
+const char* biome_key(Biome biome) noexcept {
+    switch (biome) {
+        case Biome::Ocean: return "minecraft:ocean";
+        case Biome::DeepOcean: return "minecraft:deep_ocean";
+        case Biome::Beach: return "minecraft:beach";
+        case Biome::Plains: return "minecraft:plains";
+        case Biome::Forest: return "minecraft:forest";
+        case Biome::Hills: return "minecraft:windswept_hills";
+        default: return "minecraft:plains";
+    }
+}
+
+int biome_wire_id_for_key(const char* key) {
+    if (key == nullptr) return -1;
+    for (int b = 0; b < kBiomeCount; ++b) {
+        if (std::strcmp(biome_key(static_cast<Biome>(b)), key) == 0) {
+            return static_cast<int>(biome_wire_ids().ids[b]);
+        }
+    }
+    return -1;
+}
+
+int biome_wire_id(Biome biome) {
+    const int idx = static_cast<int>(biome);
+    if (idx < 0 || idx >= kBiomeCount) return 40; // plains
+    return static_cast<int>(biome_wire_ids().ids[idx]);
+}
+
+int height_at(std::int64_t seed, int wx, int wz) {
+    return height_from_seed(static_cast<std::uint64_t>(seed), wx, wz);
+}
+
+Biome biome_at(std::int64_t seed, int wx, int wz) {
+    const std::uint64_t s = static_cast<std::uint64_t>(seed);
+    const int h = height_from_seed(s, wx, wz);
+    return biome_from_height(s, wx, wz, h);
+}
+
+int env_switch() {
+    const char* raw = std::getenv("MCCHAJIAN_WORLDGEN");
+    if (raw == nullptr || raw[0] == '\0') return -1; // 默认：自动
+    char buf[16];
+    std::size_t n = 0;
+    for (; raw[n] != '\0' && n + 1 < sizeof(buf); ++n) {
+        char c = raw[n];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        buf[n] = c;
+    }
+    buf[n] = '\0';
+    if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "false") == 0 ||
+        std::strcmp(buf, "off") == 0 || std::strcmp(buf, "no") == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+bool env_enabled() { return env_switch() != 0; }
+
+bool env_seed(std::int64_t* out) {
+    if (out == nullptr) return false;
+    const char* raw = std::getenv("MCCHAJIAN_WORLDGEN_SEED");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const int base = (raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X')) ? 16 : 10;
+    const long long v = std::strtoll(raw, &end, base);
+    if (end == raw || *end != '\0' || errno == ERANGE) return false;
+    *out = static_cast<std::int64_t>(v);
+    return true;
+}
+
+bool is_overworld_region(const char* region_dir) {
+    if (region_dir == nullptr || region_dir[0] == '\0') return false;
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::path(region_dir).lexically_normal();
+    for (const auto& part : p) {
+        const std::string name = part.string();
+        if (name == "DIM-1" || name == "DIM1") return false;
+    }
+    (void)ec;
+    return true;
+}
+
+namespace {
+std::string level_dat_path(const char* region_dir) {
+    if (region_dir == nullptr || region_dir[0] == '\0') return {};
+    std::filesystem::path p = std::filesystem::path(region_dir).lexically_normal();
+    if (p.has_filename() && p.filename() == "region") p = p.parent_path();
+    if (p.empty()) return {};
+    return (p / "level.dat").string();
+}
+
+// 检查 level.dat 的 overworld generator.type 是否明确为 minecraft:flat。
+// 需要独立判断（而不是只看 flat_preset.data_version）：带 features=1 / 自定义图层
+// 的 flat 世界不被 flat::load_preset 识别，但它仍是 flat 世界——必须保持既有
+// missing 语义、绝不能被 worldgen 当成 noise 世界生成（flat_chunk_completion.py
+// 的 features=1 用例即此路径）。
+bool leveldat_generator_is_flat(const std::string& path) {
+    if (path.empty()) return false;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)),
+                                    std::istreambuf_iterator<char>());
+    if (bytes.empty()) return false;
+    std::vector<std::uint8_t> raw;
+    std::string err;
+    if (!mc_nbt::gzip_decompress(bytes.data(), bytes.size(), raw, err)) return false;
+    mc_nbt_tag* root = mc_nbt_parse(raw.data(), raw.size());
+    if (root == nullptr) return false;
+    struct Guard {
+        mc_nbt_tag* tree;
+        ~Guard() { mc_nbt_free(tree); }
+    } guard{root};
+    mc_nbt_tag* data = mc_nbt_find(root, "Data");
+    if (data == nullptr || mc_nbt_type(data) != MC_NBT_COMPOUND) return false;
+    mc_nbt_tag* gen = mc_nbt_find(data, "WorldGenSettings");
+    if (gen == nullptr) gen = mc_nbt_find(data, "world_gen_settings");
+    mc_nbt_tag* dims = mc_nbt_find(gen, "dimensions");
+    mc_nbt_tag* overworld = mc_nbt_find(dims, "minecraft:overworld");
+    mc_nbt_tag* generator = mc_nbt_find(overworld, "generator");
+    const char* type = mc_nbt_get_string(mc_nbt_find(generator, "type"));
+    return type != nullptr && std::strcmp(type, "minecraft:flat") == 0;
+}
+} // namespace
+
+Config resolve_config(const char* region_dir, bool flat_world) {
+    Config out;
+    out.seed = kDefaultSeed;
+    const int sw = env_switch();
+    if (sw == 0) return out;                       // 显式关闭
+    if (!is_overworld_region(region_dir)) return out; // 仅 overworld
+    if (flat_world) return out;                    // 已识别 flat preset 永不生成
+    const std::string ld_path = level_dat_path(region_dir);
+    mc_leveldat ld{};
+    const bool ld_ok =
+        !ld_path.empty() && mc_leveldat_load(ld_path.c_str(), &ld) == MC_LEVELDAT_OK;
+    // flat generator（含 load_preset 不支持的 flat 变体：features=1/自定义图层）
+    // 永不生成——即使 MCCHAJIAN_WORLDGEN=1。
+    if (leveldat_generator_is_flat(ld_path)) return out;
+    const bool has_ld_seed = ld_ok && ld.has_random_seed != 0;
+    // 自动模式要求 level.dat 可解析（真实存档）；显式 =1 允许无 level.dat（seed 常量）。
+    out.enabled = (sw == 1) || ld_ok;
+    out.level_dat_ok = ld_ok;
+    if (!out.enabled) return out;
+    std::int64_t seed_override = 0;
+    if (env_seed(&seed_override)) out.seed = seed_override;
+    else if (has_ld_seed) out.seed = ld.random_seed;
+    else out.seed = kDefaultSeed;
+    return out;
+}
+
+int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
+                   char* err, std::size_t err_n) {
+    if (err != nullptr && err_n != 0) err[0] = '\0';
+    if (sink.emit == nullptr) {
+        if (err != nullptr && err_n != 0) std::snprintf(err, err_n, "worldgen: null sink");
+        return -1;
+    }
+    const BlockPalette& p = palette();
+    if (!p.ok) {
+        if (err != nullptr && err_n != 0) {
+            std::snprintf(err, err_n, "worldgen: required block missing in registry");
+        }
+        return -1;
+    }
+    const std::uint64_t s = static_cast<std::uint64_t>(seed);
+    const int base_x = cx * 16;
+    const int base_z = cz * 16;
+
+    int heights[16][16];
+    Biome biomes[16][16];
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            const int wx = base_x + lx;
+            const int wz = base_z + lz;
+            const int h = height_from_seed(s, wx, wz);
+            heights[lz][lx] = h;
+            biomes[lz][lx] = biome_from_height(s, wx, wz, h);
+        }
+    }
+
+    // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            const int wx = base_x + lx;
+            const int wz = base_z + lz;
+            const int h = heights[lz][lx];
+            const Biome b = biomes[lz][lx];
+            const int top_y = h >= kSeaLevel ? h : kSeaLevel;
+            const bool ocean = h < kSeaLevel;
+            const bool beach = b == Biome::Beach;
+            const bool gravel_top = ocean && ocean_gravel(s, wx, wz);
+            for (int y = kMinY; y <= top_y; ++y) {
+                std::uint16_t state = 0;
+                if (y > h) {
+                    state = p.water;
+                } else if (y == kMinY) {
+                    state = p.bedrock;
+                } else if (y >= -63 && y <= -61 && sparse_bedrock(s, wx, y, wz)) {
+                    state = p.bedrock;
+                } else if (y >= h - 3) {
+                    // 表层：h 以及其下 3 层（h-3..h）。
+                    if (y == h) {
+                        if (ocean) state = gravel_top ? p.gravel : p.sand;
+                        else if (beach) state = p.sand;
+                        else state = p.grass;
+                    } else {
+                        if (ocean) state = gravel_top ? p.gravel : p.sand;
+                        else if (beach) state = p.sand;
+                        else state = p.dirt;
+                    }
+                } else if (y >= -56 && y <= h - 8 && is_cave(s, wx, y, wz)) {
+                    state = 0; // 洞穴（空气，不回调）
+                } else {
+                    state = stone_or_ore(s, wx, y, wz, p);
+                }
+                if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
+            }
+        }
+    }
+
+    // ---- 2) 橡树（只取本地 x,z∈[2,13]；树冠半径 2 不出区块） ----------------
+    if (p.oak_log != 0 && p.oak_leaves != 0) {
+        struct Tree {
+            int lx;
+            int lz;
+            int base_y;
+            int trunk_h;
+        };
+        std::vector<Tree> trees;
+        std::vector<TreeCell> trunks;
+        trees.reserve(16);
+        trunks.reserve(64);
+        for (int lz = 2; lz <= 13; ++lz) {
+            for (int lx = 2; lx <= 13; ++lx) {
+                const int wx = base_x + lx;
+                const int wz = base_z + lz;
+                const Biome b = biomes[lz][lx];
+                const double chance = tree_chance(b);
+                if (chance <= 0.0) continue;
+                const int h = heights[lz][lx];
+                if (h < kSeaLevel + 3) continue; // 不在水/滩上长树
+                const double roll = unit01(hash3(s, wx, 0, wz, 50));
+                if (roll >= chance) continue;
+                const int trunk_h = 4 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 3);
+                trees.push_back(Tree{lx, lz, h, trunk_h});
+            }
+        }
+        // 先放全部树干（记录占用，避免后放的树叶覆盖先放的树干）。
+        for (const auto& t : trees) {
+            for (int dy = 1; dy <= t.trunk_h; ++dy) {
+                const int y = t.base_y + dy;
+                if (y > kMaxY) continue;
+                sink.emit(sink.ctx, t.lx, y, t.lz, p.oak_log);
+                trunks.push_back(TreeCell{t.lx, y, t.lz});
+            }
+        }
+        // 再放树叶：标准橡树冠（top-1/top 5×5 去角；top+1 3×3；top+2 十字）。
+        auto emit_leaf = [&](int lx, int y, int lz) {
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > kMaxY) return;
+            if (is_trunk_cell(trunks, lx, y, lz)) return;
+            sink.emit(sink.ctx, lx, y, lz, p.oak_leaves);
+        };
+        for (const auto& t : trees) {
+            const int top = t.base_y + t.trunk_h;
+            for (int dy = -1; dy <= 0; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    for (int dz = -2; dz <= 2; ++dz) {
+                        if (std::abs(dx) == 2 && std::abs(dz) == 2) continue; // 去角
+                        emit_leaf(t.lx + dx, top + dy, t.lz + dz);
+                    }
+                }
+            }
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    emit_leaf(t.lx + dx, top + 1, t.lz + dz);
+                }
+            }
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    if (std::abs(dx) + std::abs(dz) > 1) continue; // 十字
+                    emit_leaf(t.lx + dx, top + 2, t.lz + dz);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+void chunk_biome_cells(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64) {
+    if (out_24x64 == nullptr) return;
+    const std::uint64_t s = static_cast<std::uint64_t>(seed);
+    const int base_x = cx * 16;
+    const int base_z = cz * 16;
+    // 每 4×4 水平 cell 取中心列；同一列群系对 24 个段相同。
+    std::uint8_t column[4][4];
+    for (int lz = 0; lz < 4; ++lz) {
+        for (int lx = 0; lx < 4; ++lx) {
+            const int wx = base_x + lx * 4 + 2;
+            const int wz = base_z + lz * 4 + 2;
+            const int h = height_from_seed(s, wx, wz);
+            const Biome b = biome_from_height(s, wx, wz, h);
+            column[lz][lx] = static_cast<std::uint8_t>(biome_wire_id(b));
+        }
+    }
+    for (int si = 0; si < kSections; ++si) {
+        std::uint8_t* sec = out_24x64 + si * 64;
+        for (int ly = 0; ly < 4; ++ly) {
+            for (int lz = 0; lz < 4; ++lz) {
+                for (int lx = 0; lx < 4; ++lx) {
+                    sec[(ly * 4 + lz) * 4 + lx] = column[lz][lx];
+                }
+            }
+        }
+    }
+}
+
+} // namespace mc::worldgen
+
+// ============================================================================
+//  C ABI
+// ============================================================================
+extern "C" {
+
+int mc_worldgen_env_enabled(void) {
+    return mc::worldgen::env_enabled() ? 1 : 0;
+}
+
+std::int64_t mc_worldgen_default_seed(void) {
+    return mc::worldgen::kDefaultSeed;
+}
+
+int mc_worldgen_height(std::int64_t seed, int x, int z) {
+    return mc::worldgen::height_at(seed, x, z);
+}
+
+int mc_worldgen_biome(std::int64_t seed, int x, int z) {
+    return mc::worldgen::biome_wire_id(mc::worldgen::biome_at(seed, x, z));
+}
+
+int mc_worldgen_biome_by_key(const char* key) {
+    return mc::worldgen::biome_wire_id_for_key(key);
+}
+
+int mc_worldgen_chunk_biomes(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64) {
+    if (out_24x64 == nullptr) return -1;
+    mc::worldgen::chunk_biome_cells(seed, cx, cz, out_24x64);
+    return 0;
+}
+
+} // extern "C"

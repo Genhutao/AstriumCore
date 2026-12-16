@@ -68,10 +68,11 @@ public final class CommandExecutionSelfTest {
     /**
      * 期望有真实执行器的命令数：第一批 18 + 第二批 20 + 第三批 10 + 第四批 10
      * （bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item）
-     * + 第五批 2（playsound 真实 0x73 音效包 / ride 真实 0x69 乘客侧车）。
+     * + 第五批 2（playsound 真实 0x73 音效包 / ride 真实 0x69 乘客侧车）
+     * + 第六批 2（stopsound 真实 0x75 停止音效包 / particle 真实 0x2E 粒子包）。
      * 注意：setworldspawn 仍是 UnimplementedCommand（缺出生点写入数据源）。
      */
-    private static final int EXPECTED_IMPLEMENTED = 60;
+    private static final int EXPECTED_IMPLEMENTED = 62;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -133,6 +134,18 @@ public final class CommandExecutionSelfTest {
                 map.getCommand("gamemode")
                         instanceof com.mcchajian.rt.command.builtin.BuiltinCommandAdapter,
                 String.valueOf(map.getCommand("gamemode")));
+        check("registry.stopsound real executor (not Unimplemented)",
+                map.getCommand("stopsound")
+                        instanceof com.mcchajian.rt.command.builtin.BuiltinCommandAdapter
+                        && !(((com.mcchajian.rt.command.builtin.BuiltinCommandAdapter)
+                        map.getCommand("stopsound")).builtin() instanceof UnimplementedCommand),
+                String.valueOf(map.getCommand("stopsound")));
+        check("registry.particle real executor (not Unimplemented)",
+                map.getCommand("particle")
+                        instanceof com.mcchajian.rt.command.builtin.BuiltinCommandAdapter
+                        && !(((com.mcchajian.rt.command.builtin.BuiltinCommandAdapter)
+                        map.getCommand("particle")).builtin() instanceof UnimplementedCommand),
+                String.valueOf(map.getCommand("particle")));
         check("registry.setworldspawn placeholder points at missing data source",
                 map.getCommand("setworldspawn") instanceof com.mcchajian.rt.command.builtin
                         .BuiltinCommandAdapter
@@ -462,6 +475,78 @@ public final class CommandExecutionSelfTest {
                 "/playsound block.chest.open block ProbeA 0 0 0 -1",
                 "Invalid volume: -1");
 
+        // ---------------- 7a-4 第六批（真实 0x75 stop_sound / 0x2E level_particles） ----------------
+        final TestSender noStopPerm = new TestSender("NoStopPerm", false, server);
+        dispatch(noStopPerm, "/stopsound ProbeA");
+        check("stopsound.permission denied (exact message, body not reached)",
+                noStopPerm.last() != null && noStopPerm.last().startsWith(
+                        "I'm sorry, but you do not have permission to perform this command.")
+                        && noStopPerm.messages.size() == 1,
+                String.valueOf(noStopPerm.messages));
+        final TestSender noParticlePerm = new TestSender("NoParticlePerm", false, server);
+        dispatch(noParticlePerm, "/particle flame");
+        check("particle.permission denied (exact message, body not reached)",
+                noParticlePerm.last() != null && noParticlePerm.last().startsWith(
+                        "I'm sorry, but you do not have permission to perform this command.")
+                        && noParticlePerm.messages.size() == 1,
+                String.valueOf(noParticlePerm.messages));
+
+        expectContains(allowed, "stopsound.usage", "/stopsound",
+                "Usage: /stopsound <targets> [<source>] [<sound>] | /stopsound <targets> * <sound>");
+        expectContains(allowed, "stopsound.too many args", "/stopsound ProbeA block sound extra",
+                "Usage: /stopsound");
+        expectContains(allowed, "stopsound.star without sound", "/stopsound ProbeA *",
+                "Missing sound after '*': usage /stopsound <targets> * <sound>");
+        expectContains(allowed, "stopsound.unknown source", "/stopsound ProbeA bogus",
+                "Unknown sound source: bogus");
+        expectContains(allowed, "stopsound.source alias not accepted (vanilla literal only)",
+                "/stopsound ProbeA blocks", "Unknown sound source: blocks");
+        expectContains(allowed, "stopsound.invalid identifier (uppercase)", "/stopsound ProbeA * BadSound",
+                "Invalid sound identifier: BadSound");
+        expectContains(allowed, "stopsound.invalid identifier (empty path)", "/stopsound ProbeA * minecraft:",
+                "Invalid sound identifier: minecraft:");
+        expectContains(allowed, "stopsound.missing named player", "/stopsound Nobody",
+                "Player not found: Nobody");
+        expectContains(allowed, "stopsound.empty @a", "/stopsound @a",
+                "No player was found matching @a");
+        // 有效 source / sound 标识符（含 * 无 source 与显式命名空间）通过校验后才解析目标：
+        // 纯 JVM 无在线玩家 → 明确 Player not found（不伪造送达/成功）。
+        expectContains(allowed, "stopsound.valid 'source only' reaches target lookup",
+                "/stopsound ProbeA block", "Player not found: ProbeA");
+        expectContains(allowed, "stopsound.valid '* + sound' reaches target lookup",
+                "/stopsound ProbeA * block.chest.open", "Player not found: ProbeA");
+        expectContains(allowed, "stopsound.valid 'source + namespaced sound' reaches target lookup",
+                "/stopsound ProbeA block minecraft:block.chest.open", "Player not found: ProbeA");
+
+        expectContains(allowed, "particle.usage", "/particle", "Usage: /particle <name>");
+        expectContains(allowed, "particle.partial pos -> usage", "/particle flame 0 100",
+                "Usage: /particle");
+        expectContains(allowed, "particle.unknown name", "/particle not_a_particle",
+                "Unknown particle: not_a_particle");
+        expectContains(allowed, "particle.complex type rejected explicitly", "/particle dust",
+                "Particle 'dust' requires options; complex particle option encoding is not implemented");
+        expectContains(allowed, "particle.console requires position", "/particle flame",
+                "You must specify a position when running /particle from the console.");
+        expectContains(allowed, "particle.invalid coordinate", "/particle flame abc 100 0",
+                "Invalid coordinate: abc");
+        expectContains(allowed, "particle.local coordinates rejected", "/particle flame ^ ^ ^",
+                "Local coordinates (^) are not supported by /particle: ^");
+        expectContains(allowed, "particle.console relative rejected", "/particle flame ~ ~ ~",
+                "Cannot resolve relative coordinates (~) without a command source position");
+        expectContains(allowed, "particle.invalid speed", "/particle flame 0 100 0 0 0 0 -1 1",
+                "Invalid speed: -1");
+        expectContains(allowed, "particle.invalid count", "/particle flame 0 100 0 0 0 0 0 -1",
+                "Invalid count: -1");
+        expectContains(allowed, "particle.invalid mode", "/particle flame 0 100 0 0 0 0 0 1 maybe",
+                "Invalid particle mode: maybe");
+        expectContains(allowed, "particle.missing named viewer",
+                "/particle flame 0 100 0 0 0 0 0 1 normal Nobody", "Player not found: Nobody");
+        expectContains(allowed, "particle.empty @a viewers",
+                "/particle flame 0 100 0 0 0 0 0 1 force @a", "No player was found matching @a");
+        expectContains(allowed, "particle.default viewers no online players (explicit, not fake success)",
+                "/particle flame 0 100 0 0 0 0 0 1",
+                "The particle was not visible for anybody (no online players).");
+
         expectContains(allowed, "ride.usage", "/ride", "Usage: /ride");
         expectContains(allowed, "ride.unknown action", "/ride ProbeA explode",
                 "Unknown ride action: explode");
@@ -721,6 +806,29 @@ public final class CommandExecutionSelfTest {
                         allowed, "/enchant Nobody sha", null)),
                 String.valueOf(CommandRegistry.tabComplete(
                         allowed, "/enchant Nobody sha", null)));
+        check("tab.stopsound source [block]",
+                list("block").equals(CommandRegistry.tabComplete(
+                        allowed, "/stopsound ProbeA b", null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/stopsound ProbeA b", null)));
+        check("tab.stopsound star [*]",
+                list("*").equals(CommandRegistry.tabComplete(
+                        allowed, "/stopsound ProbeA *", null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/stopsound ProbeA *", null)));
+        check("tab.stopsound sound [block.chest.close, block.chest.locked, block.chest.open]",
+                list("block.chest.close", "block.chest.locked", "block.chest.open").equals(
+                        CommandRegistry.tabComplete(allowed, "/stopsound ProbeA block block.chest", null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/stopsound ProbeA block block.chest", null)));
+        check("tab.particle name [flame]",
+                list("flame").equals(CommandRegistry.tabComplete(allowed, "/particle fla", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/particle fla", null)));
+        check("tab.particle mode [force]",
+                list("force").equals(CommandRegistry.tabComplete(
+                        allowed, "/particle flame 0 100 0 0 0 0 0 1 f", null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/particle flame 0 100 0 0 0 0 0 1 f", null)));
         clear(allowed);
         dispatch(allowed, "/help setblock");
         check("help.topic setblock usage",

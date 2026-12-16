@@ -73,6 +73,8 @@ public final class RealShadowSemantics {
     private static final String COMMANDS = "net/minecraft/class_2170";
     private static final String ENTITY_ARGUMENT = "net/minecraft/class_2191";
     private static final String DISPENSER_BLOCK = "net/minecraft/class_2315";
+    private static final String ENV_ATTRIBUTE = "net/minecraft/class_12197";
+    private static final String ENV_ATTRIBUTE_BUILDER = "net/minecraft/class_12197$class_12198";
     private static final String COMMAND_SOURCE = "net/minecraft/class_2168";
     private static final String PERMISSION_PROVIDER_CHECK = "net/minecraft/class_12095";
     private static final String PERMISSION_SET = "net/minecraft/class_12096";
@@ -110,6 +112,8 @@ public final class RealShadowSemantics {
         TARGETS.add(COMMANDS);
         TARGETS.add(ENTITY_ARGUMENT);
         TARGETS.add(DISPENSER_BLOCK);
+        TARGETS.add(ENV_ATTRIBUTE);
+        TARGETS.add(ENV_ATTRIBUTE_BUILDER);
         TARGETS.add(COMMAND_SOURCE);
         TARGETS.add(PERMISSION_PROVIDER_CHECK);
         TARGETS.add(PERMISSION_SET);
@@ -275,6 +279,10 @@ public final class RealShadowSemantics {
             changed = rewriteEntityArgument(cn);
         } else if (DISPENSER_BLOCK.equals(internalName)) {
             changed = rewriteDispenserBlock(cn);
+        } else if (ENV_ATTRIBUTE.equals(internalName)) {
+            changed = rewriteEnvironmentAttribute(cn);
+        } else if (ENV_ATTRIBUTE_BUILDER.equals(internalName)) {
+            changed = rewriteEnvironmentAttributeBuilder(cn);
         } else if (COMMAND_SOURCE.equals(internalName)) {
             changed = rewriteCommandSource(cn);
         } else if (PERMISSION_PROVIDER_CHECK.equals(internalName)) {
@@ -1070,6 +1078,51 @@ public final class RealShadowSemantics {
      *  Runtime 3 参签名不一致，且会覆盖 java_native 体导致 NoSuchMethodError）。 */
     private static int rewriteDispenserBlock(final ClassNode cn) {
         return 0;
+    }
+
+    /**
+     * EnvironmentAttribute（class_12197，thermoo/frostiful）：builder(AttributeType) → 真实 Builder；
+     * 实例访问器读 plain 字段 + 槽（valueCodec/toString/type/defaultValue/sanitizeValue/flags）。
+     */
+    private static int rewriteEnvironmentAttribute(final ClassNode cn) {
+        final String builder = "L" + ENV_ATTRIBUTE_BUILDER + ";";
+        final String self = "L" + ENV_ATTRIBUTE + ";";
+        int n = 0;
+        n += toHelper(cn, "method_75648", "(Lnet/minecraft/class_12192;)" + builder,
+                "environmentAttributeBuilder", "net/minecraft/class_12197$class_12198");
+        n += toHelper(cn, "method_75650", "()Ljava/lang/Object;", "envAttrFieldDefault",
+                "O");
+        n += toHelper(cn, "method_75647", "()Lnet/minecraft/class_12192;", "envAttrFieldType",
+                "net/minecraft/class_12192");
+        n += toHelper(cn, "method_75653", "()Z", "envAttrFlag", "Z");
+        n += toHelper(cn, "method_75654", "()Z", "envAttrFlag", "Z");
+        n += toHelper(cn, "method_75652", "()Z", "envAttrFlag", "Z");
+        n += toHelper(cn, "method_75649", "(Ljava/lang/Object;)Ljava/lang/Object;",
+                "envAttrSanitize", "O");
+        n += toHelper(cn, "method_75651", "()Lcom/mojang/serialization/Codec;",
+                "envAttrValueCodec", "com/mojang/serialization/Codec");
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "envAttrToString", "S");
+        return n;
+    }
+
+    /** EnvironmentAttribute$Builder（class_12198）：defaultValue/valueRange/toggles/build 真实链。 */
+    private static int rewriteEnvironmentAttributeBuilder(final ClassNode cn) {
+        final String self = "L" + ENV_ATTRIBUTE_BUILDER + ";";
+        final String attr = "L" + ENV_ATTRIBUTE + ";";
+        int n = 0;
+        n += toHelper(cn, "method_75657", "(Ljava/lang/Object;)" + self,
+                "environmentAttributeBuilderDefault", "net/minecraft/class_12197$class_12198");
+        n += toHelper(cn, "method_75656", "(Lnet/minecraft/class_12191;)" + self,
+                "environmentAttributeBuilderRange", "net/minecraft/class_12197$class_12198");
+        n += toHelper(cn, "method_75658", "()" + self, "environmentAttributeBuilderToggle0",
+                "net/minecraft/class_12197$class_12198");
+        n += toHelper(cn, "method_75659", "()" + self, "environmentAttributeBuilderToggle1",
+                "net/minecraft/class_12197$class_12198");
+        n += toHelper(cn, "method_75655", "()" + self, "environmentAttributeBuilderToggle2",
+                "net/minecraft/class_12197$class_12198");
+        n += toHelper(cn, "method_75660", "()" + attr,
+                "environmentAttributeBuild", ENV_ATTRIBUTE);
+        return n;
     }
 
     private static int rewriteCommandSource(final ClassNode cn) {

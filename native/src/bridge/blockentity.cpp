@@ -40,6 +40,7 @@
 #include "itemdrop.h"
 #include "../world/furnace_data.h"
 #include "../world/furnace_rules.h"
+#include "../world/brewing_rules.h"
 
 // 数据表：无参 BlockState.canBeReplaced()（native/gen/block_replaceable.gen.cpp）。
 extern "C" int mc_reg_gen_state_replaceable(std::uint32_t state);
@@ -355,6 +356,7 @@ const char* entity_id(Kind kind) {
         case Kind::hopper: return "minecraft:hopper";
         case Kind::dispenser: return "minecraft:dispenser";
         case Kind::dropper: return "minecraft:dropper";
+        case Kind::brewing_stand: return "minecraft:brewing_stand";
         case Kind::none: return nullptr;
     }
     return nullptr;
@@ -368,12 +370,14 @@ bool hopper_kind(Kind kind) { return kind == Kind::hopper; }
 bool dispenser_kind(Kind kind) {
     return kind == Kind::dispenser || kind == Kind::dropper;
 }
+bool brewing_kind(Kind kind) { return kind == Kind::brewing_stand; }
 
 int container_slots(Kind kind) {
     switch (kind) {
         case Kind::furnace:
         case Kind::blast_furnace:
-        case Kind::smoker: return 3;
+        case Kind::smoker:
+        case Kind::brewing_stand: return 3;
         case Kind::hopper: return 5;
         case Kind::dispenser:
         case Kind::dropper: return 9;
@@ -767,6 +771,21 @@ Status decode_entity(mc_nbt_tag* entity, Entry& entry) {
             entry.snapshot.triggered = mc_nbt_get_int(t, 0) != 0;
         }
     }
+    if (brewing_kind(kind)) {
+        // vanilla BrewingStandBlockEntity: BrewTime (short) / Fuel (byte)。
+        int brew_time = 0;
+        if (auto* t = mc_nbt_find(entity, "BrewTime");
+            mc_nbt_type(t) == MC_NBT_SHORT || mc_nbt_type(t) == MC_NBT_INT) {
+            brew_time = static_cast<int>(mc_nbt_get_int(t, 0));
+        }
+        entry.snapshot.brew_time = brew_time < 0 ? 0 : brew_time;
+        int fuel = 0;
+        if (auto* t = mc_nbt_find(entity, "Fuel");
+            mc_nbt_type(t) == MC_NBT_BYTE || mc_nbt_type(t) == MC_NBT_INT) {
+            fuel = static_cast<int>(mc_nbt_get_int(t, 0));
+        }
+        entry.snapshot.brew_fuel = fuel < 0 ? 0 : fuel;
+    }
     auto* items = mc_nbt_find(entity, "Items");
     if (items == nullptr) return Status::ok;
     if (mc_nbt_type(items) != MC_NBT_LIST) return Status::unreadable;
@@ -856,12 +875,21 @@ Status update_entity(const Edit& edit, Entry& next) {
     if (edit.triggered != nullptr && !dispenser_kind(next.snapshot.kind)) {
         return Status::invalid;
     }
+    if ((edit.brew_time != nullptr || edit.brew_fuel != nullptr) &&
+        !brewing_kind(next.snapshot.kind)) {
+        return Status::invalid;
+    }
     const bool changed_timers = edit.timers && *edit.timers != next.snapshot.timers;
     const bool changed_cooldown =
         edit.transfer_cooldown && *edit.transfer_cooldown != next.snapshot.transfer_cooldown;
     const bool changed_triggered =
         edit.triggered && *edit.triggered != next.snapshot.triggered;
-    if (!changed_slots && !changed_timers && !changed_cooldown && !changed_triggered) {
+    const bool changed_brew_time =
+        edit.brew_time && *edit.brew_time != next.snapshot.brew_time;
+    const bool changed_brew_fuel =
+        edit.brew_fuel && *edit.brew_fuel != next.snapshot.brew_fuel;
+    if (!changed_slots && !changed_timers && !changed_cooldown && !changed_triggered &&
+        !changed_brew_time && !changed_brew_fuel) {
         return Status::ok;
     }
     Tag entity = parse(next.entity);
@@ -914,6 +942,22 @@ Status update_entity(const Edit& edit, Entry& next) {
             return Status::invalid;
         }
         next.snapshot.triggered = *edit.triggered;
+    }
+    if (changed_brew_time) {
+        if (*edit.brew_time < 0 || *edit.brew_time > INT16_MAX ||
+            !set(entity.get(), tag(mc_nbt_new_short("BrewTime",
+                                                    static_cast<std::int16_t>(*edit.brew_time))))) {
+            return Status::invalid;
+        }
+        next.snapshot.brew_time = *edit.brew_time;
+    }
+    if (changed_brew_fuel) {
+        if (*edit.brew_fuel < 0 || *edit.brew_fuel > 127 ||
+            !set(entity.get(), tag(mc_nbt_new_byte("Fuel",
+                                                    static_cast<std::int8_t>(*edit.brew_fuel))))) {
+            return Status::invalid;
+        }
+        next.snapshot.brew_fuel = *edit.brew_fuel;
     }
     for (const auto& update : edit.slots) next.snapshot.slots[update.slot] = update.after;
     if (!mc_nbt::serialize_to(entity.get(), next.entity)) return Status::unreadable;
@@ -996,6 +1040,7 @@ Kind kind_of_state(std::uint32_t state) {
         {mc_reg_find_block("hopper"), Kind::hopper},
         {mc_reg_find_block("dispenser"), Kind::dispenser},
         {mc_reg_find_block("dropper"), Kind::dropper},
+        {mc_reg_find_block("brewing_stand"), Kind::brewing_stand},
     };
     const auto block = mc_reg_block_of_state_exact(state);
     for (const auto& type : kinds) {
@@ -1322,14 +1367,18 @@ std::vector<SlotEdit> diff_slot_edits(const Snapshot& before, const Snapshot& af
 
 // 在锁内把 edit 应用到 entry（直接 update_entity，不重复加锁）；返回是否产生变更。
 bool apply_edits_locked(Entry& entry, Position pos, const Snapshot& before,
-                        const Snapshot& after, const int* cooldown, const bool* triggered) {
+                        const Snapshot& after, const int* cooldown, const bool* triggered,
+                        const int* brew_time = nullptr, const int* brew_fuel = nullptr) {
     const std::vector<SlotEdit> edits = diff_slot_edits(before, after);
     const bool same_slots = edits.empty();
     const bool same_cd = cooldown == nullptr || *cooldown == before.transfer_cooldown;
     const bool same_trig = triggered == nullptr || *triggered == before.triggered;
-    if (same_slots && same_cd && same_trig) return false;
+    const bool same_brew_time = brew_time == nullptr || *brew_time == before.brew_time;
+    const bool same_brew_fuel = brew_fuel == nullptr || *brew_fuel == before.brew_fuel;
+    if (same_slots && same_cd && same_trig && same_brew_time && same_brew_fuel) return false;
     Entry next = entry;
-    const Edit edit{pos, entry.snapshot.revision, edits, nullptr, cooldown, triggered};
+    const Edit edit{pos, entry.snapshot.revision, edits, nullptr, cooldown, triggered,
+                    brew_time, brew_fuel};
     if (update_entity(edit, next) != Status::ok) return false;
     if (next.snapshot.revision == entry.snapshot.revision) return false;
     entry = std::move(next);
@@ -1387,7 +1436,7 @@ void discover_visitor(void* ctx, int cx, int cz) {
             const std::uint32_t state = section[i];
             if (state == 0u) continue;
             const Kind kind = kind_of_state(state);
-            if (!hopper_kind(kind) && !dispenser_kind(kind)) continue;
+            if (!hopper_kind(kind) && !dispenser_kind(kind) && !brewing_kind(kind)) continue;
             // local = (ly*16 + lz)*16 + lx
             const int lx = i & 15;
             const int lz = (i >> 4) & 15;
@@ -1419,7 +1468,8 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
             (void)chunk;
             for (auto& [pos, entry] : entries) {
                 if (entry.status != Status::ok || !loaded(store, pos)) continue;
-                if (!hopper_kind(entry.snapshot.kind) && !dispenser_kind(entry.snapshot.kind)) {
+                if (!hopper_kind(entry.snapshot.kind) && !dispenser_kind(entry.snapshot.kind) &&
+                    !brewing_kind(entry.snapshot.kind)) {
                     continue;
                 }
                 todo.push_back(pos);
@@ -1431,6 +1481,77 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
             const Kind kind = ep->snapshot.kind;
             std::uint32_t state = mc_store_get(store, pos.x, pos.y, pos.z);
             if (kind_of_state(state) != kind) continue;
+
+            // ============================ brewing stand ============================
+            // task-193：3 槽（0 bottle / 1 ingredient / 2 fuel）；烈焰粉每次充能
+            // 20 次酿造；每 tick 递减 BrewTime，到 0 时按配方转换 bottle（消耗 1 个
+            // ingredient）；20gt/次（任务约定值；vanilla 为 400gt，见审计）。
+            if (brewing_kind(kind)) {
+                const Snapshot before = ep->snapshot;
+                Snapshot next = before;
+                // vanilla BrewingStandBlockEntity：fuel<=0 且燃料槽有烈焰粉 -> 立即充能。
+                if (next.brew_fuel <= 0 && next.slots[2].count > 0 &&
+                    next.slots[2].id == "minecraft:blaze_powder") {
+                    decrement_slot(next.slots[2]);
+                    next.brew_fuel = BREWING_FUEL_USES;
+                }
+                std::string out_item;
+                std::string out_potion;
+                const auto resolve = [&](const Snapshot& snap) -> bool {
+                    if (snap.slots[0].count <= 0 || snap.slots[1].count <= 0) return false;
+                    char potion[96] = {};
+                    if (brewing_potion_from_payload(
+                            snap.slots[0].id.c_str(), snap.slots[0].payload.data(),
+                            snap.slots[0].payload.size(), potion, sizeof(potion)) != 1) {
+                        return false;
+                    }
+                    char item_buf[64] = {};
+                    char potion_buf[96] = {};
+                    if (brewing_find_recipe(snap.slots[0].id.c_str(), potion,
+                                            snap.slots[1].id.c_str(), item_buf,
+                                            sizeof(item_buf), potion_buf,
+                                            sizeof(potion_buf)) != 1) {
+                        return false;
+                    }
+                    out_item = item_buf;
+                    out_potion = potion_buf;
+                    return true;
+                };
+                const bool brewable = resolve(next);
+                if (next.brew_time > 0) {
+                    --next.brew_time;
+                    if (next.brew_time == 0) {
+                        if (brewable) {
+                            std::array<unsigned char, 512> payload{};
+                            const std::size_t n = brewing_build_payload(
+                                out_item.c_str(), out_potion.c_str(), payload.data(),
+                                payload.size());
+                            if (n > 0) {
+                                next.slots[0].id = out_item;
+                                next.slots[0].payload.assign(
+                                    payload.begin(),
+                                    payload.begin() + static_cast<std::ptrdiff_t>(n));
+                                decrement_slot(next.slots[1]);
+                            }
+                        }
+                    } else if (!brewable) {
+                        next.brew_time = 0;  // 原料/瓶子中途被取走：取消（vanilla 同语义）
+                    }
+                } else if (brewable && next.brew_fuel > 0) {
+                    --next.brew_fuel;
+                    next.brew_time = BREWING_TICKS_PER_BREW;
+                }
+                const bool slots_diff = !diff_slot_edits(before, next).empty();
+                const bool timers_diff = next.brew_time != before.brew_time ||
+                                         next.brew_fuel != before.brew_fuel;
+                if (slots_diff || timers_diff) {
+                    if (apply_edits_locked(*ep, pos, before, next, nullptr, nullptr,
+                                           &next.brew_time, &next.brew_fuel)) {
+                        emit_entry_change(out, *ep, pos, slots_diff, false, 0);
+                    }
+                }
+                continue;
+            }
 
             // ============================ hopper ============================
             if (hopper_kind(kind)) {
@@ -1872,6 +1993,125 @@ int mc_container_get_slot(struct mc_chunk_store* store, int x, int y, int z, int
             return -2;
         }
         std::memcpy(item_out, st.id.c_str(), len + 1);
+    }
+    return 0;
+}
+
+// task-193：带磁盘 NBT 载荷的槽位读写（药水等带组件物品）。
+int mc_container_set_slot_nbt(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                              const char* item, int count, const unsigned char* payload,
+                              int payload_len) {
+    if (store == nullptr || slot < 0 || count < 0 || count > 64 || payload_len < 0 ||
+        (payload_len > 0 && payload == nullptr)) {
+        return -1;
+    }
+    const mc::containers::Position pos{x, y, z};
+    const mc::containers::Kind kind = mc::containers::kind_of_state(mc_store_get(store, x, y, z));
+    if (kind == mc::containers::Kind::none) return -1;
+    std::string id;
+    if (count > 0) {
+        if (item == nullptr || item[0] == '\0') return -1;
+        id = std::strchr(item, ':') != nullptr ? std::string(item)
+                                               : (std::string("minecraft:") + item);
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        mc::containers::Snapshot snap;
+        auto status = mc::containers::read(store, pos, kind, snap);
+        if (status == mc::containers::Status::absent) {
+            if (mc::containers::block_changed(store, pos, mc::containers::Kind::none, kind) !=
+                mc::containers::Status::ok) {
+                return -1;
+            }
+            status = mc::containers::read(store, pos, kind, snap);
+        }
+        if (status != mc::containers::Status::ok) return -1;
+        if (slot >= snap.slot_count) return -1;
+        mc::containers::Stack next;
+        if (count > 0) {
+            next.id = id;
+            next.count = count;
+            if (payload_len > 0) {
+                next.payload.assign(payload, payload + payload_len);
+            }
+        }
+        const mc::containers::SlotEdit edit{slot, next};
+        const auto rc = mc::containers::commit(store, pos, snap.revision,
+                                               std::span<const mc::containers::SlotEdit>(&edit, 1),
+                                               nullptr);
+        if (rc == mc::containers::Status::ok) return 0;
+        if (rc != mc::containers::Status::stale) return -1;
+    }
+    return -1;
+}
+
+int mc_container_get_slot_nbt(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                              char* item_out, int item_cap, int* count_out,
+                              unsigned char* payload_out, int payload_cap,
+                              int* payload_len_out) {
+    if (count_out != nullptr) *count_out = 0;
+    if (payload_len_out != nullptr) *payload_len_out = 0;
+    if (item_out != nullptr && item_cap > 0) item_out[0] = '\0';
+    if (store == nullptr || slot < 0) return -1;
+    const mc::containers::Position pos{x, y, z};
+    const mc::containers::Kind kind = mc::containers::kind_of_state(mc_store_get(store, x, y, z));
+    if (kind == mc::containers::Kind::none) return -1;
+    mc::containers::Snapshot snap;
+    if (mc::containers::read(store, pos, kind, snap) != mc::containers::Status::ok) return -1;
+    if (slot >= snap.slot_count) return -1;
+    const mc::containers::Stack& st = snap.slots[static_cast<std::size_t>(slot)];
+    if (count_out != nullptr) *count_out = st.count;
+    int rc = 0;
+    if (item_out != nullptr && item_cap > 0) {
+        const std::size_t len = st.id.size();
+        if (len >= static_cast<std::size_t>(item_cap)) {
+            std::strncpy(item_out, st.id.c_str(), static_cast<std::size_t>(item_cap - 1));
+            item_out[item_cap - 1] = '\0';
+            rc = -2;
+        } else {
+            std::memcpy(item_out, st.id.c_str(), len + 1);
+        }
+    }
+    if (payload_len_out != nullptr) {
+        *payload_len_out = static_cast<int>(st.payload.size());
+    }
+    if (!st.payload.empty()) {
+        if (payload_out != nullptr && payload_cap > 0) {
+            const std::size_t n = std::min(st.payload.size(),
+                                           static_cast<std::size_t>(payload_cap));
+            std::memcpy(payload_out, st.payload.data(), n);
+        }
+        if (payload_out == nullptr || payload_cap < static_cast<int>(st.payload.size())) rc = -2;
+    }
+    return rc;
+}
+
+int mc_brewing_state(struct mc_chunk_store* store, int x, int y, int z, int* brew_time_out,
+                     int* fuel_out) {
+    if (store == nullptr) return -1;
+    const mc::containers::Position pos{x, y, z};
+    const mc::containers::Kind kind = mc::containers::kind_of_state(mc_store_get(store, x, y, z));
+    if (kind != mc::containers::Kind::brewing_stand) return -1;
+    mc::containers::Snapshot snap;
+    if (mc::containers::read(store, pos, kind, snap) != mc::containers::Status::ok) return -1;
+    if (brew_time_out != nullptr) *brew_time_out = snap.brew_time;
+    if (fuel_out != nullptr) *fuel_out = snap.brew_fuel;
+    return 0;
+}
+
+int mc_brewing_potion(struct mc_chunk_store* store, int x, int y, int z, int slot,
+                      char* potion_out, int cap) {
+    if (store == nullptr || potion_out == nullptr || cap <= 0 || slot < 0 || slot > 2) return -1;
+    potion_out[0] = '\0';
+    const mc::containers::Position pos{x, y, z};
+    const mc::containers::Kind kind = mc::containers::kind_of_state(mc_store_get(store, x, y, z));
+    if (kind != mc::containers::Kind::brewing_stand) return -1;
+    mc::containers::Snapshot snap;
+    if (mc::containers::read(store, pos, kind, snap) != mc::containers::Status::ok) return -1;
+    const mc::containers::Stack& st = snap.slots[static_cast<std::size_t>(slot)];
+    if (brewing_potion_from_payload(st.id.c_str(), st.payload.data(), st.payload.size(),
+                                    potion_out, static_cast<std::size_t>(cap)) != 1) {
+        potion_out[0] = '\0';
+        return -1;
     }
     return 0;
 }

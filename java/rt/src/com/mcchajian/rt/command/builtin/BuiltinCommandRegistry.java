@@ -102,7 +102,10 @@ public final class BuiltinCommandRegistry {
             new ItemCommand(),
             // ---- 第五批：命令补齐第四轮（真实 0x73 音效包 / 玩家骑乘 0x69 乘客侧车）----
             new PlaysoundCommand(),
-            new RideCommand());
+            new RideCommand(),
+            // ---- 第六批：命令补齐第五轮（真实 0x75 stop_sound / 0x2E level_particles）----
+            new StopsoundCommand(),
+            new ParticleCommand());
 
     /** 命令名 → 已实现执行器（O(1) 查找；含别名；未注册回退项不在此表）。 */
     private static final Map<String, BuiltinCommand> BY_NAME = index();
@@ -201,8 +204,6 @@ public final class BuiltinCommandRegistry {
                 return "缺出生点写入数据源（第四轮复核）：McWorld.getSpawnLocation 只读 level.dat 的 SpawnX/Y/Z（只读快照，无写回 API）；NativeBridge 无 spawn 写 JNI；World#setSpawnLocation 三个重载均明确 UOE；worldSave 只写 region 脏区块、不改 level.dat 出生点；仅改 Java 缓存或只写 level.dat 都不能让运行时出生点生效（会伪装成功），故不实现；/spawnpoint 只改单个玩家重生点";
             case "datapack":
                 return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
-            case "stopsound":
-                return "缺 Stop Sound 包真源：/playsound 已用已验证的 0x73 Sound Effect 编码接线；但 Stop Sound 的 774 包 ID 与 payload 布局在 native/Java 均无已验证编码器（native 只实现 0x73），猜包 ID/布局会发错包或导致客户端协议错误，故不伪造停止；McPlayer.stopSound 仍为 UOE";
             case "timings":
                 return "Bukkit 运维命令未实现（本运行时无 timings 采集数据源）";
             case "fillbiome":
@@ -237,8 +238,6 @@ public final class BuiltinCommandRegistry {
                 return "调试/性能采集命令未实现（无调试订阅、JFR 或 tick 性能报告数据源）";
             case "publish":
                 return "局域网发布未实现（无 LAN 发布/端口重绑子系统；acceptor 端口在启动期绑定，无运行期 publish 通道）";
-            case "particle":
-                return "缺客户端粒子发包数据源（第四轮复核）：native 无 particle 包编码器，Java 无 particle 发送接口（McWorld/McPlayer 粒子 API 未实现），不伪造粒子效果";
             default:
                 return "该命令依赖的实体/物品/世界/记分板子系统未实现（不伪造执行结果）";
         }

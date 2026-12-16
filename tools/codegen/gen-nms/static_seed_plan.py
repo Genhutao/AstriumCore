@@ -83,6 +83,9 @@ if _reg_tsv.is_file():
 # Classes whose static constants are ResourceKey<T> (registry id + name): Enchantments.*.
 RESOURCEKEY_TARGETS = {
     "net/minecraft/world/item/enchantment/Enchantments": "enchantment",
+    # EquipmentAssets.* ResourceKeys (frostiful FArmorMaterials does ResourceKey.create(ROOT_ID, id);
+    # ROOT_ID is a registry key ResourceKey("minecraft:root","minecraft:equipment_asset")).
+    "net/minecraft/world/item/equipment/EquipmentAssets": "equipment_asset",
 }
 
 SHELL_TARGETS = {
@@ -174,6 +177,10 @@ def main() -> int:
                 rows.append((cur_inter, inter_field, "tagkey", tag_registry + "|" + named))
                 continue
             if kind == "resourcekey":
+                if desc == "Ljava/util/Map;":
+                    # mixed ResourceKey + Map constant class (EquipmentAssets CARPETS/HARNESSES)
+                    rows.append((cur_inter, inter_field, "map", named))
+                    continue
                 if official_resourcekey is None or desc != "L" + official_resourcekey + ";":
                     continue
                 rows.append((cur_inter, inter_field, "resourcekey", rk_registry + "|" + named))

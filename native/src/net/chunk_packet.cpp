@@ -52,6 +52,7 @@
 #include "anvil.h"
 #include "light.h"
 #include "store.h"
+#include "worldgen.h"  // P0：生成区块的群系（worldgen → 0x2C biome cells）
 // 区块 NBT（biomes / block_entities）：store 只保存方块状态，群系/方块实体只能
 // 从区块 NBT 读；NBT 解压/解析走 bridge/nbt.{h,cpp}（与 attrs/anvil 同一实现）。
 #include "nbt.h"
@@ -1054,6 +1055,23 @@ const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSi
     return &cache.entries.insert_or_assign(key, std::move(entry)).first->second.data;
 }
 
+// ------------------------------------------------------- P0：生成区块群系钩子
+// worldgen 生成区块没有 region NBT 侧数据；群系由 worldgen 直接给出（24×64 线缆
+// biome cells，与 NBT 解码后的 ChunkSideData 同布局）。仅当该区块是本 store 中
+// 由 worldgen 生成的区块时返回 true；存档区块（含 fixture）/空区块不经过此分支，
+// 线缆字节与接线前完全一致。
+bool fill_worldgen_side(const mc_chunk_store* s, int cx, int cz, ChunkSideData& out) {
+    static_assert(mc::worldgen::kSections == kSections, "worldgen/chunk_packet section count");
+    std::uint8_t cells[mc::worldgen::kSections * 64];
+    if (mc_worldgen_store_chunk_biomes(s, cx, cz, cells) == 0) return false;
+    for (int si = 0; si < kSections; ++si) {
+        std::memcpy(out.biomes[si].cells, cells + static_cast<std::size_t>(si) * 64u,
+                    sizeof(out.biomes[si].cells));
+    }
+    out.biome_sections = (std::uint32_t{1} << kSections) - 1u;
+    return true;
+}
+
 // ------------------------------------------------------------ biome 段编码
 // 线缆格式（PalettedContainer + Strategy$2 / Data.write 反汇编）：
 //   palette 1 值 -> bits=0 + VarInt(全局 id)
@@ -1713,7 +1731,15 @@ extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
         prof_t0 = now_ns();
     }
     ChunkSideData side_scratch;
-    const ChunkSideData* side = all_air_chunk ? nullptr : chunk_side(s, cx, cz, side_scratch);
+    const ChunkSideData* side = nullptr;
+    if (!all_air_chunk) {
+        // 生成区块优先取 worldgen 群系（无 region NBT）；存档区块仍走既有侧数据读取。
+        if (fill_worldgen_side(s, cx, cz, side_scratch)) {
+            side = &side_scratch;
+        } else {
+            side = chunk_side(s, cx, cz, side_scratch);
+        }
+    }
     if (prof) {
         profile_add(g_encode_profile.side_ns, prof_t0);
         prof_t0 = now_ns();

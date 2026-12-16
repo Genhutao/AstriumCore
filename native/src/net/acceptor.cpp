@@ -60,10 +60,10 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include "config_state.h"
@@ -84,6 +84,8 @@
 #include "legacy340_session.h"
 #include "modern778_preview.h"
 #include "mcchajian/bridge/abi.h"
+#include "mcchajian/registry/api.h"
+#include "mcchajian/registry/state.h"
 #include "packet.h"
 #include "play_state.h"
 #include "status.h"
@@ -8095,6 +8097,13 @@ enum class BlockWatchKind : int {
     place_refund = 2,     // 放块：取消（A-7 回滚）-> 把已扣的 1 个物品退还
 };
 
+// task-193：容器（hopper/dispenser/brewing 等）破坏时内容物掉落项（原型物品；
+// 磁盘组件载荷不随破块掉落物往返，与 managed 破块路径同一边界）。
+struct PendingContainerDrop {
+    std::int32_t item_id = 0;
+    std::int32_t count = 0;
+};
+
 struct PendingBlockRollback {
     int x = 0;
     int y = 0;
@@ -8109,6 +8118,8 @@ struct PendingBlockRollback {
     int payload_slot = -1;            // place_refund：被扣减的本地槽（0..40）
     std::uint32_t payload_state = 0;  // place_refund：方块 default state（还原材料）
     int drop_amount = 0;              // break_drop：待发放数量
+    // break_drop：容器内容物（破坏确认后生成 item entity；插件取消则不发放）。
+    std::vector<PendingContainerDrop> container_drops;
 };
 std::mutex g_block_rollback_mutex;
 std::vector<PendingBlockRollback> g_block_rollbacks;
@@ -8119,7 +8130,8 @@ void remember_block_rollback_watch(int x, int y, int z, std::uint32_t written_st
                                    int payload_entity_id = -1,
                                    int payload_slot = -1,
                                    std::uint32_t payload_state = 0U,
-                                   int drop_amount = 0) {
+                                   int drop_amount = 0,
+                                   std::vector<PendingContainerDrop> container_drops = {}) {
     if (written_state == restore_state) {
         return;  // 没有实际变化：既不会有插件事件，也不会有回滚
     }
@@ -8134,6 +8146,7 @@ void remember_block_rollback_watch(int x, int y, int z, std::uint32_t written_st
     entry.payload_slot = payload_slot;
     entry.payload_state = payload_state;
     entry.drop_amount = drop_amount;
+    entry.container_drops = std::move(container_drops);
     entry.deadline = std::chrono::steady_clock::now()
                      + ((kind == BlockWatchKind::break_drop) ? kBlockDropConfirmWindow
                                                              : kBlockRollbackWatchWindow);
@@ -8146,6 +8159,24 @@ void remember_block_rollback_watch(int x, int y, int z, std::uint32_t written_st
                        }),
         g_block_rollbacks.end());
     g_block_rollbacks.push_back(entry);
+}
+
+// 把容器内容物入队为掉落物实体（tick 线程统一 spawn + Add Entity 广播）。
+std::size_t queue_container_drops(int x, int y, int z,
+                                  const std::vector<PendingContainerDrop>& drops) {
+    std::size_t queued = 0;
+    for (const auto& drop : drops) {
+        if (drop.item_id <= 0 || drop.count <= 0) continue;
+        // 与方块本体破块掉落同口径：方块中心、零速度、pickup_delay=10；只带原型
+        // 物品（组件载荷不随破块掉落物往返，见审计"诚实边界"）。
+        if (queue_itemdrop_spawn_for_player(
+                static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5,
+                static_cast<double>(z) + 0.5, drop.item_id, drop.count, 0.0, 0.0, 0.0,
+                MC_ITEMDROP_DEFAULT_PICKUP_DELAY, 0U, {})) {
+            ++queued;
+        }
+    }
+    return queued;
 }
 
 // 把"确实被插件取消（A-7 回滚已落地）"的写入补一条 Block Update 纠正包。
@@ -8223,6 +8254,17 @@ std::size_t sweep_block_rollback_watches() {
                             "spawned (不伪造掉落物)",
                             entry.x, entry.y, entry.z, entry.restore_state,
                             drop_name.empty() ? "?" : drop_name.c_str(), item_id);
+                }
+                // task-193：容器内容物（hopper/dispenser/brewing 等）在破坏确认后同样
+                // 生成掉落物实体；已取消（A-7 回滚）走不到这里 → 不会复制内容物。
+                if (!entry.container_drops.empty()) {
+                    const std::size_t queued = queue_container_drops(
+                        entry.x, entry.y, entry.z, entry.container_drops);
+                    log_net_hot("play Block Break container contents drop CONFIRMED: "
+                            "pos=(%d,%d,%d) stacks=%zu queued=%zu -> item entity SPAWN "
+                            "queued (itemdrop sidecar)",
+                            entry.x, entry.y, entry.z, entry.container_drops.size(),
+                            queued);
                 }
             }
             // 其它 kind：窗口结束仍是已写入 state = 未取消，不收任何补偿。
@@ -9689,9 +9731,22 @@ constexpr std::int32_t kOpenWindowNone = 0;
 constexpr std::int32_t kOpenWindowChest = 1;
 constexpr std::int32_t kOpenWindowCrafting = 2;
 constexpr std::int32_t kOpenWindowFurnace = 3;
+// task-193（容器第二轮）：hopper / dispenser·dropper 真实容器窗口。
+constexpr std::int32_t kOpenWindowHopper = 4;
+constexpr std::int32_t kOpenWindowDispenser = 5;
+// MenuType 注册 id（反编译 MenuType.java 注册顺序，见 play_state.h 注释）：
+//   generic_3x3 = 6（dispenser/dropper 3×3），hopper = 16。
+constexpr std::int32_t kPlayMenuTypeGeneric3x3 = 6;
+constexpr std::int32_t kPlayMenuTypeHopper = 16;
+// 槽数：hopper 5 容器槽 + 36 玩家槽 = 41；dispenser/dropper 9 + 36 = 45。
+constexpr std::int32_t kPlayHopperContainerSlots = 5;
+constexpr std::int32_t kPlayHopperWindowSlots = 41;
+constexpr std::int32_t kPlayDispenserContainerSlots = 9;
+constexpr std::int32_t kPlayDispenserWindowSlots = 45;
 
 // 容器窗口的「容器槽数 / 窗口总槽数」——槽序来源见 play_state.h 常量注释
-// （箱子 ChestMenu 63；工作台 CraftingMenu 46；熔炉族 AbstractFurnaceMenu 39）。
+// （箱子 ChestMenu 63；工作台 CraftingMenu 46；熔炉族 AbstractFurnaceMenu 39；
+//  hopper HopperMenu 5+36=41；dispenser/dropper DispenserMenu 9+36=45）。
 std::int32_t container_window_container_slots(std::int32_t window_kind) {
     switch (window_kind) {
         case kOpenWindowChest:
@@ -9700,6 +9755,10 @@ std::int32_t container_window_container_slots(std::int32_t window_kind) {
             return mc::net::kPlayCraftingContainerSlots;
         case kOpenWindowFurnace:
             return mc::net::kPlayFurnaceContainerSlots;
+        case kOpenWindowHopper:
+            return kPlayHopperContainerSlots;
+        case kOpenWindowDispenser:
+            return kPlayDispenserContainerSlots;
         default:
             return 0;
     }
@@ -9713,8 +9772,24 @@ std::int32_t container_window_slot_count(std::int32_t window_kind) {
             return mc::net::kPlayCraftingWindowSlots;
         case kOpenWindowFurnace:
             return mc::net::kPlayFurnaceWindowSlots;
+        case kOpenWindowHopper:
+            return kPlayHopperWindowSlots;
+        case kOpenWindowDispenser:
+            return kPlayDispenserWindowSlots;
         default:
             return 0;
+    }
+}
+
+// 窗口类型日志标签（task-193 起含 hopper / dispenser）。
+const char* menu_window_label(std::int32_t window_kind) {
+    switch (window_kind) {
+        case kOpenWindowChest: return "chest";
+        case kOpenWindowCrafting: return "crafting";
+        case kOpenWindowFurnace: return "furnace";
+        case kOpenWindowHopper: return "hopper";
+        case kOpenWindowDispenser: return "dispenser";
+        default: return "container";
     }
 }
 
@@ -9784,7 +9859,7 @@ struct PlayRuntime {
     // windowId=0 玩家背包从不登记）。open_window_kind 取值见 kOpenWindow*（0=none）。
     // 箱子：关箱音效 block.chest.close 需要窗口 id + 箱子位置；
     // 工作台/熔炉：关窗只清跟踪（vanilla 这两类方块没有开/关音效）。
-    std::int32_t open_window_kind = 0;   // 0=none 1=chest 2=crafting 3=furnace
+    std::int32_t open_window_kind = 0;   // 0=none 1=chest 2=crafting 3=furnace 4=hopper 5=dispenser
     std::int32_t open_window_id = 0;
     std::int32_t open_window_x = 0;
     std::int32_t open_window_y = 0;
@@ -10450,11 +10525,30 @@ bool encode_stored_window(StoredWindow& view) {
         ~Detach() { inventory_detach(jni, attached); }
     } detach{jni, attached};
     auto& descriptors = view.descriptors;
-    descriptors.menu = view.storage.slot_count == 3
-                           ? container_slots::MenuKind::furnace
-                           : (view.storage.slot_count == 10
-                                  ? container_slots::MenuKind::crafting
-                                  : container_slots::MenuKind::chest);
+    // task-193：菜单类型优先按 BE kind 判定（hopper 5 槽 / dispenser·dropper 9 槽），
+    // 其余沿用既有按槽数判定（furnace 3 / crafting 10 / chest 27）。
+    {
+        const auto stored_kind = view.storage.kind;
+        if (stored_kind == mc::containers::Kind::hopper) {
+            descriptors.menu = container_slots::MenuKind::hopper;
+        } else if (stored_kind == mc::containers::Kind::dispenser ||
+                   stored_kind == mc::containers::Kind::dropper) {
+            descriptors.menu = container_slots::MenuKind::dispenser;
+        } else if (stored_kind == mc::containers::Kind::furnace ||
+                   stored_kind == mc::containers::Kind::blast_furnace ||
+                   stored_kind == mc::containers::Kind::smoker ||
+                   view.storage.slot_count == 3) {
+            descriptors.menu = container_slots::MenuKind::furnace;
+        } else if (view.storage.slot_count == 10) {
+            descriptors.menu = container_slots::MenuKind::crafting;
+        } else if (view.storage.slot_count == 5) {
+            descriptors.menu = container_slots::MenuKind::hopper;
+        } else if (view.storage.slot_count == 9) {
+            descriptors.menu = container_slots::MenuKind::dispenser;
+        } else {
+            descriptors.menu = container_slots::MenuKind::chest;
+        }
+    }
     descriptors.top_count = view.storage.slot_count;
     // Reset cached top descriptors/patches: an emptied slot must not keep the previous
     // stack in descriptors.top (otherwise the resync frame shows a ghost item).
@@ -10672,7 +10766,7 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
         log_net("play conn=%llu %s GUI: inventory bridge not ready -> window NOT "
                 "opened (interaction still consumed; no block placed, no item consumed)",
                 static_cast<unsigned long long>(conn_index),
-                (window_kind == kOpenWindowCrafting) ? "crafting" : "furnace");
+                menu_window_label(window_kind));
         return false;
     }
     // 窗口 id 从 1 起（0 = 玩家背包 InventoryMenu）；每次打开递增（同开箱语义）。
@@ -10692,6 +10786,7 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     // 共用 stored-window 事务；工作台仍走无 block-entity 的 46 槽空菜单（合成另见）。
     StoredWindow contents;
     mc::containers::Kind furnace_kind = mc::containers::Kind::none;
+    mc::containers::Kind hopper_dispenser_kind = mc::containers::Kind::none;
     if (window_kind == kOpenWindowCrafting) {
         contents.storage.slot_count = 10;
         contents.storage.revision = 1;
@@ -10719,11 +10814,56 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
             return false;
         }
     }
+    if (window_kind == kOpenWindowHopper || window_kind == kOpenWindowDispenser) {
+        // task-193：hopper（5 槽）/ dispenser·dropper（9 槽）读真实 block-entity 快照；
+        // 与箱子/熔炉共用同一 stored-window 事务（点击提交回 BE、关闭/断开不丢改动）。
+        const bool want_hopper = window_kind == kOpenWindowHopper;
+        hopper_dispenser_kind = mc::containers::kind_of_state(hit_state);
+        const bool kind_ok =
+            want_hopper ? hopper_dispenser_kind == mc::containers::Kind::hopper
+                        : (hopper_dispenser_kind == mc::containers::Kind::dispenser ||
+                           hopper_dispenser_kind == mc::containers::Kind::dropper);
+        if (!kind_ok) {
+            hopper_dispenser_kind = want_hopper ? mc::containers::Kind::hopper
+                                                : mc::containers::Kind::dispenser;
+        }
+        auto status = mc::containers::read(mc_store_current(), {use.x, use.y, use.z},
+                                           hopper_dispenser_kind, contents.storage);
+        if (status == mc::containers::Status::absent) {
+            // 旧存档/程序化放置（apply_silent 绕过 apply_block）没有 NBT 实体：按
+            // "放置即新建空 BE"补齐后重读（与 mc_container_set_slot 同口径）。
+            (void)mc::containers::block_changed(mc_store_current(),
+                                                {use.x, use.y, use.z},
+                                                mc::containers::Kind::none,
+                                                hopper_dispenser_kind);
+            status = mc::containers::read(mc_store_current(), {use.x, use.y, use.z},
+                                          hopper_dispenser_kind, contents.storage);
+        }
+        const int want_slots =
+            want_hopper ? kPlayHopperContainerSlots : kPlayDispenserContainerSlots;
+        if (status != mc::containers::Status::ok ||
+            contents.storage.slot_count != want_slots || !encode_stored_window(contents)) {
+            log_net("play conn=%llu %s GUI: block-entity read failed at (%d,%d,%d) "
+                    "status=%d slots=%d -> window NOT opened (interaction still consumed)",
+                    static_cast<unsigned long long>(conn_index), menu_window_label(window_kind),
+                    use.x, use.y, use.z, static_cast<int>(status),
+                    contents.storage.slot_count);
+            return false;
+        }
+    }
 
-    // MenuType 注册 id + 标题语言键（工作台固定 = CraftingMenu；熔炉族按方块真实名）。
+    // MenuType 注册 id + 标题语言键（工作台固定 = CraftingMenu；熔炉族按方块真实名；
+    // hopper = 16 / container.hopper；dispenser·dropper = 6 / container.dispenser|dropper）。
     std::int32_t menu_type = mc::net::kPlayMenuTypeCrafting;
     const char* title = "container.crafting";
-    if (window_kind == kOpenWindowFurnace) {
+    if (window_kind == kOpenWindowHopper) {
+        menu_type = kPlayMenuTypeHopper;
+        title = "container.hopper";
+    } else if (window_kind == kOpenWindowDispenser) {
+        menu_type = kPlayMenuTypeGeneric3x3;
+        title = hopper_dispenser_kind == mc::containers::Kind::dropper ? "container.dropper"
+                                                                       : "container.dispenser";
+    } else if (window_kind == kOpenWindowFurnace) {
         if (!mc::net::play_furnace_menu_info(hit_state, &menu_type, &title, nullptr)) {
             // 分类是 furnace 但名字不在熔炉族（理论不可达）：按普通熔炉 GUI 处理并记录。
             menu_type = mc::net::kPlayMenuTypeFurnace;
@@ -10737,15 +10877,18 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
 
     WriteBuffer frame;
     mc::net::append_play_open_window(frame, window_id, menu_type, title);
-    if (window_kind == kOpenWindowFurnace) {
+    if (window_kind == kOpenWindowFurnace || window_kind == kOpenWindowHopper ||
+        window_kind == kOpenWindowDispenser) {
         append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
-        // AbstractFurnaceMenu ContainerData: 0=litTimeRemaining, 1=litTotalTime,
-        // 2=cookingTimer, 3=cookingTotalTime.  Vanilla sends these after the content.
-        const auto& t = contents.storage.timers;
-        mc::net::append_play_container_set_data(frame, window_id, 0, t.lit_time_remaining);
-        mc::net::append_play_container_set_data(frame, window_id, 1, t.lit_total_time);
-        mc::net::append_play_container_set_data(frame, window_id, 2, t.cooking_time_spent);
-        mc::net::append_play_container_set_data(frame, window_id, 3, t.cooking_total_time);
+        if (window_kind == kOpenWindowFurnace) {
+            // AbstractFurnaceMenu ContainerData: 0=litTimeRemaining, 1=litTotalTime,
+            // 2=cookingTimer, 3=cookingTotalTime.  Vanilla sends these after the content.
+            const auto& t = contents.storage.timers;
+            mc::net::append_play_container_set_data(frame, window_id, 0, t.lit_time_remaining);
+            mc::net::append_play_container_set_data(frame, window_id, 1, t.lit_total_time);
+            mc::net::append_play_container_set_data(frame, window_id, 2, t.cooking_time_spent);
+            mc::net::append_play_container_set_data(frame, window_id, 3, t.cooking_total_time);
+        }
     } else if (window_kind == kOpenWindowCrafting) {
         append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
     } else {
@@ -10768,6 +10911,12 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
             runtime.stored_window_incarnation = contents.storage.incarnation;
             runtime.stored_window_revision = contents.storage.revision;
             publish_furnace_window(runtime, window_id, use.x, use.y, use.z, 1);
+        } else if (window_kind == kOpenWindowHopper || window_kind == kOpenWindowDispenser) {
+            // 与箱子/熔炉共用 stored-window 事务：连接循环按 block_generation 变化
+            // 重同步（hoppers tick 改槽后 GUI 生效），点击提交回 BE。
+            runtime.stored_window_kind = hopper_dispenser_kind;
+            runtime.stored_window_incarnation = contents.storage.incarnation;
+            runtime.stored_window_revision = contents.storage.revision;
         } else if (window_kind == kOpenWindowCrafting) {
             runtime.stored_crafting_window = true;
             runtime.crafting_window = contents;
@@ -10775,9 +10924,8 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     }
     log_net_hot("play conn=%llu %s GUI: hit=(%d,%d,%d) state=%u -> Open Window(0x%X) "
                 "windowId=%d type=%d title=%s + Window Items(0x%X) slots=%d -> %s",
-                static_cast<unsigned long long>(conn_index),
-                (window_kind == kOpenWindowCrafting) ? "crafting" : "furnace", use.x,
-                use.y, use.z, hit_state,
+                static_cast<unsigned long long>(conn_index), menu_window_label(window_kind),
+                use.x, use.y, use.z, hit_state,
                 static_cast<unsigned>(mc::net::kPlayClientboundOpenWindow), window_id,
                 static_cast<int>(menu_type), title,
                 static_cast<unsigned>(mc::net::kPlayClientboundContainerSetContent),
@@ -10814,6 +10962,9 @@ bool handle_play_block_interaction(std::uint64_t conn_index, PlayRuntime& runtim
     bool toggled = false;
     std::uint32_t toggle_old = 0;
     std::uint32_t toggle_new = 0;
+    // task-193：container_other 里 hopper/dispenser/dropper 现在打开真实容器窗口；
+    // 其余容器（桶/酿造台/附魔台等）仍只消费右键（GUI 未实现，诚实记录）。
+    std::string container_gui_label;
     switch (kind) {
         case mc::net::PlayBlockInteractionKind::chest:
             gui_opened = open_chest_window(runtime, conn_index, use, hit_state);
@@ -10830,10 +10981,25 @@ bool handle_play_block_interaction(std::uint64_t conn_index, PlayRuntime& runtim
             toggled = mc::net::play_toggle_open_block(store, use.x, use.y, use.z,
                                                       &toggle_old, &toggle_new);
             break;
-        case mc::net::PlayBlockInteractionKind::container_other:
-            // 其它容器（桶/漏斗/酿造台/附魔台等）：GUI 仍属未实现 → 只做"消费右键、
-            // 不放置物品"（明确记录；绝不假装打开了窗口，也不退化成放块）。
+        case mc::net::PlayBlockInteractionKind::container_other: {
+            // task-193：hopper -> HopperMenu（MenuType 16，5+36 槽）；dispenser/dropper ->
+            // DispenserMenu（MenuType generic_3x3=6，9+36 槽）。其余容器仍只消费右键。
+            const std::uint32_t block = mc_reg_block_of_state_exact(hit_state);
+            const char* block_name = (block < mc_reg_block_count())
+                                         ? mc_reg_block_name(block)
+                                         : nullptr;
+            const std::string_view name = block_name != nullptr ? block_name : "";
+            if (name == "hopper") {
+                container_gui_label = "hopper";
+                gui_opened = open_menu_window(runtime, conn_index, use, hit_state,
+                                              kOpenWindowHopper);
+            } else if (name == "dispenser" || name == "dropper") {
+                container_gui_label = name == "dropper" ? "dropper" : "dispenser";
+                gui_opened = open_menu_window(runtime, conn_index, use, hit_state,
+                                              kOpenWindowDispenser);
+            }
             break;
+        }
         default:
             break;
     }
@@ -10861,26 +11027,42 @@ bool handle_play_block_interaction(std::uint64_t conn_index, PlayRuntime& runtim
         // Paper 对被点击方块也重发一次权威 state（箱子打开时 block_change=3787）。
         (void)broadcast_play_block_update(use.x, use.y, use.z, hit_state);
     }
+    std::string interaction_detail;
+    switch (kind) {
+        case mc::net::PlayBlockInteractionKind::chest:
+            interaction_detail = gui_opened ? "chest GUI opened"
+                                            : "chest GUI FAILED (not ready) — still consumed";
+            break;
+        case mc::net::PlayBlockInteractionKind::crafting_table:
+            interaction_detail = gui_opened ? "crafting GUI opened"
+                                            : "crafting GUI FAILED (not ready) — still consumed";
+            break;
+        case mc::net::PlayBlockInteractionKind::furnace:
+            interaction_detail = gui_opened ? "furnace GUI opened"
+                                            : "furnace GUI FAILED (not ready) — still consumed";
+            break;
+        case mc::net::PlayBlockInteractionKind::openable:
+            interaction_detail = toggled ? "openable toggled" : "openable (no open property)";
+            break;
+        case mc::net::PlayBlockInteractionKind::container_other:
+            if (!container_gui_label.empty()) {
+                interaction_detail = gui_opened
+                    ? (container_gui_label + " GUI opened")
+                    : (container_gui_label + " GUI FAILED (not ready) — still consumed");
+            } else {
+                interaction_detail = "container (GUI not implemented)";
+            }
+            break;
+        default:
+            interaction_detail = "none";
+            break;
+    }
     log_net_hot("play conn=%llu Use Item On(0x%X) hit=(%d,%d,%d) hit_state=%u -> "
                 "block interaction kind=%d consumed: %s | Block Changed Ack(0x%X) "
                 "seq=%d -> self | NO item consumed, NO block placed",
                 static_cast<unsigned long long>(conn_index),
                 static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn), use.x, use.y,
-                use.z, hit_state, static_cast<int>(kind),
-                (kind == mc::net::PlayBlockInteractionKind::chest)
-                    ? (gui_opened ? "chest GUI opened"
-                                  : "chest GUI FAILED (not ready) — still consumed")
-                    : (kind == mc::net::PlayBlockInteractionKind::crafting_table)
-                          ? (gui_opened ? "crafting GUI opened"
-                                        : "crafting GUI FAILED (not ready) — still consumed")
-                          : (kind == mc::net::PlayBlockInteractionKind::furnace)
-                                ? (gui_opened
-                                       ? "furnace GUI opened"
-                                       : "furnace GUI FAILED (not ready) — still consumed")
-                                : (kind == mc::net::PlayBlockInteractionKind::openable)
-                                      ? (toggled ? "openable toggled"
-                                                 : "openable (no open property)")
-                                      : "container (GUI not implemented)",
+                use.z, hit_state, static_cast<int>(kind), interaction_detail.c_str(),
                 static_cast<unsigned>(mc::net::kPlayClientboundBlockChangedAck),
                 use.sequence);
     return true;
@@ -10985,8 +11167,7 @@ bool handle_play_container_close(std::uint64_t conn_index,
                     "tracked window cleared (no container sound for this block)",
                     static_cast<unsigned long long>(conn_index),
                     static_cast<unsigned>(mc::net::kPlayServerboundContainerClose),
-                    window_id,
-                    (kind == kOpenWindowCrafting) ? "crafting" : "furnace");
+                    window_id, menu_window_label(kind));
         return true;
     }
     const std::uint64_t sent = broadcast_play_sound_effect(
@@ -11720,7 +11901,9 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
         // (and other players on a shared chest) legitimately advance it without changing
         // this connection's menu state id, so only the state id gates acceptance.
         const bool committed = (runtime.open_window_kind == kOpenWindowChest ||
-                                runtime.open_window_kind == kOpenWindowFurnace) &&
+                                runtime.open_window_kind == kOpenWindowFurnace ||
+                                runtime.open_window_kind == kOpenWindowHopper ||
+                                runtime.open_window_kind == kOpenWindowDispenser) &&
             click->state_id == runtime.window_state_id &&
             refresh_runtime_gamemode(runtime, runtime.slot->conn_index) != 3 &&
             click->mode >= 0 && click->mode <= 2 &&
@@ -12955,6 +13138,27 @@ bool handle_play_player_action(std::uint64_t conn_index,
         if (runtime.slot) (void)play_slot_send_frame(runtime.slot, correction);
         return true;
     }
+    // task-193：破坏容器（hopper/dispenser/brewing 等）时先记录内容物；survival 破块
+    // 的掉落路径（deferred 确认 / 无事件通道立即路径）会将其生成掉落物实体；creative
+    // 维持既有"无掉落"口径（不登记）。
+    std::vector<PendingContainerDrop> container_drops;
+    if (old_state != 0U && action_gamemode == 0) {
+        const auto break_container_kind = mc::containers::kind_of_state(old_state);
+        if (break_container_kind != mc::containers::Kind::none) {
+            mc::containers::Snapshot contents;
+            if (mc::containers::read(store, {action.x, action.y, action.z},
+                                     break_container_kind, contents) ==
+                mc::containers::Status::ok) {
+                for (int slot = 0; slot < contents.slot_count; ++slot) {
+                    const auto& stack = contents.slots[static_cast<std::size_t>(slot)];
+                    if (stack.count <= 0) continue;
+                    const int item_id = furnace_item_id_by_name(stack.id.c_str());
+                    if (item_id <= 0) continue;
+                    container_drops.push_back(PendingContainerDrop{item_id, stack.count});
+                }
+            }
+        }
+    }
     // 事件生产者修复：把"谁破坏的"（本连接的真实玩家 entity id）随 EV_BLOCK2_WIDE 的
     // reserved 高位带上，Java 侧据此构造真实 BlockBreakEvent.getPlayer()（不再是 null）。
     const std::int32_t break_actor_entity_id =
@@ -13019,7 +13223,7 @@ bool handle_play_player_action(std::uint64_t conn_index,
             const int actor_entity_id = runtime.slot ? runtime.slot->entity_id : -1;
             remember_block_rollback_watch(action.x, action.y, action.z, 0U, old_state,
                                           BlockWatchKind::break_drop, actor_entity_id,
-                                          -1, 0U, 1);
+                                          -1, 0U, 1, std::move(container_drops));
             log_net_hot("play conn=%llu Block Break drop DEFERRED: state=%u (%s) -> wait for "
                     "plugin event result (confirm_window=%lldms; cancelled -> no drop)",
                     static_cast<unsigned long long>(conn_index), old_state,
@@ -13051,6 +13255,10 @@ bool handle_play_player_action(std::uint64_t conn_index,
                 // 性能：只同步掉落落位的单槽（0x6A），且只发给操作者自己。
                 (void)inventory_sync_slot_to_player(actor_entity_id, drop_slot,
                                                     "block break drop (immediate)");
+            }
+            // task-193：无事件通道时容器内容物直接入队掉落物实体（无取消风险）。
+            if (!container_drops.empty()) {
+                (void)queue_container_drops(action.x, action.y, action.z, container_drops);
             }
         }
     }
@@ -14845,23 +15053,31 @@ static bool apply_managed_break(const ManagedPlacement& request, int decision,
             if (block_item <= 0) return false;
             entries[size++] = {block_item, 1, nullptr, 0};
         }
-        StoredWindow contents;
-        contents.storage = std::move(snapshot);
-        if (!encode_stored_window(contents)) return false;
-        for (int i = 0; i < contents.storage.slot_count; ++i) {
-            const auto& stack = contents.storage.slots[i];
+        // task-193：容器内容物直接从快照解析 item id（不再依赖 encode_stored_window
+        // 的组件白名单，否则含药水等带组件物品的容器破坏会整次失败）。掉落物实体只
+        // 携带原型物品（wire 组件补丁在当前 C++ 侧不可由磁盘 NBT 构造）；药水等
+        // potion_contents 组件不随掉落/拾取往返，见审计"诚实边界"。
+        int stripped_components = 0;
+        for (int i = 0; i < snapshot.slot_count; ++i) {
+            const auto& stack = snapshot.slots[static_cast<std::size_t>(i)];
             if (stack.count <= 0) continue;
-            // Player save and pickup do not yet round-trip arbitrary disk components.
-            if (!stack.payload.empty()) return false;
+            const int item_id = furnace_item_id_by_name(stack.id.c_str());
+            if (item_id <= 0) return false;
+            if (!stack.payload.empty()) ++stripped_components;
             constexpr int max_count = static_cast<int>(MC_ITEMDROP_MAX_STACK);
             for (int remaining = stack.count; remaining > 0; remaining -= max_count) {
                 if (size == entries.size()) return false;
-                entries[size++] = {contents.descriptors.top[i].item_id,
-                                   std::min(remaining, max_count), nullptr, 0};
+                entries[size++] = {item_id, std::min(remaining, max_count), nullptr, 0};
             }
         }
         if (drops.reserve(x + 0.5, y + 0.25, z + 0.5, entries.data(), size) != MC_ITEMDROP_OK) {
             return false;
+        }
+        if (stripped_components > 0) {
+            log_net_hot("managed break: pos=(%d,%d,%d) %d stack(s) carry item components "
+                        "(e.g. potion_contents) -> dropped as plain item ids "
+                        "(component payload not round-tripped by pickup; explicit)",
+                        x, y, z, stripped_components);
         }
     }
     if (mc::containers::apply_block(request.store, request.position, request.before, 0,

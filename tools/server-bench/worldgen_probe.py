@@ -1,0 +1,1416 @@
+#!/usr/bin/env python3
+"""Worldgen P0 probe: deterministic procedural overworld terrain via the native bridge.
+
+Covered evidence (all on disposable temp world copies; the fixture is never written):
+
+  A. flat fixture world (world-20261209, superflat) -> worldgen never runs:
+     missing chunks stay MISSING (also with MCCHAJIAN_WORLDGEN=1), saved chunks are
+     unchanged, and the existing flat completion path (features=false) still fills
+     missing/precursor chunks exactly as before.
+  B. non-flat disposable world (only level.dat overworld generator type changed
+     `minecraft:flat` -> `minecraft:noise`; region bytes copied verbatim):
+       * default-on generation of missing chunks (MCCHAJIAN_WORLDGEN unset),
+         MCCHAJIAN_WORLDGEN=0 disables, MCCHAJIAN_WORLDGEN_SEED overrides seed;
+       * seed comes from level.dat WorldGenSettings.seed;
+       * determinism (same seed/coords -> identical raw sections across stores and
+         load orders), coordinate/seed differences;
+       * height / sea level / bedrock / surface / subsurface / water assertions for
+         every column of generated land, beach and ocean chunks;
+       * biomes ocean/deep_ocean/beach/plains/forest/hills via worldgen API and
+         via real 0x2C biome palette decoding;
+       * optional features: caves, ore clusters, oak trees;
+       * saved fixture chunks unchanged (raw sections + 0x2C bytes) while worldgen
+         is active; fixture region files unchanged on disk;
+       * chunk 0x2C encode (old and real-light paths): heightmaps match store,
+         block states round-trip, biome cells match worldgen, light arrays carry
+         real sky light (15 at open surface, 0 deep underground);
+       * generated chunks do not mark dirty chunks (no implicit persistence).
+  C. protocol bot join (real host process + functional_probe.Bot): the disposable
+     world keeps only r.0.0.mca (byte-identical, chunks 0..14) with a noise
+     level.dat; spawn is (0,-59,0) so the 7x7 spawn view (chunks -3..3) mixes 16
+     saved flat chunks (0..3) with 33 generated chunks.  Captured 0x2C packets are
+     decoded: saved chunks stay flat/plains; generated chunks carry terrain
+     heightmaps and real biomes (beach/forest/ocean/hills in this subset; all five
+     main biomes are proven on the generated wire in the direct store test),
+     proving end-to-end delivery.
+
+Usage (from the repository root, after building the DLL):
+    python tools/server-bench/worldgen_probe.py [--dll PATH] [--region WORLD_DIR]
+                                                [--out DIR] [--no-bot]
+
+This is a deterministic P0 procedural generator, NOT a vanilla-per-seed clone.
+"""
+
+import argparse
+import collections
+import ctypes as ct
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DLL = ROOT / 'build' / 'native' / 'msvc-x64-rel' / 'mcchajian_bridge.dll'
+FIXTURE_CANDIDATES = [
+    Path('J:/MC-chajian/fixtures/world-20261209'),
+    ROOT / 'fixtures' / 'world-20261209',
+    ROOT.parents[2] / 'fixtures' / 'world-20261209',
+]
+
+PROTOCOL = 774
+BOT_NAME = 'WGProbe'
+BIOME_NAMES = {
+    0: 'badlands', 3: 'beach', 13: 'deep_ocean', 21: 'forest', 35: 'ocean',
+    40: 'plains', 62: 'windswept_hills',
+}
+MAIN_BIOMES = {3, 21, 35, 40, 62}  # beach, forest, ocean, plains, hills
+
+
+# ---------------------------------------------------------------------------
+#  Check collector
+# ---------------------------------------------------------------------------
+class Checks:
+    def __init__(self):
+        self.rows = []
+        self.failures = 0
+
+    def check(self, name, ok, detail=''):
+        ok = bool(ok)
+        if not ok:
+            self.failures += 1
+        self.rows.append({'name': name, 'ok': ok, 'detail': str(detail)[:400]})
+        print(f'[worldgen-probe] {name:44s} {"PASS" if ok else "FAIL"}  {detail}', flush=True)
+        return ok
+
+
+# ---------------------------------------------------------------------------
+#  Minimal NBT reader / level.dat helpers (independent of C++ parsers)
+# ---------------------------------------------------------------------------
+def nbt_decode(raw):
+    import io
+    stream = io.BytesIO(raw)
+
+    def number(fmt):
+        return struct.unpack('>' + fmt, stream.read(struct.calcsize(fmt)))[0]
+
+    def string():
+        return stream.read(number('H')).decode('utf-8', errors='replace')
+
+    def tag(kind):
+        if 1 <= kind <= 6:
+            return number('bhiqfd'[kind - 1])
+        if kind == 7:
+            return stream.read(number('i'))
+        if kind == 8:
+            return string()
+        if kind == 9:
+            child = number('B')
+            return [tag(child) for _ in range(number('i'))]
+        if kind == 10:
+            fields = {}
+            while (child := number('B')) != 0:
+                name = string()
+                fields[name] = tag(child)
+            return fields
+        if kind in (11, 12):
+            return [number('i' if kind == 11 else 'q') for _ in range(number('i'))]
+        raise ValueError(f'unexpected NBT tag {kind}')
+
+    assert number('B') == 10
+    string()
+    return tag(10)
+
+
+def leveldat_raw(world):
+    return gzip.decompress((Path(world) / 'level.dat').read_bytes())
+
+
+def leveldat_seed(world):
+    data = nbt_decode(leveldat_raw(world))['Data']
+    gen = data.get('WorldGenSettings') or data.get('world_gen_settings') or {}
+    return int(gen['seed'])
+
+
+def leveldat_spawn(world):
+    data = nbt_decode(leveldat_raw(world))['Data']
+    if isinstance(data.get('spawn'), dict) and 'pos' in data['spawn']:
+        return tuple(data['spawn']['pos'])
+    return (data.get('SpawnX', 0), data.get('SpawnY', 0), data.get('SpawnZ', 0))
+
+
+def patch_leveldat(world, *, noise=False, no_features=False, spawn=None):
+    """Patch only the disposable copy's level.dat (never the fixture)."""
+    raw = leveldat_raw(world)
+    if noise:
+        old = b'\x00\x0eminecraft:flat'
+        new = b'\x00\x0fminecraft:noise'
+        assert raw.count(old) == 1, raw.count(old)
+        raw = raw.replace(old, new)
+    if no_features:
+        flag = b'\x00\x11generate_features\x01'
+        assert raw.count(flag) == 1, raw.count(flag)
+        raw = raw.replace(flag, flag[:-1] + b'\x00')
+    if spawn is not None:
+        pat = b'\x0b\x00\x03pos\x00\x00\x00\x03'
+        assert raw.count(pat) == 1, raw.count(pat)
+        off = raw.index(pat) + len(pat)
+        raw = raw[:off] + struct.pack('>iii', *spawn) + raw[off + 12:]
+    (Path(world) / 'level.dat').write_bytes(gzip.compress(raw))
+
+
+def stage_world(dst, fixture, *, region_files=None, patch_noise=False,
+                no_features=False, spawn=None):
+    """Create a disposable world copy at dst. Region files are copied verbatim."""
+    dst = Path(dst)
+    if dst.exists():
+        shutil.rmtree(dst)
+    (dst / 'region').mkdir(parents=True)
+    files = sorted((fixture / 'region').glob('r.*.mca'))
+    if region_files is not None:
+        files = [f for f in files if f.name in region_files]
+    for mca in files:
+        shutil.copy2(mca, dst / 'region' / mca.name)
+    data = fixture / 'data'
+    if data.is_dir():
+        shutil.copytree(data, dst / 'data')
+    for name in ('level.dat',):
+        src = fixture / name
+        if src.exists():
+            shutil.copy2(src, dst / name)
+    if patch_noise or no_features or spawn is not None:
+        patch_leveldat(dst, noise=patch_noise, no_features=no_features, spawn=spawn)
+    return dst
+
+
+def file_hashes(directory):
+    out = {}
+    for p in sorted(Path(directory).glob('r.*.mca')):
+        out[p.name] = hashlib.md5(p.read_bytes()).hexdigest()
+    return out
+
+
+# ---------------------------------------------------------------------------
+#  ctypes bridge wrapper
+# ---------------------------------------------------------------------------
+class Bridge:
+    def __init__(self, dll_path):
+        self.lib = ct.CDLL(str(Path(dll_path).resolve()))
+        P, I, S, U, U64, I64 = (ct.c_void_p, ct.c_int, ct.c_char_p, ct.c_uint32,
+                                ct.c_uint64, ct.c_int64)
+        sig = {
+            'mc_store_create': (P, []),
+            'mc_store_destroy': (None, [P]),
+            'mc_store_load_region': (I, [P, S, I, I, I, I, P]),
+            'mc_store_load_chunk': (I, [P, I, I, P, ct.c_size_t]),
+            'mc_store_get': (U, [P, I, I, I]),
+            'mc_store_has_chunk': (I, [P, I, I]),
+            'mc_store_chunk_section_mask': (U, [P, I, I]),
+            'mc_store_section_ptr': (ct.POINTER(ct.c_uint16), [P, I, I, I]),
+            'mc_reg_find_block': (ct.c_int32, [S]),
+            'mc_reg_block_default_state': (U, [U]),
+            'mc_reg_block_of_state': (U, [U]),
+            'mc_reg_block_name': (S, [U]),
+            'mc_worldgen_env_enabled': (I, []),
+            'mc_worldgen_default_seed': (I64, []),
+            'mc_worldgen_height': (I, [I64, I, I]),
+            'mc_worldgen_biome': (I, [I64, I, I]),
+            'mc_worldgen_biome_by_key': (I, [S]),
+            'mc_worldgen_chunk_biomes': (I, [I64, I, I, P]),
+            'mc_worldgen_store_chunk_biomes': (I, [P, I, I, P]),
+            'mc_net_encode_chunk_data': (I, [P, I, I, P, ct.c_size_t, ct.POINTER(ct.c_size_t)]),
+            'mc_net_encode_chunk_data_light': (I, [P, P, I, I, P, ct.c_size_t, ct.POINTER(ct.c_size_t)]),
+            'mc_light_create': (P, []),
+            'mc_light_destroy': (None, [P]),
+            'mc_light_compute': (I, [P, P, I, I]),
+            'mc_light_has_data': (I, [P]),
+            'mc_light_sky_mask': (U, [P]),
+            'mc_light_block_mask': (U, [P]),
+            'mc_light_sky_at': (I, [P, I, I, I]),
+            'mc_light_block_at': (I, [P, I, I, I]),
+            'mc_light_get_sky': (I, [P, I, I, I, I]),
+            'mc_world_dirty_clear': (None, []),
+            'mc_world_dirty_count': (U64, []),
+        }
+        for name, (restype, argtypes) in sig.items():
+            fn = getattr(self.lib, name)
+            fn.restype, fn.argtypes = restype, argtypes
+        self._names = {}
+        self._states = {}
+        self._buf = (ct.c_uint8 * 393216)()
+        self._n = ct.c_size_t(0)
+        self._regions = []
+        for n in ('air', 'bedrock', 'stone', 'dirt', 'grass_block', 'sand', 'gravel',
+                  'water', 'coal_ore', 'iron_ore', 'copper_ore', 'oak_log', 'oak_leaves'):
+            idx = self.lib.mc_reg_find_block(n.encode())
+            self._states[n] = self.lib.mc_reg_block_default_state(idx) if idx >= 0 else 0
+
+    # -- registry helpers ---------------------------------------------------
+    def state(self, name):
+        return self._states.get(name, 0)
+
+    def block_name(self, state):
+        if state in self._names:
+            return self._names[state]
+        if state == 0:
+            name = 'air'
+        else:
+            idx = self.lib.mc_reg_block_of_state(state)
+            name = self.lib.mc_reg_block_name(idx).decode('utf-8', errors='replace')
+        self._names[state] = name
+        return name
+
+    def is_block(self, state, name):
+        return self.block_name(state) == name
+
+    # -- store helpers ------------------------------------------------------
+    def new_store(self, region, cx0=0, cz0=0, cx1=2, cz1=2):
+        store = self.lib.mc_store_create()
+        if not store:
+            raise RuntimeError('mc_store_create failed')
+        rc = self.lib.mc_store_load_region(store, os.fsencode(str(region)),
+                                           cx0, cz0, cx1, cz1, None)
+        self._regions.append(store)
+        if rc != 0:
+            raise RuntimeError(f'mc_store_load_region rc={rc}')
+        return store
+
+    def close_stores(self):
+        for store in self._regions:
+            self.lib.mc_store_destroy(store)
+        self._regions = []
+
+    def load_chunk(self, store, cx, cz):
+        err = ct.create_string_buffer(256)
+        rc = self.lib.mc_store_load_chunk(store, cx, cz, err, 256)
+        return rc, err.value.decode('utf-8', errors='replace')
+
+    def get(self, store, x, y, z):
+        return self.lib.mc_store_get(store, x, y, z)
+
+    def digest(self, store, cx, cz):
+        """SHA-256 over all 24 raw sections (exact block content, including air)."""
+        h = hashlib.sha256()
+        for si in range(24):
+            ptr = self.lib.mc_store_section_ptr(store, cx, cz, si)
+            if not ptr:
+                h.update(b'\x00' * 8)
+            else:
+                h.update(ct.string_at(ptr, 8192))
+        return h.hexdigest()
+
+    def encode(self, store, cx, cz, *, light=None):
+        buf, n = self._buf, self._n
+        if light is None:
+            rc = self.lib.mc_net_encode_chunk_data(store, cx, cz, buf, len(buf), ct.byref(n))
+        else:
+            rc = self.lib.mc_net_encode_chunk_data_light(
+                store, light, cx, cz, buf, len(buf), ct.byref(n))
+        if rc != 0:
+            return rc, b''
+        return rc, bytes(buf[:n.value])
+
+    def biome_cells(self, seed, cx, cz):
+        cells = (ct.c_uint8 * (24 * 64))()
+        rc = self.lib.mc_worldgen_chunk_biomes(seed, cx, cz, cells)
+        if rc != 0:
+            return None
+        return bytes(cells)
+
+    def store_biome_cells(self, store, cx, cz):
+        cells = (ct.c_uint8 * (24 * 64))()
+        rc = self.lib.mc_worldgen_store_chunk_biomes(store, cx, cz, cells)
+        return bytes(cells) if rc else None
+
+
+# ---------------------------------------------------------------------------
+#  Chunk Data (0x2C) payload decoder (protocol 774, server payload w/o packet id)
+# ---------------------------------------------------------------------------
+def read_vi(buf, off):
+    val = 0
+    for shift in range(0, 35, 7):
+        b = buf[off]
+        off += 1
+        val |= (b & 0x7F) << shift
+        if b < 0x80:
+            return val, off
+    raise ValueError('bad varint')
+
+
+def decode_indices(longs, bits, per, count, palette):
+    mask = (1 << bits) - 1
+    out = []
+    for idx in range(count):
+        w = longs[idx // per]
+        v = (w >> ((idx % per) * bits)) & mask
+        out.append(palette[v] if palette is not None else v)
+    return out
+
+
+def hm_value(longs, col):
+    return (longs[col // 7] >> ((col % 7) * 9)) & 0x1FF
+
+
+def parse_chunk_payload(data, decode_blocks=True):
+    """Decode the 0x2C payload. decode_blocks=False skips block-state expansion
+    (still decodes heightmaps / block counts / biomes / light) for fast scans."""
+    off = 0
+    cx, cz = struct.unpack_from('>ii', data, 0)
+    off = 8
+    hm_count, off = read_vi(data, off)
+    heightmaps = {}
+    for _ in range(hm_count):
+        tid, off = read_vi(data, off)
+        nlongs, off = read_vi(data, off)
+        longs = struct.unpack_from('>%dQ' % nlongs, data, off)
+        off += nlongs * 8
+        heightmaps[tid] = longs
+    data_len, off = read_vi(data, off)
+    data_end = off + data_len
+    sections = []
+    for _si in range(24):
+        block_count = struct.unpack_from('>h', data, off)[0]
+        off += 2
+        bits = data[off]
+        off += 1
+        if bits == 0:
+            state, off = read_vi(data, off)
+            states, palette, uniform = None, [state], state
+        elif bits <= 8:
+            plen, off = read_vi(data, off)
+            palette = []
+            for _ in range(plen):
+                v, off = read_vi(data, off)
+                palette.append(v)
+            per = 64 // bits
+            nlongs = (4096 + per - 1) // per
+            longs = struct.unpack_from('>%dQ' % nlongs, data, off)
+            off += nlongs * 8
+            states = decode_indices(longs, bits, per, 4096, palette) if decode_blocks else None
+            uniform = None
+        elif bits == 15:
+            per = 64 // 15
+            nlongs = (4096 + per - 1) // per
+            longs = struct.unpack_from('>%dQ' % nlongs, data, off)
+            off += nlongs * 8
+            states = decode_indices(longs, 15, per, 4096, None) if decode_blocks else None
+            palette, uniform = None, None
+        else:
+            raise ValueError(f'section bits {bits}')
+        bbits = data[off]
+        off += 1
+        if bbits == 0:
+            bid, off = read_vi(data, off)
+            bcells, bpalette = [bid] * 64, [bid]
+        elif bbits in (1, 2, 3):
+            plen, off = read_vi(data, off)
+            bpalette = []
+            for _ in range(plen):
+                v, off = read_vi(data, off)
+                bpalette.append(v)
+            per = 64 // bbits
+            nlongs = (64 + per - 1) // per
+            longs = struct.unpack_from('>%dQ' % nlongs, data, off)
+            off += nlongs * 8
+            bcells = decode_indices(longs, bbits, per, 64, bpalette)
+        elif bbits == 7:
+            per = 64 // 7
+            nlongs = (64 + per - 1) // per
+            longs = struct.unpack_from('>%dQ' % nlongs, data, off)
+            off += nlongs * 8
+            bcells = decode_indices(longs, 7, per, 64, None)
+            bpalette = None
+        else:
+            raise ValueError(f'biome bits {bbits}')
+        sections.append({
+            'block_count': block_count, 'bits': bits, 'palette': palette,
+            'states': states, 'uniform': uniform,
+            'biomes': bcells, 'biome_palette': bpalette,
+        })
+    assert off == data_end, (off, data_end)
+    nbe, off = read_vi(data, off)
+    block_entities_end = off
+    if nbe != 0:
+        raise ValueError(f'unexpected block entities: {nbe}')
+    masks = []
+    for _ in range(4):
+        n, off = read_vi(data, off)
+        if n == 0:
+            masks.append(0)
+            continue
+        words = struct.unpack_from('>%dQ' % n, data, off)
+        off += n * 8
+        masks.append(words[0] & 0x3FFFFFF if words else 0)
+    sky_mask, block_mask, sky_empty, block_empty = masks
+
+    def read_arrays(mask):
+        nonlocal off
+        n, off = read_vi(data, off)
+        bits = [i for i in range(26) if (mask >> i) & 1]
+        out = {}
+        for i in range(n):
+            ln, off = read_vi(data, off)
+            if ln != 2048:
+                raise ValueError(f'light array len {ln}')
+            out[bits[i]] = data[off:off + 2048]
+            off += 2048
+        return out
+
+    sky_arrays = read_arrays(sky_mask)
+    block_arrays = read_arrays(block_mask)
+    assert off == len(data), (off, len(data))
+    return {
+        'cx': cx, 'cz': cz, 'heightmaps': heightmaps, 'sections': sections,
+        'block_entities_end': block_entities_end,
+        'sky_mask': sky_mask, 'block_mask': block_mask,
+        'sky_empty': sky_empty, 'block_empty': block_empty,
+        'sky_arrays': sky_arrays, 'block_arrays': block_arrays,
+    }
+
+
+def section_state(parsed, si, ly, lz, lx):
+    sec = parsed['sections'][si]
+    if sec['uniform'] is not None:
+        return sec['uniform']
+    return sec['states'][(ly * 16 + lz) * 16 + lx]
+
+
+def packet_state(parsed, x, y, z):
+    si = (y + 64) >> 4
+    ly = (y + 64) & 15
+    return section_state(parsed, si, ly, z & 15, x & 15)
+
+
+def nibble_get(arr, lx, ly, lz):
+    idx = (ly * 16 + lz) * 16 + lx
+    return (arr[idx >> 1] >> ((idx & 1) * 4)) & 0x0F
+
+
+def packet_light_at(arrays, data_mask, empty_mask, x, y, z):
+    """Read a light nibble from a 0x2C payload.  Data-mask sections carry an array;
+    empty-mask sections are explicitly all zero; anything else is absent (-1)."""
+    if y < -64 or y > 319:
+        return -1
+    si = ((y + 64) >> 4) + 1
+    bit = 1 << si
+    if data_mask & bit:
+        arr = arrays.get(si)
+        if arr is None:
+            return -1
+        return nibble_get(arr, x & 15, y & 15, z & 15)
+    if empty_mask & bit:
+        return 0
+    return -1
+
+
+# ---------------------------------------------------------------------------
+#  Worldgen section checks
+# ---------------------------------------------------------------------------
+SURFACE_FOR_BIOME = {
+    35: ('sand', 'gravel'), 13: ('sand', 'gravel'), 3: ('sand',),
+    40: ('grass_block',), 21: ('grass_block',), 62: ('grass_block',),
+}
+WATER_BIOMES = {35, 13}
+
+
+def generated_chunk_list():
+    view = [(cx, cz) for cz in range(-3, 4) for cx in range(13, 20)
+            if not (-11 <= cx <= 14 and -11 <= cz <= 14)]
+    far = [(-12, 0), (-12, -12), (0, -12), (0, 15), (15, 0), (15, 15),
+           (20, 20), (40, 40), (-20, -20), (-20, 20), (20, -20),
+           (40, 0), (0, 40), (-40, 0), (0, -40), (17, -14), (-15, 31)]
+    return view + far
+
+
+def check_generated_terrain(b, store, seed, chunks, checks):
+    """Per-column surface/sea/bedrock/biome checks on generated chunks."""
+    bad = []
+    biome_count = collections.Counter()
+    ocean_cols = land_cols = 0
+    for (cx, cz) in chunks:
+        for lz in range(16):
+            for lx in range(16):
+                wx, wz = cx * 16 + lx, cz * 16 + lz
+                h = b.lib.mc_worldgen_height(seed, wx, wz)
+                biome = b.lib.mc_worldgen_biome(seed, wx, wz)
+                biome_count[biome] += 1
+                if b.block_name(b.get(store, wx, -64, wz)) != 'bedrock':
+                    bad.append(f'bedrock({wx},{wz})')
+                top = b.get(store, wx, h, wz)
+                top_name = b.block_name(top)
+                if top_name not in SURFACE_FOR_BIOME.get(biome, ()):
+                    bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
+                if len(bad) > 12:
+                    break
+                if biome in WATER_BIOMES:
+                    ocean_cols += 1
+                    # h < 63; water fills h+1..63 and y=64 is air.
+                    for y in range(h + 1, 64):
+                        if b.block_name(b.get(store, wx, y, wz)) != 'water':
+                            bad.append(f'water({wx},{y},{wz})')
+                            break
+                    if b.block_name(b.get(store, wx, 64, wz)) != 'air':
+                        bad.append(f'above-water({wx},64,{wz})')
+                    if top_name not in ('sand', 'gravel'):
+                        bad.append(f'ocean-floor({wx},{h},{wz})={top_name}')
+                else:
+                    land_cols += 1
+                    # Beach: sand; land: grass + 3 dirt below; no water above.
+                    sub = 'sand' if biome == 3 else 'dirt'
+                    for y in (h - 1, h - 2, h - 3):
+                        if b.block_name(b.get(store, wx, y, wz)) != sub:
+                            bad.append(f'subsurface({wx},{y},{wz})={b.block_name(b.get(store, wx, y, wz))} want {sub} biome={biome}')
+                            break
+                    # A neighbouring tree's canopy may overhang a lower column at h+1.
+                    if b.block_name(b.get(store, wx, h + 1, wz)) not in ('air', 'oak_log', 'oak_leaves'):
+                        bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
+                    # Bedrock gradient protects bottom: -60..-57 never air/cave.
+                    for y in (-60, -59, -58, -57):
+                        if b.block_name(b.get(store, wx, y, wz)) == 'air':
+                            bad.append(f'bottom-hole({wx},{y},{wz})')
+                            break
+                if len(bad) > 12:
+                    break
+            if len(bad) > 12:
+                break
+        if len(bad) > 12:
+            break
+    checks.check('terrain.surface_bedrock_water_columns', not bad,
+                 f'chunks={len(chunks)} ocean_cols={ocean_cols} land_cols={land_cols} bad={bad[:4]}')
+    checks.check('biomes.all_six_present', all(biome_count[k] > 0 for k in (3, 13, 21, 35, 40, 62)),
+                 {BIOME_NAMES.get(k, k): v for k, v in sorted(biome_count.items())})
+    return biome_count
+
+
+def scan_features(b, store, seed, chunks):
+    """Count caves / ores / trees in generated chunks."""
+    names = ('air', 'coal_ore', 'iron_ore', 'copper_ore', 'oak_log', 'oak_leaves')
+    counts = collections.Counter()
+    cave_chunks = 0
+    tree_chunks = 0
+    ore_above_surface = 0
+    tree_bad = 0
+    for (cx, cz) in chunks:
+        cave = 0
+        logs = leaves = 0
+        for lz in range(16):
+            for lx in range(16):
+                wx, wz = cx * 16 + lx, cz * 16 + lz
+                h = b.lib.mc_worldgen_height(seed, wx, wz)
+                # Caves: air strictly below the protected top 8 layers, y>=-56.
+                if h - 8 >= -56:
+                    for y in range(-56, h - 7):
+                        if b.get(store, wx, y, wz) == 0:
+                            cave += 1
+                # Ores: scan the stone body (below top 8 layers down to -57).
+                y_lo = max(-57, -64)
+                y_hi = h - 8
+                for y in range(y_lo, y_hi + 1):
+                    name = b.block_name(b.get(store, wx, y, wz))
+                    if name in ('coal_ore', 'iron_ore', 'copper_ore'):
+                        counts[name] += 1
+                # protected top: y in [h-7, h] must be solid (no cave / no air).
+                for y in range(h - 7, h + 1):
+                    if b.get(store, wx, y, wz) == 0:
+                        tree_bad += 1  # reuse counter: protected-top hole
+                        break
+                # Trees: logs/leaves above surface (bounded to h+10).
+                top_y = min(h + 10, 319)
+                for y in range(h + 1, top_y + 1):
+                    name = b.block_name(b.get(store, wx, y, wz))
+                    if name == 'oak_log':
+                        logs += 1
+                        # trunk base must sit on grass
+                        if b.block_name(b.get(store, wx, h, wz)) != 'grass_block':
+                            tree_bad += 1
+                    elif name == 'oak_leaves':
+                        leaves += 1
+        counts['oak_log'] += logs
+        counts['oak_leaves'] += leaves
+        # ores must never sit in the protected surface layers
+        for lz in range(0, 16, 4):
+            for lx in range(0, 16, 4):
+                wx, wz = cx * 16 + lx, cz * 16 + lz
+                h = b.lib.mc_worldgen_height(seed, wx, wz)
+                for y in range(h - 2, min(h + 2, 319)):
+                    if b.block_name(b.get(store, wx, y, wz)) in ('coal_ore', 'iron_ore', 'copper_ore'):
+                        ore_above_surface += 1
+        if cave > 0:
+            cave_chunks += 1
+        if logs > 0:
+            tree_chunks += 1
+    return counts, cave_chunks, tree_chunks, ore_above_surface, tree_bad
+
+
+# ---------------------------------------------------------------------------
+#  Bot join test (real host + protocol 774 bot)
+# ---------------------------------------------------------------------------
+def run_bot_join(args, fixture, bridge, out_dir, checks):
+    sys.path.insert(0, str(ROOT / 'tools' / 'server-bench'))
+    import functional_probe as fp  # noqa: E402
+
+    out = Path(out_dir) / 'bot'
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    # Only r.0.0.mca is copied (byte-identical): the spawn-centred 7x7 view around
+    # chunk (0,0) = chunks -3..3 then straddles saved flat chunks 0..3 (16) and
+    # missing negative chunks (33) that worldgen must generate.  The initial chunk
+    # batch centre is always (0,0) (session.center init), and the fixture spawn is
+    # already (0,-59,0), so no spawn patch or movement is needed.
+    world = stage_world(out / 'world', fixture, region_files={'r.0.0.mca'},
+                        patch_noise=True)
+    seed = leveldat_seed(world)
+    checks.check('bot.world_staged',
+                 leveldat_spawn(world) == (0, -59, 0) and
+                 (world / 'region' / 'r.0.0.mca').is_file() and
+                 len(list((world / 'region').glob('r.*.mca'))) == 1,
+                 f'spawn={leveldat_spawn(world)} seed={seed} region=r.0.0.mca only')
+    port = fp.free_port()
+    classes = f'{ROOT}/java/rt/build/classes;{ROOT}/java/demo/build/classes'
+    env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
+    env['ASTRIUM_LITE'] = '0'
+    env.pop('MCCHAJIAN_WORLDGEN', None)  # default-on policy must work without env
+    ops = [{'uuid': str(uuid.UUID(bytes=fp.offline_uuid(BOT_NAME))), 'name': BOT_NAME,
+            'level': 4, 'bypassesPlayerLimit': False}]
+    (out / 'ops.json').write_text(json.dumps(ops), encoding='utf8')
+    env['MCCHAJIAN_OPS_JSON'] = str(out / 'ops.json')
+    # Host reads tools/codegen/deps-cp.txt relative to its cwd (same as functional_probe).
+    deps_dir = out / 'tools' / 'codegen'
+    deps_dir.mkdir(parents=True, exist_ok=True)
+    (deps_dir / 'deps-cp.txt').write_bytes((ROOT / 'tools' / 'codegen' / 'deps-cp.txt').read_bytes())
+    cmd = [str(Path(args.host).resolve()), '40', '--fast', '--no-probe',
+           '--net-port', str(port), '--bind-ip', '127.0.0.1',
+           '--store-attach', str(world / 'region'), '--store-area', '4',
+           '--hold-seconds', str(args.bot_hold), '--classes', classes,
+           '--max-players', '8', '--motd', 'WorldgenProbe', '--world-time', '6000']
+    log_path = out / 'host.log'
+    result = {'host': str(Path(args.host).resolve()), 'cmd': cmd, 'port': port,
+              'seed': seed, 'world': str(world), 'chunks': [], 'failed': []}
+    payloads = []
+
+    class ChunkBot(fp.Bot):
+        def handle_frame(self, raw):
+            before = len(self.packets)
+            super().handle_frame(raw)
+            for pid, body, _rid in self.packets[before:]:
+                if pid == 0x2C:
+                    payloads.append(bytes(body))
+
+    proc = None
+    bot = None
+    ready = False
+    try:
+        with log_path.open('wb') as log:
+            proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=log,
+                                    stderr=subprocess.STDOUT)
+        st = None
+        for _ in range(160):
+            if proc.poll() is not None:
+                break
+            try:
+                st = fp.status_query(port)
+                break
+            except OSError:
+                time.sleep(0.05)
+        if st is None:
+            tail = log_path.read_text('utf8', errors='replace')[-800:] if log_path.exists() else ''
+            raise RuntimeError(f'host listener did not start (exit={proc.poll()}): {tail}')
+        ready = True
+        bot = None
+        for _attempt in range(40):
+            bot = ChunkBot(port, 1, BOT_NAME, result)
+            bot.start()
+            if bot.ready.wait(4):
+                break
+            if bot.error and '正在启动' in bot.error:
+                bot.close()
+                time.sleep(0.15)
+                continue
+            raise RuntimeError('bot failed to reach PLAY: ' + str(bot.error) +
+                               ' trace=' + str(bot.trace[-8:]))
+        else:
+            raise RuntimeError('bot failed to reach PLAY')
+        # 7x7 chunks at view radius 3; wait for the full batch.
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if len(payloads) >= 49:
+                break
+            time.sleep(0.1)
+        time.sleep(0.4)
+        result['packets'] = dict(collections.Counter(p[0] for p in bot.packets))
+        result['bot_pos'] = bot.pos
+        result['bot_error'] = bot.error
+        # decode_blocks=False: heightmaps/block-counts/biomes/light are enough here
+        # (keeps result.json compact and the bot section fast).
+        for p in payloads:
+            c = parse_chunk_payload(p, decode_blocks=False)
+            c['sky_arrays'] = len(c['sky_arrays'])
+            c['block_arrays'] = len(c['block_arrays'])
+            result['chunks'].append(c)
+    finally:
+        try:
+            if bot is not None:
+                bot.close()
+        except Exception:
+            pass
+        if proc is not None:
+            try:
+                proc.wait(timeout=(args.bot_hold + 15) if ready else 2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        result['host_exit'] = proc.returncode if proc is not None else None
+        log_text = log_path.read_text('utf8', errors='replace') if log_path.exists() else ''
+        result['host_log_tail'] = log_text[-1600:]
+        result['crash_markers'] = [m for m in ('ACCESS_VIOLATION', 'FATAL', 'Unhandled exception',
+                                               'Assertion failed', 'ABORT')
+                                   if m.lower() in log_text.lower()]
+
+    # Summarise received chunks by coordinate. Saved = chunks present in r.0.0.mca
+    # (0..14 x 0..14); everything else in the spawn view is worldgen-generated.
+    by_coord = {(c['cx'], c['cz']): c for c in result['chunks']}
+    gen_coords = [c for c in by_coord if not (0 <= c[0] <= 14 and 0 <= c[1] <= 14)]
+    saved_in_view = [c for c in by_coord if (0 <= c[0] <= 14 and 0 <= c[1] <= 14)]
+    result['generated_coords'] = sorted(gen_coords)
+    result['saved_coords'] = sorted(saved_in_view)
+    checks.check('bot.join_and_chunks', bot is not None and bot.entity_id is not None and
+                 len(result['chunks']) >= 30,
+                 f'chunks={len(result["chunks"])} pos={result["bot_pos"]} err={result["bot_error"]}')
+    checks.check('bot.generated_chunks_in_view', len(gen_coords) >= 20,
+                 f'generated={len(gen_coords)} saved={len(saved_in_view)} coords={sorted(gen_coords)[:6]}...')
+    checks.check('bot.host_clean_exit', result['host_exit'] == 0 and not result['crash_markers'],
+                 f'exit={result["host_exit"]} crash={result["crash_markers"]}')
+
+    # Decode wire biomes for generated vs saved chunks.
+    gen_biomes = set()
+    saved_biomes = set()
+    gen_nonair = []
+    gen_ok = True
+    height_ok = True
+    for (cx, cz), c in by_coord.items():
+        biomes = set()
+        for sec in c['sections']:
+            biomes.update(sec['biomes'])
+        nonair = sum(s['block_count'] for s in c['sections'])
+        if (cx, cz) in gen_coords:
+            gen_biomes |= biomes
+            gen_nonair.append(nonair)
+            # biome cells must match worldgen for every section/cell
+            expect = bridge.biome_cells(seed, cx, cz)
+            got = bytes(v for sec in c['sections'] for v in sec['biomes'])
+            if got != expect or nonair < 10000:
+                gen_ok = False
+            # WORLD_SURFACE heightmap: ocean columns -> 63, land -> >= terrain h.
+            hm = c['heightmaps'].get(1)
+            if hm is None:
+                height_ok = False
+                continue
+            for lz in range(16):
+                for lx in range(16):
+                    wx, wz = cx * 16 + lx, cz * 16 + lz
+                    v = hm_value(hm, lz * 16 + lx)
+                    h = bridge.lib.mc_worldgen_height(seed, wx, wz)
+                    biome = bridge.lib.mc_worldgen_biome(seed, wx, wz)
+                    want = 128 if biome in WATER_BIOMES else (h + 65)
+                    if biome in WATER_BIOMES:
+                        if v != want:
+                            height_ok = False
+                    elif v < want or v > want + 12:
+                        height_ok = False
+        else:
+            saved_biomes |= biomes
+    result['generated_biomes'] = sorted(gen_biomes)
+    result['saved_biomes'] = sorted(saved_biomes)
+    result['generated_nonair_min'] = min(gen_nonair) if gen_nonair else 0
+    # The spawn view's generated subset covers beach/forest/ocean/hills; plains only
+    # occurs in positive chunks (saved flat subset here).  All five main biomes are
+    # proven on the generated wire in the direct store test (wire_biomes_cover_main_set).
+    BOT_BIOMES = {3, 21, 35, 62}
+    checks.check('bot.generated_wire_biomes_varied', BOT_BIOMES <= gen_biomes,
+                 'ids=' + ','.join(BIOME_NAMES.get(i, str(i)) for i in sorted(gen_biomes)))
+    checks.check('bot.generated_chunk_biomes_match_worldgen',
+                 len(gen_coords) > 0 and gen_ok,
+                 f'nonair_min={result["generated_nonair_min"]} generated={len(gen_coords)}')
+    checks.check('bot.generated_heightmaps_plausible',
+                 len(gen_coords) > 0 and height_ok,
+                 'ocean columns=128(63+65), land>=h+65')
+    # Saved chunks in the spawn view must stay exactly the fixture's flat chunks:
+    # compare per-section non-air counts against a baseline load of the unmodified
+    # fixture (flat world, worldgen disabled), and biomes must remain plains (40).
+    base = bridge.new_store(fixture / 'region', 0, 0, 4, 4)
+    baseline_counts = {}
+    for cx in range(0, 4):
+        for cz in range(0, 4):
+            counts = []
+            for si in range(24):
+                ptr = bridge.lib.mc_store_section_ptr(base, cx, cz, si)
+                if not ptr:
+                    counts.append(0)
+                    continue
+                raw = ct.string_at(ptr, 8192)
+                cnt = 0
+                for i in range(0, 8192, 2):
+                    if raw[i] or raw[i + 1]:
+                        cnt += 1
+                counts.append(cnt)
+            baseline_counts[(cx, cz)] = counts
+    bridge.lib.mc_store_destroy(base)
+    bridge._regions.remove(base)
+    saved_flat_ok = bool(saved_in_view) and saved_biomes == {40}
+    saved_mismatch = []
+    for (cx, cz), c in by_coord.items():
+        if (cx, cz) in saved_in_view:
+            got = [sec['block_count'] for sec in c['sections']]
+            if got != baseline_counts.get((cx, cz)):
+                saved_mismatch.append(((cx, cz), got[:3], baseline_counts.get((cx, cz), [])[:3]))
+    saved_flat_ok = saved_flat_ok and not saved_mismatch
+    checks.check('bot.saved_fixture_chunks_unchanged', saved_flat_ok,
+                 f'saved={len(saved_in_view)} biomes={sorted(saved_biomes)} '
+                 f'mismatch={saved_mismatch[:2]}')
+    (out / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2),
+                                     encoding='utf8')
+
+
+# ---------------------------------------------------------------------------
+#  Main
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--dll', default=str(DEFAULT_DLL))
+    ap.add_argument('--host', default=str(ROOT / 'build' / 'native' / 'msvc-x64-rel' / 'mcchajian_host.exe'))
+    ap.add_argument('--region', default=None, help='fixture world dir (contains region/ + level.dat)')
+    ap.add_argument('--out', default=str(ROOT / 'build' / 'worldgen-probe'))
+    ap.add_argument('--no-bot', action='store_true', help='skip the real host + bot join section')
+    ap.add_argument('--bot-hold', type=int, default=8, help='host --hold-seconds for bot test')
+    args = ap.parse_args()
+
+    dll = Path(args.dll)
+    if not dll.is_file():
+        raise SystemExit(f'bridge DLL not found: {dll}')
+    fixture = None
+    cands = ([Path(args.region)] if args.region else []) + FIXTURE_CANDIDATES
+    for cand in cands:
+        if (cand / 'region').is_dir() and (cand / 'level.dat').is_file():
+            fixture = cand
+            break
+    if fixture is None:
+        raise SystemExit('world fixture (region/ + level.dat) not found; pass --region')
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f'[worldgen-probe] dll={dll}')
+    print(f'[worldgen-probe] fixture={fixture}')
+    print(f'[worldgen-probe] out={out_dir}')
+
+    saved_env = {k: os.environ.get(k) for k in ('MCCHAJIAN_WORLDGEN', 'MCCHAJIAN_WORLDGEN_SEED')}
+    for k in saved_env:
+        os.environ.pop(k, None)
+
+    checks = Checks()
+    result = {'dll': str(dll), 'fixture': str(fixture), 'sections': {}}
+    try:
+        b = Bridge(dll)
+
+        # ================================================================
+        # A. exports, biome mapping, flat fixture regression
+        # ================================================================
+        exports_ok = all(hasattr(b.lib, n) for n in (
+            'mc_worldgen_height', 'mc_worldgen_biome', 'mc_worldgen_biome_by_key',
+            'mc_worldgen_chunk_biomes', 'mc_worldgen_store_chunk_biomes',
+            'mc_worldgen_env_enabled', 'mc_worldgen_default_seed'))
+        checks.check('exports.worldgen_api', exports_ok)
+        checks.check('env.default_enabled', b.lib.mc_worldgen_env_enabled() == 1,
+                     f'default_seed={b.lib.mc_worldgen_default_seed()}')
+        expected_keys = {
+            'minecraft:ocean': 35, 'minecraft:deep_ocean': 13, 'minecraft:beach': 3,
+            'minecraft:plains': 40, 'minecraft:forest': 21,
+            'minecraft:windswept_hills': 62,
+        }
+        key_ids = {k: b.lib.mc_worldgen_biome_by_key(k.encode()) for k in expected_keys}
+        checks.check('biomes.wire_ids_match_tags_table', key_ids == expected_keys,
+                     key_ids)
+        checks.check('biomes.unknown_key_rejected', b.lib.mc_worldgen_biome_by_key(b'minecraft:desert') == -1)
+
+        full_region_files = {p.name for p in (fixture / 'region').glob('r.*.mca')}
+        fixture_md5 = file_hashes(fixture / 'region')
+        fixture_seed = leveldat_seed(fixture)
+
+        with tempfile.TemporaryDirectory(prefix='worldgen-probe-') as tmp:
+            tmp = Path(tmp)
+
+            # ---- A1: unmodified flat fixture, default env ----
+            flat_world = stage_world(tmp / 'flat', fixture)
+            md5_before = file_hashes(flat_world / 'region')
+            b.lib.mc_world_dirty_clear()
+            flat_store = b.new_store(flat_world / 'region')
+            rc, err = b.load_chunk(flat_store, 40, 40)
+            checks.check('flat.missing_chunk_not_generated', rc == 1 and
+                         b.lib.mc_store_has_chunk(flat_store, 40, 40) == 0,
+                         f'load_chunk(40,40) rc={rc} err={err!r}')
+            rc2, _ = b.load_chunk(flat_store, 15, 0)
+            checks.check('flat.missing_chunk_15_0_not_generated', rc2 == 1,
+                         f'load_chunk(15,0) rc={rc2}')
+            flat_00 = b.digest(flat_store, 0, 0)
+            flat_13 = b.digest(flat_store, 13, 0)
+            rc13, _ = b.load_chunk(flat_store, 13, 0)
+            flat_13 = b.digest(flat_store, 13, 0)
+            checks.check('flat.saved_chunk_resident', rc13 == 0,
+                         f'load_chunk(13,0) rc={rc13}')
+            flat_enc_00 = b.encode(flat_store, 0, 0)[1]
+            flat_enc_13 = b.encode(flat_store, 13, 0)[1]
+            checks.check('flat.dirty_untouched', b.lib.mc_world_dirty_count() == 0,
+                         f'dirty={b.lib.mc_world_dirty_count()}')
+
+            # ---- A2: flat fixture with MCCHAJIAN_WORLDGEN=1 (flat never generated) ----
+            os.environ['MCCHAJIAN_WORLDGEN'] = '1'
+            flat_env_store = b.new_store(tmp / 'flat' / 'region')
+            rc, err = b.load_chunk(flat_env_store, 40, 40)
+            checks.check('flat.never_generated_even_env_1', rc == 1,
+                         f'load_chunk(40,40) rc={rc} err={err!r}')
+            os.environ.pop('MCCHAJIAN_WORLDGEN', None)
+
+            # ---- A3: flat completion (features=0) still works ----
+            flatc_world = stage_world(tmp / 'flat_complete', fixture, no_features=True)
+            fc_store = b.new_store(flatc_world / 'region')
+            b.lib.mc_world_dirty_clear()
+            rc, err = b.load_chunk(fc_store, 40, 40)
+            fc_ok = (rc == 0 and b.lib.mc_store_has_chunk(fc_store, 40, 40) == 1 and
+                     b.block_name(b.get(fc_store, 640, -64, 640)) == 'bedrock' and
+                     b.block_name(b.get(fc_store, 640, -63, 640)) == 'dirt' and
+                     b.block_name(b.get(fc_store, 640, -60, 640)) == 'grass_block' and
+                     b.block_name(b.get(fc_store, 640, -59, 640)) == 'air')
+            checks.check('flat.completion_path_preserved', fc_ok,
+                         f'rc={rc} err={err!r} layers=-64..-60')
+            # flat completion also with env=1 (flat preset wins)
+            os.environ['MCCHAJIAN_WORLDGEN'] = '1'
+            fc2_store = b.new_store(flatc_world / 'region')
+            rc, err = b.load_chunk(fc2_store, 40, 40)
+            checks.check('flat.completion_preserved_env_1', rc == 0 and
+                         b.block_name(b.get(fc2_store, 640, -60, 640)) == 'grass_block',
+                         f'rc={rc}')
+            os.environ.pop('MCCHAJIAN_WORLDGEN', None)
+            checks.check('flat.region_files_untouched',
+                         file_hashes(flat_world / 'region') == md5_before ==
+                         {k: fixture_md5[k] for k in full_region_files},
+                         'md5 before==after==fixture')
+            b.close_stores()
+
+            # ============================================================
+            # B. non-flat disposable world (level.dat only: flat -> noise)
+            # ============================================================
+            noise_world = stage_world(tmp / 'noise', fixture, patch_noise=True)
+            noise_md5_before = file_hashes(noise_world / 'region')
+            noise_seed = leveldat_seed(noise_world)
+            checks.check('noise.leveldat_seed_parsed',
+                         noise_seed == fixture_seed == 2357701890557313181,
+                         f'seed={noise_seed}')
+            checks.check('noise.region_bytes_verbatim',
+                         noise_md5_before == {k: fixture_md5[k] for k in full_region_files},
+                         'region copied verbatim')
+            checks.check('noise.generator_patched_only_in_temp',
+                         b'noise' in leveldat_raw(noise_world) and
+                         b'minecraft:flat' not in leveldat_raw(noise_world))
+
+            b.lib.mc_world_dirty_clear()
+            store = b.new_store(noise_world / 'region')
+            checks.check('noise.dirty_clean_after_load', b.lib.mc_world_dirty_count() == 0,
+                         f'dirty={b.lib.mc_world_dirty_count()}')
+
+            # ---- B1: default-on generation of missing chunks ----
+            load_cases = [(16, 0), (15, 0), (17, -14), (-15, 31), (40, 40)]
+            load_results = {}
+            for (cx, cz) in load_cases:
+                rc, err = b.load_chunk(store, cx, cz)
+                load_results[(cx, cz)] = rc
+            checks.check('gen.default_on_missing_chunks_loaded',
+                         all(v == 0 for v in load_results.values()) and
+                         all(b.lib.mc_store_has_chunk(store, cx, cz) == 1 for cx, cz in load_cases),
+                         {k: v for k, v in load_results.items()})
+            checks.check('gen.no_dirty_from_generated',
+                         b.lib.mc_world_dirty_count() == 0,
+                         f'dirty={b.lib.mc_world_dirty_count()}')
+
+            # ---- B2: saved fixture chunks unchanged while worldgen active ----
+            saved_cases = [(0, 0), (13, 0), (5, 5)]
+            digest_ok = True
+            saved_detail = {}
+            for c in saved_cases:
+                rc, err = b.load_chunk(store, *c)
+                if rc != 0:
+                    digest_ok = False
+                    saved_detail[str(c)] = f'rc={rc}'
+                    continue
+                got = b.digest(store, *c)
+                if c == (0, 0):
+                    want = flat_00
+                elif c == (13, 0):
+                    want = flat_13
+                else:
+                    want = None
+                saved_detail[str(c)] = got[:12]
+                if want is not None and got != want:
+                    digest_ok = False
+                if b.store_biome_cells(store, *c) is not None:
+                    digest_ok = False  # saved chunks must not be marked generated
+            checks.check('saved.chunks_identical_to_fixture', digest_ok, saved_detail)
+            enc_00 = b.encode(store, 0, 0)[1]
+            enc_13 = b.encode(store, 13, 0)[1]
+            checks.check('saved.chunk_packet_bytes_unchanged',
+                         enc_00 == flat_enc_00 and enc_13 == flat_enc_13 and
+                         len(enc_00) > 0,
+                         f'00={len(enc_00)}B 13={len(enc_13)}B')
+            # A missing chunk was not turned into fixture data; region files unchanged.
+            checks.check('saved.region_files_untouched',
+                         file_hashes(noise_world / 'region') == noise_md5_before,
+                         'md5 after generation == before')
+
+            # ---- B3: seed from level.dat drives generation ----
+            s00 = b.lib.mc_worldgen_height(noise_seed, 0, 0)
+            bi00 = b.lib.mc_worldgen_biome(noise_seed, 0, 0)
+            checks.check('seed.leveldat_height_matches', s00 == 86 and bi00 == 21,
+                         f'height(0,0)={s00} biome={bi00} (forest=21)')
+            # column at chunk (16,0): x=264,z=8 (spawn column); ocean/land from h
+            h264 = b.lib.mc_worldgen_height(noise_seed, 264, 8)
+            top264 = b.block_name(b.get(store, 264, h264, 8))
+            want_surf = SURFACE_FOR_BIOME[b.lib.mc_worldgen_biome(noise_seed, 264, 8)]
+            checks.check('seed.generated_column_matches_leveldat_seed',
+                         top264 in want_surf and h264 == b.lib.mc_worldgen_height(noise_seed, 264, 8),
+                         f'h(264,8)={h264} top={top264}')
+
+            # ---- B4: env=0 disables generation ----
+            os.environ['MCCHAJIAN_WORLDGEN'] = '0'
+            off_store = b.new_store(noise_world / 'region')
+            rc, err = b.load_chunk(off_store, 16, 0)
+            checks.check('env.worldgen_0_disables', rc == 1 and
+                         b.lib.mc_store_has_chunk(off_store, 16, 0) == 0,
+                         f'load_chunk(16,0) rc={rc} err={err!r}')
+            b.lib.mc_store_destroy(off_store)
+            b._regions.remove(off_store)
+            os.environ.pop('MCCHAJIAN_WORLDGEN', None)
+
+            # ---- B5: seed override ----
+            os.environ['MCCHAJIAN_WORLDGEN_SEED'] = '12345'
+            alt_store = b.new_store(noise_world / 'region')
+            rc, err = b.load_chunk(alt_store, 16, 0)
+            ha = b.lib.mc_worldgen_height(12345, 264, 8)
+            alt_ok = (rc == 0 and
+                      b.block_name(b.get(alt_store, 264, ha, 8)) in
+                      SURFACE_FOR_BIOME[b.lib.mc_worldgen_biome(12345, 264, 8)])
+            alt_digest = b.digest(alt_store, 16, 0)
+            default_digest = b.digest(store, 16, 0)
+            checks.check('seed.env_override_used', alt_ok and alt_digest != default_digest,
+                         f'h12345(264,8)={ha} digest_diff={alt_digest != default_digest}')
+            b.lib.mc_store_destroy(alt_store)
+            b._regions.remove(alt_store)
+            os.environ.pop('MCCHAJIAN_WORLDGEN_SEED', None)
+
+            # ---- B6: determinism across stores and load order ----
+            order_a = b.new_store(noise_world / 'region')
+            b.load_chunk(order_a, 16, 0)
+            b.load_chunk(order_a, 15, 0)
+            order_b = b.new_store(noise_world / 'region')
+            b.load_chunk(order_b, 15, 0)
+            b.load_chunk(order_b, 16, 0)
+            det_ok = (b.digest(order_a, 16, 0) == b.digest(order_b, 16, 0) == default_digest and
+                      b.digest(order_a, 15, 0) == b.digest(order_b, 15, 0))
+            checks.check('determinism.same_seed_load_order_independent', det_ok,
+                         f'digest(16,0)={default_digest[:16]}...')
+            d15 = b.digest(order_a, 15, 0)
+            checks.check('determinism.different_coords_differ', d15 != default_digest,
+                         f'15,0={d15[:12]} 16,0={default_digest[:12]}')
+            # direct API determinism / pure functions
+            pure_ok = all(
+                b.lib.mc_worldgen_height(noise_seed, x, z) == b.lib.mc_worldgen_height(noise_seed, x, z)
+                for x, z in ((264, 8), (448, 8), (-33, 7), (137, 219)))
+            checks.check('determinism.pure_queries_repeatable', pure_ok)
+            b.lib.mc_store_destroy(order_a)
+            b._regions.remove(order_a)
+            b.lib.mc_store_destroy(order_b)
+            b._regions.remove(order_b)
+
+            # ---- B7: terrain / surface / biomes across generated chunks ----
+            gen_chunks = generated_chunk_list()
+            missing_loaded = []
+            for (cx, cz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, cx, cz) == 0:
+                    rc, err = b.load_chunk(store, cx, cz)
+                    if rc != 0:
+                        missing_loaded.append((cx, cz, rc, err))
+            checks.check('terrain.generated_chunk_set_loaded', not missing_loaded,
+                         f'chunks={len(gen_chunks)} failed={missing_loaded[:3]}')
+            biome_counts = check_generated_terrain(b, store, noise_seed, gen_chunks, checks)
+
+            # ---- B8: caves / ores / trees ----
+            feature_chunks = [(16, 0), (15, 0), (17, 0), (18, 0), (19, 0),
+                              (15, -3), (16, -3), (17, -3), (18, -3), (19, -3),
+                              (15, 3), (16, 3), (40, 40), (-15, 31)]
+            feature_chunks = [c for c in feature_chunks
+                              if b.lib.mc_store_has_chunk(store, *c) == 1]
+            counts, cave_chunks, tree_chunks, ore_above, tree_bad = scan_features(
+                b, store, noise_seed, feature_chunks)
+            checks.check('features.caves_exist', cave_chunks >= 3 and
+                         counts['air'] >= 0,
+                         f'chunks_with_caves={cave_chunks}/{len(feature_chunks)}')
+            checks.check('features.protected_top_layers_solid', tree_bad == 0 and ore_above == 0,
+                         f'protected_holes={tree_bad} ore_above_surface={ore_above}')
+            checks.check('features.ores_present',
+                         all(counts[n] > 0 for n in ('coal_ore', 'iron_ore', 'copper_ore')),
+                         {n: counts[n] for n in ('coal_ore', 'iron_ore', 'copper_ore')})
+            checks.check('features.oak_trees_present',
+                         tree_chunks >= 2 and counts['oak_log'] > 0 and counts['oak_leaves'] > 0,
+                         f'tree_chunks={tree_chunks}/{len(feature_chunks)} logs={counts["oak_log"]} leaves={counts["oak_leaves"]}')
+
+            # ---- B9: chunk encode / biome hook / heightmaps / light ----
+            cells = b.store_biome_cells(store, 16, 0)
+            expect_cells = b.biome_cells(noise_seed, 16, 0)
+            checks.check('chunk.biome_hook_generated_only',
+                         cells == expect_cells and cells is not None and
+                         b.store_biome_cells(store, 0, 0) is None,
+                         f'gen_cells={len(cells or b"")}B saved=None')
+            lc = b.lib.mc_light_create()
+            try:
+                lrc = b.lib.mc_light_compute(lc, store, 16, 0)
+                sky_mask = b.lib.mc_light_sky_mask(lc)
+                block_mask = b.lib.mc_light_block_mask(lc)
+                checks.check('light.compute_generated_chunk', lrc == 0 and
+                             b.lib.mc_light_has_data(lc) != 0 and sky_mask != 0,
+                             f'rc={lrc} sky_mask=0x{sky_mask:x} block_mask=0x{block_mask:x}')
+                # pick a land column with no tree above for open-sky check
+                open_col = None
+                deep_col = None
+                for lx in range(16):
+                    for lz in range(16):
+                        wx, wz = 16 * 16 + lx, 0 * 16 + lz
+                        h = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                        biome = b.lib.mc_worldgen_biome(noise_seed, wx, wz)
+                        if biome in WATER_BIOMES:
+                            continue
+                        if all(b.get(store, wx, y, wz) == 0 for y in range(h + 1, h + 8)):
+                            open_col = (wx, wz, h)
+                            break
+                        if deep_col is None and b.get(store, wx, -50, wz) != 0:
+                            deep_col = (wx, wz)
+                    if open_col is not None and deep_col is not None:
+                        break
+                if deep_col is None:
+                    deep_col = (16 * 16 + 1, 1)
+                sky_top = b.lib.mc_light_sky_at(lc, open_col[0], open_col[2] + 5, open_col[1]) if open_col else -1
+                sky_deep = b.lib.mc_light_sky_at(lc, deep_col[0], -50, deep_col[1])
+                block_top = b.lib.mc_light_block_at(lc, open_col[0], open_col[2] + 5, open_col[1]) if open_col else -1
+                checks.check('light.sky_open_surface_and_dark_deep',
+                             open_col is not None and sky_top == 15 and sky_deep == 0 and block_top == 0,
+                             f'open={open_col} sky_top={sky_top} deep={deep_col} sky_deep={sky_deep} block_top={block_top}')
+
+                # real-light 0x2C encode + full decode
+                erc, light_bytes = b.encode(store, 16, 0, light=lc)
+                checks.check('chunk.encode_light_ok', erc == 0 and len(light_bytes) > 2000,
+                             f'rc={erc} bytes={len(light_bytes)}')
+                parsed = parse_chunk_payload(light_bytes)
+                checks.check('chunk.payload_coords_heightmaps',
+                             (parsed['cx'], parsed['cz']) == (16, 0) and
+                             set(parsed['heightmaps']) == {1, 4, 5} and
+                             all(len(v) == 37 for v in parsed['heightmaps'].values()),
+                             f'cx,cz={parsed["cx"],parsed["cz"]} hm={sorted(parsed["heightmaps"])}')
+
+                # biome cells in 0x2C == worldgen cells for all 24 sections * 64
+                got_cells = bytes(v for sec in parsed['sections'] for v in sec['biomes'])
+                checks.check('chunk.wire_biomes_match_worldgen', got_cells == expect_cells,
+                             f'biome_ids={sorted(set(got_cells))}')
+
+                # block states round-trip: decode vs store at key positions
+                block_bad = []
+                for lx in range(16):
+                    for lz in range(16):
+                        wx, wz = 16 * 16 + lx, 0 * 16 + lz
+                        h = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                        for y in (-64, h, h + 1, 63):
+                            want = b.get(store, wx, y, wz)
+                            got = packet_state(parsed, wx, y, wz)
+                            if got != want:
+                                block_bad.append((wx, y, wz, got, want))
+                                break
+                        if len(block_bad) > 4:
+                            break
+                    if len(block_bad) > 4:
+                        break
+                checks.check('chunk.wire_blocks_match_store', not block_bad,
+                             f'bad={block_bad[:3]}')
+                # block counts per section match decoded states
+                count_ok = True
+                for si, sec in enumerate(parsed['sections']):
+                    if sec['uniform'] is not None:
+                        nonair = 4096 if sec['uniform'] != 0 else 0
+                    else:
+                        nonair = sum(1 for s in sec['states'] if s != 0)
+                    if nonair != sec['block_count']:
+                        count_ok = False
+                        break
+                checks.check('chunk.wire_block_counts_consistent', count_ok)
+
+                # heightmaps match decoded/store columns
+                hm_surface = parsed['heightmaps'][1]
+                hm_motion = parsed['heightmaps'][4]
+                hm_noleaves = parsed['heightmaps'][5]
+                surf_bad = []
+                for lz in range(16):
+                    for lx in range(16):
+                        wx, wz = 16 * 16 + lx, lz
+                        top = None
+                        for y in range(170, -65, -1):
+                            if b.get(store, wx, y, wz) != 0:
+                                top = y
+                                break
+                        want = 0 if top is None else top + 65
+                        if hm_value(hm_surface, lz * 16 + lx) != want:
+                            surf_bad.append((wx, wz, hm_value(hm_surface, lz * 16 + lx), want))
+                            break
+                    if surf_bad:
+                        break
+                checks.check('chunk.wire_heightmap_surface_matches_store', not surf_bad,
+                             f'bad={surf_bad[:3]}')
+                hm_ok = True
+                for lz in range(16):
+                    for lx in range(16):
+                        wx, wz = 16 * 16 + lx, lz
+                        h = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                        biome = b.lib.mc_worldgen_biome(noise_seed, wx, wz)
+                        col = lz * 16 + lx
+                        mv = hm_value(hm_motion, col)
+                        nv = hm_value(hm_noleaves, col)
+                        if biome in WATER_BIOMES:
+                            if mv != 128 or nv != 128:
+                                hm_ok = False
+                        else:
+                            if mv < h + 65 or nv < h + 65:
+                                hm_ok = False
+                        if not hm_ok:
+                            break
+                    if not hm_ok:
+                        break
+                checks.check('chunk.wire_heightmaps_motion_and_leaves', hm_ok,
+                             'ocean cols=128; land >= h+65')
+
+                # light arrays in 0x2C carry real values
+                pkt_sky_top = packet_light_at(parsed['sky_arrays'], parsed['sky_mask'],
+                                              parsed['sky_empty'], open_col[0], open_col[2] + 5,
+                                              open_col[1]) if open_col else -1
+                pkt_sky_deep = packet_light_at(parsed['sky_arrays'], parsed['sky_mask'],
+                                               parsed['sky_empty'], deep_col[0], -50, deep_col[1])
+                pkt_block_top = packet_light_at(parsed['block_arrays'], parsed['block_mask'],
+                                                parsed['block_empty'], open_col[0],
+                                                open_col[2] + 5, open_col[1]) if open_col else None
+                checks.check('chunk.wire_light_sky_and_block',
+                             pkt_sky_top == 15 and pkt_sky_deep == 0 and pkt_block_top == 0 and
+                             parsed['sky_mask'] != 0,
+                             f'sky_top={pkt_sky_top} sky_deep={pkt_sky_deep} block_top={pkt_block_top} '
+                             f'sky_mask=0x{parsed["sky_mask"]:x}')
+
+                # old-path encode: same blocks/biomes/heightmaps, old light (all 15 sky)
+                orc, old_bytes = b.encode(store, 16, 0)
+                old_parsed = parse_chunk_payload(old_bytes)
+                old_same = (orc == 0 and
+                            old_bytes[:parsed['block_entities_end']] ==
+                            light_bytes[:parsed['block_entities_end']])
+                checks.check('chunk.old_path_prefix_identical', old_same,
+                             f'rc={orc} prefix={parsed["block_entities_end"]}B old={len(old_bytes)}B light={len(light_bytes)}B')
+                old_sky_full = all(
+                    arr == b'\xff' * 2048 for arr in old_parsed['sky_arrays'].values())
+                checks.check('chunk.old_path_light_frozen',
+                             old_parsed['sky_mask'] == 0x3FFFFFF and old_parsed['block_mask'] == 0 and
+                             len(old_parsed['sky_arrays']) == 26 and old_sky_full,
+                             f'sky_mask=0x{old_parsed["sky_mask"]:x} arrays={len(old_parsed["sky_arrays"])}')
+
+                # generated 0x2C biomes across the whole view cover the main biome set
+                wire_gen_biomes = set()
+                wire_cells_match = True
+                for (cx, cz) in [(cx, cz) for cz in range(-3, 4) for cx in range(15, 20)]:
+                    _, raw = b.encode(store, cx, cz, light=None)
+                    p = parse_chunk_payload(raw, decode_blocks=False)
+                    got = bytearray()
+                    for sec in p['sections']:
+                        got.extend(sec['biomes'])
+                        wire_gen_biomes.update(sec['biomes'])
+                    if bytes(got) != b.biome_cells(noise_seed, cx, cz):
+                        wire_cells_match = False
+                checks.check('chunk.wire_biomes_cover_main_set',
+                             MAIN_BIOMES <= wire_gen_biomes and wire_cells_match,
+                             'ids=' + ','.join(BIOME_NAMES.get(i, str(i)) for i in sorted(wire_gen_biomes)))
+            finally:
+                b.lib.mc_light_destroy(lc)
+
+            # regenerated chunk after reload matches (fresh store from same world)
+            fresh = b.new_store(noise_world / 'region')
+            b.load_chunk(fresh, 16, 0)
+            checks.check('determinism.fresh_store_matches',
+                         b.digest(fresh, 16, 0) == default_digest)
+            b.lib.mc_store_destroy(fresh)
+            b._regions.remove(fresh)
+
+            result['sections']['terrain'] = {
+                'generated_chunks_checked': len(gen_chunks),
+                'biomes': {BIOME_NAMES.get(k, str(k)): v for k, v in sorted(biome_counts.items())},
+                'features': {k: counts[k] for k in ('coal_ore', 'iron_ore', 'copper_ore', 'oak_log', 'oak_leaves')},
+                'feature_chunks': len(feature_chunks),
+                'cave_chunks': cave_chunks,
+                'tree_chunks': tree_chunks,
+                'default_seed': noise_seed,
+                'digest_16_0': default_digest,
+            }
+            result['sections']['chunk_wire'] = {
+                'light_payload_bytes': len(light_bytes),
+                'old_payload_bytes': len(old_bytes),
+                'biome_ids_16_0': sorted(set(got_cells)),
+                'wire_biomes_multi_chunk': sorted(wire_gen_biomes),
+            }
+            b.close_stores()
+
+            # ============================================================
+            # C. protocol bot join
+            # ============================================================
+            if not args.no_bot:
+                try:
+                    run_bot_join(args, fixture, b, out_dir, checks)
+                except Exception as exc:  # noqa: BLE001 - reported as a failed check
+                    checks.check('bot.join_and_chunks', False, f'exception: {exc!r}')
+            else:
+                print('[worldgen-probe] bot join skipped (--no-bot)', flush=True)
+
+        # fixture itself must be untouched
+        checks.check('fixture.files_untouched', file_hashes(fixture / 'region') == fixture_md5,
+                     f'files={len(fixture_md5)}')
+
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        try:
+            b.close_stores()
+        except Exception:
+            pass
+
+    passed = len(checks.rows) - checks.failures
+    result['checks'] = checks.rows
+    result['passed'] = passed
+    result['total'] = len(checks.rows)
+    result['failures'] = checks.failures
+    result['pass'] = checks.failures == 0
+    (out_dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2),
+                                         encoding='utf8')
+    print(f'[worldgen-probe] RESULT {"PASS" if checks.failures == 0 else "FAIL"} '
+          f'({passed}/{len(checks.rows)} checks, {checks.failures} failure(s))')
+    return 0 if checks.failures == 0 else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

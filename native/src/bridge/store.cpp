@@ -65,6 +65,7 @@
 #include "mcchajian/registry/state.h"
 #include "threadpool.h"
 #include "world.h"
+#include "worldgen.h"  // P0：缺失 overworld 区块的确定性程序化生成
 
 
 // 本实现是纯内存热路径（mc_store_get 基准要求 ns/op ≤ 10）。宿主 Debug 预设为
@@ -135,6 +136,9 @@ struct store_overlay_record {
 struct store_chunk {
     std::atomic<std::uint16_t*> sections[kSections]{}; // nullptr = 全 air（未分配）
     std::atomic<mc::flat::Completion> flat_completion{mc::flat::Completion::none};
+    // P0：该区块是否由 worldgen 生成（仅生成区块为 true；发布前写、发布后只读）。
+    // chunk_packet 的群系钩子据此只在生成区块上写真实群系，存档区块字节不变。
+    bool generated_by_worldgen = false;
 };
 
 // Nodes and links are immutable after publication. Block writes affect only
@@ -198,6 +202,12 @@ struct mc_chunk_store {
     // P11-2：源 region 目录（写回时读回原 chunk 用；只读访问器见 mc_store_source_dir）。
     std::string             source_dir;
     mc::flat::Preset        flat_preset;
+
+    // P0 动态世界生成：装载时解析一次（env 开关 / overworld / flat / seed）。
+    // worldgen_active() = worldgen_enabled && flat_preset.data_version == 0；
+    // flat 世界永不生成（保持既有 flat/missing/negative-cache 行为）。
+    bool                    worldgen_enabled = false;
+    std::int64_t            worldgen_seed = mc::worldgen::kDefaultSeed;
 };
 
 namespace {
@@ -262,6 +272,14 @@ void store_clear(mc_chunk_store* s) noexcept {
     s->overlay_count = 0; // 覆盖层随装载清空（bridge 绑定时效跨装载保持）
     s->source_dir.clear(); // P11-2：源目录随内容失效（装载成功后再记录）
     s->flat_preset = {};
+    s->worldgen_enabled = false;
+    s->worldgen_seed = mc::worldgen::kDefaultSeed;
+}
+
+// P0：该 store 的缺失 overworld 区块是否走 worldgen。
+// flat 世界（flat_preset.data_version != 0，含 fixture world-20261209）永不生成。
+bool worldgen_active(const mc_chunk_store* s) noexcept {
+    return s != nullptr && s->worldgen_enabled && s->flat_preset.data_version == 0;
 }
 
 struct load_ctx {
@@ -367,6 +385,76 @@ int decode_chunk(const char* region_dir, int cx, int cz, load_ctx& ctx, mc_anvil
         ctx.chunk = nullptr;
     }
     return rc;
+}
+
+// ---- P0：缺失 overworld 区块的确定性世界生成（worldgen） --------------------
+// 生成器通过 emit 回调按本地坐标把非空气方块写给 store；段按需分配，布局与
+// visit_block 完全一致（local=(ly*16+lz)*16+lx，ly=y&15，sy=y>>4）。
+struct worldgen_emit_ctx {
+    store_chunk*  chunk        = nullptr;
+    std::uint32_t section_mask = 0;
+};
+
+void worldgen_emit(void* user, int lx, int y, int lz, std::uint16_t state) {
+    auto* ctx = static_cast<worldgen_emit_ctx*>(user);
+    if (ctx == nullptr || state == 0) return;
+    // 与 visit_block 相同的段内布局：yr = 世界 y + 64（世界底 y=-64 → 0）。
+    // （anvil 回调的 y 已带 +64 偏移；worldgen 回调传的是真实世界 y，这里补偏移。）
+    const int yr = y + 64;
+    const int sy = yr >> kChunkShift;
+    if (sy < 0 || sy >= kSections) return;
+    const int ly = yr & 15;
+    const std::size_t idx =
+        (static_cast<std::size_t>(ly) * 16U + static_cast<std::size_t>(lz)) * 16U +
+        static_cast<std::size_t>(lx);
+    if (ctx->chunk == nullptr) {
+        ctx->chunk = new store_chunk();
+    }
+    std::uint16_t* sec = ctx->chunk->sections[sy].load(std::memory_order_relaxed);
+    if (sec == nullptr) {
+        std::uint16_t* fresh = new std::uint16_t[kBlocksPerSec]();
+        ctx->chunk->sections[sy].store(fresh, std::memory_order_relaxed);
+        sec = fresh;
+        ctx->section_mask |= std::uint32_t{1} << sy;
+    }
+    sec[idx] = state;
+}
+
+// 生成 (cx,cz) 到 ctx.chunk。失败：释放半成品、写 error、返回 1。
+int generate_worldgen_chunk(std::int64_t seed, int cx, int cz, load_ctx& ctx,
+                            char* error, std::size_t error_n) {
+    worldgen_emit_ctx emit;
+    try {
+        mc::worldgen::ChunkSink sink{&emit, &worldgen_emit};
+        char werr[160] = {};
+        if (mc::worldgen::generate_chunk(seed, cx, cz, sink, werr, sizeof(werr)) != 0) {
+            destroy_chunk(emit.chunk, false);
+            if (error != nullptr && error_n != 0) {
+                std::snprintf(error, error_n, "%s", werr[0] != '\0' ? werr : "worldgen failed");
+            }
+            return 1;
+        }
+    } catch (const std::bad_alloc&) {
+        destroy_chunk(emit.chunk, false);
+        if (error != nullptr && error_n != 0) std::snprintf(error, error_n, "out of memory");
+        return 1;
+    } catch (...) {
+        destroy_chunk(emit.chunk, false);
+        if (error != nullptr && error_n != 0) {
+            std::snprintf(error, error_n, "exception during worldgen");
+        }
+        return 1;
+    }
+    if (emit.chunk == nullptr) {
+        if (error != nullptr && error_n != 0) {
+            std::snprintf(error, error_n, "worldgen produced empty chunk");
+        }
+        return 1;
+    }
+    emit.chunk->generated_by_worldgen = true;
+    ctx.chunk = emit.chunk;
+    ctx.section_mask = emit.section_mask;
+    return 0;
 }
 
 // ---- M1：并行装载的任务上下文 ------------------------------------------------
@@ -478,6 +566,12 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     try {
         s->source_dir = region_dir;
         s->flat_preset = mc::flat::load_preset(region_dir);
+        // P0 动态世界生成：开关/种子只在装载时解析一次。flat 世界（含 fixture
+        // world-20261209）永不生成；非-flat 真实存档默认开启。详见 worldgen.h。
+        const auto wg = mc::worldgen::resolve_config(
+            region_dir, s->flat_preset.data_version != 0);
+        s->worldgen_enabled = wg.enabled;
+        s->worldgen_seed = wg.seed;
     } catch (...) {
         set_error(out, "out of memory");
         return 1;
@@ -565,7 +659,9 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
 
     const auto expires = std::chrono::steady_clock::now() + kMissingTtl;
     for (std::size_t i = 0; i < cell_count; ++i) {
-        if (s->grid[i] == nullptr && !s->flat_preset.structures_disabled) {
+        // 生成区块不走 negative cache（它们不是"region 里没有"的缺失，而是可生成）。
+        if (s->grid[i] == nullptr && !s->flat_preset.structures_disabled &&
+            !worldgen_active(s)) {
             const int cx = cx0 + static_cast<int>(i % static_cast<std::size_t>(s->nx));
             const int cz = cz0 + static_cast<int>(i / static_cast<std::size_t>(s->nx));
             s->missing_chunks[chunk_hash(cx, cz) % kMissingBuckets] = {cx, cz, expires};
@@ -1440,7 +1536,9 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
     }
     const auto hash = chunk_hash(cx, cz);
     auto& missing = s->missing_chunks[hash % kMissingBuckets];
-    if (missing.cx == cx && missing.cz == cz &&
+    // worldgen 开启时缺失区块可生成；negative cache 只用于"确实无源"的既有路径。
+    const bool can_generate = worldgen_active(s);
+    if (!can_generate && missing.cx == cx && missing.cz == cz &&
         missing.expires > std::chrono::steady_clock::now()) {
         return MC_STORE_CHUNK_MISSING;
     }
@@ -1451,6 +1549,15 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
     mc_anvil_stats stats{};
     if (decode_chunk(s->source_dir.c_str(), cx, cz, ctx, stats, &s->flat_preset, true) != 0) {
         return fail(stats.error[0] ? stats.error : "chunk read failed");
+    }
+    if (ctx.chunk == nullptr && can_generate) {
+        // 缺失的 overworld 区块（region 无记录、非 flat preset）→ 确定性生成。
+        // 已有存档区块（含全 air 区块）已在上方 decode 命中，绝不覆盖。
+        char gen_error[256] = {};
+        if (generate_worldgen_chunk(s->worldgen_seed, cx, cz, ctx, gen_error,
+                                    sizeof(gen_error)) != 0) {
+            return fail(gen_error[0] != '\0' ? gen_error : "worldgen failed");
+        }
     }
     if (ctx.chunk == nullptr) {
         // The Anvil visitor reports both a missing region and an empty location
@@ -1536,6 +1643,19 @@ int mc::store_detail::snapshot_light_chunk(const mc_chunk_store* store, int cx, 
             std::snprintf(error, error_n, "%s", stats.error[0] ? stats.error : "chunk read failed");
         }
         return MC_STORE_CHUNK_ERROR;
+    }
+    if (ctx.chunk == nullptr && worldgen_active(store)) {
+        // 生成区块的光照邻区：只读 transient 生成（不入 store、不标脏、不发布），
+        // 与存档邻区的 transient 解码同语义。仅 worldgen 生效的存档走到这里。
+        char gen_error[256] = {};
+        if (generate_worldgen_chunk(store->worldgen_seed, cx, cz, ctx, gen_error,
+                                    sizeof(gen_error)) != 0) {
+            if (error != nullptr && error_n != 0) {
+                std::snprintf(error, error_n, "%s",
+                              gen_error[0] != '\0' ? gen_error : "worldgen failed");
+            }
+            return MC_STORE_CHUNK_ERROR;
+        }
     }
     if (ctx.chunk == nullptr) return MC_STORE_CHUNK_MISSING;
 
@@ -1817,4 +1937,17 @@ extern "C" mc_chunk_store* mc_store_current(void) {
 // R13：装载期未解析 palette 项计数（0 = 干净；>0 时写回必须拒绝，否则会不可逆丢块）
 extern "C" std::uint64_t mc_store_palette_unresolved(const mc_chunk_store* s) {
     return (s == nullptr) ? 0 : s->saved_unresolved.load(std::memory_order_acquire);
+}
+
+// P0：worldgen 生成区块的群系 cells（供 chunk_packet.cpp 的 0x2C 群系钩子）。
+// 仅当该坐标是**本 store 中由 worldgen 生成的区块**时写 24×64 cells 并返回 1；
+// 存档区块（generated_by_worldgen=false）、未装载/越界返回 0（调用方回退既有侧数据）。
+// 线程模型：与 mc_store_get 相同（无锁读；生成区块发布用 release，lookup 用 acquire）。
+extern "C" int mc_worldgen_store_chunk_biomes(const mc_chunk_store* s, int cx, int cz,
+                                              std::uint8_t* out_24x64) {
+    if (s == nullptr || out_24x64 == nullptr || !chunk_coord_valid(cx, cz)) return 0;
+    const store_chunk* ch = lookup_chunk(s, cx, cz);
+    if (ch == nullptr || !ch->generated_by_worldgen) return 0;
+    mc::worldgen::chunk_biome_cells(s->worldgen_seed, cx, cz, out_24x64);
+    return 1;
 }
