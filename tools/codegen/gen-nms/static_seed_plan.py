@@ -51,7 +51,7 @@ TARGETS = {
     # Fabric command argument registry map (ArgumentTypeInfos.BY_CLASS)
     "net/minecraft/commands/synchronization/ArgumentTypeInfos": ("map", "Ljava/util/Map;"),
     # EntityDataSerializers now populates its own ordered table in <clinit> (tracked_plan.py).
-    "net/minecraft/world/entity/ai/attributes/DefaultAttributes": ("map", "Ljava/util/Map;"),
+    # DefaultAttributes builds populated suppliers in <clinit> (attribute_plan.py).
     # BuiltInRegistries.WRITABLE_REGISTRY (Fabric builtin registry accessor + mods register into it):
     # field type WritableRegistry (interface, official Ljz;) -> seeded with a real MappedRegistry shell.
     "net/minecraft/core/registries/BuiltInRegistries": ("shell", "Ljz;"),

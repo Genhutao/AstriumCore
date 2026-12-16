@@ -98,6 +98,9 @@ echo "generator classes: $(find "$OUT_ROOT/gen-build" -name '*.class' | wc -l | 
 say "[3/6] generate intermediary shadow tree + C++ dispatch table"
 rm -rf "$OUT_ROOT/source-intermediary" "$OUT_ROOT/cpp"
 mkdir -p "$OUT_ROOT/source-intermediary"
+"$PY" -B "$(winpath "$ROOT/tools/codegen/gen-nms/attribute_plan.py")" "$(winpath "$MERGED_TINY")" \
+  "$(winpath "$SERVER_JAR")" "$(winpath "$DISPATCH_SPEC")" "$OUT_ROOT_W/dispatch-attributes.txt" \
+  "$OUT_ROOT_W/source-intermediary/net/minecraft/ShadowAttributePlan.java"
 "$JAVA" -cp "$OUT_ROOT_W/gen-build" gen_nms.ShadowGenerator \
   "$(winpath "$MERGED_TINY")" "$OUT_ROOT_W/source-intermediary" 0 \
   --namespace intermediary --primary named \
@@ -106,7 +109,7 @@ mkdir -p "$OUT_ROOT/source-intermediary"
   --enum-bridge-all \
   --carrier-slot net/minecraft/world/level/block/state/BlockState:stateId \
   --carrier-slot net/minecraft/world/level/block/Block:blockIndex \
-  --dispatch-spec "$(winpath "$DISPATCH_SPEC")" \
+  --dispatch-spec "$OUT_ROOT_W/dispatch-attributes.txt" \
   --ctor-plan "$(winpath "$OUT_ROOT/ctor-plan.tsv")" \
   --dispatch-out "$OUT_ROOT_W/cpp" > "$OUT_ROOT/generate.log" 2>&1
 grep -v 'shadow cell width conflict' "$OUT_ROOT/generate.log" \

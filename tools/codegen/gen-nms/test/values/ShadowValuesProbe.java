@@ -1055,6 +1055,102 @@ public final class ShadowValuesProbe {
         rejects(UnsupportedOperationException.class, () -> potion.method_8049().clear());
     }
 
+    private static java.lang.ref.WeakReference<?>[] temporaryAttributes() {
+        var builder = class_5132.method_26861().method_26867(class_5134.field_23716);
+        var map = new class_5131(builder.method_26866());
+        var instance = map.method_45329(class_5134.field_23716);
+        return new java.lang.ref.WeakReference<?>[] { new java.lang.ref.WeakReference<>(builder),
+                new java.lang.ref.WeakReference<>(map), new java.lang.ref.WeakReference<>(instance) };
+    }
+
+    private static void attributes() {
+        var health = class_5134.field_23716;
+        var speed = class_5134.field_23719;
+        var damage = class_5134.field_23721;
+        var follow = class_5134.field_23717;
+        var tempt = class_5134.field_52450;
+        var reach = class_5134.field_47758;
+        var living = class_1309.method_26827().method_26866();
+        var mob = class_1308.method_26828().method_26866();
+        var animal = class_1429.method_61457().method_26866();
+        var monster = class_1588.method_26918().method_26866();
+        require(living.getField_23713().size() == 20 && living.method_26864(health) == 20 && !living.method_27310(follow), "living attributes");
+        require(mob.getField_23713().size() == 21 && mob.method_26864(follow) == 16 && !mob.method_27310(tempt), "mob attributes");
+        require(animal.getField_23713().size() == 22 && animal.method_26862(tempt) == 10 && !animal.method_27310(damage), "animal attributes");
+        require(monster.getField_23713().size() == 22 && monster.method_26862(damage) == 2 && !monster.method_27310(tempt), "monster attributes");
+        var defaults = class_5135.getField_23730();
+        require(defaults == class_5135.field_23730 && defaults.size() == 92 && !class_5135.method_26875(class_1299.field_6052)
+                && class_5135.method_26873(class_1299.field_6052) == null, "default suppliers and nonliving item");
+        for (Object key : defaults.keySet()) {
+            var type = (class_1299)key;
+            var attrs = class_5135.method_26873(type);
+            require(class_5135.method_26875(type) && attrs.method_27310(health) && attrs.method_26862(health) >= 1, "default health");
+        }
+        var pillager = class_5135.method_26873(class_1299.field_6105);
+        require(pillager.method_26864(health) == 24 && pillager.method_26864(follow) == 32 && pillager.method_26864(damage) == 5
+                && pillager.method_26864(speed) == (double)0.35F && class_1604.method_26919().method_26866().method_26864(health) == 24,
+                "pillager overrides and float precision");
+        require(class_5135.method_26873(class_1299.field_38095).method_26864(health) == 500 && class_5135.method_26873(class_1299.field_6108).method_26864(health) == 6
+                && class_5135.method_26873(class_1299.field_6097).method_26864(reach) == 4.5, "warden bat and player");
+        var b = class_5132.method_26861().method_26868(health, 6).method_26868(health, 12).method_26867(follow);
+        var origin = b.method_26866();
+        require(b.getField_23715() && origin.method_26864(health) == 12 && origin.field_23713.size() == 2, "last value wins");
+        rejects(UnsupportedOperationException.class, () -> origin.field_23713.clear());
+        rejects(IllegalArgumentException.class, () -> origin.method_26862(reach));
+        var id = class_2960.method_60654("test:bonus");
+        rejects(IllegalArgumentException.class, () -> origin.method_27308(health, id));
+        require(!origin.method_27309(health, id) && !origin.method_27309(reach, id) && origin.method_26863(x -> {}, reach) == null,
+                "missing attribute and modifier");
+        int[] updates = {0};
+        var a = origin.method_26863(x -> ++updates[0], health);
+        require(a.getField_23700() == health && a.method_6194() == 12 && !a.getField_23705() && updates[0] == 1, "copy and dirty");
+        a.method_6192(12);
+        var plus = new class_1322(id, 4, class_1322.class_1323.field_6328);
+        var base = new class_1322(class_2960.method_60654("test:base"), 0.5, class_1322.class_1323.field_6330);
+        var total = new class_1322(class_2960.method_60654("test:total"), 0.25, class_1322.class_1323.field_6331);
+        a.method_26837(plus); a.method_26835(total); a.method_55696(base); a.method_55696(base);
+        require(updates[0] == 4 && a.getField_23705() && a.method_6194() == 30 && a.getField_23706() == 30
+                && a.method_6195().size() == 3 && a.method_61435().equals(java.util.Set.of(plus)), "modifier order and cache");
+        rejects(IllegalArgumentException.class, () -> a.method_26835(plus));
+        var packed = a.method_71379();
+        require(packed.comp_4214() == health && packed.comp_4215() == 12 && packed.comp_4216().equals(List.of(plus))
+                && packed.getComp_4216() == packed.comp_4216(), "pack only permanent");
+        var map = new class_5131(origin);
+        require(map.method_26852(health) == 12 && map.method_26856(health) == 12 && map.getField_23709().isEmpty()
+                && !map.method_65115(reach) && map.method_45329(reach) == null, "lazy supplier reads");
+        map.method_71381(List.of(packed));
+        var h = map.method_45329(health);
+        var f = map.method_45329(follow);
+        require(map.method_26852(health) == 16 && map.method_45330(health, id) && map.method_45332(health, id) == 4
+                && map.method_60497().equals(java.util.Set.of(h)) && map.method_60498().equals(java.util.Set.of(h, f))
+                && map.method_26851().equals(List.of(h)) && map.method_71382().size() == 2, "packed copy and selective client sync");
+        h.method_6192(Double.NaN);
+        require(h.method_6194() == 1 && map.method_65115(health) && h.method_6194() == 16, "NaN and reset");
+        h.method_61163(new class_1322(id, 2048, class_1322.class_1323.field_6328));
+        require(h.method_6194() == 1024 && h.method_6200(id) && !h.method_6200(id) && h.method_61435().isEmpty(), "clamp and remove");
+        a.method_6203();
+        require(a.method_6194() == 12 && h.method_6194() == 12 && origin.method_26862(health) == 12, "independent copies");
+        var effect = new class_1291(class_4081.field_18271, 1).method_5566(health, id, 2, class_1322.class_1323.field_6328);
+        effect.method_5555(map, 1); effect.method_5555(map, 2);
+        require(map.method_26852(health) == 18 && h.method_61435().size() == 1, "effect replaces existing level");
+        var target = new class_5131(origin);
+        target.method_26846(map); effect.method_5562(map);
+        require(target.method_26852(health) == 18 && map.method_26852(health) == 12 && !map.method_45330(health, id), "effect removal isolation");
+        rejects(UnsupportedOperationException.class, () -> origin.method_26865(health).method_6192(13));
+        var weak = temporaryAttributes();
+        for (int i = 0; i < 12 && java.util.Arrays.stream(weak).anyMatch(r -> !r.refersTo(null)); ++i) System.gc();
+        for (var ref : weak) require(ref.refersTo(null), "attribute graph leaked");
+        require(map.getField_23709().get(health) == h && h.getField_23707() != null && b.getField_23714() != null, "live attribute slots");
+        class_7477.shadowBeePoi(); class_7477.shadowBeePoi();
+        for (var block : List.of(class_2246.field_20421, class_2246.field_20422)) {
+            var key = block == class_2246.field_20421 ? class_7477.field_39294 : class_7477.field_39293;
+            var holder = (class_6880) class_7923.field_41128.method_10223(key.method_29177()).orElseThrow();
+            var poi = (class_4158)holder.comp_349();
+            require(poi.comp_816() == 0 && poi.comp_817() == 1 && poi.comp_815().size() == 24, "vanilla bee POI");
+            for (Object state : class_7477.method_43988(block)) require(class_7477.method_43989((class_2680)state).orElseThrow() == holder, "bee POI index");
+        }
+    }
+
     private static void blockLifetime() {
         var shell = temporaryBlock(false);
         var complete = temporaryBlock(true);
@@ -1070,7 +1166,7 @@ public final class ShadowValuesProbe {
 
     public static void check() throws Exception {
         uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
-        spawnGroups(); identityMaps(); trackedData(); blockProperties(); blockItems(); blockLifetime(); effects();
+        spawnGroups(); identityMaps(); trackedData(); blockProperties(); blockItems(); blockLifetime(); effects(); attributes();
         network(); properties(); records(); placement(); loot(); blockTypes(); registration();
         System.out.println("[shadow-values] PASS checks=" + checked);
     }

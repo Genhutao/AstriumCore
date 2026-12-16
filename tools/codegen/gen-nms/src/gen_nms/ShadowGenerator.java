@@ -3327,7 +3327,9 @@ public final class ShadowGenerator {
             sb.append(pad).append("    public ").append(simple).append("() {\n");
             sb.append(pad).append("        super(").append(instanceBytes)
                     .append(parentIntReal ? ", true" : "").append(");\n");
-            if ("net/minecraft/class_3513".equals(targetName)) {
+            if ("net/minecraft/class_5132$class_5133".equals(targetName)) {
+                sb.append(pad).append("        setField_23714(this.field_23714 = com.google.common.collect.ImmutableMap.builder());\n");
+            } else if ("net/minecraft/class_3513".equals(targetName)) {
                 sb.append(pad).append("        ShadowIds.init(this, 16);\n");
             } else if ("net/minecraft/class_9227".equals(targetName)) {
                 sb.append(pad).append("        setField_49053(this.field_49053 = new it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<>());\n");
@@ -3460,6 +3462,8 @@ public final class ShadowGenerator {
                         }
                         case "net/minecraft/class_9329" -> sb.append(pad).append("        setField_49598(this.field_49598 = java.util.List.copyOf(arg0));\n");
                         case "net/minecraft/class_4481" -> sb.append(pad).append("        ShadowBlockItems.hive(this, null);\n");
+                        case "net/minecraft/class_1324", "net/minecraft/class_5131" -> sb.append(pad).append("        ShadowAttributes.init(this);\n");
+                        case "net/minecraft/class_5132" -> sb.append(pad).append("        setField_23713(this.field_23713);\n");
                         case "net/minecraft/class_1291", "net/minecraft/class_1289" -> {
                             sb.append(pad).append("        ShadowEffects.effect(this, arg0, arg1);\n");
                             if (spec.paramTypes.length == 3) sb.append(pad).append("        setField_49790(this.field_49790 = effect -> arg2);\n");
@@ -3850,7 +3854,16 @@ public final class ShadowGenerator {
                 sb.append(pad).append("    static { setField_").append(suffix).append("(field_").append(suffix).append("); }\n");
             }
         }
+        if (emitHierarchy && "net/minecraft/class_5135".equals(targetName)) {
+            // Fabric's mutable identity map must start with the server's actual 92 suppliers.
+            sb.append(pad).append("    static { setField_23730(field_23730 = ShadowAttributePlan.defaults()); }\n");
+        }
         if (emitHierarchy && "net/minecraft/class_7477".equals(targetName)) {
+            sb.append(pad).append("    public static synchronized void shadowBeePoi() {\n");
+            sb.append(pad).append("        var registry = class_7923.getField_41128();\n");
+            sb.append(pad).append("        if (registry.method_10223(field_39293.method_29177()).isEmpty()) method_43993(registry, field_39293, method_43988(class_2246.field_20422), 0, 1);\n");
+            sb.append(pad).append("        if (registry.method_10223(field_39294.method_29177()).isEmpty()) method_43993(registry, field_39294, method_43988(class_2246.field_20421), 0, 1);\n");
+            sb.append(pad).append("    }\n");
             // Some intermediary jars retain the named @Invoker selector. Keep the
             // exact named descriptor as a forwarder to the mapped implementation.
             sb.append(pad).append("    public static void registerBlockStates(class_6880 holder, java.util.Set states) { method_43990(holder, states); }\n");
@@ -4252,7 +4265,11 @@ public final class ShadowGenerator {
         boolean mirror = !f.isStatic && switch (c.name(ns) + "." + fname) {
             case "net/minecraft/class_2248.field_10646", "net/minecraft/class_2248.field_10647",
                     "net/minecraft/class_2689.field_12317", "net/minecraft/class_2689.field_12315",
-                    "net/minecraft/class_2688.field_24739" -> true;
+                    "net/minecraft/class_2688.field_24739",
+                    // Builder / AttributeMap -> instances -> onDirty -> owner are also Java cycles.
+                    "net/minecraft/class_5132$class_5133.field_23714", "net/minecraft/class_1324.field_23707",
+                    "net/minecraft/class_5131.field_23709", "net/minecraft/class_5131.field_51889",
+                    "net/minecraft/class_5131.field_51890" -> true;
             default -> false;
         };
         if (hasGetter) {
@@ -6016,6 +6033,7 @@ public final class ShadowGenerator {
                 || "net/minecraft/world/effect/MobEffect$AttributeTemplate".equals(cn)
                 || "net/minecraft/world/entity/npc/villager/VillagerProfession".equals(cn)
                 || "net/minecraft/world/effect/MobEffectInstance$Details".equals(cn)
+                || "net/minecraft/world/entity/ai/attributes/AttributeInstance$Packed".equals(cn)
                 || "net/minecraft/world/entity/ai/attributes/AttributeModifier".equals(cn)
                 || "net/minecraft/network/syncher/EntityDataAccessor".equals(cn)
                 || "net/minecraft/world/item/ProjectileItem$DispenseConfig".equals(cn)

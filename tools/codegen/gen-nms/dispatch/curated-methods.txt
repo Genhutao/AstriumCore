@@ -1415,13 +1415,8 @@ net/minecraft/server/packs/PackType#getDirectory:()Ljava/lang/String;	java_nativ
 net/minecraft/util/valueproviders/IntProvider#codec:(II)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.INT
 
 # ============================================================================
-#  group: java_native: round4n attributes builder / map color / int providers / compound put-get
+#  group: java_native: round4n map color / int providers / compound put-get
 # ============================================================================
-# LivingEntity/Mob/Monster create*Attributes -> real AttributeSupplier.Builder shell
-# (individual attribute modifiers added via Builder.add are not tracked).
-net/minecraft/world/entity/LivingEntity#createLivingAttributes:()Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	stmts:return new net.minecraft.class_5132.class_5133();
-net/minecraft/world/entity/Mob#createMobAttributes:()Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	stmts:return new net.minecraft.class_5132.class_5133();
-net/minecraft/world/entity/monster/Monster#createMonsterAttributes:()Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	stmts:return new net.minecraft.class_5132.class_5133();
 # BlockBehaviour.defaultMapColor -> real MapColor shell (properties map color not tracked).
 net/minecraft/world/level/block/state/BlockBehaviour#defaultMapColor:()Lnet/minecraft/world/level/material/MapColor;	java_native	stmts:return new net.minecraft.class_3620();
 # ConstantInt.of(int) / UniformInt.of(int,int) -> real IntProvider shells with stored bounds/value.
@@ -1432,11 +1427,8 @@ net/minecraft/nbt/CompoundTag#put:(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lne
 net/minecraft/nbt/CompoundTag#get:(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;	java_native	stmts:return (net.minecraft.class_2520) (this.field_11515 == null ? null : this.field_11515.get(arg0));
 
 # ============================================================================
-#  group: java_native: round4o attribute builder add / attribute syncable / tag compound / block codec
+#  group: java_native: round4o attribute syncable / tag compound / block codec
 # ============================================================================
-# AttributeSupplier.Builder.add -> this (modifiers not tracked; builder shell returned).
-net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#add:(Lnet/minecraft/core/Holder;D)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	expr:this
-net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#add:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	expr:this
 # Mutable sculk frequency table: vanilla and Fabric use the same ResourceKey identities.
 net/minecraft/world/level/gameevent/GameEvent#notificationRadius:()I	java_native	expr:this.comp_2193
 net/minecraft/world/level/gameevent/GameEvent#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_5712 e && this.comp_2193 == e.comp_2193
@@ -1466,9 +1458,8 @@ net/minecraft/world/level/block/state/BlockBehaviour#codec:()Lcom/mojang/seriali
 net/minecraft/world/level/block/state/BlockBehaviour#propertiesCodec:()Lcom/mojang/serialization/codecs/RecordCodecBuilder;	java_native	expr:null
 
 # ============================================================================
-#  group: java_native: round4p attribute supplier build / compound keySet
+#  group: java_native: round4p compound keySet
 # ============================================================================
-net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#build:()Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier;	java_native	stmts:return new net.minecraft.class_5132();
 net/minecraft/nbt/CompoundTag#keySet:()Ljava/util/Set;	java_native	stmts:return this.field_11515 == null ? java.util.Set.of() : new java.util.HashSet(this.field_11515.keySet());
 
 # TagKey record accessors: registry()/location() read the ctor-assigned plain fields (set by
@@ -2285,3 +2276,66 @@ net/minecraft/world/entity/npc/villager/VillagerProfession#workSound:()Lnet/mine
 net/minecraft/world/entity/npc/villager/VillagerProfession#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || arg0 instanceof net.minecraft.class_3852 other && java.util.Objects.equals(this.comp_818, other.comp_818) && java.util.Objects.equals(this.comp_819, other.comp_819) && java.util.Objects.equals(this.comp_820, other.comp_820) && java.util.Objects.equals(this.comp_821, other.comp_821) && java.util.Objects.equals(this.comp_822, other.comp_822) && java.util.Objects.equals(this.comp_823, other.comp_823)
 net/minecraft/world/entity/npc/villager/VillagerProfession#hashCode:()I	java_native	expr:31 * (31 * (31 * (31 * (31 * (java.util.Objects.hashCode(this.comp_818)) + java.util.Objects.hashCode(this.comp_819)) + java.util.Objects.hashCode(this.comp_820)) + java.util.Objects.hashCode(this.comp_821)) + java.util.Objects.hashCode(this.comp_822)) + java.util.Objects.hashCode(this.comp_823)
 net/minecraft/world/entity/npc/villager/VillagerProfession#toString:()Ljava/lang/String;	java_native	expr:"VillagerProfession[name=" + this.comp_818 + ", heldJobSite=" + this.comp_819 + ", acquirableJobSite=" + this.comp_820 + ", requestedItems=" + this.comp_821 + ", secondaryPoi=" + this.comp_822 + ", workSound=" + this.comp_823 + "]"
+
+# Entity defaults and attributes. The 80 inherited factory bodies come from attribute_plan.py.
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#builder:()Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	expr:new net.minecraft.class_5132.class_5133()
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#createInstance:(Ljava/util/function/Consumer;Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;	java_native	expr:net.minecraft.ShadowAttributes.copy(this, arg0, arg1)
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#getValue:(Lnet/minecraft/core/Holder;)D	java_native	expr:this.method_26865(arg0).method_6194()
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#getBaseValue:(Lnet/minecraft/core/Holder;)D	java_native	expr:this.method_26865(arg0).method_6201()
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#getAttributeInstance:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;	java_native	expr:net.minecraft.ShadowAttributes.require(this, arg0)
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#getModifierValue:(Lnet/minecraft/core/Holder;Lnet/minecraft/resources/Identifier;)D	java_native	expr:net.minecraft.ShadowAttributes.amount(this, arg0, arg1)
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#hasModifier:(Lnet/minecraft/core/Holder;Lnet/minecraft/resources/Identifier;)Z	java_native	expr:this.method_27310(arg0) && this.method_26865(arg0).method_6196(arg1)
+net/minecraft/world/entity/ai/attributes/AttributeSupplier#hasAttribute:(Lnet/minecraft/core/Holder;)Z	java_native	expr:this.field_23713.containsKey(arg0)
+net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#build:()Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier;	java_native	stmts:this.setField_23715(this.field_23715 = true); return new net.minecraft.class_5132(this.field_23714.buildKeepingLast());
+net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#add:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	stmts:this.method_26870(arg0); return this;
+net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#add:(Lnet/minecraft/core/Holder;D)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	stmts:this.method_26870(arg0).method_6192(arg1); return this;
+net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#create:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;	java_native	expr:net.minecraft.ShadowAttributes.create(this, arg0)
+net/minecraft/world/entity/ai/attributes/DefaultAttributes#getSupplier:(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier;	java_native	expr:(net.minecraft.class_5132) net.minecraft.class_5135.field_23730.get(arg0)
+net/minecraft/world/entity/ai/attributes/DefaultAttributes#hasSupplier:(Lnet/minecraft/world/entity/EntityType;)Z	java_native	expr:net.minecraft.class_5135.field_23730.containsKey(arg0)
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getAttribute:()Lnet/minecraft/core/Holder;	java_native	expr:this.field_23700
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getBaseValue:()D	java_native	expr:this.field_23704
+net/minecraft/world/entity/ai/attributes/AttributeInstance#setBaseValue:(D)V	java_native	stmts:if (arg0 != this.field_23704) { this.setField_23704(this.field_23704 = arg0); this.method_26838(); };
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getModifier:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;	java_native	expr:(net.minecraft.class_1322) this.field_23702.get(arg0)
+net/minecraft/world/entity/ai/attributes/AttributeInstance#hasModifier:(Lnet/minecraft/resources/Identifier;)Z	java_native	expr:this.field_23702.get(arg0) != null
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getModifiers:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;)Ljava/util/Map;	java_native	expr:net.minecraft.ShadowAttributes.group(this, arg0)
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getModifiersOrEmpty:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;)Ljava/util/Collection;	java_native	expr:((java.util.Map) this.field_23701.getOrDefault(arg0, java.util.Map.of())).values()
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getModifiers:()Ljava/util/Set;	java_native	expr:com.google.common.collect.ImmutableSet.copyOf(this.field_23702.values())
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getPermanentModifiers:()Ljava/util/Set;	java_native	expr:com.google.common.collect.ImmutableSet.copyOf(this.field_23703.values())
+net/minecraft/world/entity/ai/attributes/AttributeInstance#addModifier:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V	java_native	stmts:net.minecraft.ShadowAttributes.add(this, arg0, false);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#addTransientModifier:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V	java_native	stmts:this.method_6197(arg0);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#addOrUpdateTransientModifier:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V	java_native	stmts:net.minecraft.ShadowAttributes.add(this, arg0, true);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#addPermanentModifier:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V	java_native	stmts:this.method_6197(arg0); this.field_23703.put(arg0.comp_2447, arg0);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#addOrReplacePermanentModifier:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V	java_native	stmts:this.method_6200(arg0.comp_2447); this.method_26837(arg0);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#addPermanentModifiers:(Ljava/util/Collection;)V	java_native	stmts:for (Object m : arg0) this.method_26837((net.minecraft.class_1322) m);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#removeModifier:(Lnet/minecraft/resources/Identifier;)Z	java_native	expr:net.minecraft.ShadowAttributes.remove(this, arg0)
+net/minecraft/world/entity/ai/attributes/AttributeInstance#removeModifier:(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V	java_native	stmts:this.method_6200(arg0.comp_2447);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#removeModifiers:()V	java_native	stmts:for (Object m : this.method_6195()) this.method_6202((net.minecraft.class_1322) m);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#setDirty:()V	java_native	stmts:this.setField_23705(this.field_23705 = true); this.field_23707.accept(this);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#calculateValue:()D	java_native	expr:net.minecraft.ShadowAttributes.calculate(this)
+net/minecraft/world/entity/ai/attributes/AttributeInstance#getValue:()D	java_native	stmts:if (this.field_23705) { this.setField_23706(this.field_23706 = this.method_26840()); this.setField_23705(this.field_23705 = false); } return this.field_23706;
+net/minecraft/world/entity/ai/attributes/AttributeInstance#replaceFrom:(Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;)V	java_native	stmts:net.minecraft.ShadowAttributes.replace(this, arg0);
+net/minecraft/world/entity/ai/attributes/AttributeInstance#pack:()Lnet/minecraft/world/entity/ai/attributes/AttributeInstance$Packed;	java_native	expr:new net.minecraft.class_1324.class_11345(this.field_23700, this.field_23704, java.util.List.copyOf(this.field_23703.values()))
+net/minecraft/world/entity/ai/attributes/AttributeInstance#apply:(Lnet/minecraft/world/entity/ai/attributes/AttributeInstance$Packed;)V	java_native	stmts:net.minecraft.ShadowAttributes.apply(this, arg0);
+net/minecraft/world/entity/ai/attributes/AttributeInstance$Packed#attribute:()Lnet/minecraft/core/Holder;	java_native	expr:this.comp_4214
+net/minecraft/world/entity/ai/attributes/AttributeInstance$Packed#baseValue:()D	java_native	expr:this.comp_4215
+net/minecraft/world/entity/ai/attributes/AttributeInstance$Packed#modifiers:()Ljava/util/List;	java_native	expr:this.comp_4216
+net/minecraft/world/entity/ai/attributes/AttributeMap#getAttributesToSync:()Ljava/util/Set;	java_native	expr:this.field_51889
+net/minecraft/world/entity/ai/attributes/AttributeMap#getAttributesToUpdate:()Ljava/util/Set;	java_native	expr:this.field_51890
+net/minecraft/world/entity/ai/attributes/AttributeMap#onAttributeModified:(Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;)V	java_native	stmts:this.field_51890.add(arg0); if (net.minecraft.ShadowAttributes.type(arg0.method_6198()).method_6168()) this.field_51889.add(arg0);
+net/minecraft/world/entity/ai/attributes/AttributeMap#getInstance:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;	java_native	expr:net.minecraft.ShadowAttributes.instance(this, arg0)
+net/minecraft/world/entity/ai/attributes/AttributeMap#hasAttribute:(Lnet/minecraft/core/Holder;)Z	java_native	expr:this.field_23709.get(arg0) != null || this.field_23711.method_27310(arg0)
+net/minecraft/world/entity/ai/attributes/AttributeMap#hasModifier:(Lnet/minecraft/core/Holder;Lnet/minecraft/resources/Identifier;)Z	java_native	stmts:var a = (net.minecraft.class_1324) this.field_23709.get(arg0); return a != null ? a.method_6196(arg1) : this.field_23711.method_27309(arg0, arg1);
+net/minecraft/world/entity/ai/attributes/AttributeMap#getModifierValue:(Lnet/minecraft/core/Holder;Lnet/minecraft/resources/Identifier;)D	java_native	stmts:var a = (net.minecraft.class_1324) this.field_23709.get(arg0); return a != null ? a.method_6199(arg1).comp_2449 : this.field_23711.method_27308(arg0, arg1);
+net/minecraft/world/entity/ai/attributes/AttributeMap#getValue:(Lnet/minecraft/core/Holder;)D	java_native	stmts:var a = (net.minecraft.class_1324) this.field_23709.get(arg0); return a != null ? a.method_6194() : this.field_23711.method_26862(arg0);
+net/minecraft/world/entity/ai/attributes/AttributeMap#getBaseValue:(Lnet/minecraft/core/Holder;)D	java_native	stmts:var a = (net.minecraft.class_1324) this.field_23709.get(arg0); return a != null ? a.method_6201() : this.field_23711.method_26864(arg0);
+net/minecraft/world/entity/ai/attributes/AttributeMap#resetBaseValue:(Lnet/minecraft/core/Holder;)Z	java_native	expr:net.minecraft.ShadowAttributes.reset(this, arg0)
+net/minecraft/world/entity/ai/attributes/AttributeMap#addTransientAttributeModifiers:(Lcom/google/common/collect/Multimap;)V	java_native	stmts:net.minecraft.ShadowAttributes.modifiers(this, arg0, true);
+net/minecraft/world/entity/ai/attributes/AttributeMap#removeAttributeModifiers:(Lcom/google/common/collect/Multimap;)V	java_native	stmts:net.minecraft.ShadowAttributes.modifiers(this, arg0, false);
+net/minecraft/world/entity/ai/attributes/AttributeMap#getSyncableAttributes:()Ljava/util/Collection;	java_native	expr:net.minecraft.ShadowAttributes.syncable(this)
+net/minecraft/world/entity/ai/attributes/AttributeMap#apply:(Ljava/util/List;)V	java_native	stmts:net.minecraft.ShadowAttributes.apply(this, arg0);
+net/minecraft/world/entity/ai/attributes/AttributeMap#pack:()Ljava/util/List;	java_native	expr:net.minecraft.ShadowAttributes.pack(this)
+net/minecraft/world/entity/ai/attributes/AttributeMap#assignAllValues:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;)V	java_native	stmts:net.minecraft.ShadowAttributes.assign(this, arg0, net.minecraft.class_1324::method_26831);
+net/minecraft/world/entity/ai/attributes/AttributeMap#assignBaseValues:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;)V	java_native	stmts:net.minecraft.ShadowAttributes.assign(this, arg0, (dest, source) -> dest.method_6192(source.method_6201()));
+net/minecraft/world/entity/ai/attributes/AttributeMap#assignPermanentModifiers:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;)V	java_native	stmts:net.minecraft.ShadowAttributes.assign(this, arg0, (dest, source) -> dest.method_61434(source.method_61435()));
+net/minecraft/world/effect/MobEffect#removeAttributeModifiers:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;)V	java_native	stmts:net.minecraft.ShadowAttributes.effect(this, arg0, 0, false);
+net/minecraft/world/effect/MobEffect#addAttributeModifiers:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;I)V	java_native	stmts:net.minecraft.ShadowAttributes.effect(this, arg0, arg1, true);

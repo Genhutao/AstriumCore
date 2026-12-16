@@ -105,6 +105,33 @@ public final class Groups {
         System.out.println("[spawn-groups] effects=3 potions=6 reach=" + amount + "/" + (amount*2)
                 + " seconds=" + secondsReach + "/" + secondsGlide);
     }
+    static void attributes() {
+        var suppliers = new java.util.HashSet<class_5132>();
+        for (String name : new String[]{"barnacle", "crab", "glare", "iceologer", "illusioner", "mauler", "moobloom",
+                "penguin", "rascal", "tuff_golem", "wildfire"}) {
+            var type = (class_1299)class_7923.field_41177.method_17966(key(name)).orElseThrow();
+            var a = class_5135.method_26873(type);
+            require(a != null && class_5135.method_26875(type) && suppliers.add(a) && a.method_26862(class_5134.field_23716) > 0,
+                    "missing registered supplier " + name);
+            if (name.equals("crab")) require(a.field_23713.size() == 23 && a.method_26864(class_5134.field_23716) == 12.0
+                    && a.method_26864(class_5134.field_23719) == (double)0.225F && a.method_26864(class_5134.field_23721) == 2.0
+                    && a.method_26864(class_5134.field_47761) == 0 && a.method_26864(class_5134.field_52450) == 10
+                    && a.method_26864(class_5134.field_23717) == 16, "crab inherited and overridden values");
+        }
+        var ice = (class_1299)class_7923.field_41177.method_17966(key("ice_chunk")).orElseThrow();
+        require(!class_5135.method_26875(ice) && class_5135.field_23730.size() == 103, "nonliving chunk or vanilla suppliers");
+        var map = new class_5131(class_5135.method_26873(class_1299.field_6097));
+        var effect = (class_1291)class_7923.field_41174.method_17966(key("reach")).orElseThrow();
+        var range = class_5134.field_47758;
+        require(map.method_26852(range) == 4.5, "vanilla player reach");
+        effect.method_5555(map, 0);
+        require(map.method_26852(range) == 5.5, "normal reach");
+        effect.method_5555(map, 1);
+        require(map.method_26852(range) == 6.5 && map.method_45329(range).method_61435().size() == 1, "strong reach");
+        effect.method_5562(map);
+        require(map.method_26852(range) == 4.5 && map.method_45329(range).method_6195().isEmpty(), "restored reach");
+        System.out.println("[spawn-groups] attributes=92+11 crab=23 ice=0 reach=4.5/5.5/6.5/4.5");
+    }
     static void profession() {
         var job = (class_3852)class_7923.field_41195.method_17966(key("beekeeper")).orElseThrow();
         require(job.comp_818() != null && job.comp_818() == job.getComp_818() && job.comp_819() != null && job.comp_820() != null
@@ -141,6 +168,7 @@ public final class Groups {
         hives();
         effects();
         profession();
+        attributes();
         groups[8] = null;
         require(class_1311.values()[8] != null && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(10)).error().isPresent()
                 && codec.parse(JsonOps.INSTANCE, new JsonPrimitive("friendsandfoes:missing")).error().isPresent(), "bounds");
@@ -203,6 +231,7 @@ def main():
             or 'AddCustomSpawnGroupMixin' not in text or '[spawn-groups] PASS vanilla=8 extra=2' not in text
             or failed - {'friendsandfoes'} or not re.search(r'^\[mod\] summary .* jar-errors=0 ', text, re.M)
             or '[spawn-groups] effects=3 potions=6 reach=1/2 seconds=180/180' not in text
+            or '[spawn-groups] attributes=92+11 crab=23 ice=0 reach=4.5/5.5/6.5/4.5' not in text
             or '[spawn-groups] profession=beekeeper requested=honeycomb secondary=0' not in text
             or not 0 <= entry < observed < text.find('[mod] init id=groups-check ')
             or (root and 'crab=12 indexed=264' not in text)
