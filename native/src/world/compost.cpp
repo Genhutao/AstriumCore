@@ -18,6 +18,7 @@
 #include <optional>
 #include <random>
 #include <unordered_set>
+#include <utility>
 
 namespace mc::compost {
 namespace {
@@ -156,6 +157,23 @@ void observe_full(mc_chunk_store* store, Position pos) {
     std::lock_guard guard(mutex);
     if (store && store == active_store && mc_store_get(store, pos.x, pos.y, pos.z) == base_state() + 7)
         deadlines.try_emplace(pos, now + kDelay);
+}
+
+void schedule_hopper_fills(mc_chunk_store* store, HopperFills& fills) {
+    if (fills.empty()) return;
+    std::lock_guard guard(mutex);
+    if (store != active_store) return;
+    // 本刻 worldplay 已推进 now。新填满的桶重算截止刻，不沿用同坐标旧桶的剩余时间。
+    // CAS 之后只移动已分配的 map 节点，不在提交后分配定时记录。
+    for (auto it = fills.begin(); it != fills.end();) {
+        const auto pos = it->first;
+        if (mc_store_get(store, pos.x, pos.y, pos.z) != base_state() + 7) {
+            it = fills.erase(it);
+            continue;
+        }
+        auto node = fills.extract(it++);
+        deadlines.insert(std::move(node)).position->second = now + kDelay;
+    }
 }
 
 void tick(mc_chunk_store* store, std::uint64_t tick_index) {

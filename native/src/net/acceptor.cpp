@@ -1505,6 +1505,9 @@ jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
             const auto edits = std::span(*request->slot_edits).first(request->slot_edit_count);
             const auto status = chest.layout.kind != mc::containers::Kind::none
                 ? mc::containers::commit_chest(request->store, chest, edits)
+                : request->view->storage.kind == mc::containers::Kind::hopper
+                ? mc::containers::commit_hopper_menu(request->store, request->position,
+                                                     request->view->storage, edits)
                 : mc::containers::commit(request->store, request->position,
                                          request->view->storage.revision, edits);
             if (status != mc::containers::Status::ok) return JNI_FALSE;
@@ -11168,14 +11171,14 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
             runtime.stored_window_revision = contents.storage.revision;
             publish_furnace_window(runtime, window_id, use.x, use.y, use.z, 1);
         } else if (window_kind == kOpenWindowBrewing || window_kind == kOpenWindowHopper || window_kind == kOpenWindowDispenser) {
-            // 与箱子/熔炉共用 stored-window 事务：连接循环按 block_generation 变化
+            // 与箱子/熔炉共用 stored-window 事务：连接循环按 menu_generation 变化
             // 重同步（hoppers tick 改槽后 GUI 生效），点击提交回 BE。
             runtime.stored_window_kind = hopper_dispenser_kind;
             if (window_kind == kOpenWindowBrewing) {
                 std::copy_n(contents.storage.slots.begin(), BREWING_SLOT_COUNT, runtime.brewing_slots.begin());
             }
             runtime.stored_window_incarnation = contents.storage.incarnation;
-            runtime.stored_window_revision = contents.storage.revision;
+            runtime.stored_window_revision = contents.storage.menu_revision();
         } else if (window_kind == kOpenWindowCrafting) {
             runtime.stored_crafting_window = true;
             runtime.crafting_window = contents;
@@ -12228,7 +12231,7 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
     }
     const bool chest = runtime.open_window_kind == kOpenWindowChest;
     if (!click && (chest ? mc::containers::chest_current(store, runtime.chest_binding)
-                         : mc::containers::block_generation(store, pos) == runtime.stored_window_revision)) {
+                         : mc::containers::menu_generation(store, pos) == runtime.stored_window_revision)) {
         return true;
     }
     StoredWindow contents;
@@ -12266,12 +12269,14 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
         // 箱子 stateId 只证明客户端收过本连接的帧。其他人写任一半后，在
         // 本连接轮询刷新前到达的旧点击也必须拒绝，不能对新槽内容重新解释。
         const bool stale_chest = chest && contents.chest.revisions != runtime.chest_binding.revisions;
+        const bool stale_hopper = runtime.open_window_kind == kOpenWindowHopper &&
+            contents.storage.menu_revision() != runtime.stored_window_revision;
         const bool committed = (chest ||
                                 runtime.open_window_kind == kOpenWindowFurnace ||
                                 runtime.open_window_kind == kOpenWindowBrewing ||
                                 runtime.open_window_kind == kOpenWindowHopper ||
                                 runtime.open_window_kind == kOpenWindowDispenser) &&
-            !stale_chest && !slots_changed && click->state_id == runtime.window_state_id &&
+            !stale_chest && !stale_hopper && !slots_changed && click->state_id == runtime.window_state_id &&
             refresh_runtime_gamemode(runtime, runtime.slot->conn_index) != 3 &&
             click->mode >= 0 && click->mode <= 2 &&
             apply_menu_click(runtime.slot->entity_id, *click, prepared, &contents, store, pos,
@@ -12290,11 +12295,11 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
                         runtime.open_window_id, click->slot, click->mode,
                         runtime.menu_cursor.count, click->state_id,
                         runtime.window_state_id,
-                        static_cast<unsigned long long>(contents.storage.revision),
+                        static_cast<unsigned long long>(contents.storage.menu_revision()),
                         static_cast<unsigned long long>(runtime.stored_window_revision));
         }
         if (chest ? !mc::containers::chest_current(store, contents.chest)
-                  : mc::containers::block_generation(store, pos) != contents.storage.revision) {
+                  : mc::containers::menu_generation(store, pos) != contents.storage.menu_revision()) {
             contents = {};
             if (!read() || !encode_stored_window(contents)) return close_stored_window(runtime);
         }
@@ -12307,7 +12312,7 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
                               contents, inventory, &runtime.menu_cursor)) return close_stored_window(runtime);
     if (!play_slot_send_frame(runtime.slot, frame)) return false;
     runtime.window_state_id = state;
-    runtime.stored_window_revision = contents.storage.revision;
+    runtime.stored_window_revision = contents.storage.menu_revision();
     if (chest) runtime.chest_binding = contents.chest;
     if (brewing) std::copy_n(contents.storage.slots.begin(), BREWING_SLOT_COUNT, runtime.brewing_slots.begin());
     if (runtime.open_window_kind == kOpenWindowFurnace) {
@@ -13756,6 +13761,8 @@ bool handle_composter(PlayRuntime& runtime, mc_chunk_store* store, const PlayUse
         const int held = inventory_held_slot();
         if (held < 0 || held > 8) return correct();
         const int item = inventory_network_item_id(held);
+        // 空手点到已被漏斗或另一玩家取空的桶也必须确认预测序号，回送最新桶状态。
+        if (item <= 0) return correct();
         const auto probability = mc::compost::chance(item);
         if (probability == 0.0F) return false; // PASS：非堆肥料仍可正常放置。
         if (level == 7) {
@@ -16304,8 +16311,14 @@ static void play_container_tick() {
     if (mc::containers::tick_containers(store, changes) <= 0) return;
     for (const auto& change : changes) {
         if (change.block_changed) {
-            // 发射器放置方块（独立坐标）：0x08 + 方块更新引擎 + 红石观察者/QC 通知。
+            // 漏斗投料和玩家共用事件 1500；概率未中也有音效，但没有方块/红石变化。
             const auto& p = change.block_position;
+            const int level = mc::compost::level(change.block_old_state);
+            if (level >= 0 && level < 7) {
+                const bool raised = change.block_new_state != change.block_old_state;
+                broadcast_compost_attempt(p, raised);
+                if (!raised) continue;
+            }
             (void)mc_world_updates_notify(p.x, p.y, p.z, change.block_old_state,
                                           change.block_new_state);
             mc_redstone_on_world_change(p.x, p.y, p.z, change.block_old_state,

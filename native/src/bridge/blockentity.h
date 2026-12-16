@@ -138,6 +138,12 @@ struct Snapshot {
     // 容器第二轮（task-193）：brewing_stand 计时（NBT BrewTime / Fuel）。
     int brew_time = 0;          // 剩余酿造 tick（400gt/次；0 = 未在酿造）
     int brew_fuel = 0;          // 剩余可酿造次数（烈焰粉每次充能 20）
+    // A hopper's private cooldown is persisted, but not part of its menu. The incarnation
+    // is the first unique token; every slot mutation (including A -> B -> A) replaces it.
+    Revision slot_revision = 0;
+    Revision menu_revision() const noexcept {
+        return kind == Kind::hopper ? (slot_revision ? slot_revision : incarnation) : revision;
+    }
 };
 
 // One furnace tick result (after state), emitted by tick_furnaces() for network
@@ -161,8 +167,8 @@ int tick_furnaces(mc_chunk_store* store, std::vector<FurnaceTickChange>& out);
 //  * slots_changed: BE 槽位发生变化（宿主据此通知相邻比较器刷新模拟输出）。
 //  * state_changed: 本 BE 的方块状态发生变化（hopper enabled / dispenser triggered），
 //    block_state 为写回后的状态；宿主广播 0x08。
-//  * block_changed: 发射器放置方块产生的**另一坐标**方块变化（block_old/new_state）；
-//    宿主负责 0x08 广播 + 方块更新/红石通知。位置 = block_position。
+//  * block_changed: 发射器放置方块或漏斗操作堆肥桶，位置 = block_position。
+//    宿主负责 0x08 广播 + 方块更新/红石通知；堆肥投料未升层时同值只发 1500。
 struct ContainerTickChange {
     Position position{};
     Kind kind = Kind::none;
@@ -253,6 +259,9 @@ bool preview_chest_action(const mc_chunk_store* store, Position position, std::u
 // This tracks managed block transitions and container edits. Ordinary state-only ABA is
 // outside this witness. The final commit also checks the expected block state.
 Revision block_generation(const mc_chunk_store* store, Position position);
+Revision menu_generation(const mc_chunk_store* store, Position position);
+Status commit_hopper_menu(const mc_chunk_store* store, Position position, const Snapshot& seen,
+                          std::span<const SlotEdit> slots);
 
 // Call after a positive event decision. Checks and publishes the block and its matching
 // container generation under one repository lock. A supplied zero generation requires an

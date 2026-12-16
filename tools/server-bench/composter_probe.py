@@ -230,6 +230,30 @@ def launch(out, phase, seconds, check):
             proc.wait()
 
 
+def prepare(host, fixture, prefix='play-'):
+    base = ROOT / 'build/compost-world'
+    base.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+    print(f'run={out}', flush=True)
+    dll = out / 'mcchajian_bridge.dll'
+    shutil.copy2(host, out / DEFAULT_HOST.name)
+    shutil.copy2(host.with_name(dll.name), dll)
+    for project in ('rt', 'demo'):
+        folder = Path('java') / project / 'build/classes'
+        shutil.copytree(ROOT / folder, out / folder)
+    (out / 'tools/codegen').mkdir(parents=True)
+    shutil.copy2(ROOT / 'tools/codegen/deps-cp.txt', out / 'tools/codegen')
+    for name in ('region', 'level.dat', 'data'):
+        src = fixture / name
+        if src.exists():
+            (shutil.copytree if src.is_dir() else shutil.copy2)(src, out / 'world' / name)
+    ops = [dict(uuid=str(uuid.UUID(bytes=offline_uuid(name))), name=name, level=4,
+                bypassesPlayerLimit=False) for name in ('ProbeA', 'ProbeB')]
+    (out / 'ops.json').write_text(json.dumps(ops), encoding='utf8')
+    lib = configure_ctypes(dll)
+    return out, lib
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', type=Path, default=DEFAULT_HOST)
@@ -238,26 +262,7 @@ def main():
     args = parser.parse_args()
     if not __debug__ or PROTOCOL != 774:
         parser.error('requires enabled assertions and protocol 774')
-    base = ROOT / 'build/compost-world'
-    base.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix='play-', dir=base))
-    print(f'run={out}', flush=True)
-    dll = out / 'mcchajian_bridge.dll'
-    shutil.copy2(args.host, out / DEFAULT_HOST.name)
-    shutil.copy2(args.host.with_name(dll.name), dll)
-    for project in ('rt', 'demo'):
-        folder = Path('java') / project / 'build/classes'
-        shutil.copytree(ROOT / folder, out / folder)
-    (out / 'tools/codegen').mkdir(parents=True)
-    shutil.copy2(ROOT / 'tools/codegen/deps-cp.txt', out / 'tools/codegen')
-    for name in ('region', 'level.dat', 'data'):
-        src = args.fixture / name
-        if src.exists():
-            (shutil.copytree if src.is_dir() else shutil.copy2)(src, out / 'world' / name)
-    ops = [dict(uuid=str(uuid.UUID(bytes=offline_uuid(name))), name=name, level=4,
-                bypassesPlayerLimit=False) for name in ('ProbeA', 'ProbeB')]
-    (out / 'ops.json').write_text(json.dumps(ops), encoding='utf8')
-    lib = configure_ctypes(dll)
+    out, lib = prepare(args.host, args.fixture)
     levels = [state(lib, 'composter', level=i) for i in range(9)]
     assert levels == list(range(levels[0], levels[0] + 9))
     comp = [state(lib, 'comparator', facing='north', mode='compare', powered=p) for p in ('false', 'true')]

@@ -30,6 +30,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,7 @@
 #include "../world/furnace_data.h"
 #include "../world/furnace_rules.h"
 #include "../world/brewing_rules.h"
+#include "../world/compost.h"
 
 // 数据表：无参 BlockState.canBeReplaced()（native/gen/block_replaceable.gen.cpp）。
 extern "C" int mc_reg_gen_state_replaceable(std::uint32_t state);
@@ -979,6 +981,7 @@ Status update_entity(const Edit& edit, Entry& next) {
     for (const auto& update : edit.slots) next.snapshot.slots[update.slot] = update.after;
     if (!mc_nbt::serialize_to(entity.get(), next.entity)) return Status::unreadable;
     next.snapshot.revision = next_revision++;
+    if (changed_slots) next.snapshot.slot_revision = next.snapshot.revision;
     next.changed = true;
     return Status::ok;
 }
@@ -1201,6 +1204,24 @@ Kind kind_of_state(std::uint32_t state) {
         if (type.index >= 0 && block == static_cast<std::uint32_t>(type.index)) return type.kind;
     }
     return Kind::none;
+}
+
+Revision menu_generation(const mc_chunk_store* store, Position pos) {
+    std::lock_guard guard(repository_mutex);
+    const Entry* entry = find_entry(store, pos);
+    return entry ? entry->snapshot.menu_revision() : 0;
+}
+
+Status commit_hopper_menu(const mc_chunk_store* store, Position pos, const Snapshot& seen,
+                          std::span<const SlotEdit> slots) {
+    std::lock_guard guard(repository_mutex);
+    const Entry* current = find_entry(store, pos);
+    if (!current || !seen.incarnation || seen.kind != Kind::hopper ||
+        current->snapshot.kind != Kind::hopper || current->snapshot.incarnation != seen.incarnation ||
+        current->snapshot.menu_revision() != seen.menu_revision()) return Status::stale;
+    // Keep the current TransferCooldown, never restore the value seen before JNI validation.
+    const Edit edit{pos, current->snapshot.revision, slots};
+    return commit_many_locked(store, std::span(&edit, 1));
 }
 
 Revision block_generation(const mc_chunk_store* store, Position pos) {
@@ -1597,6 +1618,88 @@ void emit_entry_change(std::vector<ContainerTickChange>& out, const Entry& entry
     out.push_back(std::move(change));
 }
 
+constexpr int kHopperCooldown = 8;
+
+// 一刻可先推再拉（例如箱子→漏斗→堆肥桶）。每一程都提交两端，后一次失败不能
+// 撤销已提交的投料，也不能把已推入箱子的物品留在漏斗内。
+bool transfer_container_locked(mc_chunk_store* store, Position hopper_pos, Entry& hopper,
+                               Position other_pos, Entry& other, bool push, int dy) {
+    auto& source = push ? hopper : other;
+    auto& dest = push ? other : hopper;
+    int from[kMaxSlots], to[kMaxSlots];
+    const int n = source_slots_for(source.snapshot, from);
+    const int m = dest_slots_for(dest.snapshot.kind, dy, to);
+    Snapshot dst = dest.snapshot;
+    for (int i = 0; i < n; ++i) {
+        const int s = from[i];
+        if (s < 0 || s >= source.snapshot.slot_count) continue;
+        const auto& stack = source.snapshot.slots[s];
+        if (stack.count <= 0) continue;
+        const int d = insert_one_stack(dst, to, m, stack.id, stack.payload);
+        if (d < 0) continue;
+        SlotEdit remove{s, stack};
+        decrement_slot(remove.after);
+        const SlotEdit add{d, std::move(dst.slots[d])};
+        const Edit edits[]{
+            {hopper_pos, hopper.snapshot.revision, {push ? &remove : &add, 1}, nullptr, &kHopperCooldown},
+            {other_pos, other.snapshot.revision, {push ? &add : &remove, 1}}};
+        return commit_many_locked(store, edits) == Status::ok;
+    }
+    return false;
+}
+
+// 堆肥桶是按面提供槽位的方块，不是持久 BE。先编码漏斗（含冷却）并预留定时和
+// 通知记录；只有桶状态 CAS 成功才无抛出地发布漏斗。存档在同一把仓库锁下拍快照。
+bool transfer_compost_locked(mc_chunk_store* store, Position hopper_pos, Entry& hopper,
+                             Position bin, std::uint32_t before, bool push,
+                             compost::HopperFills& fills, std::vector<ContainerTickChange>& out) {
+    const int current = compost::level(before);
+    if (push ? (current < 0 || current >= 7) : current != 8) return false;
+    SlotEdit slot{-1, {}};
+    auto after = before;
+    if (push) {
+        for (int i = 0; i < hopper.snapshot.slot_count; ++i) {
+            const auto& stack = hopper.snapshot.slots[i];
+            if (stack.count <= 0) continue;
+            const auto probability = compost::chance(furnace_item_id_by_name(stack.id.c_str()));
+            if (probability <= 0.0F) continue;
+            slot = {i, stack};
+            decrement_slot(slot.after);
+            if (compost::raises(current, probability)) ++after;
+            break;
+        }
+        if (slot.slot < 0) return false;
+    } else {
+        Snapshot dst = hopper.snapshot;
+        int allowed[kMaxSlots];
+        const int n = dest_slots_for(dst.kind, -1, allowed);
+        const int i = insert_one_stack(dst, allowed, n, "minecraft:bone_meal", {});
+        if (i < 0) return false;
+        slot = {i, std::move(dst.slots[i])};
+        after -= 8;
+    }
+    Entry next = hopper;
+    const Edit edit{hopper_pos, hopper.snapshot.revision, {&slot, 1}, nullptr, &kHopperCooldown};
+    if (update_entity(edit, next) != Status::ok) return false;
+    // 上下方向的两个坐标必在同一区块；即便概率未中，扣料与冷却也要保存。
+    if (mc_world_dirty_mark_chunk(bin.x >> 4, bin.z >> 4) != MC_WS_OK) return false;
+    auto& change = out.emplace_back();
+    change.block_changed = true;
+    change.block_position = bin;
+    change.block_old_state = before;
+    change.block_new_state = after;
+    const bool filled = compost::level(after) == 7;
+    if (filled) fills.try_emplace(bin, 0);
+    if (!mc::store_detail::compare_exchange(store, bin.x, bin.y, bin.z, before, after)) {
+        if (filled) fills.erase(bin);
+        out.pop_back();
+        return false;
+    }
+    static_assert(std::is_nothrow_move_assignable_v<Entry>);
+    hopper = std::move(next);
+    return true;
+}
+
 // BrewingStandBlockEntity.serverTick. Hold the repository lock from recipe selection
 // through publication: either all matching bottles, the reagent and the timers change,
 // or none do. A failed remainder reservation leaves the last tick retryable.
@@ -1733,6 +1836,11 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
     mc_store_visit_chunks(store, &discover_visitor, store);
 
     std::vector<DeferredPlace> placements;
+    compost::HopperFills fills;
+    // Lazily snapshot candidate indices once per tick. Each transfer still validates
+    // the live entity. New drops outside this snapshot are eligible next tick.
+    std::vector<std::int32_t> drops;
+    bool scanned_drops = false;
     {
         std::lock_guard guard(repository_mutex);
         auto world = repository.find(store);
@@ -1782,97 +1890,56 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                     }
                 }
 
-                const Snapshot before_hopper = ep->snapshot;
-                Snapshot hop = before_hopper;
-                bool slots_changed = false;
+                int cooldown = ep->snapshot.transfer_cooldown;
+                if (cooldown > 0) --cooldown;
                 bool moved = false;
-                if (hop.transfer_cooldown > 0) --hop.transfer_cooldown;
-                if (!powered && hop.transfer_cooldown <= 0 && facing_ok) {
+                if (!powered && cooldown <= 0 && facing_ok) {
+                    cooldown = 0;
                     const Position dest_pos{pos.x + dx, pos.y + dy, pos.z + dz};
-                    const bool self_dest = dest_pos == pos;
-                    // ---- push（vanilla 先 push 后 pull；空漏斗跳过 push）----
-                    bool pushed = false;
-                    if (!self_dest) {
-                        const Kind dest_kind =
-                            kind_of_state(mc_store_get(store, dest_pos.x, dest_pos.y,
-                                                       dest_pos.z));
-                        if (dest_kind != Kind::none) {
+                    // ---- push（上方漏斗必须朝下，侧面没有输入槽）----
+                    if (dest_pos != pos) {
+                        const auto dest = mc_store_get(store, dest_pos.x, dest_pos.y, dest_pos.z);
+                        if (dy == -1 && compost::level(dest) >= 0) {
+                            moved = transfer_compost_locked(store, pos, *ep, dest_pos, dest, true,
+                                                            fills, out);
+                        } else if (kind_of_state(dest) != Kind::none) {
                             Entry* dep = ensure_entry_locked(store, dest_pos);
-                            if (dep != nullptr) {
-                                Snapshot dst_before = dep->snapshot;
-                                Snapshot dst = dst_before;
-                                int allowed[kMaxSlots];
-                                const int n = dest_slots_for(dest_kind, dy, allowed);
-                                for (int s = 0; s < hop.slot_count; ++s) {
-                                    Stack& st = hop.slots[static_cast<std::size_t>(s)];
-                                    if (st.count <= 0) continue;
-                                    const int ds = insert_one_stack(dst, allowed, n, st.id,
-                                                                    st.payload);
-                                    if (ds < 0) continue;
-                                    if (apply_edits_locked(*dep, dest_pos, dst_before, dst,
-                                                           nullptr, nullptr)) {
-                                        decrement_slot(st);
-                                        emit_entry_change(out, *dep, dest_pos, true, false, 0);
-                                        slots_changed = true;
-                                        moved = true;
-                                        pushed = true;
-                                    }
-                                    break;
-                                }
+                            if (dep && transfer_container_locked(store, pos, *ep, dest_pos, *dep,
+                                                                true, dy)) {
+                                emit_entry_change(out, *dep, dest_pos, true, false, 0);
+                                moved = true;
                             }
                         }
                     }
-                    // ---- pull（上方容器优先；上方非容器时吸物品实体；满则不拉）----
-                    const bool full_before_pull = snapshot_full(hop);
-                    if (!(full_before_pull && !pushed)) {
+                    // ---- pull（每一级堆肥桶都是容器，即使没有输出槽也不能穿透吸物）----
+                    if (!snapshot_full(ep->snapshot)) {
                         const Position src_pos{pos.x, pos.y + 1, pos.z};
-                        const Kind src_kind =
-                            kind_of_state(mc_store_get(store, src_pos.x, src_pos.y, src_pos.z));
-                        if (src_kind != Kind::none) {
+                        const auto src = mc_store_get(store, src_pos.x, src_pos.y, src_pos.z);
+                        if (compost::level(src) >= 0) {
+                            if (transfer_compost_locked(store, pos, *ep, src_pos, src, false,
+                                                        fills, out)) moved = true;
+                        } else if (kind_of_state(src) != Kind::none) {
                             Entry* sep = ensure_entry_locked(store, src_pos);
-                            if (sep != nullptr) {
-                                Snapshot src_before = sep->snapshot;
-                                Snapshot src = src_before;
-                                int allowed[kMaxSlots];
-                                const int n = source_slots_for(src, allowed);
-                                int hop_allowed[kMaxSlots];
-                                const int hn = std::min(hop.slot_count, kMaxSlots);
-                                for (int i = 0; i < hn; ++i) hop_allowed[i] = i;
-                                for (int k = 0; k < n; ++k) {
-                                    const int ss = allowed[k];
-                                    if (ss < 0 || ss >= src.slot_count) continue;
-                                    Stack& st = src.slots[static_cast<std::size_t>(ss)];
-                                    if (st.count <= 0) continue;
-                                    auto candidate = hop;
-                                    const int hs = insert_one_stack(candidate, hop_allowed, hn, st.id,
-                                                                    st.payload);
-                                    if (hs < 0) continue;
-                                    decrement_slot(st);
-                                    if (apply_edits_locked(*sep, src_pos, src_before, src,
-                                                           nullptr, nullptr)) {
-                                        hop = std::move(candidate);
-                                        emit_entry_change(out, *sep, src_pos, true, false, 0);
-                                        slots_changed = true;
-                                        moved = true;
-                                    }
-                                    break;
-                                }
+                            if (sep && transfer_container_locked(store, pos, *ep, src_pos, *sep,
+                                                                false, -1)) {
+                                emit_entry_change(out, *sep, src_pos, true, false, 0);
+                                moved = true;
                             }
                         } else {
                             // 物品实体（上方 1 格范围内；近似 Hopper.getSuckAabb）。
-                            const int cap = static_cast<int>(mc_itemdrop_capacity());
-                            std::vector<std::int32_t> slots(static_cast<std::size_t>(cap > 0 ? cap : 0));
-                            const std::uint32_t count =
-                                cap > 0 ? mc_itemdrop_active_slots(slots.data(),
-                                                                   static_cast<std::uint32_t>(cap))
-                                        : 0u;
-                            int hop_allowed[kMaxSlots];
-                            const int hn = std::min(hop.slot_count, kMaxSlots);
-                            for (int i = 0; i < hn; ++i) hop_allowed[i] = i;
-                            for (std::uint32_t i = 0; i < count; ++i) {
+                            if (!scanned_drops) {
+                                const int active = mc_itemdrop_active_count();
+                                if (active > 0) {
+                                    drops.resize(static_cast<std::size_t>(active));
+                                    drops.resize(mc_itemdrop_active_slots(drops.data(),
+                                        static_cast<std::uint32_t>(drops.size())));
+                                }
+                                scanned_drops = true;
+                            }
+                            for (const auto index : drops) {
                                 mc_itemdrop_view view{};
                                 // mc_itemdrop_view_at: 1 = 有效，0 = 空槽/无效。
-                                if (mc_itemdrop_view_at(slots[i], &view) <= 0) continue;
+                                if (mc_itemdrop_view_at(index, &view) <= 0) continue;
                                 // A wire DataComponentPatch is not a disk stack payload. Leave
                                 // patched drops intact for normal pickup instead of stripping NBT.
                                 if (view.item_id <= 0 || view.count <= 0 || view.nbt_len != 0) continue;
@@ -1886,41 +1953,31 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                 const char* name = furnace_item_name_by_id(view.item_id);
                                 if (name == nullptr) continue;
                                 const std::string item_id(name);
+                                Snapshot hop = ep->snapshot;
+                                int hop_allowed[kMaxSlots];
+                                const int hn = dest_slots_for(hop.kind, -1, hop_allowed);
                                 const int hs = insert_one_stack(hop, hop_allowed, hn, item_id, {});
                                 if (hs < 0) continue;
-                                slots_changed = true;
+                                // 推入堆肥桶后还可吸入物品；先保证本次入槽可编码，再移除实体。
+                                Entry next = *ep;
+                                const SlotEdit slot{hs, std::move(hop.slots[hs])};
+                                const Edit edit{pos, ep->snapshot.revision, {&slot, 1}, nullptr,
+                                                &kHopperCooldown};
+                                if (update_entity(edit, next) != Status::ok ||
+                                    mc_world_dirty_mark_chunk(pos.x >> 4, pos.z >> 4) != MC_WS_OK ||
+                                    !mcchajian::bridge::hot::itemdrop_take_one(view)) break;
+                                *ep = std::move(next);
                                 moved = true;
-                                if (view.count <= 1) {
-                                    (void)mc_itemdrop_despawn(view.slot);
-                                } else {
-                                    // 拆分：despawn 原实体，按剩余数量在原位重建（保留位置/速度/
-                                    // 拾取延迟；近似 vanilla ItemEntity 拆分）。
-                                    (void)mc_itemdrop_despawn(view.slot);
-                                    const int ns = mc_itemdrop_spawn(store, view.x, view.y, view.z,
-                                                                     view.item_id,
-                                                                     view.count - 1);
-                                    if (ns >= 0) {
-                                        (void)mc_itemdrop_set_velocity(ns, view.vx, view.vy,
-                                                                       view.vz);
-                                        (void)mc_itemdrop_set_pickup_delay(
-                                            ns, static_cast<int>(view.pickup_delay));
-                                    }
-                                }
                                 break;
                             }
                         }
                     }
-                    hop.transfer_cooldown = moved ? 8 : 0;
                 }
-                const bool hopper_changed =
-                    apply_edits_locked(*ep, pos, before_hopper, hop, &hop.transfer_cooldown,
-                                       nullptr);
-                (void)hopper_changed;
-                const bool hop_slots_changed =
-                    !diff_slot_edits(before_hopper, hop).empty();
-                if (hop_slots_changed) slots_changed = true;
-                if (slots_changed || state_changed) {
-                    emit_entry_change(out, *ep, pos, hop_slots_changed, state_changed, state);
+                if (!moved && cooldown != ep->snapshot.transfer_cooldown) {
+                    (void)apply_edits_locked(*ep, pos, ep->snapshot, ep->snapshot, &cooldown, nullptr);
+                }
+                if (moved || state_changed) {
+                    emit_entry_change(out, *ep, pos, moved, state_changed, state);
                 }
                 continue;
             }
@@ -2062,6 +2119,9 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
             }
         }
     }
+
+    // 玩家/熟成路径按 compost → repository 取锁；此处绝不可在仓库锁内进入定时表。
+    compost::schedule_hopper_fills(store, fills);
 
     // 2) 延迟方块放置（发射器）：在释放 repository 锁之后经真实 store 写路径落盘
     //    （write_now -> apply_store_write -> apply_block；若落点是容器会正确建 BE）。

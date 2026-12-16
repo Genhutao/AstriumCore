@@ -920,6 +920,19 @@ __forceinline int itemdrop_despawn_impl(int slot) noexcept {
     return MC_ITEMDROP_OK;
 }
 
+// World thread only, like normal pickup. Never free and respawn a partial stack:
+// the pool may fill in between and all entity metadata belongs to the remainder.
+inline bool itemdrop_take_one(const mc_itemdrop_view& view) noexcept {
+    auto* core = itemdrop_live_core(view.slot);
+    if (!core || std::atomic_ref<std::uint32_t>(core->id).load(std::memory_order_acquire) !=
+                     view.entity_id) return false;
+    auto& extra = g_itemdrop_block.extra[view.slot];
+    if (extra.item_id != view.item_id || extra.count != view.count ||
+        extra.count <= 0 || extra.nbt_len != 0) return false;
+    if (--extra.count == 0) itemdrop_release_slot(view.slot);
+    return true;
+}
+
 /** 读快照（网络层广播用；1 = 有效）。 */
 __forceinline int itemdrop_view_impl(int slot, mc_itemdrop_view* out) noexcept {
     if (out == nullptr) {

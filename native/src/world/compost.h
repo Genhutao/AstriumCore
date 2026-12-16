@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 
 struct mc_chunk_store;
 namespace mc::containers { struct Position; }
@@ -21,5 +22,9 @@ void reset(mc_chunk_store* store);
 void tick(mc_chunk_store* store, std::uint64_t tick_index);
 void visit_chunk(mc_chunk_store* store, int cx, int cz);
 void observe_full(mc_chunk_store* store, containers::Position pos);
+
+// 仅 tick 线程：先在本地表预留 6→7 的节点，释放容器仓库锁后再提交到定时表。
+using HopperFills = std::map<containers::Position, std::uint64_t>;
+void schedule_hopper_fills(mc_chunk_store* store, HopperFills& fills);
 
 } // namespace mc::compost

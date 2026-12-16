@@ -358,6 +358,7 @@ def main():
         place(10, 250, 6, HOPPER_DOWN)  # no container above/dest
         spawn_slot = lib.mc_itemdrop_spawn(store, 10.5, 251.2, 6.5, STONE_ITEM, 2)
         assert spawn_slot >= 0
+        original, = active_views()
         tick(1)
         views = active_views()
         v_after1 = [(v.count, round(v.x, 2), round(v.y, 2), round(v.z, 2)) for v in views]
@@ -367,6 +368,8 @@ def main():
         hopper2 = slot_count(10, 250, 6, 0)
         ck.check('hopper.pulls_item_entity_split',
                  hopper1 == 1 and len(views) == 1 and views[0].count == 1 and
+                 views[0].entity_id == original.entity_id and views[0].slot == original.slot and
+                 views[0].age_ticks == original.age_ticks and views[0].pickup_delay == original.pickup_delay and
                  abs(views[0].x - 10.5) < 0.01 and abs(views[0].y - 251.2) < 0.01 and
                  hopper2 == 2 and len(views2) == 0,
                  f't1 hopper={hopper1} items={v_after1} t9 hopper={hopper2} items={len(views2)}')
