@@ -268,6 +268,20 @@ struct Worldplay {
     NumProp lava_level;
     uint32_t lava_source_state = 0;
 
+    // 岩浆-水反应产物（vanilla LiquidBlock.shouldSpreadLiquid / LavaFluid.spreadTo）：
+    // 岩浆源邻水 -> 黑曜石；流动岩浆邻水 -> 圆石；岩浆下方灵魂土且邻蓝冰 -> 玄武岩；
+    // 岩浆从上方流入水 -> 石头。缺注册表时对应反应跳过。
+    uint32_t obsidian_block = 0;
+    uint32_t obsidian_state = 0;
+    uint32_t cobblestone_block = 0;
+    uint32_t cobblestone_state = 0;
+    uint32_t stone_block = 0;
+    uint32_t stone_state = 0;
+    uint32_t basalt_block = 0;
+    uint32_t basalt_state = 0;
+    uint32_t soul_soil_block = 0;
+    uint32_t blue_ice_block = 0;
+
     Props sapling_props;
     NumProp sapling_stage;
     uint32_t sapling_default = 0;
@@ -736,6 +750,37 @@ void lava_offer(int x, int y, int z, uint32_t desired, uint32_t cur, uint64_t no
     (void)pending_add(x, y, z, kKindLava, cur, desired, due);
 }
 
+// 岩浆格自身的反应（vanilla LiquidBlock.shouldSpreadLiquid）：检查上方 + 水平 4 邻
+// （POSSIBLE_FLOW_DIRECTIONS 取反：UP, NORTH, SOUTH, WEST, EAST，顺序保持一致）：
+//   · 邻格是水：岩浆源 -> 黑曜石，流动岩浆 -> 圆石（直接替换岩浆格，返回 true 语义）；
+//   · 下方是灵魂土且邻格是蓝冰：-> 玄武岩。
+// 返回 0 表示不反应；返回非 0 为岩浆格应变成的状态。
+uint32_t lava_self_reaction(int x, int y, int z, uint32_t cur) {
+    if (!is_lava(cur)) return 0u;
+    const bool source = lava_level_of(cur) == 0;
+    const bool soul_below =
+        g.soul_soil_block != 0u && y - 1 >= kMinY &&
+        block_of(get_state_at(x, y - 1, z)) == g.soul_soil_block;
+    static const int dx[5] = {0, 0, 0, -1, 1};   // UP, NORTH(-z), SOUTH(+z), WEST(-x), EAST(+x)
+    static const int dy[5] = {1, 0, 0, 0, 0};
+    static const int dz[5] = {0, -1, 1, 0, 0};
+    for (int i = 0; i < 5; ++i) {
+        const int nx = x + dx[i], ny = y + dy[i], nz = z + dz[i];
+        if (ny < kMinY || ny > kMaxY) continue;
+        const uint32_t ns = get_state_at(nx, ny, nz);
+        if (is_water(ns)) {
+            if (source && g.obsidian_block != 0u) return g.obsidian_state;
+            if (!source && g.cobblestone_block != 0u) return g.cobblestone_state;
+            return 0u;
+        }
+        if (soul_below && g.blue_ice_block != 0u && g.basalt_block != 0u &&
+            block_of(ns) == g.blue_ice_block) {
+            return g.basalt_state;
+        }
+    }
+    return 0u;
+}
+
 uint32_t rule_fluid(void* ctx, int x, int y, int z, uint32_t cur, uint32_t cause_old,
                     uint32_t cause_new, uint32_t kind) {
     (void)ctx;
@@ -746,6 +791,46 @@ uint32_t rule_fluid(void* ctx, int x, int y, int z, uint32_t cur, uint32_t cause
     static const int dx6[6] = {0, 0, 1, -1, 0, 0};
     static const int dy6[6] = {1, -1, 0, 0, 0, 0};
     static const int dz6[6] = {0, 0, 0, 0, 1, -1};
+
+    // ---- 岩浆-水反应（vanilla LiquidBlock / LavaFluid）：在 kind 过滤之前处理，
+    // 因为相邻水/岩浆写入可能以 0/100/104 任一 kind 通知过来 ----
+    if (g.lava_block != 0u) {
+        if (is_lava(cur)) {
+            const uint32_t conv = lava_self_reaction(x, y, z, cur);
+            if (conv != 0u) {
+                const uint64_t now = current_tick_safe();
+                // 转换格写入后引擎会通知 6 邻居；但水复核会忽略非 0/100 kind 的通知，
+                // 这里显式给邻格排一次流体复核，让后续流动在下一 tick 正确收敛。
+                for (int i = 0; i < 6; ++i) {
+                    const int nx = x + dx6[i], ny = y + dy6[i], nz = z + dz6[i];
+                    if (ny < kMinY || ny > kMaxY) continue;
+                    const uint32_t ns = get_state_at(nx, ny, nz);
+                    if (is_water(ns) || is_lava(ns) || is_open_cell(ns)) {
+                        schedule_fluid_recheck(nx, ny, nz, now);
+                    }
+                }
+                return conv;
+            }
+        } else if (is_water(cur)) {
+            if (g.stone_block != 0u && y + 1 <= kMaxY &&
+                is_lava(get_state_at(x, y + 1, z))) {
+                // 岩浆从正上方流入水格：水格 -> 石头（vanilla LavaFluid.spreadTo(DOWN)）。
+                return g.stone_state;
+            }
+            // 岩浆邻水反应需要"岩浆格自身"被规则复核（引擎写入只通知邻居、不通知自身）：
+            // 当水格被通知到（放置/流动/岩浆写入 kind 0/100/104 任一），给 6 邻中会反应的
+            // 岩浆格排一次流体复核，下一 tick 岩浆格走 lava_self_reaction 转换。
+            const uint64_t now = current_tick_safe();
+            for (int i = 0; i < 6; ++i) {
+                const int nx = x + dx6[i], ny = y + dy6[i], nz = z + dz6[i];
+                if (ny < kMinY || ny > kMaxY) continue;
+                const uint32_t ns = get_state_at(nx, ny, nz);
+                if (is_lava(ns) && lava_self_reaction(nx, ny, nz, ns) != 0u) {
+                    schedule_fluid_recheck(nx, ny, nz, now);
+                }
+            }
+        }
+    }
 
     // ---- 岩浆（kind 104 扩散步；kind 0 放置/邻居触发 offer）----
     if (g.lava_block != 0u && (kind == kKindLava || kind == 0u)) {
@@ -1175,8 +1260,13 @@ void apply_random_tick(mc_chunk_store* store, uint64_t tick, int x, int y, int z
     // dx/dz ∈ -1..1，dy ∈ -1..1）；不长 short_grass（short_grass 只来自骨粉/世界生成）。
     if (b == g.grass_block && g.grass_block != 0 && g.dirt_block != 0) {
         // 基本光照近似：草上方需有天空光 ≥9（被石头/木板等盖住则不蔓延）；
-        // 目标泥土上方须为空气（现有条件）且不遮挡光（filterLight<15，空气=0）。
-        if (sky_bright(x, y + 1, z) < 9) return;
+        // 遮光 fade（vanilla GrassBlock.canBeGrass）：天空暴露 <9 时草方块退回泥土。
+        if (sky_bright(x, y + 1, z) < 9) {
+            if (g.dirt_block != 0u) {
+                (void)schedule_random_write(x, y, z, g.dirt_default_state, s, tick);
+            }
+            return;
+        }
         if ((roll % 3u) != 0u) return;
         // 两遍：先数合格候选，再用 roll 确定性选一个；顺序固定 -> 可复现。
         int eligible = 0;
@@ -1574,6 +1664,30 @@ int mc_worldplay_init(struct mc_chunk_store* store) {
         g.oak_log_block = b;
         g.oak_log_state = mc_reg_block_default_state(b);
     }
+
+    // 岩浆-水反应产物方块（可选；缺失则跳过对应反应）。
+    g.obsidian_block = g.cobblestone_block = g.stone_block = g.basalt_block = 0u;
+    g.obsidian_state = g.cobblestone_state = g.stone_state = g.basalt_state = 0u;
+    if (find_block("obsidian", &b)) {
+        g.obsidian_block = b;
+        g.obsidian_state = mc_reg_block_default_state(b);
+    }
+    if (find_block("cobblestone", &b)) {
+        g.cobblestone_block = b;
+        g.cobblestone_state = mc_reg_block_default_state(b);
+    }
+    if (find_block("stone", &b)) {
+        g.stone_block = b;
+        g.stone_state = mc_reg_block_default_state(b);
+    }
+    if (find_block("basalt", &b)) {
+        g.basalt_block = b;
+        g.basalt_state = mc_reg_block_default_state(b);
+    }
+    g.soul_soil_block = 0u;
+    if (find_block("soul_soil", &b)) g.soul_soil_block = b;
+    g.blue_ice_block = 0u;
+    if (find_block("blue_ice", &b)) g.blue_ice_block = b;
 
     // 树苗土壤集合：#minecraft:dirt 标签近似（dirt/grass_block/coarse_dirt/podzol/
     // mycelium/rooted_dirt/mud/moss_block/muddy_mangrove_roots）。
@@ -2213,15 +2327,17 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
         probe_report("sapling.pops_without_soil", is_air_state(ss), detail);
     }
 
-    // ---- 断言 16c：草被屋顶遮光时不蔓延（邻接泥土保持 dirt） ----
+    // ---- 断言 16c：草被屋顶遮光 -> fade 回泥土（vanilla canBeGrass）；邻接泥土不蔓延 ----
+    // 注：旧版实现仅阻止蔓延、草保持 grass；现按 vanilla 遮光 fade 语义，草在遮光下变 dirt，
+    // 邻接泥土仍为 dirt（无蔓延）。worldsim_review3 的 "record: keeps grass" 记录随之更新。
     {
         const uint32_t gs = mc_store_get(store, rfx, rfy, rfz);
         const uint32_t dt = mc_store_get(store, rfx + 1, rfy, rfz);
-        std::snprintf(detail, sizeof(detail), "roofed_grass=%s neighbor_dirt=%s (expect grass, dirt)",
-                      gs == g.grass_default_state ? "grass" : "other",
+        std::snprintf(detail, sizeof(detail), "roofed_grass=%s neighbor_dirt=%s (expect dirt, dirt)",
+                      gs == g.dirt_default_state ? "dirt" : "still_grass_or_other",
                       dt == dirt_state ? "dirt" : (dt == g.grass_default_state ? "grass" : "other"));
-        probe_report("grass.no_spread_under_roof",
-                     gs == g.grass_default_state && dt == dirt_state, detail);
+        probe_report("grass.fades_under_roof",
+                     gs == g.dirt_default_state && dt == dirt_state, detail);
     }
 
     // ---- 断言 17：写入经 observer（blockupdates 广播通道） ----
