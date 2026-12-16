@@ -72,6 +72,7 @@
 #include "../world/furnace_rules.h"
 #include "../world/brewing_rules.h"
 #include "../world/crafting_rules.h"
+#include "../world/stonecutting.h"
 #include "../world/furnace_data.h"
 #include "compress.h"   // P2-01：Set Compression / zlib 帧编码
 #include "crypt.h"      // P2-01：AES-CFB8 / RSA-1024 / sessionserver 校验
@@ -1318,11 +1319,21 @@ jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
     }
 }
 
+// 临时菜单不产生方块实体，也不持有成品；槽 1 仅从 input + selected 派生。
+struct StonecutterWindow {
+    mc::containers::Stack input;
+    std::unique_ptr<mc_itemdrop_batch> input_drop;
+    int selected = -1;
+};
+
 struct InventoryClickRequest {
     int entity_id = 0;
     mc::containers::Stack* cursor = nullptr;
     mc::containers::Stack next_cursor;
     std::unique_ptr<mc_itemdrop_batch> next_cursor_drop;
+    StonecutterWindow* cutter = nullptr;
+    std::unique_ptr<mc_itemdrop_batch> next_input_drop;
+    std::unique_ptr<mc_itemdrop_batch> overflow_drop;
     const mc::containers::Snapshot* storage = nullptr;
     const mc_chunk_store* store = nullptr;
     mc::containers::Position position{};
@@ -1344,7 +1355,7 @@ InventoryClickRequest* current_inventory_click(jlong token) noexcept {
     return token != 0 && token == reinterpret_cast<std::intptr_t>(request) ? request : nullptr;
 }
 
-bool reserve_brewing_cursor(InventoryClickRequest& request);
+bool reserve_menu_drops(InventoryClickRequest& request);
 
 bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
     auto& slot_edits = request.slot_edits.emplace();
@@ -1413,7 +1424,7 @@ jboolean JNICALL prepare_inventory_click(JNIEnv* env, jclass, jlong token, jint 
         return JNI_FALSE;
     }
     try {
-        if (!prepare_stored_slot_edits(env, *request) || !reserve_brewing_cursor(*request)) return JNI_FALSE;
+        if (!prepare_stored_slot_edits(env, *request) || !reserve_menu_drops(*request)) return JNI_FALSE;
     } catch (const std::exception& e) {
         log_net_hot("container slot preparation failed: %s", e.what());
         return JNI_FALSE;
@@ -1450,7 +1461,19 @@ jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
     if (request == nullptr || !request->ready || request->committed) {
         return JNI_FALSE;
     }
-    if (request->storage && request->commit_storage) {
+    if (request->cutter) {
+        // Java 已校验全部目标槽，且仍持有背包锁。只移动预先准备好的输入和掉落实体，
+        // 不在提交之后分配槽位或再扣料；预览本身永远不与背包一同退还。
+        auto& cutter = *request->cutter;
+        for (std::size_t i = 0; i < request->slot_edit_count; ++i) {
+            auto& edit = (*request->slot_edits)[i];
+            if (edit.slot != 0) continue;
+            if (edit.after.id != cutter.input.id) cutter.selected = -1;
+            cutter.input = std::move(edit.after);
+            cutter.input_drop = std::move(request->next_input_drop);
+        }
+        if (request->overflow_drop) request->overflow_drop->publish();
+    } else if (request->storage && request->commit_storage) {
         try {
             if (mc::containers::commit(request->store, request->position, request->storage->revision,
                     std::span(*request->slot_edits).first(request->slot_edit_count)) !=
@@ -4916,14 +4939,10 @@ bool inventory_send_initial(socket_type client, std::uint64_t conn_index, NetCod
 }
 
 /** 已登记 PLAY 槽后：整包背包同步（破块掉落/调试用）。 */
-bool inventory_send_container_sync(const PlaySlotPtr& slot, std::uint64_t conn_index,
-                                   const char* reason) {
-    if (!slot) {
-        return false;
-    }
+bool inventory_send_container_sync_locked(const PlaySlotPtr& slot, std::uint64_t conn_index,
+                                          const char* reason) {
     // L-P2-04：本函数也会在**宿主 tick 线程**（掉落物拾取）调用，thread_local 里没有
     // 连接身份 —— 必须按 slot->entity_id 显式路由，否则同步的是"最近登记"的背包。
-    std::lock_guard<std::mutex> sync_guard(slot->inventory_sync_mutex);
     const InventoryEntityScope scope(slot->entity_id);
     mc::net::WriteBuffer held_frame;
     mc::net::WriteBuffer content_frame;
@@ -4942,6 +4961,13 @@ bool inventory_send_container_sync(const PlaySlotPtr& slot, std::uint64_t conn_i
             static_cast<unsigned>(mc::net::kPlayClientboundContainerSetContent),
             mc::net::kPlayInventorySyncSlots, sent ? "sent" : "send failed");
     return sent;
+}
+
+bool inventory_send_container_sync(const PlaySlotPtr& slot, std::uint64_t conn_index,
+                                   const char* reason) {
+    if (!slot) return false;
+    std::lock_guard<std::mutex> sync_guard(slot->inventory_sync_mutex);
+    return inventory_send_container_sync_locked(slot, conn_index, reason);
 }
 
 /** 放块消耗后：只补发被消耗的那一格（Set Player Inventory 0x6A）。 */
@@ -9516,6 +9542,15 @@ bool send_play_initial(socket_type client, std::uint64_t conn_index, NetCodec* c
             static_cast<int>(mc::net::play_join_game_sea_level(session)));
     frame.clear();
 
+    // 进入 PLAY 后先同步真实选择列表，否则原版切石机界面没有可点击的按钮。
+    mc::net::append_play_update_recipes(frame);
+    if (!send_codec_frame(client, codec, frame.data(), frame.size())) {
+        err = "play: send Update Recipes failed";
+        return false;
+    }
+    burst_bytes += frame.size();
+    frame.clear();
+
     // 1b) 客户端状态包（Paper 发了、我们此前完全没发的 8 类；不依赖 JVM）：
     //     Change Difficulty(0x0A) / Player Abilities(0x3E) / Server Data(0x54) /
     //     Set Default Spawn Position(0x5F) / Set Simulation Distance(0x6D) /
@@ -9776,6 +9811,7 @@ constexpr std::int32_t kOpenWindowFurnace = 3;
 constexpr std::int32_t kOpenWindowHopper = 4;
 constexpr std::int32_t kOpenWindowDispenser = 5;
 constexpr std::int32_t kOpenWindowBrewing = 6;
+constexpr std::int32_t kOpenWindowStonecutter = 7;
 constexpr std::int32_t kPlayMenuTypeBrewing = 11; // MenuType.BREWING_STAND, 1.21.11
 // MenuType 注册 id（反编译 MenuType.java 注册顺序，见 play_state.h 注释）：
 //   generic_3x3 = 6（dispenser/dropper 3×3），hopper = 16。
@@ -9796,6 +9832,8 @@ std::int32_t container_window_container_slots(std::int32_t window_kind) {
             return mc::net::kPlayChestContainerSlots;
         case kOpenWindowCrafting:
             return mc::net::kPlayCraftingContainerSlots;
+        case kOpenWindowStonecutter:
+            return mc::net::kPlayStonecutterContainerSlots;
         case kOpenWindowFurnace:
             return mc::net::kPlayFurnaceContainerSlots;
         case kOpenWindowBrewing:
@@ -9814,6 +9852,8 @@ std::int32_t container_window_slot_count(std::int32_t window_kind) {
             return mc::net::kPlayChestWindowSlots;
         case kOpenWindowCrafting:
             return mc::net::kPlayCraftingWindowSlots;
+        case kOpenWindowStonecutter:
+            return mc::net::kPlayStonecutterWindowSlots;
         case kOpenWindowFurnace:
             return mc::net::kPlayFurnaceWindowSlots;
         case kOpenWindowBrewing:
@@ -9831,6 +9871,7 @@ const char* menu_window_label(std::int32_t window_kind) {
     switch (window_kind) {
         case kOpenWindowChest: return "chest";
         case kOpenWindowCrafting: return "crafting";
+        case kOpenWindowStonecutter: return "stonecutter";
         case kOpenWindowFurnace: return "furnace";
         case kOpenWindowBrewing: return "brewing_stand";
         case kOpenWindowHopper: return "hopper";
@@ -9917,7 +9958,8 @@ struct PlayRuntime {
     // in the connection-local window state; recipe matching is native (crafting_rules).
     bool stored_crafting_window = false;
     StoredWindow crafting_window;
-    // Server-owned carried stack and guaranteed fallback if a brewing window is
+    StonecutterWindow cutter;
+    // Server-owned carried stack and guaranteed fallback if a brewing/stonecutter window is
     // closed/disconnected with a full inventory. Discard the reservation on placement.
     mc::containers::Stack menu_cursor;
     std::unique_ptr<mc_itemdrop_batch> cursor_drop;
@@ -10591,6 +10633,8 @@ bool encode_stored_window(StoredWindow& view) {
                    stored_kind == mc::containers::Kind::smoker ||
                    view.storage.slot_count == 3) {
             descriptors.menu = container_slots::MenuKind::furnace;
+        } else if (view.storage.slot_count == mc::net::kPlayStonecutterContainerSlots) {
+            descriptors.menu = container_slots::MenuKind::stonecutter;
         } else if (view.storage.slot_count == 10) {
             descriptors.menu = container_slots::MenuKind::crafting;
         } else if (view.storage.slot_count == 5) {
@@ -10682,28 +10726,48 @@ bool encode_menu_cursor(const mc::containers::Stack& cursor, StoredWindow& view)
     return !descriptor.empty();
 }
 
-// A brewing cursor must always have a lossless exit even if the inventory and
-// entity pool fill up before the client disconnects. Reserve invisibly before CAS.
-bool reserve_brewing_cursor(InventoryClickRequest& request) {
-    if (request.snapshot.menu != container_slots::MenuKind::brewing || !request.next_cursor.count ||
-        (request.cursor && request.next_cursor == *request.cursor)) return true;
-    StoredWindow view;
-    if (!encode_menu_cursor(request.next_cursor, view)) return false;
-    const auto& patch = view.patches[0];
-    const auto size = request.next_cursor.payload.empty() ? 0u : static_cast<std::uint32_t>(patch.size());
-    const mc_itemdrop_batch_entry drop{view.descriptors.top[0].item_id, request.next_cursor.count,
-                                       size ? patch.data() : nullptr, size};
-    request.next_cursor_drop = std::make_unique<mc_itemdrop_batch>();
+// 在提交前为临时输入、光标和快捷取出尾数预留掉落实体。失败则整个事务不生效。
+bool reserve_menu_drops(InventoryClickRequest& request) {
+    if (!request.cutter && request.snapshot.menu != container_slots::MenuKind::brewing) return true;
     const auto& p = request.position;
-    return request.next_cursor_drop->reserve(p.x + 0.5, p.y + 0.5, p.z + 0.5, &drop, 1) == MC_ITEMDROP_OK;
+    const auto reserve = [&](auto& batch, const mc_itemdrop_batch_entry& drop) {
+        batch = std::make_unique<mc_itemdrop_batch>();
+        return batch->reserve(p.x + 0.5, p.y + 0.5, p.z + 0.5, &drop, 1) == MC_ITEMDROP_OK;
+    };
+    const auto reserve_stack = [&](auto& batch, const mc::containers::Stack& stack) {
+        StoredWindow view;
+        if (!encode_menu_cursor(stack, view)) return false;
+        const auto& patch = view.patches[0];
+        const auto size = stack.payload.empty() ? 0u : static_cast<std::uint32_t>(patch.size());
+        return reserve(batch, {view.descriptors.top[0].item_id, stack.count,
+                               size ? patch.data() : nullptr, size});
+    };
+    if (request.cutter) {
+        for (std::size_t i = 0; i < request.slot_edit_count; ++i) {
+            const auto& edit = (*request.slot_edits)[i];
+            if (edit.slot == 0 && edit.after.count && !reserve_stack(request.next_input_drop, edit.after))
+                return false;
+        }
+        const auto& overflow = request.prepared.transaction.drop.after;
+        if (!overflow.empty() && !reserve(request.overflow_drop, {overflow.item_id, overflow.count, nullptr, 0}))
+            return false;
+    }
+    return !request.next_cursor.count || (request.cursor && request.next_cursor == *request.cursor) ||
+           reserve_stack(request.next_cursor_drop, request.next_cursor);
 }
 
 // Closing, replacing or disconnecting a window must settle the carried item once,
 // before player data is saved. A full inventory falls back to an atomic item drop.
-bool settle_menu_cursor(PlayRuntime& runtime) {
-    auto& cursor = runtime.menu_cursor;
+bool settle_menu_stack(PlayRuntime& runtime, mc::containers::Stack& cursor,
+                       std::unique_ptr<mc_itemdrop_batch>& fallback) {
     if (cursor.count == 0) return true;
-    if (!runtime.slot || !inventory_jni_ensure()) return false;
+    if (!runtime.slot || !inventory_jni_ensure()) {
+        if (!fallback) return false;
+        fallback->publish();
+        fallback.reset();
+        cursor = {};
+        return true;
+    }
     auto& jni = inventory_jni();
     bool attached = false;
     bool returned = false;
@@ -10724,9 +10788,9 @@ bool settle_menu_cursor(PlayRuntime& runtime) {
             inventory_detach(jni, attached);
         }
     }
-    if (runtime.cursor_drop) {
-        if (!returned) runtime.cursor_drop->publish();
-        runtime.cursor_drop.reset();
+    if (fallback) {
+        if (!returned) fallback->publish();
+        fallback.reset();
     } else if (!returned) {
         StoredWindow view;
         if (!encode_menu_cursor(cursor, view)) return false;
@@ -10739,6 +10803,14 @@ bool settle_menu_cursor(PlayRuntime& runtime) {
         drops.publish();
     }
     cursor = {};
+    return true;
+}
+
+bool settle_menu_items(PlayRuntime& runtime) {
+    if (!settle_menu_stack(runtime, runtime.menu_cursor, runtime.cursor_drop)) return false;
+    if (runtime.open_window_kind != kOpenWindowStonecutter) return true;
+    if (!settle_menu_stack(runtime, runtime.cutter.input, runtime.cutter.input_drop)) return false;
+    runtime.cutter.selected = -1;
     return true;
 }
 
@@ -10806,7 +10878,7 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     if (!runtime.slot || runtime.slot->entity_id <= 0) {
         return false;
     }
-    if (!settle_menu_cursor(runtime)) return false;
+    if (!settle_menu_items(runtime)) return false;
     mc::net::PlayInventoryItem inv[mc::net::kPlayInventorySyncSlots];
     if (!inventory_read_snapshot(inv)) {
         log_net("play conn=%llu chest GUI: inventory bridge not ready -> window NOT "
@@ -10900,7 +10972,7 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     if (!runtime.slot || runtime.slot->entity_id <= 0) {
         return false;
     }
-    if (!settle_menu_cursor(runtime)) return false;
+    if (!settle_menu_items(runtime)) return false;
     mc::net::PlayInventoryItem inv[mc::net::kPlayInventorySyncSlots];
     if (!inventory_read_snapshot(inv)) {
         log_net("play conn=%llu %s GUI: inventory bridge not ready -> window NOT "
@@ -10994,7 +11066,10 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     // hopper = 16 / container.hopper；dispenser·dropper = 6 / container.dispenser|dropper）。
     std::int32_t menu_type = mc::net::kPlayMenuTypeCrafting;
     const char* title = "container.crafting";
-    if (window_kind == kOpenWindowBrewing) {
+    if (window_kind == kOpenWindowStonecutter) {
+        menu_type = mc::net::kPlayMenuTypeStonecutter;
+        title = "container.stonecutter";
+    } else if (window_kind == kOpenWindowBrewing) {
         menu_type = kPlayMenuTypeBrewing;
         title = "container.brewing";
     } else if (window_kind == kOpenWindowHopper) {
@@ -11037,6 +11112,8 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
         mc::net::append_play_window_items_local_slots(
             frame, runtime.slot->entity_id, window_id, 1, items, local_slots,
             static_cast<std::size_t>(window_slots), carried);
+        if (window_kind == kOpenWindowStonecutter)
+            mc::net::append_play_container_set_data(frame, window_id, 0, -1);
     }
     const bool sent = play_slot_send_frame(runtime.slot, frame);
     if (sent) {
@@ -11047,7 +11124,15 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
         runtime.open_window_x = use.x;
         runtime.open_window_y = use.y;
         runtime.open_window_z = use.z;
-        if (window_kind == kOpenWindowFurnace) {
+        if (window_kind == kOpenWindowStonecutter) {
+            // 客户端可直接打开另一菜单，不能把上一窗口的 BE 或工作台视图用作切石机。
+            clear_furnace_window(runtime);
+            runtime.stored_window_kind = mc::containers::Kind::none;
+            runtime.stored_window_incarnation = 0;
+            runtime.stored_window_revision = 0;
+            runtime.stored_crafting_window = false;
+            runtime.cutter = {};
+        } else if (window_kind == kOpenWindowFurnace) {
             runtime.stored_window_kind = furnace_kind;
             runtime.stored_window_incarnation = contents.storage.incarnation;
             runtime.stored_window_revision = contents.storage.revision;
@@ -11133,7 +11218,10 @@ bool handle_play_block_interaction(std::uint64_t conn_index, PlayRuntime& runtim
                                          ? mc_reg_block_name(block)
                                          : nullptr;
             const std::string_view name = block_name != nullptr ? block_name : "";
-            if (name == "brewing_stand") {
+            if (name == "stonecutter") {
+                container_gui_label = "stonecutter";
+                gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowStonecutter);
+            } else if (name == "brewing_stand") {
                 container_gui_label = "brewing_stand";
                 gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowBrewing);
             } else if (name == "hopper") {
@@ -11297,7 +11385,7 @@ bool handle_play_container_close(std::uint64_t conn_index,
         window_id != runtime.open_window_id) {
         return true;   // 非本连接登记的窗口（含背包 0）：只消费关窗，不发包/音效
     }
-    if (!settle_menu_cursor(runtime)) {
+    if (!settle_menu_items(runtime)) {
         log_net("container close deferred: cannot return cursor; preserving the open transaction");
         return true;
     }
@@ -11311,6 +11399,8 @@ bool handle_play_container_close(std::uint64_t conn_index,
     runtime.crafting_window = StoredWindow{};
     runtime.menu_cursor = mc::containers::Stack{};
     clear_furnace_window(runtime);
+    if (kind == kOpenWindowStonecutter)
+        return inventory_send_container_sync(runtime.slot, conn_index, "stonecutter close");
     if (kind != kOpenWindowChest) {
         // A3b（P1 5.4/5.5）：工作台/熔炉关窗 —— vanilla 这两类方块没有开/关 SoundEvent，
         // 只清跟踪；绝不借用 chest 音效（那会是伪造的声音）。
@@ -11799,7 +11889,8 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
                       bool commit_storage = true,
                       std::vector<mc::containers::SlotEdit>* out_edits = nullptr,
                       mc::containers::Stack* cursor = nullptr,
-                      std::unique_ptr<mc_itemdrop_batch>* fallback = nullptr) {
+                      std::unique_ptr<mc_itemdrop_batch>* fallback = nullptr,
+                      StonecutterWindow* cutter = nullptr) {
     if (!inventory_jni_ensure() || active_inventory_click != nullptr) {
         return false;
     }
@@ -11815,6 +11906,8 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
     InventoryClickRequest request;
     request.entity_id = entity_id;
     request.cursor = cursor;
+    request.cutter = cutter;
+    request.options.allow_drop = cutter && click.slot == 1 && click.mode == 1;
     if (view) {
         request.storage = &view->storage;
         request.store = store;
@@ -11897,7 +11990,8 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
 }
 
 bool close_stored_window(PlayRuntime& runtime) {
-    if (!settle_menu_cursor(runtime)) return false;
+    const bool cutter = runtime.open_window_kind == kOpenWindowStonecutter;
+    if (!settle_menu_items(runtime)) return false;
     WriteBuffer payload;
     payload.append_varint(runtime.open_window_id);
     WriteBuffer frame;
@@ -11911,7 +12005,10 @@ bool close_stored_window(PlayRuntime& runtime) {
     runtime.crafting_window = StoredWindow{};
     runtime.menu_cursor = mc::containers::Stack{};
     clear_furnace_window(runtime);
-    return play_slot_send_frame(runtime.slot, frame);
+    if (!play_slot_send_frame(runtime.slot, frame)) return false;
+    // 失效关窗路径在同步锁内；退还后同步背包，不能再次申请同一把锁。
+    return !cutter || inventory_send_container_sync_locked(runtime.slot, runtime.slot->conn_index,
+                                                           "stonecutter invalidated");
 }
 
 // Recompute the crafting result slot (index 0) from grid slots 1..9 (row-major 3x3).
@@ -12015,7 +12112,73 @@ bool sync_crafting_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* 
     return true;
 }
 
+bool stonecutter_view(const StonecutterWindow& cutter, StoredWindow& contents) {
+    contents.storage.slot_count = mc::net::kPlayStonecutterContainerSlots;
+    contents.storage.slots[0] = cutter.input;
+    auto& result = contents.storage.slots[1];
+    result = {};
+    if (cutter.selected >= 0) {
+        const auto choices = mc::stonecutting::for_input(furnace_item_id_by_name(cutter.input.id.c_str()));
+        const auto button = static_cast<std::size_t>(cutter.selected);
+        if (!cutter.input.count || button >= choices.size()) return false;
+        const char* id = furnace_item_name_by_id(choices[button].output);
+        if (!id) return false;
+        result.id = id;
+        result.count = choices[button].count;
+    }
+    return encode_stored_window(contents);
+}
+
+// 按钮没有 stateId；只接受本连接当前窗口、当前方块、当前输入所对应的局部序号。
+// 与普通点击共用一把同步锁；空轮询只检查方块和距离，不重复发布状态。
+bool sync_stonecutter(PlayRuntime& runtime, const mc::net::PlayWindowClick* click,
+                      std::optional<int> button = std::nullopt) {
+    const mc::containers::Position pos{runtime.open_window_x, runtime.open_window_y,
+                                       runtime.open_window_z};
+    auto* store = mc_store_current();
+    if (mc::net::play_validate_block_target(runtime.position, runtime.chunk_view, store,
+            pos.x, pos.y, pos.z).status != mc::net::PlayBlockTargetStatus::ok)
+        return close_stored_window(runtime);
+    const auto block = mc_reg_block_of_state_exact(mc::net::play_store_read_block(store, pos.x, pos.y, pos.z));
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    if (!name || std::string_view(name) != "stonecutter") return close_stored_window(runtime);
+    if (!click && !button) return true;
+
+    const auto entity = runtime.slot->entity_id;
+    const InventoryEntityScope scope(entity);
+    auto& cutter = runtime.cutter;
+    StoredWindow contents;
+    const bool spectator = refresh_runtime_gamemode(runtime, runtime.slot->conn_index) == 3;
+    if (button && !spectator && *button >= 0 && cutter.input.count > 0) {
+        const auto choices = mc::stonecutting::for_input(furnace_item_id_by_name(cutter.input.id.c_str()));
+        if (static_cast<std::size_t>(*button) < choices.size()) cutter.selected = *button;
+    }
+    if (!stonecutter_view(cutter, contents)) return close_stored_window(runtime);
+    if (click) {
+        container_tx::PreparedClick prepared;
+        if (!spectator && click->state_id == runtime.window_state_id && click->mode >= 0 &&
+            click->mode <= 2 && apply_menu_click(entity, *click, prepared, &contents, store, pos,
+                false, nullptr, &runtime.menu_cursor, &runtime.cursor_drop, &cutter)) {
+            ++runtime.window_click_set_slots;
+            if (!stonecutter_view(cutter, contents)) return close_stored_window(runtime);
+        } else {
+            ++runtime.window_click_rejected;
+        }
+    }
+    mc::net::PlayInventoryItem inventory[mc::net::kPlayInventorySyncSlots];
+    if (!inventory_read_snapshot(inventory)) return close_stored_window(runtime);
+    const auto state = (runtime.window_state_id + 1) & 0x7fff;
+    WriteBuffer frame;
+    if (!append_stored_window(frame, entity, runtime.open_window_id, state, contents, inventory,
+                              &runtime.menu_cursor)) return close_stored_window(runtime);
+    mc::net::append_play_container_set_data(frame, runtime.open_window_id, 0, cutter.selected);
+    if (!play_slot_send_frame(runtime.slot, frame)) return false;
+    runtime.window_state_id = state;
+    return true;
+}
+
 bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* click) {
+    if (runtime.open_window_kind == kOpenWindowStonecutter) return sync_stonecutter(runtime, click);
     if (runtime.open_window_kind == kOpenWindowCrafting && runtime.stored_crafting_window) {
         return sync_crafting_window(runtime, click);
     }
@@ -12126,7 +12289,7 @@ bool handle_play_window_click(std::uint64_t conn_index,
     }
     std::lock_guard<std::mutex> inventory_sync_lock(runtime.slot->inventory_sync_mutex);
     if (runtime.stored_window_kind != mc::containers::Kind::none ||
-        runtime.stored_crafting_window) {
+        runtime.stored_crafting_window || runtime.open_window_kind == kOpenWindowStonecutter) {
         if (!sync_stored_window(runtime, &click)) {
             why = "play: stored menu sync failed";
             return false;
@@ -15003,6 +15166,19 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
     if (packet.id == mc::net::kPlayServerboundUseItem) {
         return handle_play_use_item(conn_index, packet, runtime, why);
     }
+    if (packet.id == mc::net::kPlayServerboundContainerButtonClick &&
+        runtime.open_window_kind == kOpenWindowStonecutter) {
+        mc::net::Reader payload(packet.payload, packet.length);
+        std::int32_t window = 0, button = -1;
+        if (payload.read_varint(window) != mc::net::CodecError::none ||
+            payload.read_varint(button) != mc::net::CodecError::none || !payload.empty()) {
+            why = "play: invalid Container Button Click payload";
+            return false;
+        }
+        if (!runtime.slot || window != runtime.open_window_id) return true;
+        std::lock_guard<std::mutex> lock(runtime.slot->inventory_sync_mutex);
+        return sync_stonecutter(runtime, nullptr, button);
+    }
     if (packet.id == mc::net::kPlayServerboundWindowClick) {
         return handle_play_window_click(conn_index, packet, runtime, why);
     }
@@ -16501,7 +16677,8 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
         // 保证），观察表跨连接共享；无待观察记录时只是一次空表检查（锁内 empty 判断）。
         if (state == ConnectionState::play) {
             (void) sweep_block_rollback_watches();
-            if (play_runtime.stored_window_kind != mc::containers::Kind::none) {
+            if (play_runtime.stored_window_kind != mc::containers::Kind::none ||
+                play_runtime.open_window_kind == kOpenWindowStonecutter) {
                 std::lock_guard<std::mutex> inventory_lock(play_runtime.slot->inventory_sync_mutex);
                 if (!sync_stored_window(play_runtime, nullptr)) {
                     close_reason = "play: stored menu refresh failed";
@@ -16998,7 +17175,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
     }
     discard_client_plugin_messages(play_runtime.slot);
     // Settle the server-owned carried item before the final player inventory snapshot.
-    if (!settle_menu_cursor(play_runtime)) {
+    if (!settle_menu_items(play_runtime)) {
         log_net("disconnect: cursor settlement failed (inventory and drop pool unavailable): %s x%d",
                 play_runtime.menu_cursor.id.c_str(), play_runtime.menu_cursor.count);
     }

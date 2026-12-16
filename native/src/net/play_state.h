@@ -477,6 +477,7 @@ inline constexpr std::int32_t kPlayServerboundPlayerInput = 0x2A;
 //   0x3C arm_animation   = VarInt(hand 0=main / 1=off)
 //   0x40 use_item        = VarInt(hand) + VarInt(sequence) + f32(yRot) + f32(xRot)
 inline constexpr std::int32_t kPlayServerboundClientCommand = 0x0B;
+inline constexpr std::int32_t kPlayServerboundContainerButtonClick = 0x10;
 inline constexpr std::int32_t kPlayServerboundWindowClick = 0x11;
 inline constexpr std::int32_t kPlayServerboundAbilities = 0x27;
 inline constexpr std::int32_t kPlayServerboundArmAnimation = 0x3C;
@@ -592,6 +593,10 @@ inline constexpr std::int32_t kPlayChestBlockRegistryId = 200;
 //      （AbstractFurnaceBlockEntity 子类）标准时长为 100（cookingTotalTime 数据槽值）。
 // ---------------------------------------------------------------------------
 inline constexpr std::int32_t kPlayClientboundContainerSetData = 0x13;
+inline constexpr std::int32_t kPlayClientboundUpdateRecipes = 0x83;
+inline constexpr std::int32_t kPlayMenuTypeStonecutter = 24;
+inline constexpr std::int32_t kPlayStonecutterContainerSlots = 2;
+inline constexpr std::int32_t kPlayStonecutterWindowSlots = kPlayStonecutterContainerSlots + 36;
 inline constexpr std::int32_t kPlayMenuTypeCrafting = 12;
 inline constexpr std::int32_t kPlayMenuTypeFurnace = 14;
 inline constexpr std::int32_t kPlayMenuTypeBlastFurnace = 10;
@@ -2230,6 +2235,9 @@ void append_play_open_window_chest(WriteBuffer& out, std::int32_t window_id,
 // 熔炉族 = type 14/10/22 / "container.furnace"/"container.blast_furnace"/"container.smoker"。
 void append_play_open_window(WriteBuffer& out, std::int32_t window_id,
                              std::int32_t inventory_type, const char* translate_key);
+
+// Update Recipes 的 SingleInputSet 与服务端选择按钮使用同一有序配方索引。
+void append_play_update_recipes(WriteBuffer& out);
 
 // Clientbound Container Set Data(0x13)：VarInt(windowId) + i16(property) + i16(value)。
 // 熔炉数据槽 = 0 litTime / 1 litDuration / 2 cookingProgress / 3 cookingTotalTime

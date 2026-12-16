@@ -34,6 +34,7 @@
 #include "redstone.h"      // G2：右键交互（拉杆/按钮）+ 交互写回广播
 #include "acceptor.h"      // P1-13：play_send_encoded_packet / play_slots_count
 #include "../bridge/threadpool.h" // 整域并行重建（仅在 tick 线程等待）
+#include "../world/stonecutting.h"
 #include "../world/worldsave.h"  // P0：方块变更 -> 脏区块登记（停服/World.save() 落盘）
 
 // ---------------------------------------------------------------------------
@@ -4573,6 +4574,24 @@ void append_play_open_window(WriteBuffer& out, std::int32_t window_id,
         payload.append_u8(0x00);                     // TAG_End
     }
     packet_append(out, kPlayClientboundOpenWindow, payload.data(), payload.size());
+}
+
+void append_play_update_recipes(WriteBuffer& out) {
+    const auto recipes = mc::stonecutting::recipes();
+    WriteBuffer payload;
+    payload.append_varint(0);  // RecipePropertySet map：本宿主尚未发布其它菜单的属性集。
+    payload.append_varint(static_cast<std::int32_t>(recipes.size()));
+    for (const auto& recipe : recipes) {
+        // 1.21.11 Ingredient = 直接 HolderSet（数量 + 1），SelectableRecipe 只传结果显示。
+        payload.append_varint(2);
+        payload.append_varint(recipe.input);
+        payload.append_varint(3);  // SlotDisplay.ITEM_STACK
+        payload.append_varint(recipe.count);
+        payload.append_varint(recipe.output);
+        payload.append_varint(0);  // DataComponentPatch added / removed
+        payload.append_varint(0);
+    }
+    packet_append(out, kPlayClientboundUpdateRecipes, payload.data(), payload.size());
 }
 
 // P1（5.4）：Container Set Data(0x13)：VarInt(windowId) + i16(property) + i16(value)。

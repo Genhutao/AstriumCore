@@ -1,5 +1,6 @@
 #include "container_slots.h"
 #include "../world/brewing_rules.h"
+#include "../world/stonecutting.h"
 
 #include <algorithm>
 
@@ -20,6 +21,7 @@ bool valid_top_count(const Snapshot& snapshot) noexcept {
             return snapshot.top_count >= 9 && snapshot.top_count <= kMaxTopSlots &&
                    snapshot.top_count % 9 == 0;
         case MenuKind::crafting: return snapshot.top_count == 10;
+        case MenuKind::stonecutter: return snapshot.top_count == 2;
         case MenuKind::furnace: return snapshot.top_count == 3;
         case MenuKind::brewing: return snapshot.top_count == BREWING_SLOT_COUNT;
         case MenuKind::hopper: return snapshot.top_count == 5;
@@ -113,6 +115,7 @@ private:
     void move_range(Value& from, int first, int last, bool reverse) noexcept;
     void pickup(SlotAddress address, int button) noexcept;
     void quick_move(int slot, SlotAddress address) noexcept;
+    void take_stonecutter_result(Click click) noexcept;
     void swap(SlotAddress address, int hotbar) noexcept;
     void return_to_inventory(Value& displaced) noexcept;
     bool crafting_result(SlotAddress address) const noexcept;
@@ -137,6 +140,7 @@ bool Planner::may_take(SlotAddress address, const Stack& stack) const noexcept {
 
 bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept {
     if (crafting_result(address)) return false;
+    if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) return false;
     if (address.owner == Owner::top && snapshot_.menu == MenuKind::brewing && !rules_.may_place)
         return false;  // Only the server adapter has the registered bottle/ingredient table.
     if (address.owner == Owner::top && snapshot_.menu == MenuKind::furnace) {
@@ -303,6 +307,12 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
                 if (!from.stack.empty() && rejection_ == Rejection::none) between_player_rows();
             }
             return;
+        case MenuKind::stonecutter:
+            // 成品由 click() 单独处理；手放允许任意输入，快捷移动只送入可切物品。
+            if (slot == 0) move_range(from, main_begin, end, false);
+            else if (!mc::stonecutting::for_input(from.stack.item_id).empty()) move_range(from, 0, 1, false);
+            else between_player_rows();
+            return;
         case MenuKind::furnace:
             if (slot < main_begin) move_range(from, main_begin, end, slot == 2);
             else if (from.stack.smeltable) move_range(from, 0, 1, false);
@@ -390,6 +400,38 @@ void Planner::swap(SlotAddress address, int hotbar) noexcept {
     if (!displaced.stack.empty()) return_to_inventory(displaced);
 }
 
+// 切石机槽 1 是配方预览，不是独立库存。扣料、给成品及装不下的尾数必须同批提交。
+void Planner::take_stonecutter_result(Click click) noexcept {
+    auto& input = top_[0];
+    auto& output = top_[1];
+    if (output.stack.empty()) return;
+    if (input.stack.empty() || input.stack.count > 99 || !known(input.stack) ||
+        !known(output.stack) || !may_take(top(0), input.stack) || !may_take(top(1), output.stack)) {
+        rejection_ = Rejection::invalid_snapshot;
+        return;
+    }
+    const auto preview = output;
+    for (;;) {
+        if (click.type == ClickType::quick_move) {
+            move_range(output, snapshot_.top_count, menu_size(snapshot_), true);
+            if (rejection_ != Rejection::none || output.stack.count == preview.stack.count) return;
+            // StonecutterMenu.quickMoveStack 只在部分入包时掉落这一批的余件。
+            if (!output.stack.empty()) transfer(output, drop_, output.stack.count);
+        } else if (click.type == ClickType::pickup) {
+            pickup(top(1), 0);  // ResultContainer.removeItem 总是整批取出，包括右键。
+        } else {
+            swap(top(1), click.button);
+        }
+        if (rejection_ != Rejection::none || !output.stack.empty()) return;
+        if (--input.stack.count == 0) {
+            input = {};
+            return;
+        }
+        output = preview;
+        if (click.type != ClickType::quick_move || !drop_.stack.empty()) return;
+    }
+}
+
 void Planner::click(Click click) noexcept {
     const bool pickup_or_shift = click.type == ClickType::pickup || click.type == ClickType::quick_move;
     if ((pickup_or_shift && click.button != 0 && click.button != 1) ||
@@ -411,6 +453,10 @@ void Planner::click(Click click) noexcept {
         return;
     }
     const SlotAddress address = menu_address(snapshot_, click.slot);
+    if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) {
+        take_stonecutter_result(click);
+        return;
+    }
     if (crafting_result(address)) {
         if (click.type == ClickType::quick_move && !at(address).stack.empty() &&
             known(at(address).stack)) {
