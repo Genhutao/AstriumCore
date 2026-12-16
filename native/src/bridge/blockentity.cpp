@@ -18,6 +18,7 @@
 #include "store.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -982,10 +983,14 @@ Status update_entity(const Edit& edit, Entry& next) {
     return Status::ok;
 }
 
+Position chest_partner(Position pos, int dx, int dz, bool left) {
+    return {pos.x + (left ? -dz : dz), pos.y, pos.z + (left ? dx : -dx)};
+}
+
 // 仅沿 type 指向的方向查找，不扫描周围的同名方块。left 顺时针找 right；
 // right 逆时针找 left。相邻 single、同侧、异向、异类和未加载的邻块都不拼接。
 ChestLayout chest_layout_locked(const mc_chunk_store* store, Position pos, Kind kind) {
-    if ((kind != Kind::chest && kind != Kind::trapped_chest) || !loaded(store, pos)) return {};
+    if (!chest_kind(kind) || !loaded(store, pos)) return {};
     const auto state = mc_store_get(store, pos.x, pos.y, pos.z);
     if (kind_of_state(state) != kind) return {};
     const ChestLayout single{kind, pos, std::nullopt};
@@ -993,13 +998,65 @@ ChestLayout chest_layout_locked(const mc_chunk_store* store, Position pos, Kind 
     if (!left && !state_prop_is(state, "type", "right")) return single;
     int dx, dy, dz;
     if (!facing_delta(state, &dx, &dy, &dz) || dy != 0) return single;
-    const Position partner{pos.x + (left ? -dz : dz), pos.y, pos.z + (left ? dx : -dx)};
+    const Position partner = chest_partner(pos, dx, dz, left);
     if (!loaded(store, partner)) return single;
     const auto other = mc_store_get(store, partner.x, partner.y, partner.z);
     int ox, oy, oz;
     if (kind_of_state(other) != kind || !state_prop_is(other, "type", left ? "right" : "left") ||
         !facing_delta(other, &ox, &oy, &oz) || ox != dx || oy != dy || oz != dz) return single;
     return left ? ChestLayout{kind, partner, pos} : ChestLayout{kind, pos, partner};
+}
+
+// ChestBlock.getStateForPlacement：普通放置先顺时针，潜行只看点中的侧面。
+// 只保留本次会改写的邻格；对它不作 NBT 反序列化或槽位复制。
+bool chest_action_locked(const mc_chunk_store* store, Position pos, std::uint32_t before,
+                         std::uint32_t& after, ChestAction& action) {
+    action.neighbor.reset();
+    const auto change_type = [&](Position other, std::uint32_t old, const char* type) {
+        std::uint32_t updated;
+        if (!state_with_prop_value(old, "type", type, &updated)) return false;
+        const Entry* entry = find_entry(store, other);
+        action.neighbor = ChestNeighbor{other, old, updated, entry ? entry->snapshot.revision : 0};
+        return true;
+    };
+    if (after == 0) {
+        const auto layout = chest_layout_locked(store, pos, kind_of_state(before));
+        if (!layout.second) return layout.kind != Kind::none;
+        const auto other = pos == layout.first ? *layout.second : layout.first;
+        return change_type(other, mc_store_get(store, other.x, other.y, other.z), "single");
+    }
+
+    const Kind kind = kind_of_state(after);
+    if (!chest_kind(kind) || !std::isfinite(action.yaw)) return false;
+    // Direction.fromYRot 的反向；先取余，避免极大但有限的网络 yaw 转 int 越界。
+    constexpr const char* facings[] = {"north", "east", "south", "west"};
+    const int bucket = static_cast<int>(std::floor(std::fmod(action.yaw, 360.0) / 90.0 + 0.5)) & 3;
+    const auto water = mc_reg_find_block("water");
+    const bool wet = (water >= 0 && mc_reg_block_of_state_exact(before) == static_cast<uint32_t>(water) &&
+                      state_prop_is(before, "level", "0")) || state_prop_is(before, "waterlogged", "true");
+    if (!state_with_prop_value(after, "facing", facings[bucket], &after) ||
+        !state_with_prop_value(after, "type", "single", &after) ||
+        !state_with_prop_value(after, "waterlogged", wet ? "true" : "false", &after)) return false;
+    int dx, dy, dz;
+    if (!facing_delta(after, &dx, &dy, &dz) || dy != 0) return false;
+    for (bool left : {true, false}) {
+        const auto other = action.secondary_hit.value_or(chest_partner(pos, dx, dz, left));
+        if (other.y != pos.y || !loaded(store, other)) continue;
+        const auto state = mc_store_get(store, other.x, other.y, other.z);
+        if (kind_of_state(state) != kind || !state_prop_is(state, "type", "single")) continue;
+        char facing[16];
+        if (!state_prop_value(state, "facing", facing, sizeof(facing))) return false;
+        if (action.secondary_hit) {
+            if (!facing_delta(state, &dx, &dy, &dz) || dy != 0) return false;
+            if (other != chest_partner(pos, dx, dz, left)) continue;
+        } else if (std::strcmp(facing, facings[bucket]) != 0) {
+            continue;
+        }
+        return state_with_prop_value(after, "facing", facing, &after) &&
+               state_with_prop_value(after, "type", left ? "left" : "right", &after) &&
+               change_type(other, state, left ? "right" : "left");
+    }
+    return true;
 }
 
 Status read_locked(const mc_chunk_store* store, Position pos, Kind kind, Snapshot& out) {
@@ -1152,9 +1209,16 @@ Revision block_generation(const mc_chunk_store* store, Position pos) {
     return entry ? entry->snapshot.revision : 0;
 }
 
+bool preview_chest_action(const mc_chunk_store* store, Position pos, std::uint32_t before,
+                          std::uint32_t& after, ChestAction& action) {
+    std::lock_guard guard(repository_mutex);
+    return loaded(store, pos) && mc_store_get(store, pos.x, pos.y, pos.z) == before &&
+           chest_action_locked(store, pos, before, after, action);
+}
+
 Status apply_block(mc_chunk_store* store, Position pos, std::uint32_t expected_state,
                    std::uint32_t new_state, std::optional<Revision> expected_generation,
-                   Snapshot* removed) {
+                   Snapshot* removed, const ChestAction* chest) {
     if (removed) *removed = {};
     if (!loaded(store, pos) || expected_state > 0xFFFFU || new_state > 0xFFFFU) {
         return Status::invalid;
@@ -1167,6 +1231,13 @@ Status apply_block(mc_chunk_store* store, Position pos, std::uint32_t expected_s
     if ((expected_generation && generation != *expected_generation) ||
         mc_store_get(store, pos.x, pos.y, pos.z) != expected_state) {
         return Status::stale;
+    }
+    // 事件可以改动任一半。即使预览为 single，也要复算，不能提交过期的连接布局。
+    if (chest) {
+        ChestAction current = *chest;
+        auto state = new_state;
+        if (!chest_action_locked(store, pos, expected_state, state, current) ||
+            state != new_state || current.neighbor != chest->neighbor) return Status::stale;
     }
     if (removed && (before == Kind::none || before == after || !expected_generation ||
                     !previous || previous->snapshot.kind != before || previous->status != Status::ok)) {
@@ -1198,9 +1269,21 @@ Status apply_block(mc_chunk_store* store, Position pos, std::uint32_t expected_s
     // from the mark waits for this lock before taking its container snapshot.
     const auto [cx, cz] = chunk_of(pos);
     auto& entries = repository[store][{cx, cz}];
-    const auto [entry, inserted] = entries.try_emplace(pos);
+    const auto* neighbor = chest && chest->neighbor ? &*chest->neighbor : nullptr;
     (void)mc_world_dirty_mark_chunk(cx, cz);
-    if (!replace_state()) {
+    if (neighbor && chunk_of(neighbor->position) != chunk_of(pos)) {
+        const auto [x, y, z] = neighbor->position;
+        (void)mc_world_dirty_mark_block(x, y, z);
+    }
+    const auto [entry, inserted] = entries.try_emplace(pos);
+    // 先 CAS 邻箱属性，主格失败则只撤销自己的写入；绝不把新 NBT 发布给失败的操作。
+    const auto change_neighbor = [&](std::uint32_t from, std::uint32_t to) {
+        const auto [x, y, z] = neighbor->position;
+        return mc::store_detail::compare_exchange(store, x, y, z, from, to) != 0;
+    };
+    const bool ready = !neighbor || change_neighbor(neighbor->before, neighbor->after);
+    if (!ready || !replace_state()) {
+        if (ready && neighbor) (void)change_neighbor(neighbor->after, neighbor->before);
         if (inserted) entries.erase(entry);
         return Status::stale;
     }

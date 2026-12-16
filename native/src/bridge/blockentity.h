@@ -232,6 +232,22 @@ Status commit_chest(const mc_chunk_store* store, const ChestBinding& binding,
                     std::span<SlotEdit> slots);
 
 Kind kind_of_state(std::uint32_t state);
+constexpr bool chest_kind(Kind kind) { return kind == Kind::chest || kind == Kind::trapped_chest; }
+
+// 玩家操作只改变邻箱的 type，不替换其实体。事件前预览，提交时同锁重算并核对凭据。
+struct ChestNeighbor {
+    Position position;
+    std::uint32_t before, after;
+    Revision generation;
+    bool operator==(const ChestNeighbor&) const = default;
+};
+struct ChestAction {
+    float yaw = 0;
+    std::optional<Position> secondary_hit;  // 潜行时仅允许与侧击的箱子连接
+    std::optional<ChestNeighbor> neighbor;
+};
+bool preview_chest_action(const mc_chunk_store* store, Position position, std::uint32_t before,
+                          std::uint32_t& after, ChestAction& action);
 
 // Generation for an event proposal. Zero means this coordinate has no repository entry.
 // This tracks managed block transitions and container edits. Ordinary state-only ABA is
@@ -244,7 +260,7 @@ Revision block_generation(const mc_chunk_store* store, Position position);
 // convert the returned removed snapshot only after success.
 Status apply_block(mc_chunk_store* store, Position position, std::uint32_t expected_state,
                    std::uint32_t new_state, std::optional<Revision> expected_generation = {},
-                   Snapshot* removed = nullptr);
+                   Snapshot* removed = nullptr, const ChestAction* chest = nullptr);
 
 // Call synchronously on the authoritative block-write path, after the write and any
 // cancellation/rollback. Real replacements are ordered in that same path. For a delayed

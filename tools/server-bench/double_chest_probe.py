@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Protocol 774 double chest probe. Only a new directory below build/chests8 is writable.
+"""Protocol 774 double chest probe in a private build/chest-pair fixture.
 
-Seed actual block states and per-position NBT in a private fixture before the host
-starts. All opens, edits, synchronization and removal go through real PLAY packets.
+Exercise both pre-existing containers and pairs actually placed through PLAY.
 """
 import argparse
 from collections import Counter
@@ -17,6 +16,7 @@ import tempfile
 import uuid
 
 from brewing_menu_probe import slot
+from command_probe import decode_block_updates
 from container_round2_probe import (ROOT, DEFAULT_HOST, click_raw, configure_ctypes, connect,
                                     free_port, item_id, nbt_potion_payload, offline_uuid,
                                     read_vi, start_host, vi)
@@ -32,6 +32,15 @@ SINGLES = [('single', 'single', 'north', 'chest'),
            ('left', 'right', 'north', 'trapped_chest'),
            ('left', 'left', 'north', 'chest'),
            ('right', 'left', 'north', 'chest')]
+# Empty cells above solid ground, independent of the pre-built menu fixtures.
+NEW_RIGHT, NEW_LEFT = (0, -59, -2), (-1, -59, -2)
+NEW_PAIRS = [(NEW_RIGHT, NEW_LEFT, 'north', 'chest'),
+             ((0, -59, 3), (1, -59, 3), 'south', 'trapped_chest'),
+             ((2, -59, -1), (2, -59, -2), 'east', 'chest'),
+             ((3, -59, -2), (3, -59, -1), 'west', 'trapped_chest')]
+EXTRA = (1, -59, -2)
+CANCEL, LOADED, ACCEPT = (3, 5, 5), (4, 5, 5), (5, 5, 5)  # DemoPlugin cancels at (3,5,5)
+CHEST, TRAPPED = item_id('CHEST'), item_id('TRAPPED_CHEST')
 SEQ = itertools.count(1)
 STONE, GEM, GOLD, POTION = (item_id(n) for n in ('STONE', 'DIAMOND', 'GOLD_INGOT', 'POTION'))
 AWKWARD = POTION, 1, 3
@@ -83,6 +92,11 @@ def seed(lib, region):
             put(q, name, facing, b)
             stack(p, 26, 'diamond', 5)
             stack(q, 26, 'gold_ingot', 3)
+        put(LOADED, 'chest', 'north', 'single')
+        stack(LOADED, 12, 'potion', 1, nbt_potion_payload('minecraft:awkward'))
+        stone = lib.mc_reg_block_default_state(lib.mc_reg_find_block(b'stone'))
+        for x in (3, 4, 5):
+            assert lib.mc_store_set(store, x, 4, 5, stone) and lib.mc_store_commit(store) == 1
         assert lib.mc_world_save_all(store, path, 2, None) == 0
     finally:
         lib.mc_store_destroy(store)
@@ -134,7 +148,7 @@ class Menu:
         assert raw[off:] == b'\x0a\x08\x00\x09translate' + struct.pack('>H', len(key)) + key + b'\0'
         self.read(start)
         assert self.items[-1] is None
-        expected = next(({r, l} for r, l, _, _ in PAIRS if pos in (r, l)), {pos}) if double else {pos}
+        expected = next(({r, l} for r, l, _, _ in PAIRS + NEW_PAIRS if pos in (r, l)), {pos}) if double else {pos}
         for block in expected:
             p = bot.wait_packet(lambda packet: packet[0] == 7 and
                                 unpack_block_pos(struct.unpack('>Q', packet[1][:8])[0]) == block, start=start)
@@ -152,6 +166,105 @@ class Menu:
 
     def close(self):
         self.bot.container_close(self.wid)
+
+
+def block(bot, offset, pos, expected):
+    # Open-window prediction corrections can precede an independent player's break.
+    packet = bot.wait_packet(lambda p: p[0] in (8, 0x52) and
+                             decode_block_updates([p], 0).get(pos) == expected, start=offset)
+    assert packet, (bot.name, pos, expected, decode_block_updates(bot.packets, offset), bot.pos, bot.error)
+
+
+def mode(bot, name):
+    start = len(bot.packets)
+    bot.command('gamemode ' + name)
+    assert bot.wait_text(name.capitalize(), start=start), (bot.name, name, bot.error)
+
+
+def place(a, b, pos, yaw, expected, neighbor=None, held=None, sneak=False, face=1):
+    x, y, z = pos
+    hit = (x, y - 1, z) if face == 1 else (x, y, z + 1)  # UP or NORTH
+    seq = next(SEQ)
+    a.send(0x1F, struct.pack('>ffB', yaw, 0., 1))
+    if sneak:
+        a.send(0x2A, bytes([32]))
+    start, seen = len(a.packets), len(b.packets)
+    a.send(0x3F, vi(0) + struct.pack('>Q', pack_block_pos(*hit)) + vi(face) +
+           struct.pack('>fff', .5, 1., .5) + bytes(2) + vi(seq))
+    if sneak:
+        a.send(0x2A, bytes([0]))
+    assert receive(a, start, 4, seq) == vi(seq)
+    for bot, offset in ((a, start), (b, seen)):
+        block(bot, offset, pos, expected)
+        if neighbor:
+            block(bot, offset, *neighbor)
+    if held is not None:
+        data = receive(a, start, 0x6A, 0)
+        assert slot(data, 1) == (held, len(data)), (pos, data.hex(), held)
+
+
+def place_pairs(a, b, lib):
+    # First put a marker stack into a *single* right chest, then grow it.
+    a.creative_slot(36, 4, CHEST)
+    a.creative_slot(37, 5, GEM)
+    mode(a, 'survival')
+    place(a, b, NEW_RIGHT, 0, state(lib, 'chest', 'north', 'single'), held=(CHEST, 3, None))
+    m = Menu(a, NEW_RIGHT, False)
+    assert m.items[55] == GEMS
+    m.click(55, mode=1)
+    assert m.items[0] == GEMS and m.items[55] is None, m.items
+    m.close()
+    observer = Menu(b, NEW_RIGHT, False)
+    off = len(b.packets)
+    place(a, b, NEW_LEFT, 0, state(lib, 'chest', 'north', 'left'),
+          (NEW_RIGHT, state(lib, 'chest', 'north', 'right')), (CHEST, 2, None))
+    assert receive(b, off, 0x11, observer.wid) == vi(observer.wid)
+    place(a, b, EXTRA, 0, state(lib, 'chest', 'north', 'single'), held=(CHEST, 1, None))
+    m = Menu(a, EXTRA, False)
+    assert m.items[54] == (CHEST, 1, None)
+    m.close()
+    m = Menu(a, NEW_LEFT)
+    assert m.items[0] == GEMS and m.items.count(GEMS) == 1
+    m.close()
+    print('PASS survival 4 -> 3 -> 2 -> 1, single window invalidated, NBT retained, no triple')
+    mode(a, 'creative')
+    for right, left, facing, kind in NEW_PAIRS[1:]:
+        trapped = kind == 'trapped_chest'
+        item = TRAPPED if trapped else CHEST
+        a.creative_slot(36, 3, item)
+        yaw = {'south': 180, 'east': 90, 'west': -90}[facing]
+        # East uses a sneaking side-click with intentionally conflicting yaw.
+        side = facing == 'east'
+        first, second = (right, left) if side else (left, right)
+        place(a, b, first, yaw, state(lib, kind, facing, 'single'))
+        place(a, b, second, 0 if side else yaw, state(lib, kind, facing, 'left' if side else 'right'),
+              (first, state(lib, kind, facing, 'right' if side else 'left')), sneak=side, face=2 if side else 1)
+        m = Menu(a, second, trapped=trapped)
+        assert m.items[81] == (item, 3, None)
+        m.close()
+    print('PASS PLAY placements N/S/E/W, both orders and materials, shift side-click, creative retained 3')
+
+    # DemoPlugin.onPlace cancels only (3,5,5). Try both sides of the same saved single.
+    a.move(4.5, 5., 3.5)
+    a.creative_slot(36, 2, CHEST)
+    mode(a, 'survival')
+    a.send(0x1F, struct.pack('>ffB', 0., 0., 1))
+    start, seq = len(a.packets), next(SEQ)
+    a.use_item_on(3, 4, 5, 1, seq)
+    assert receive(a, start, 4, seq) == vi(seq)
+    block(a, start, CANCEL, 0)
+    m = Menu(a, LOADED, False)
+    assert m.items[12] == AWKWARD and m.items[54] == (CHEST, 2, None)
+    m.close()
+    place(a, b, ACCEPT, 0, state(lib, 'chest', 'north', 'right'),
+          (LOADED, state(lib, 'chest', 'north', 'left')), (CHEST, 1, None))
+    m = Menu(a, LOADED)
+    assert m.items[39] == AWKWARD and m.items.count(AWKWARD) == 1
+    m.close()
+    mode(a, 'creative')
+    a.creative_slot(36, 0, 0)
+    a.move(.5, -59., .5)
+    print('PASS cancelled BlockPlaceEvent keeps 2 chests and saved potion, success consumes exactly 1')
 
 
 def play(a, b):
@@ -205,7 +318,23 @@ def play(a, b):
     return before[:54]
 
 
-def restart(a, b, expected):
+def restart(a, b, expected, lib):
+    for right, left, facing, kind in NEW_PAIRS:
+        for pos in (right, left):
+            m = Menu(a, pos, trapped=kind == 'trapped_chest')
+            if right == NEW_RIGHT:
+                assert m.items[0] == GEMS and m.items.count(GEMS) == 1
+            m.close()
+        start, seen = len(a.packets), len(b.packets)
+        b.send(0x28, vi(0) + struct.pack('>Q', pack_block_pos(*left)) + bytes([1]) + vi(next(SEQ)))
+        for bot, off in ((a, start), (b, seen)):
+            block(bot, off, left, 0)
+            block(bot, off, right, state(lib, kind, facing, 'single'))
+        m = Menu(a, right, False, kind == 'trapped_chest')
+        if right == NEW_RIGHT:
+            assert m.items[0] == GEMS and m.items.count(GEMS) == 1
+        m.close()
+    print('PASS restart player-built pairs; two clients see air and single on all four breaks; diamonds preserved')
     m, observer = Menu(a, LEFT), Menu(b, RIGHT)
     assert expected == m.items[:54] == observer.items[:54]
     assert m.items[81] is None
@@ -260,7 +389,7 @@ def main():
     args = parser.parse_args()
     if not __debug__ or PROTOCOL != 774:
         parser.error('requires enabled assertions and protocol 774')
-    base = ROOT / 'build/chests8'
+    base = ROOT / 'build/chest-pair'
     base.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='play-', dir=base))
     print(f'run={out}', flush=True)
@@ -277,9 +406,37 @@ def main():
     ops = [dict(uuid=str(uuid.UUID(bytes=offline_uuid(name))), name=name, level=4,
                 bypassesPlayerLimit=False) for name in ('ProbeA', 'ProbeB')]
     (out / 'ops.json').write_text(json.dumps(ops), encoding='utf8')
-    seed(configure_ctypes(dll), out / 'world/region')
-    expected = launch(out, args.seconds, 1, play)
-    launch(out, args.seconds, 2, lambda a, b: restart(a, b, expected))
+    lib = configure_ctypes(dll)
+    region = out / 'world/region'
+    seed(lib, region)
+
+    def first(a, b):
+        expected = play(a, b)
+        place_pairs(a, b, lib)
+        return expected
+
+    expected = launch(out, args.seconds, 1, first)
+    assert b'[demo] place event=BlockPlaceEvent cancelled=1' in (out / 'host1.log').read_bytes()
+    launch(out, args.seconds, 2, lambda a, b: restart(a, b, expected, lib))
+    store = lib.mc_store_create()
+    try:
+        assert store and lib.mc_store_load_region(store, os.fsencode(region), -1, -1, 1, 1, None) == 0
+        for right, left, facing, kind in NEW_PAIRS:
+            assert lib.mc_store_get(store, *left) == 0
+            assert lib.mc_store_get(store, *right) == state(lib, kind, facing, 'single')
+        assert lib.mc_store_get(store, *LEFT) == state(lib, 'chest', 'north', 'single')
+        assert lib.mc_store_get(store, *CANCEL) == 0
+        assert lib.mc_store_get(store, *LOADED) == state(lib, 'chest', 'north', 'left')
+        assert lib.mc_store_get(store, *ACCEPT) == state(lib, 'chest', 'north', 'right')
+        item, count = ct.create_string_buffer(64), ct.c_int()
+        payload, size = (ct.c_ubyte * 512)(), ct.c_int()
+        assert lib.mc_container_get_slot_nbt(store, *LOADED, 12, item, len(item), ct.byref(count),
+                                             payload, len(payload), ct.byref(size)) == 0
+        assert item.value == b'minecraft:potion' and count.value == 1
+        assert bytes(payload[:size.value]) == nbt_potion_payload('minecraft:awkward')
+        print('PASS reloaded store: five survivors single, both break directions, byte-identical neighbor NBT')
+    finally:
+        lib.mc_store_destroy(store)
     print('PASS double chest PLAY 774, both isolated hosts exited 0')
 
 

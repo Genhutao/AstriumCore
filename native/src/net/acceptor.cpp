@@ -1292,6 +1292,7 @@ struct ManagedPlacement {
     std::int32_t sequence;
     jlong held_preview;
     bool creative;
+    std::optional<mc::containers::ChestAction> chest{};
 };
 
 std::mutex managed_placement_mutex;
@@ -1311,7 +1312,8 @@ jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
     applying_managed_placement = nullptr;
     try {
         return mc::containers::apply_block(request->store, request->position, request->before,
-                   request->after, request->generation) == mc::containers::Status::ok
+                   request->after, request->generation, nullptr,
+                   request->chest ? &*request->chest : nullptr) == mc::containers::Status::ok
             ? JNI_TRUE : JNI_FALSE;
     } catch (const std::exception& e) {
         log_net_hot("managed placement commit failed: %s", e.what());
@@ -13759,10 +13761,16 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     //  vanilla UseItemOn 的顺序是"`useInteractedBlock()` 处理成功 → 不再使用物品、
     //  不再放置"。箱子/熔炉/工作台等容器方块在这里消费本次右键；旧实现只接拉杆/
     //  按钮，其余方块一律走放块路径 → 右键箱子会在箱顶再放一个箱子、GUI 永远打不开。
+    std::optional<std::uint32_t> secondary_held;
     {
         const std::uint32_t hit_state =
             mc::net::play_store_read_block(store, use.x, use.y, use.z);
-        if (handle_play_block_interaction(conn_index, runtime, store, use, hit_state)) {
+        // 手持箱子潜行侧击时让放置规则选择连接对象；空手仍可正常开箱。
+        if (runtime.sneaking && mc::containers::chest_kind(mc::containers::kind_of_state(hit_state))) {
+            secondary_held = static_cast<std::uint32_t>(inventory_held_item_block_state());
+        }
+        if ((!secondary_held || !mc::containers::chest_kind(mc::containers::kind_of_state(*secondary_held))) &&
+            handle_play_block_interaction(conn_index, runtime, store, use, hit_state)) {
             return true;  // 交互消费：不扣物品、不放块
         }
     }
@@ -13797,7 +13805,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     //  校验；拒绝时不写 store、不扣物品。判定规则（含同类合并/外来方块替换的保守化）
     //  见 play_state.h 的 play_place_target_replaceable() 注释。
     const std::uint32_t target_state = mc::net::play_store_read_block(store, px, py, pz);
-    const auto held_state = static_cast<std::uint32_t>(inventory_held_item_block_state());
+    const auto held_state = secondary_held ? *secondary_held : static_cast<std::uint32_t>(inventory_held_item_block_state());
     {
         std::string replace_why;
         if (!mc::net::play_place_target_replaceable(
@@ -13827,10 +13835,15 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
             use.face, static_cast<jfloat>(runtime.position.yaw), "previewManagedPlacement", 0LL);
         const auto state = static_cast<std::uint32_t>(inventory_place_state(preview));
         if (runtime.slot && action_gamemode < 2 && state != 0 && state != target_state &&
-            !place_store_fail_injected() &&
-            enqueue_managed_placement({store, pos, generation, target_state, state,
-                runtime.slot->entity_id, use.face, use.sequence, preview, instabuild})) {
-            return true;
+            !place_store_fail_injected()) {
+            ManagedPlacement request{store, pos, generation, target_state, state,
+                runtime.slot->entity_id, use.face, use.sequence, preview, instabuild};
+            if (mc::containers::chest_kind(mc::containers::kind_of_state(state))) {
+                auto& chest = request.chest.emplace();
+                chest.yaw = runtime.position.yaw;
+                if (runtime.sneaking) chest.secondary_hit = mc::containers::Position{use.x, use.y, use.z};
+            }
+            if (enqueue_managed_placement(request)) return true;
         }
         ++runtime.place_rejected;
         correct_managed_placement(runtime.slot, pos,
@@ -15488,9 +15501,21 @@ static bool apply_managed_break(const ManagedPlacement& request, int decision,
         }
     }
     if (mc::containers::apply_block(request.store, request.position, request.before, 0,
-                                    revision) != mc::containers::Status::ok) return false;
+            revision, nullptr, request.chest ? &*request.chest : nullptr) != mc::containers::Status::ok)
+        return false;
     drops.publish();
     return true;
+}
+
+static void publish_managed_block(const ManagedPlacement& request) {
+    const auto [x, y, z] = request.position;
+    play_light_mark_change(x, y, z, request.before, request.after);
+    (void)broadcast_play_block_update(x, y, z, request.after);
+    if (request.chest && request.chest->neighbor) {
+        const auto& other = *request.chest->neighbor;
+        const auto [ox, oy, oz] = other.position;
+        (void)broadcast_play_block_update(ox, oy, oz, other.after);
+    }
 }
 
 void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecision decide_break,
@@ -15501,7 +15526,7 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
         batch.swap(managed_placements);
         managed_placement_queued.store(false, std::memory_order_release);
     }
-    for (const auto& request : batch) {
+    for (auto& request : batch) {
         const auto slot = play_slot_by_entity(request.entity_id);
         auto* store = mc_store_current();
         if (!slot || slot->plugin_closed.load(std::memory_order_acquire) || store == nullptr) {
@@ -15518,7 +15543,9 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
                     const auto kind = mc::containers::kind_of_state(request.before);
                     if (mc::containers::read(store, request.position, kind, before) ==
                             mc::containers::Status::ok &&
-                        (request.generation == 0 || request.generation == before.revision)) {
+                        (request.generation == 0 || request.generation == before.revision) &&
+                        (!mc::containers::chest_kind(kind) || mc::containers::preview_chest_action(
+                            store, request.position, request.before, request.after, request.chest.emplace()))) {
                         const int decision = decide_break(context, x, y, z,
                             static_cast<int>(request.before), request.entity_id, request.creative);
                         if (!slot->plugin_closed.load(std::memory_order_acquire)) {
@@ -15530,8 +15557,7 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
                 }
             }
             if (removed) {
-                play_light_mark_change(x, y, z, request.before, 0);
-                (void)broadcast_play_block_update(x, y, z, 0);
+                publish_managed_block(request);
                 if (after_break) after_break(context);
             } else {
                 WriteBuffer correction;
@@ -15543,6 +15569,9 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
         bool committed = false;
         if (decide && store == request.store && play_store_read_block(store, x, y, z) == request.before &&
             mc::containers::block_generation(store, request.position) == request.generation &&
+            // 在 tick 排到本事件时才看邻格，同批连续放置的第二个箱子才能看见第一个。
+            (!request.chest || mc::containers::preview_chest_action(store, request.position,
+                request.before, request.after, *request.chest)) &&
             decide(context, x, y, z, static_cast<int>(request.before), static_cast<int>(request.after),
                    request.entity_id, inventory_place_item_id(request.held_preview), request.face,
                    inventory_place_remaining(request.held_preview)) &&
@@ -15562,8 +15591,7 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
             inventory_detach(jni, attached);
         }
         if (committed) {
-            play_light_mark_change(x, y, z, request.before, request.after);
-            (void)broadcast_play_block_update(x, y, z, request.after);
+            publish_managed_block(request);
             WriteBuffer ack;
             append_play_block_changed_ack(ack, request.sequence);
             (void)play_slot_send_frame(slot, ack);
