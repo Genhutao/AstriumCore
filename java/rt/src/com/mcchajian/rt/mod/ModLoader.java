@@ -548,6 +548,16 @@ public final class ModLoader {
         return initialized;
     }
 
+    /** 宿主仅在挂载世界且启用模组时，于 Bootstrap.start 返回后取一次；旧运行时无此可选入口。 */
+    private static synchronized short[] worldFireOdds() throws ReflectiveOperationException {
+        final String id = "fabric-content-registries-v0";
+        final LoadedMod content = LOADED.get(id);
+        final ModMixinBinder binder = BINDERS.get(ShadowNamespace.Kind.INTERMEDIARY);
+        if (content == null || !content.initialized || FAILURES.containsKey(id) || binder == null
+                || !binder.shadowLoader().needsFireHooks()) return null;
+        return com.mcchajian.rt.mixin.FireBlockOdds.snapshot(binder.shadowLoader());
+    }
+
     /** 重型模组内容/命令桥用：当前命名空间的共享模组 class loader（只读视图）。 */
     static java.util.Map<ShadowNamespace.Kind, ModClassLoader> sharedLoaders() {
         final java.util.Map<ShadowNamespace.Kind, ModClassLoader> out =

@@ -6,6 +6,9 @@
 
 #include "blockupdates.h"
 #include "blockupdates_internal.h"
+#include "play_state.h"  // 当前世界难度（火蔓延概率）
+#include <algorithm>
+#include <string_view>
 #include "store.h"
 #include "mcchajian/registry/api.h"
 #include "mcchajian/registry/state.h"
@@ -220,6 +223,7 @@ uint32_t set_bool(const Props& l, uint32_t state, const BoolProp& bp, bool val) 
 // ---------------------------------------------------------------------------
 struct PendingSlot {
     uint8_t state;  // 0 empty / 1 used / 2 tomb
+    bool exact;     // 模组火刻只能写原目标，不能覆盖中途替换的方块
     int32_t x, y, z;
     uint32_t kind;
     uint32_t expected;
@@ -335,6 +339,34 @@ struct Worldplay {
 
 Worldplay g;
 
+// Bootstrap.start 早于 worldplay_init（会清空 g），表必须独立持有。无模组时不分配。
+struct FireOdds {
+    uint16_t ignite = 0;
+    uint16_t burn = 0;
+};
+std::vector<FireOdds> fire_by_state;
+
+// 方块刻的静默写不能移除方块实体 NBT 或掉落背包物品；不要让模组通过火刻
+// 绕过事务写入。按 1.21.11 BlockEntityType 注册族在启动时过滤，仍允许其鼓励蔓延。
+bool fire_protects_entity(std::string_view name) {
+    for (const char* suffix : {"_chest", "_sign", "_skull", "_head", "_banner", "_command_block",
+                                "_shulker_box", "_bed", "_shelf", "_copper_golem_statue"}) {
+        if (name.ends_with(suffix)) return true;
+    }
+    for (const char* block : {"furnace", "chest", "jukebox", "dispenser", "dropper", "spawner",
+                              "creaking_heart", "moving_piston", "brewing_stand", "enchanting_table",
+                              "end_portal", "beacon", "daylight_detector", "hopper", "comparator",
+                              "structure_block", "end_gateway", "command_block", "shulker_box", "conduit",
+                              "barrel", "smoker", "blast_furnace", "lectern", "bell", "jigsaw", "campfire",
+                              "soul_campfire", "bee_nest", "beehive", "sculk_sensor", "calibrated_sculk_sensor",
+                              "sculk_catalyst", "sculk_shrieker", "chiseled_bookshelf", "suspicious_sand",
+                              "suspicious_gravel", "decorated_pot", "crafter", "trial_spawner", "vault",
+                              "test_block", "test_instance_block", "copper_golem_statue"}) {
+        if (name == block) return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
@@ -397,7 +429,7 @@ void pending_reset() {
 }
 
 bool pending_add(int x, int y, int z, uint32_t kind, uint32_t expected, uint32_t desired,
-                 int64_t due) {
+                 int64_t due, bool exact = false) {
     uint32_t idx = pending_hash(x, y, z, kind);
     int first_tomb = -1;
     for (uint32_t probe = 0; probe < 64u; ++probe) {
@@ -413,12 +445,14 @@ bool pending_add(int x, int y, int z, uint32_t kind, uint32_t expected, uint32_t
             t.y = y;
             t.z = z;
             t.kind = kind;
+            t.exact = exact;
             t.expected = expected;
             t.desired = desired;
             t.due = due;
             return true;
         }
         if (s.state == 1 && s.x == x && s.y == y && s.z == z && s.kind == kind) {
+            s.exact = exact;
             s.expected = expected;
             s.desired = desired;
             s.due = due;
@@ -443,7 +477,7 @@ bool pending_take(int x, int y, int z, uint32_t kind, uint32_t cur, int64_t now_
             if (s.due > now_tick) return false;
             // marker 排程（叶 distance / 火方块刻）用通配 expected：到点按当前状态计算。
             bool ok = (s.expected == kAnyExpected) || (cur == s.expected);
-            if (!ok && s.expected != kAnyExpected && can_plant_into(cur) &&
+            if (!ok && !s.exact && s.expected != kAnyExpected && can_plant_into(cur) &&
                 can_plant_into(s.expected))
                 ok = true;
             // 重力落点：沙/砾石可穿过空气/可替代/水/非碰撞方块落到支撑上方。
@@ -601,12 +635,12 @@ void schedule_fluid_recheck(int x, int y, int z, uint64_t now) {
 
 // 随机刻结果写回：排 t+1 的方块刻（kind 103），pening 表记 expected/desired。
 bool schedule_random_write(int x, int y, int z, uint32_t desired, uint32_t expected,
-                           uint64_t tick) {
+                           uint64_t tick, bool exact = false) {
     if (g.pending_used >= kPendingLimit) return false;
     if (mc::world::has_scheduled_tick(x, y, z, kKindRandomWrite)) return false;
     const int64_t due = static_cast<int64_t>(tick) + 1;
     if (mc_world_updates_schedule_at(x, y, z, due, kKindRandomWrite) != 0) return false;
-    if (!pending_add(x, y, z, kKindRandomWrite, expected, desired, due)) return false;
+    if (!pending_add(x, y, z, kKindRandomWrite, expected, desired, due, exact)) return false;
     ++g.stat_random_writes;
     return true;
 }
@@ -988,6 +1022,40 @@ uint32_t random_roll(uint64_t tick, int x, int y, int z, uint64_t salt) {
     return static_cast<uint32_t>(mix64(h) & 0xFFFFFFFFULL);
 }
 
+FireOdds fire_odds(uint32_t state) {
+    return state < fire_by_state.size() ? fire_by_state[state] : FireOdds{};
+}
+
+// 1.21.11 FireBlock.getIgniteOdds：取候选空气格六邻的最大鼓励值，不是火源的邻居。
+int fire_encouragement(int x, int y, int z) {
+    return std::max({fire_odds(get_state_at(x + 1, y, z)).ignite,
+                     fire_odds(get_state_at(x - 1, y, z)).ignite,
+                     fire_odds(get_state_at(x, y + 1, z)).ignite,
+                     fire_odds(get_state_at(x, y - 1, z)).ignite,
+                     fire_odds(get_state_at(x, y, z + 1)).ignite,
+                     fire_odds(get_state_at(x, y, z - 1)).ignite});
+}
+
+void spread_fabric_fire(uint64_t tick, int x, int y, int z, int age) {
+    const int difficulty = mc::net::play_difficulty_state().difficulty;
+    for (int tx = x - 1; tx <= x + 1; ++tx) {
+        for (int tz = z - 1; tz <= z + 1; ++tz) {
+            if (!mc_store_has_chunk(g.store, tx >> 4, tz >> 4)) continue;
+            for (int ty = std::max(y - 1, kMinY); ty <= std::min(y + 4, kMaxY); ++ty) {
+                if (get_state_at(tx, ty, tz) != g.air_state) continue;
+                const int odds = fire_encouragement(tx, ty, tz);
+                if (odds == 0) continue;
+                const int chance = (odds + 40 + difficulty * 7) / (age + 30);
+                const auto range = static_cast<uint32_t>(100 * std::max(1, ty - y));
+                if (chance <= 0 || random_roll(tick, tx, ty, tz, 0xF14E5ULL) % range >
+                                       static_cast<uint32_t>(chance)) continue;
+                const int next = age + static_cast<int>(random_roll(tick, tx, ty, tz, 0xF14E6ULL) % 5u) / 4;
+                (void)schedule_random_write(tx, ty, tz, make_fire(next), g.air_state, tick, true);
+            }
+        }
+    }
+}
+
 bool is_flammable_state(uint32_t s) {
     const uint32_t b = block_of(s);
     return b < 2048u && g.flammable[b] != 0;
@@ -1164,8 +1232,10 @@ uint32_t fire_tick_at(int x, int y, int z, uint32_t cur, uint64_t tick) {
     ++g.stat_fire_ticks;
     const uint32_t below = get_state_at(x, y - 1, z);
     const bool support = y > kMinY && !is_open_cell(below);
-    const bool has_fuel = fire_has_flammable_neighbor(x, y, z);
+    const bool fabric = !fire_by_state.empty();
+    const bool has_fuel = fabric ? fire_encouragement(x, y, z) > 0 : fire_has_flammable_neighbor(x, y, z);
     if (!support && !has_fuel) return 0u;
+    const int age = get_num(g.fire_props, cur, g.fire_age);
 
     static const int dx[6] = {0, 0, 1, -1, 0, 0};
     static const int dy[6] = {1, -1, 0, 0, 0, 0};
@@ -1174,6 +1244,17 @@ uint32_t fire_tick_at(int x, int y, int z, uint32_t cur, uint64_t tick) {
         const int nx = x + dx[i], ny = y + dy[i], nz = z + dz[i];
         if (ny < kMinY || ny > kMaxY) continue;
         const uint32_t ns = get_state_at(nx, ny, nz);
+        if (fabric) {
+            // Fabric getSpreadChance -> getBurnOdds；水平方向 /300，垂直 /250。
+            const uint32_t burn = fire_odds(ns).burn;
+            if (burn == 0 || random_roll(tick, nx, ny, nz, 0x0B17A5ULL) % (dy[i] ? 250u : 300u) >= burn)
+                continue;
+            const bool ignite = random_roll(tick, nx, ny, nz, 0x0B17A6ULL) % (age + 10u) < 5u;
+            const int next = age + static_cast<int>(random_roll(tick, nx, ny, nz, 0x0B17A7ULL) % 5u) / 4;
+            const uint32_t desired = ignite ? make_fire(std::min(next, kFireMaxAge)) : g.air_state;
+            (void)schedule_random_write(nx, ny, nz, desired, ns, tick, true);
+            continue;
+        }
         if (!is_flammable_state(ns)) continue;
         const uint32_t r = random_roll(tick, nx, ny, nz, 0x0B17A5ULL);
         if ((r % 15u) == 0u) {
@@ -1183,10 +1264,11 @@ uint32_t fire_tick_at(int x, int y, int z, uint32_t cur, uint64_t tick) {
         }
     }
 
-    const int age = get_num(g.fire_props, cur, g.fire_age);
     const int next_age = age + 1;
     if (next_age >= kFireMaxAge) return 0u;
-    if ((random_roll(tick, x, y, z, 0xF14E5ULL) % 2u) == 0u) {
+    if (fabric) {
+        if (has_fuel) spread_fabric_fire(tick, x, y, z, age);
+    } else if ((random_roll(tick, x, y, z, 0xF14E5ULL) % 2u) == 0u) {
         (void)try_spread_fire(tick, x, y, z);
     }
     return make_fire(next_age);
@@ -1563,6 +1645,38 @@ void reset_transient() {
 
 }  // namespace
 
+bool mc::world::set_fire_odds(std::span<const int16_t> pairs) noexcept {
+    const uint32_t blocks = mc_reg_block_count();
+    if (g.ready || pairs.size() != 2u * blocks || !blocks) return false;
+    try {
+        std::vector<FireOdds> table(mc_reg_state_count());
+        for (uint32_t b = 0; b < blocks; ++b) {
+            const auto ignite = pairs[2u * b], burn = pairs[2u * b + 1u];
+            if (ignite < 0 || burn < 0) return false;
+            if (ignite == 0 && burn == 0) continue;
+            const std::string_view name(mc_reg_block_name(b));
+            if (name == "air" || name == "cave_air" || name == "void_air" || name == "water" ||
+                name == "lava" || name == "fire" || name == "soul_fire") continue;
+            const FireOdds odds{static_cast<uint16_t>(ignite),
+                                static_cast<uint16_t>(fire_protects_entity(name) ? 0 : burn)};
+            const uint32_t lo = mc_reg_block_min_state(b), hi = mc_reg_block_max_state(b);
+            if (hi >= table.size() || hi < lo) return false;
+            // 按真实状态的混合进制预处理 waterlogged；切忌用默认态代替其它组合。
+            Props props;
+            BoolProp wet;
+            if (mc_reg_prop_count(b) && !layout_init(b, &props)) return false;
+            const bool has_water = props.ok && boolprop_init(props, "waterlogged", &wet);
+            for (uint32_t s = lo; s <= hi; ++s) {
+                if (!has_water || !get_bool(props, s, wet)) table[s] = odds;
+            }
+        }
+        fire_by_state.swap(table);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 // ===========================================================================
 //  公开 C 接口
 // ===========================================================================
@@ -1774,6 +1888,7 @@ void mc_worldplay_tick(uint64_t tick_index, struct mc_chunk_store* store) {
 }
 
 void mc_worldplay_shutdown(void) {
+    std::vector<FireOdds>().swap(fire_by_state);
     g.ready = false;
     g.store = nullptr;
     reset_transient();

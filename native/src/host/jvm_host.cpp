@@ -21,6 +21,8 @@
 #include <thread>
 
 #include "../world/worldtime.h"
+#include "../world/worldplay.h"
+#include "mcchajian/registry/api.h"
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
@@ -2586,6 +2588,32 @@ bool JvmHost::bind_bridge(std::string& error) {
     return true;
 }
 
+// 只在显式模组 + 挂载世界启动后取一次快照。旧 Java 运行时不含这个可选方法，
+// 不能把它加入必需的 RegisterNatives 列表；也不允许插件线程在世界运行中改表。
+static bool load_world_fire_odds(JNIEnv* env) {
+    jclass loader = env->FindClass("com/mcchajian/rt/mod/ModLoader");
+    if (!loader) return false;
+    jmethodID snapshot = env->GetStaticMethodID(loader, "worldFireOdds", "()[S");
+    if (!snapshot) {
+        env->DeleteLocalRef(loader);
+        return false;
+    }
+    auto pairs = static_cast<jshortArray>(env->CallStaticObjectMethod(loader, snapshot));
+    env->DeleteLocalRef(loader);
+    if (env->ExceptionCheck()) return false;
+    if (!pairs) return true;
+    const jsize count = env->GetArrayLength(pairs);
+    // 与 worldplay 的 2048 个方块槽一致；拒绝异常长度，不在 JNI 边界动态分配。
+    jshort values[4096];
+    const bool valid = count > 0 && count <= 4096 && static_cast<uint32_t>(count) == mc_reg_block_count() * 2u;
+    if (valid) env->GetShortArrayRegion(pairs, 0, count, values);
+    env->DeleteLocalRef(pairs);
+    if (!valid || env->ExceptionCheck() ||
+        !mc::world::set_fire_odds({values, static_cast<std::size_t>(count)})) return false;
+    std::printf("[worldplay] Fabric fire snapshot blocks=%d\n", static_cast<int>(count / 2));
+    return true;
+}
+
 bool JvmHost::start(std::uint64_t base_address, bool prepare_network_dispatch, std::string& error) {
     if (env_ == nullptr) {
         error = "JVM not created";
@@ -2623,6 +2651,11 @@ bool JvmHost::start(std::uint64_t base_address, bool prepare_network_dispatch, s
     env_->CallStaticVoidMethod(bootstrap_class_, start_method_, static_cast<jlong>(base_address));
     if (check_exception("exception from Bootstrap.start", error)) {
         return false;
+    }
+    const char* mods = std::getenv("MCCHAJIAN_MODS_DIR");
+    if (mods && *mods && mc_store_current() && !load_world_fire_odds(env_)) {
+        std::fprintf(stderr, "[worldplay] Fabric fire snapshot unavailable; keeping host defaults\n");
+        describe_and_clear_exception();
     }
     if (prepare_network_dispatch) {
         const jmethodID prepare = env_->GetStaticMethodID(bootstrap_class_, "prepareNetworkDispatch", "()V");

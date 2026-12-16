@@ -14,6 +14,33 @@ public final class FireBlockOdds {
         return ((ShadowClassLoader) type.getClassLoader()).fireBlocks;
     }
 
+    /** One startup snapshot, indexed by native block index. No Fabric types on the host classpath. */
+    public static short[] snapshot(ShadowClassLoader shadows) throws ReflectiveOperationException {
+        Object[] blocks = shadows.fireBlocks;
+        if (blocks == null || !shadows.needsFireHooks()) return null;
+        Object fire = blocks[BlockRegistry.findBlock("FIRE")];
+        if (fire == null) return null; // Blocks was never seeded: no vanilla block registrations.
+        Class<?> block = shadows.loadClass(FireBlockWeaver.BLOCK.replace('/', '.'));
+        Class<?> impl = shadows.loadClass(FireBlockWeaver.REGISTRY.replace('/', '.'));
+        Class<?> entry = shadows.loadClass(FireBlockWeaver.ENTRY.replace('/', '.'));
+        Object registry = impl.getMethod("getInstance", block).invoke(null, fire);
+        var lookup = impl.getMethod("getFabric", block);
+        var ignite = entry.getMethod("getBurnChance");
+        var consume = entry.getMethod("getSpreadChance");
+        short[] pairs = new short[2 * blocks.length];
+        for (int i = 0; i < blocks.length; i++) {
+            // 只查原版单例。remove 的 (0,0) 必须保留，只有 clear 导致的缺项才回退。
+            Object value = blocks[i] == null ? null : lookup.invoke(registry, blocks[i]);
+            for (int j = 0; j < 2; j++) {
+                int odds = value == null ? vanillaOdds(BlockRegistry.materialOf(i), j == 0)
+                        : (int) (j == 0 ? ignite : consume).invoke(value);
+                // Even the largest spread denominator (400 * 44) saturates below Short.MAX_VALUE.
+                pairs[2 * i + j] = (short) Math.clamp(odds, 0, Short.MAX_VALUE);
+            }
+        }
+        return pairs;
+    }
+
     public static Object block(Object fire, Object owner, int state) {
         if (owner != null) return owner;
         if (state < 0 || state >= BlockRegistry.STATE_COUNT) {
@@ -39,10 +66,14 @@ public final class FireBlockOdds {
         // start with empty maps; vanilla Object2IntOpenHashMap's default value is zero.
         if (fire != blocks[BlockRegistry.findBlock("FIRE")]
                 || block != blocks[BlockRegistry.blockOfState(state)]) return 0;
+        return vanillaOdds(BlockRegistry.materialOfState(state), burn);
+    }
+
+    private static int vanillaOdds(org.bukkit.Material material, boolean burn) {
         // FireBlock.bootStrap(), 1.21.11, all 206 setFlammable calls, grouped by pair.
         // Decompiled FireBlock.java SHA-256 0f45b31f1f46e7bee2e40cda22f1e92101e34170c09794b62b2bc561f2af69da.
         // Fabric Entry(burn, spread) = (method_10191/getIgniteOdds, method_10190/getBurnOdds).
-        return switch (BlockRegistry.materialOfState(state)) {
+        return switch (material) {
             case OAK_PLANKS, SPRUCE_PLANKS, BIRCH_PLANKS, JUNGLE_PLANKS, ACACIA_PLANKS, CHERRY_PLANKS,
                     DARK_OAK_PLANKS, PALE_OAK_PLANKS, MANGROVE_PLANKS, BAMBOO_PLANKS, BAMBOO_MOSAIC, OAK_SLAB,
                     SPRUCE_SLAB, BIRCH_SLAB, JUNGLE_SLAB, ACACIA_SLAB, CHERRY_SLAB, DARK_OAK_SLAB,

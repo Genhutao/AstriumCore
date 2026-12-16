@@ -51,4 +51,12 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store);
 
 #ifdef __cplusplus
 }
+
+#include <span>
+
+namespace mc::world {
+// 可选启动快照：按 blockIndex 交错排列的 ignite/burn。仅宿主 tick 线程在 init 前调用，
+// 不保存 Java 指针，不写入存档；shutdown 清空。尺寸或属性校验失败时不发布半张表。
+bool set_fire_odds(std::span<const int16_t> pairs) noexcept;
+}
 #endif
