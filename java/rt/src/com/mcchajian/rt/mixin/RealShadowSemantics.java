@@ -51,6 +51,7 @@ public final class RealShadowSemantics {
     private static final String COMPONENT = "net/minecraft/class_2561";
     private static final String MUTABLE = "net/minecraft/class_5250";
     private static final String REGISTRY = "net/minecraft/class_2378";
+    private static final String MAPPED_REGISTRY = "net/minecraft/class_2370";
     private static final String BUILTIN = "net/minecraft/class_7923";
     private static final String REGISTRIES = "net/minecraft/class_7924";
     private static final String RESOURCE_KEY = "net/minecraft/class_5321";
@@ -66,7 +67,7 @@ public final class RealShadowSemantics {
     private static final String TAG_KEY = "net/minecraft/class_6862";
     private static final String FEATURE_FLAG_SET = "net/minecraft/class_7699";
     private static final String DATA_COMPONENT_TYPE = "net/minecraft/class_9331";
-    private static final String DATA_COMPONENT_SIMPLE = "net/minecraft/class_9331$class_9333";
+    private static final String DATA_COMPONENT_SIMPLE = "net/minecraft/class_9331$class_9332$class_9333";
     private static final String HOLDER = "net/minecraft/class_6880";
     private static final String HOLDER_DIRECT = "net/minecraft/class_6880$class_6881";
     private static final String HOLDER_REF = "net/minecraft/class_6880$class_6883";
@@ -91,6 +92,7 @@ public final class RealShadowSemantics {
         TARGETS.add(COMPONENT);
         TARGETS.add(MUTABLE);
         TARGETS.add(REGISTRY);
+        TARGETS.add(MAPPED_REGISTRY);
         TARGETS.add(BUILTIN);
         TARGETS.add(REGISTRIES);
         TARGETS.add(RESOURCE_KEY);
@@ -218,7 +220,11 @@ public final class RealShadowSemantics {
     /**
      * 对目标影子类做真实语义改写；非目标类返回原数组（零拷贝）。
      */
-    public static synchronized byte[] rewrite(final String internalName, final byte[] bytes) {
+    public static byte[] rewrite(final String internalName, final byte[] bytes) {
+        return rewrite(internalName, bytes, false);
+    }
+
+    static synchronized byte[] rewrite(final String internalName, final byte[] bytes, boolean stackComponents) {
         if (!isTarget(internalName)) {
             return bytes;
         }
@@ -241,6 +247,8 @@ public final class RealShadowSemantics {
             changed = rewriteMutableComponent(cn);
         } else if (REGISTRY.equals(internalName)) {
             changed = rewriteRegistry(cn);
+        } else if (MAPPED_REGISTRY.equals(internalName)) {
+            changed = rewriteMappedRegistry(cn);
         } else if (BUILTIN.equals(internalName)) {
             changed = rewriteBuiltinRegistries(cn);
         } else if (REGISTRIES.equals(internalName)) {
@@ -248,15 +256,15 @@ public final class RealShadowSemantics {
         } else if (RESOURCE_KEY.equals(internalName)) {
             changed = rewriteResourceKey(cn);
         } else if (ITEM.equals(internalName)) {
-            changed = rewriteItem(cn);
+            changed = rewriteItem(cn, stackComponents);
         } else if (ITEM_PROPERTIES.equals(internalName)) {
             changed = rewriteItemProperties(cn);
         } else if (ITEM_STACK.equals(internalName)) {
-            changed = rewriteItemStack(cn);
+            changed = rewriteItemStack(cn, stackComponents);
         } else if (BLOCK.equals(internalName)) {
             changed = rewriteBlock(cn);
         } else if (BLOCK_ITEM.equals(internalName)) {
-            changed = rewriteBlockItem(cn);
+            changed = rewriteBlockItem(cn, stackComponents);
         } else if (SOUND_EVENT.equals(internalName)) {
             changed = rewriteSoundEvent(cn);
         } else if (TAG_KEY.equals(internalName)) {
@@ -647,11 +655,52 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_39197",
                 "(" + reg + "L" + RESOURCE_KEY + ";" + obj + ")" + obj,
                 "registryRegister", "O");
+        final String ref = HOLDER + "$class_6883";
+        n += toHelper(cn, "method_47985", "(" + reg + "L" + IDENTIFIER + ";" + obj + ")L" + ref + ";",
+                "registerForHolder", ref);
+        n += toHelper(cn, "method_47984", "(" + reg + "L" + RESOURCE_KEY + ";" + obj + ")L" + ref + ";",
+                "registerForHolder", ref);
+        n += toHelper(cn, "method_17966", "(L" + IDENTIFIER + ";)Ljava/util/Optional;", "registryGetOptional", "java/util/Optional");
+        n += toHelper(cn, "method_31189", "(L" + RESOURCE_KEY + ";)Ljava/util/Optional;", "registryGetOptional", "java/util/Optional");
+        n += toHelper(cn, "method_31140", "(L" + RESOURCE_KEY + ";)" + obj, "registryGetValueOrThrow", "O");
+        n += toHelper(cn, "method_10220", "()Ljava/util/stream/Stream;", "registryStream", "java/util/stream/Stream");
+        return n;
+    }
+
+    /** FabricRegistryBuilder creates concrete MappedRegistry instances. Link their reads and writes
+     * to the same identity table as Registry.register, including the writable root accessor. */
+    private static int rewriteMappedRegistry(final ClassNode cn) {
+        final String key = "L" + RESOURCE_KEY + ";", id = "L" + IDENTIFIER + ";";
+        final String obj = "Ljava/lang/Object;", ref = HOLDER + "$class_6883";
+        final String opt = "Ljava/util/Optional;";
+        int n = toHelper(cn, "method_10272", "(" + key + obj + "Lnet/minecraft/class_9248;)L" + ref + ";", "mappedRegister", ref);
+        n += toHelper(cn, "method_46769", "()Lnet/minecraft/class_7871;", "registrationLookup", "net/minecraft/class_7871");
+        n += toHelper(cn, "method_10250", "(" + id + ")Z", "registryContainsKey", "Z");
+        n += toHelper(cn, "method_35842", "(" + key + ")Z", "registryContainsKey", "Z");
+        n += toHelper(cn, "method_63535", "(" + id + ")" + obj, "registryGetValue", "O");
+        n += toHelper(cn, "method_29107", "(" + key + ")" + obj, "registryGetValue", "O");
+        n += toHelper(cn, "method_10223", "(" + id + ")" + opt, "registryGetHolder", "java/util/Optional");
+        n += toHelper(cn, "method_46746", "(" + key + ")" + opt, "registryGetHolder", "java/util/Optional");
+        n += toHelper(cn, "method_57058", "(" + key + ")" + opt, "registryInfo", "java/util/Optional");
+        n += toHelper(cn, "method_10221", "(" + obj + ")" + id, "registryGetKey", IDENTIFIER);
+        n += toHelper(cn, "method_10206", "(" + obj + ")I", "registryGetId", "I");
+        n += toHelper(cn, "method_10200", "(I)" + obj, "registryByNumber", "O");
+        n += toHelper(cn, "method_40265", "(I)" + opt, "registryHolderByNumber", "java/util/Optional");
+        n += toHelper(cn, "method_29113", "(" + obj + ")" + opt, "registryGetResourceKey", "java/util/Optional");
+        n += toHelper(cn, "method_47983", "(" + obj + ")L" + HOLDER + ";", "registryWrap", HOLDER);
+        n += toHelper(cn, "method_10235", "()Ljava/util/Set;", "registryKeySet", "java/util/Set");
+        n += toHelper(cn, "method_29722", "()Ljava/util/Set;", "registryEntrySet", "java/util/Set");
+        n += toHelper(cn, "method_42021", "()Ljava/util/Set;", "registryRegistryKeySet", "java/util/Set");
+        n += toHelper(cn, "method_42017", "()Ljava/util/stream/Stream;", "registryElements", "java/util/stream/Stream");
+        n += toHelper(cn, "method_10204", "()I", "registrySize", "I");
+        n += toHelper(cn, "method_35863", "()Z", "registryEmpty", "Z");
+        n += toHelper(cn, "iterator", "()Ljava/util/Iterator;", "registryIterator", "java/util/Iterator");
         return n;
     }
 
     private static int rewriteBuiltinRegistries(final ClassNode cn) {
-        int n = 0;
+        int n = toHelper(cn, "method_62715", "(Lnet/minecraft/class_2378;)Lnet/minecraft/class_7871;",
+                "registrationLookup", "net/minecraft/class_7871");
         for (MethodNode m : new ArrayList<MethodNode>(cn.methods)) {
             if (!m.name.startsWith("getField_") || (m.access & Opcodes.ACC_STATIC) == 0
                     || !m.desc.startsWith("()L")) {
@@ -824,26 +873,35 @@ public final class RealShadowSemantics {
             list.add(new VarInsnNode(t.getOpcode(Opcodes.ILOAD), slot));
             slot += t.getSize();
         }
-        final StringBuilder helperDesc = new StringBuilder("(Ljava/lang/Object;");
-        helperDesc.append(helperDesc(desc, true, "V").substring(1));
-        list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RT, helper,
-                helperDesc.toString(), false));
+        // ItemStack's one- and two-argument constructors delegate to the same
+        // (stack, ItemLike|Holder, count, patch) bridge. Void denotes EMPTY.
+        if ("itemStackInit".equals(helper)) {
+            if (args.length == 1) list.add(new InsnNode(desc.equals("(Ljava/lang/Void;)V")
+                    ? Opcodes.ICONST_0 : Opcodes.ICONST_1));
+            if (args.length < 3) list.add(new InsnNode(Opcodes.ACONST_NULL));
+            list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RT, helper,
+                    "(Ljava/lang/Object;Ljava/lang/Object;ILjava/lang/Object;)V", false));
+        } else {
+            list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RT, helper, helperDesc(desc, false, "V"), false));
+        }
         list.add(new InsnNode(Opcodes.RETURN));
         install(m, list, slot);
         return 1;
     }
 
-    private static int rewriteItem(final ClassNode cn) {
+    private static int rewriteItem(final ClassNode cn, boolean stackComponents) {
         final String item = "L" + ITEM + ";";
         final String stack = "L" + ITEM_STACK + ";";
         int n = 0;
         n += toHelper(cn, "method_8389", "()" + item, "itemAsItem", ITEM);
-        n += toHelper(cn, "method_7854", "()" + stack, "itemDefaultInstance", ITEM_STACK);
+        if (!stackComponents) {
+            n += toHelper(cn, "method_7854", "()" + stack, "itemDefaultInstance", ITEM_STACK);
+            n += toHelper(cn, "method_7882", "()I", "itemDefaultMaxStackSize", "I");
+        }
         n += toHelper(cn, "method_40131", "()Lnet/minecraft/class_6880$class_6883;",
                 "itemBuiltInHolder", "net/minecraft/class_6880$class_6883");
         n += toHelper(cn, "method_7876", "()Ljava/lang/String;", "itemDescriptionId", "S");
         n += toHelper(cn, "toString", "()Ljava/lang/String;", "itemToString", "S");
-        n += toHelper(cn, "method_7882", "()I", "itemDefaultMaxStackSize", "I");
         n += toHelper(cn, "method_7858", "()" + stack, "itemCraftingRemainder", ITEM_STACK);
         n += toHelper(cn, "method_45322", "()Lnet/minecraft/class_7699;", "featureFlagEmptyOf",
                 "net/minecraft/class_7699");
@@ -858,7 +916,20 @@ public final class RealShadowSemantics {
         return n;
     }
 
-    private static int rewriteItemStack(final ClassNode cn) {
+    private static int rewriteItemStack(final ClassNode cn, boolean stackComponents) {
+        // New trees keep the component patch and count on the stack itself. Only
+        // older trees need the out-of-line runtime storage and synthetic ctors.
+        int n = stackComponents ? 0 : rewriteLegacyStack(cn);
+        n += toHelper(cn, "method_31573", "(Lnet/minecraft/class_6862;)Z", "itemStackIsTag", "Z");
+        n += toHelper(cn, "method_7964", "()Lnet/minecraft/class_2561;", "itemStackHoverName", COMPONENT);
+        n += toHelper(cn, "method_7954", "()Lnet/minecraft/class_2561;", "itemStackHoverName", COMPONENT);
+        n += toHelper(cn, "method_63693", "()Lnet/minecraft/class_2561;", "itemStackHoverName", COMPONENT);
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "itemStackToString", "S");
+        n += toHelper(cn, "method_40133", "()Ljava/util/stream/Stream;", "itemStackTags", "java/util/stream/Stream");
+        return n;
+    }
+
+    private static int rewriteLegacyStack(final ClassNode cn) {
         final String item = "L" + ITEM + ";";
         final String stack = "L" + ITEM_STACK + ";";
         int n = 0;
@@ -884,18 +955,8 @@ public final class RealShadowSemantics {
                 "net/minecraft/class_6880");
         n += toHelper(cn, "method_31574", "(" + item + ")Z", "itemStackIsItem", "Z");
         n += toHelper(cn, "method_41406", "(Lnet/minecraft/class_6880;)Z", "itemStackIsHolder", "Z");
-        n += toHelper(cn, "method_31573", "(Lnet/minecraft/class_6862;)Z", "itemStackIsTag", "Z");
         n += toHelper(cn, "method_7914", "()I", "itemStackMaxStackSize", "I");
         n += toHelper(cn, "method_7946", "()Z", "itemStackIsStackable", "Z");
-        n += toHelper(cn, "method_7964", "()Lnet/minecraft/class_2561;", "itemStackHoverName",
-                COMPONENT);
-        n += toHelper(cn, "method_7954", "()Lnet/minecraft/class_2561;", "itemStackHoverName",
-                COMPONENT);
-        n += toHelper(cn, "method_63693", "()Lnet/minecraft/class_2561;", "itemStackHoverName",
-                COMPONENT);
-        n += toHelper(cn, "toString", "()Ljava/lang/String;", "itemStackToString", "S");
-        n += toHelper(cn, "method_40133", "()Ljava/util/stream/Stream;", "itemStackTags",
-                "java/util/stream/Stream");
         return n;
     }
 
@@ -907,11 +968,27 @@ public final class RealShadowSemantics {
         return n;
     }
 
-    private static int rewriteBlockItem(final ClassNode cn) {
-        int n = 0;
-        n += replaceCtor(cn, "(Lnet/minecraft/class_2248;Lnet/minecraft/class_1792$class_1793;)V",
-                "blockItemInit", 2);
-        return n;
+    private static int rewriteBlockItem(final ClassNode cn, boolean stackComponents) {
+        final String desc = "(Lnet/minecraft/class_2248;Lnet/minecraft/class_1792$class_1793;)V";
+        if (!stackComponents) return replaceCtor(cn, desc, "blockItemInit", 2);
+        // Keep the generated storage allocator and field assignment. Validate the parent
+        // item before publishing either direction of the BlockItem association.
+        final MethodNode ctor = find(cn, "<init>", desc);
+        if (ctor == null) return 0;
+        InsnList list = new InsnList();
+        list.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        list.add(new VarInsnNode(Opcodes.ALOAD, 2));
+        list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "net/minecraft/ShadowStacks", "initItem",
+                "(Lnet/minecraft/class_1792;Lnet/minecraft/class_1792$class_1793;)V", false));
+        for (int i = 0; i <= 2; i++) list.add(new VarInsnNode(Opcodes.ALOAD, i));
+        list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RT, "blockItemInit", helperDesc(desc, false, "V"), false));
+        var end = ctor.instructions.getLast();
+        while (end != null && end.getOpcode() < 0) end = end.getPrevious();
+        if (end == null || end.getOpcode() != Opcodes.RETURN) {
+            throw new IllegalStateException("Missing return in generated BlockItem constructor");
+        }
+        ctor.instructions.insertBefore(end, list);
+        return 1;
     }
 
     private static int rewriteSoundEvent(final ClassNode cn) {

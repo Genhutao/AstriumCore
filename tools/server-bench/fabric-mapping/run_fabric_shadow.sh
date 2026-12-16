@@ -83,7 +83,7 @@ say "[1b/6] real parameterized constructor plan from server jar bytecode"
 # ------------------------------------------------------------------ [1c] static seed plan
 say "[1c/6] static seed plan (Blocks / ToolMaterial / GameRuleCategory)"
 "$PY" "$(winpath "$SEED_TOOL")" "$(winpath "$MERGED_TINY")" \
-  "$(winpath "$OUT_ROOT/static-seeds.tsv")" | tee "$OUT_ROOT/static-seed.log"
+  "$(winpath "$OUT_ROOT/static-seeds.tsv")" "$(winpath "$SERVER_JAR")" | tee "$OUT_ROOT/static-seed.log"
 
 # ------------------------------------------------------------------ [2] generator
 say "[2/6] compile gen-nms generator"
@@ -116,6 +116,10 @@ if [ -d "$ROOT/tools/codegen/gen-nms/extra-src" ]; then
   cp -r "$ROOT/tools/codegen/gen-nms/extra-src/." "$OUT_ROOT/source-intermediary/"
   echo "extra-src: $(find "$ROOT/tools/codegen/gen-nms/extra-src" -name '*.java' | wc -l | tr -d ' ') file(s)"
 fi
+
+# Fabric's pre-transform tooltip scan needs the original, rather than generated, ItemStack body.
+"$PY" "$(winpath "$ROOT/tools/codegen/gen-nms/tooltip_order.py")" "$(winpath "$MERGED_TINY")" \
+  "$(winpath "$SERVER_JAR")" "$OUT_ROOT_W/source-intermediary/net/minecraft/ShadowTooltipOrder.java"
 
 # ------------------------------------------------------------------ [4] javac full tree
 say "[4/6] javac full tree (4376 sources, --release 21)"

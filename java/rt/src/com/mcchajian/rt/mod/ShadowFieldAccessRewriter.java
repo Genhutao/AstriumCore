@@ -9,9 +9,12 @@ import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FrameNode;
 import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -65,13 +68,51 @@ final class ShadowFieldAccessRewriter {
      * @param shadowParent 模组共享 classloader 的父链（能解析影子树里的 {@code net/minecraft/*}）
      */
     static byte[] rewrite(final byte[] bytes, final ClassLoader shadowParent) {
-        if (shadowParent == null || !contains(bytes, SHADOW_PREFIX)) {
+        if (shadowParent == null || (!contains(bytes, SHADOW_PREFIX) && !contains(bytes, ENVIRONMENT))) {
             return bytes;
         }
         final ClassNode cn = new ClassNode();
         new ClassReader(bytes).accept(cn, 0);
+        // Fabric's dedicated server strips @Environment(CLIENT) members before verification:
+        // even an uncalled method returning a client-only subtype may trigger class resolution.
+        if (clientOnly(cn.invisibleAnnotations) || clientOnly(cn.visibleAnnotations)) {
+            throw new NoClassDefFoundError(cn.name + " is marked @Environment(CLIENT) on the server");
+        }
+        boolean stripped = cn.fields.removeIf(f -> clientOnly(f.invisibleAnnotations) || clientOnly(f.visibleAnnotations));
+        stripped |= cn.methods.removeIf(m -> clientOnly(m.invisibleAnnotations) || clientOnly(m.visibleAnnotations));
         int changed = 0;
+        // Fabric Item API's only dependency here on a Sponge Mixin service is reading
+        // the *original* ItemStack class. Our compiler has already scanned that exact
+        // method from the server jar. Do not install a fake service for unrelated mods,
+        // alter the Fabric registry, or guess the order for a different API version.
+        if (cn.name.equals("net/fabricmc/fabric/impl/item/VanillaTooltipAppenderOrder")) {
+            try {
+                String digest = java.util.HexFormat.of().formatHex(
+                        java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+                if (digest.equals("42cb127efcbc10201d635148d19499b7c3c13ebf62cbb26dbea53c89b47df588")) {
+                    Class.forName("net.minecraft.ShadowTooltipOrder", false, shadowParent);
+                    for (MethodNode m : cn.methods) {
+                        if (!m.name.equals("scrapeVanillaOrder") || !m.desc.equals("()Ljava/util/List;")) continue;
+                        m.instructions.clear();
+                        m.tryCatchBlocks.clear();
+                        m.localVariables = null;
+                        m.visibleLocalVariableAnnotations = m.invisibleLocalVariableAnnotations = null;
+                        m.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "net/minecraft/ShadowTooltipOrder",
+                                "scrape", m.desc, false));
+                        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ARETURN));
+                        ++changed;
+                    }
+                }
+            } catch (ClassNotFoundException legacyShadow) {
+                // Without a build-time scan leave the original service lookup intact.
+            } catch (java.security.NoSuchAlgorithmException impossible) {
+                throw new AssertionError(impossible);
+            }
+        }
         for (MethodNode mn : cn.methods) {
+            if (mn.desc.endsWith(")Lnet/minecraft/class_1269;")) {
+                changed += fixInteractionReturnFrames(mn);
+            }
             final java.util.List<AbstractInsnNode> all = new java.util.ArrayList<AbstractInsnNode>();
             for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null;
                  insn = insn.getNext()) {
@@ -200,7 +241,7 @@ final class ShadowFieldAccessRewriter {
                 changed++;
             }
         }
-        if (changed == 0) {
+        if (!stripped && changed == 0) {
             return bytes;
         }
         rewrittenRefs += changed;
@@ -208,6 +249,50 @@ final class ShadowFieldAccessRewriter {
         final ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         cn.accept(writer);
         return writer.toByteArray();
+    }
+
+    private static final String ENVIRONMENT = "Lnet/fabricmc/api/Environment;";
+
+    private static boolean clientOnly(java.util.List<AnnotationNode> annotations) {
+        if (annotations == null) return false;
+        for (AnnotationNode a : annotations) {
+            if (ENVIRONMENT.equals(a.desc) && a.values != null && a.values.size() == 2
+                    && "value".equals(a.values.get(0)) && a.values.get(1) instanceof String[] value
+                    && value.length == 2 && "Lnet/fabricmc/api/EnvType;".equals(value[0])
+                    && "CLIENT".equals(value[1])) return true;
+        }
+        return false;
+    }
+
+    // Vanilla InteractionResult.Success/Pass/etc. are records; their shadow counterparts
+    // extend ShadowBase but still implement InteractionResult. javac's ternary merges them
+    // as Record. Fix only that exact GETSTATIC/GOTO/GETSTATIC/ARETURN shape (e.g. RopeFenceBlock).
+    private static int fixInteractionReturnFrames(MethodNode method) {
+        int count = 0;
+        for (AbstractInsnNode insn : method.instructions) {
+            if (!(insn instanceof JumpInsnNode jump) || jump.getOpcode() != Opcodes.GOTO
+                    || !interactionConstant(jump.getPrevious())) continue;
+            AbstractInsnNode other = jump.getNext();
+            while (other != null && other.getOpcode() < 0) other = other.getNext();
+            if (!interactionConstant(other) || other.getNext() != jump.label) continue;
+            if (jump.label.getNext() instanceof FrameNode frame && frame.stack != null
+                    && frame.stack.size() == 1 && "java/lang/Record".equals(frame.stack.getFirst())
+                    && frame.getNext() != null && frame.getNext().getOpcode() == Opcodes.ARETURN) {
+                frame.stack.set(0, "net/minecraft/class_1269");
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static boolean interactionConstant(AbstractInsnNode insn) {
+        return insn instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETSTATIC
+                && "net/minecraft/class_1269".equals(field.owner)
+                && switch (field.desc) {
+                    case "Lnet/minecraft/class_1269$class_9857;", "Lnet/minecraft/class_1269$class_9859;",
+                            "Lnet/minecraft/class_1269$class_9860;", "Lnet/minecraft/class_1269$class_9862;" -> true;
+                    default -> false;
+                };
     }
 
     private static final Map<String, Boolean> NO_ARG_CTOR_CACHE = new ConcurrentHashMap<String, Boolean>();

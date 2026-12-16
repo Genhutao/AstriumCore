@@ -375,8 +375,9 @@ public final class ModLoader {
         createFabricApiLoaders();
         configureFabricLoaderBridge();
 
+        final Map<ShadowNamespace.Kind, ModClassLoader> shared = new LinkedHashMap<>();
         if (anyMixinConfigs()) {
-            loadMixins();
+            loadMixins(shared);
         } else {
             loadAccessWideners();
             printAccessWidenerNotes();
@@ -391,7 +392,6 @@ public final class ModLoader {
         // 真实 Fabric API 模块 jar 在同一共享加载器的 URL 里，ModClassLoader 对
         // net.fabricmc.fabric.* 采用 child-first，保证真实 API 类优先于旧的合成面。
         int loaded = 0;
-        final Map<ShadowNamespace.Kind, ModClassLoader> shared = new LinkedHashMap<>();
         for (String id : ORDER) {
             if (FAILURES.containsKey(id)) {
                 continue;
@@ -402,37 +402,7 @@ public final class ModLoader {
             }
             try {
                 final ShadowNamespace.Kind ns = namespaceOf(id);
-                ModClassLoader loader = shared.get(ns);
-                if (loader == null) {
-                    final List<URL> urls = new ArrayList<URL>();
-                    for (String member : ORDER) {
-                        if (FAILURES.containsKey(member)) {
-                            continue;
-                        }
-                        // 命名空间只约束"引用 Minecraft 类的模组"；纯 Java 库（无 net/minecraft
-                        // 引用，如 night-config / typetools / quilt-parsers）命名空间探测为 named，
-                        // 但必须对所有命名空间的模组可见（terrablender 的 nightconfig 实测）。
-                        if (namespaceOf(member) != ns && !isPureLibrary(byId(member).jar)) {
-                            continue;
-                        }
-                        urls.add(byId(member).jar.toUri().toURL());
-                    }
-                    final ClassLoader parent;
-                    if (API_LOADERS.containsKey(ns)) {
-                        parent = API_LOADERS.get(ns);
-                    } else if (ns == ShadowNamespace.Kind.NAMED && mixinBinder != null) {
-                        parent = mixinBinder.shadowLoader();
-                    } else if (BINDERS.containsKey(ns)) {
-                        parent = BINDERS.get(ns).shadowLoader();
-                    } else {
-                        parent = ModLoader.class.getClassLoader();
-                    }
-                    loader = new ModClassLoader(urls.toArray(URL[]::new), parent,
-                            "shared-" + ns.suffix());
-                    shared.put(ns, loader);
-                    System.out.println(PREFIX + "classloader ns=" + ns.suffix() + " jars=" + urls.size()
-                            + " parent=" + parent.getClass().getSimpleName());
-                }
+                final ModClassLoader loader = sharedLoader(shared, ns);
                 final LoadedMod loadedMod = new LoadedMod(meta, loader);
                 LOADED.put(id, loadedMod);
                 loaded++;
@@ -931,7 +901,32 @@ public final class ModLoader {
         return found;
     }
 
-    private static void loadMixins() {
+    private static ModClassLoader sharedLoader(final Map<ShadowNamespace.Kind, ModClassLoader> shared,
+                                                final ShadowNamespace.Kind ns) throws IOException {
+        final ModClassLoader existing = shared.get(ns);
+        if (existing != null) {
+            return existing;
+        }
+        final List<URL> urls = new ArrayList<>();
+        for (String member : ORDER) {
+            // Pure Java libraries must be visible across namespaces.
+            if (!FAILURES.containsKey(member)
+                    && (namespaceOf(member) == ns || isPureLibrary(byId(member).jar))) {
+                urls.add(byId(member).jar.toUri().toURL());
+            }
+        }
+        final ModMixinBinder binder = BINDERS.get(ns);
+        final ClassLoader parent = API_LOADERS.containsKey(ns) ? API_LOADERS.get(ns)
+                : binder != null ? binder.shadowLoader() : ModLoader.class.getClassLoader();
+        final ModClassLoader loader = new ModClassLoader(urls.toArray(URL[]::new), parent,
+                "shared-" + ns.suffix());
+        shared.put(ns, loader);
+        System.out.println(PREFIX + "classloader ns=" + ns.suffix() + " jars=" + urls.size()
+                + " parent=" + parent.getClass().getSimpleName());
+        return loader;
+    }
+
+    private static void loadMixins(final Map<ShadowNamespace.Kind, ModClassLoader> shared) {
         if (shadowLayers == null) {
             shadowLayers = new NamespaceShadowLayers(resolveShadowRoot());
         }
@@ -977,6 +972,18 @@ public final class ModLoader {
                 for (ModMetadata mod : active) {
                     failMod(mod.id, "mixin 注册失败: " + describe(t));
                 }
+            }
+        }
+        // Blocks can be seeded while preloading an unrelated mixin. Bind the real jar types
+        // before that first defineClass; never create a second copy for the shadow namespace.
+        final ShadowNamespace.Kind inter = ShadowNamespace.Kind.INTERMEDIARY;
+        final ModMixinBinder binderInter = BINDERS.get(inter);
+        if (binderInter != null && binderInter.shadowLoader().needsFireHooks()) {
+            propagateFailures();
+            try {
+                binderInter.shadowLoader().bindFireHooks(sharedLoader(shared, inter));
+            } catch (IOException | ClassNotFoundException e) {
+                throw new ModException("Fabric FireBlockHooks binding failed: " + e, e);
             }
         }
         for (ModMixinBinder binder : BINDERS.values()) {

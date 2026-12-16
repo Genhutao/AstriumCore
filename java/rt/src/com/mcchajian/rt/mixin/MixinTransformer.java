@@ -102,6 +102,10 @@ public final class MixinTransformer {
                         + " but the transformed class is " + classNode.name
                         + " (config target and shadow tree disagree; refusing to skip silently)");
             }
+            if (FireBlockWeaver.MIXIN.equals(application.mixinFqn())) {
+                FireBlockWeaver.apply(classNode);
+                continue;
+            }
             // 逐 mixin / 逐注入点失败隔离（仅真实 Sponge mixin，tolerant）：
             //   · @Shadow 校验失败 → 跳过该 mixin（记录 shadow skipped），同 target 其他 mixin 继续；
             //   · 单条 @Inject/@ModifyVariable 注入点缺失/形状不匹配/require 不满足 → 只跳过该

@@ -1886,13 +1886,25 @@ public final class ShadowGenerator {
      * parameter stores observed in the real constructor (or same-type inherited
      * field fallback when the real body only chains super(...)).
      */
+    private static final Map<String, String> BLOCK_ENTITY_SUPPORT = new LinkedHashMap<>();
+
     private static void loadCtorPlan(Path path) throws IOException {
         if (!Files.isReadable(path)) {
             throw new UsageException("--ctor-plan not readable: " + path);
         }
         Map<String, List<CtorSpec>> plan = new LinkedHashMap<String, List<CtorSpec>>();
         int ctors = 0;
+        BLOCK_ENTITY_SUPPORT.clear();
         for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+            if (line.startsWith("#block-entity\t")) {
+                String[] row = line.split("\t", -1);
+                if (row.length != 3 || !row[1].matches("field_[0-9]+")
+                        || !row[2].matches("field_[0-9]+(,field_[0-9]+)*")) {
+                    throw new UsageException("invalid block entity support set: " + line);
+                }
+                String blocks = "net.minecraft.class_2246." + row[2].replace(",", ", net.minecraft.class_2246.");
+                BLOCK_ENTITY_SUPPORT.put(row[1], "new net.minecraft.class_2591(null, java.util.Set.of(" + blocks + "))");
+            }
             if (line.isEmpty() || line.charAt(0) == '#') {
                 continue;
             }
@@ -3125,6 +3137,19 @@ public final class ShadowGenerator {
         if (nested && !enumShell) {
             sb.append("static ");
         }
+        // These two types carry no shadow state. Keep the exact Netty parent (not just
+        // RuntimeException) and both marker interfaces so catch and ATHROW agree at run time.
+        if (emitHierarchy && (("net/minecraft/class_10941".equals(targetName)
+                && "net/minecraft/network/SkipPacketDecoderException".equals(c.canonicalName))
+                || ("net/minecraft/class_2548".equals(targetName)
+                && "net/minecraft/network/SkipPacketEncoderException".equals(c.canonicalName)))) {
+            sb.append("class ").append(simple).append(" extends io.netty.handler.codec.")
+                    .append(targetName.endsWith("10941") ? "DecoderException" : "EncoderException")
+                    .append(" implements net.minecraft.class_9136.class_10944, net.minecraft.class_10942 {\n")
+                    .append("    public ").append(simple).append("(String message) { super(message); }\n")
+                    .append("    public ").append(simple).append("(Throwable cause) { super(cause); }\n}\n");
+            return;
+        }
         sb.append(isInterface ? "interface " : (enumShell ? "enum " : "class ")).append(simple);
         if (!enumShell) {
             sb.append(hierarchyClause(set, c, ns, isInterface, generated, stats, emitHierarchy));
@@ -3167,6 +3192,26 @@ public final class ShadowGenerator {
             sb.append(pad).append("    }\n\n");
         }
 
+        if (emitHierarchy && "net/minecraft/class_2960".equals(targetName)
+                && "net/minecraft/resources/Identifier".equals(c.canonicalName)) {
+            sb.append(pad).append("    @Override public int compareTo(net.minecraft.class_2960 rhs) { return this.method_12833(rhs); }\n");
+        } else if (emitHierarchy && targetName.startsWith("net/minecraft/class_")
+                && c.canonicalName.startsWith("net/minecraft/world/level/levelgen/blockpredicates/")) {
+            if ("net/minecraft/class_6646".equals(targetName)) {
+                // Abstract in vanilla. Generated abstract bases are instantiable, so fail loudly
+                // unless the subclass supplies the actual server test method below.
+                sb.append(pad).append("    @Override default boolean test(net.minecraft.class_5281 level, net.minecraft.class_2338 pos) { throw new UnsupportedOperationException(\"Missing worldgen predicate: \" + getClass()); }\n");
+            } else {
+                for (MethodMapping m : c.methods) {
+                    if (!m.synthetic && "test".equals(m.primaryName())
+                            && "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/core/BlockPos;)Z".equals(m.canonicalDesc)) {
+                        sb.append(pad).append("    @Override public boolean test(net.minecraft.class_5281 level, net.minecraft.class_2338 pos) { return this.")
+                                .append(m.name(ns)).append("(level, pos); }\n");
+                    }
+                }
+            }
+        }
+
         // ---- shadow object constructors
         // `new X()` allocates the C++ shadow object once (a single JNI call); the
         // protected (int) constructor is what subclass constructors chain to.  The
@@ -3197,6 +3242,23 @@ public final class ShadowGenerator {
             sb.append(pad).append("    public ").append(simple).append("() {\n");
             sb.append(pad).append("        super(").append(instanceBytes)
                     .append(parentIntReal ? ", true" : "").append(");\n");
+            if ("net/minecraft/class_176$class_177".equals(targetName)
+                    && "net/minecraft/util/context/ContextKeySet$Builder".equals(c.canonicalName)) {
+                sb.append(pad).append("        setField_1218(this.field_1218 = com.google.common.collect.Sets.newIdentityHashSet());\n");
+                sb.append(pad).append("        setField_1217(this.field_1217 = com.google.common.collect.Sets.newIdentityHashSet());\n");
+            } else if ("net/minecraft/class_9323$class_9324".equals(targetName)) {
+                sb.append(pad).append("        setField_49587(this.field_49587 = new it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap());\n");
+            } else if ("net/minecraft/class_9326$class_9327".equals(targetName)) {
+                sb.append(pad).append("        setField_49593(this.field_49593 = new it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap());\n");
+            } else if ("net/minecraft/class_1792$class_1793".equals(targetName)) {
+                sb.append(pad).append("        setField_49265(this.field_49265 = class_9323.method_57827().method_57839(class_9334.field_49627));\n");
+            } else if ("net/minecraft/class_10124$class_10125".equals(targetName)) {
+                sb.append(pad).append("        setField_53774(this.field_53774 = 1.6F);\n");
+                sb.append(pad).append("        setField_53775(this.field_53775 = net.minecraft.class_1839.field_8950);\n");
+                sb.append(pad).append("        setField_53776(this.field_53776 = net.minecraft.class_3417.field_20614);\n");
+                sb.append(pad).append("        setField_53777(this.field_53777 = true);\n");
+                sb.append(pad).append("        setField_53778(this.field_53778 = new java.util.ArrayList());\n");
+            }
             sb.append(pad).append("    }\n\n");
             sb.append(pad).append("    protected ").append(simple).append("(int shadowBytes");
             sb.append(hasIntReal ? ", boolean shadowAlloc" : "").append(") {\n");
@@ -3246,6 +3308,77 @@ public final class ShadowGenerator {
                             sb.append(pad).append("        ").append(sync).append("\n");
                         }
                     }
+                    // These constructors derive fields and validate values, not just store arguments.
+                    if ("net/minecraft/class_1799".equals(targetName) && "net/minecraft/world/item/ItemStack".equals(c.canonicalName)) {
+                        int argc = spec.paramTypes.length;
+                        boolean empty = "java.lang.Void".equals(spec.paramTypes[0]);
+                        sb.append(pad).append("        ShadowStacks.init(this, arg0, ")
+                                .append(argc > 1 ? "arg1" : empty ? "0" : "1").append(", ")
+                                .append(argc > 2 ? "arg2" : "null").append(");\n");
+                    } else if ("net/minecraft/class_1792".equals(targetName) && "net/minecraft/world/item/Item".equals(c.canonicalName)) {
+                        sb.append(pad).append("        ShadowStacks.initItem(this, arg0);\n");
+                    } else if ("net/minecraft/class_176".equals(targetName) && "net/minecraft/util/context/ContextKeySet".equals(c.canonicalName)) {
+                        sb.append(pad).append("        this.setField_1216(this.field_1216 = java.util.Set.copyOf(arg0));\n");
+                        sb.append(pad).append("        this.setField_54892(this.field_54892 = java.util.Set.copyOf(com.google.common.collect.Sets.union(arg0, arg1)));\n");
+                    } else if ("net/minecraft/class_9335".equals(targetName)) {
+                        sb.append(pad).append("        ShadowComponents.init(this, arg0);\n");
+                    } else if ("net/minecraft/class_2338".equals(targetName) && "net/minecraft/core/BlockPos".equals(c.canonicalName)) {
+                        // This invokes the storage-allocating superclass overload, not Vec3i(x,y,z).
+                        String[] from = spec.paramTypes.length == 1
+                                ? new String[] { "arg0.method_10263()", "arg0.method_10264()", "arg0.method_10260()" }
+                                : new String[] { "arg0", "arg1", "arg2" };
+                        for (int i = 0; i < 3; ++i) {
+                            sb.append(pad).append("        this.setField_").append(11175 - i)
+                                    .append("(this.field_").append(11175 - i).append(" = ").append(from[i]).append(");\n");
+                        }
+                    } else if ("net/minecraft/class_238".equals(targetName) && "net/minecraft/world/phys/AABB".equals(c.canonicalName)) {
+                        // All three real overloads normalize each axis, even on inverted input.
+                        String[] pos = {"arg0.method_10263()", "arg0.method_10264()", "arg0.method_10260()"};
+                        int[] high = {1320, 1325, 1324};
+                        for (int i = 0; i < 3; ++i) {
+                            String a = spec.paramTypes.length == 1 ? pos[i] : spec.paramTypes.length == 2
+                                    ? "arg0.field_" + (1352 - i) : "arg" + i;
+                            String b = spec.paramTypes.length == 1 ? pos[i] + " + 1.0" : spec.paramTypes.length == 2
+                                    ? "arg1.field_" + (1352 - i) : "arg" + (i + 3);
+                            int low = 1323 - i;
+                            sb.append(pad).append("        this.setField_").append(low).append("(this.field_").append(low)
+                                    .append(" = Math.min(").append(a).append(", ").append(b).append("));\n");
+                            sb.append(pad).append("        this.setField_").append(high[i]).append("(this.field_").append(high[i])
+                                    .append(" = Math.max(").append(a).append(", ").append(b).append("));\n");
+                        }
+                    } else if ("net/minecraft/class_1329".equals(targetName) || "net/minecraft/class_1320".equals(targetName)) {
+                        // RangedAttribute allocates via super(bytes), bypassing Attribute(String, double).
+                        sb.append(pad).append("        this.setField_23699(this.field_23699 = arg0);\n");
+                        sb.append(pad).append("        this.setField_23697(this.field_23697 = arg1);\n");
+                        sb.append(pad).append("        this.setField_51884(this.field_51884 = net.minecraft.class_1320.class_9764.field_51885);\n");
+                        if (spec.paramTypes.length == 4) {
+                            sb.append(pad).append("        if (arg2 > arg3 || arg1 < arg2 || arg1 > arg3) throw new IllegalArgumentException(\"Invalid ranged attribute: \" + arg0);\n");
+                            sb.append(pad).append("        this.setField_6353(this.field_6353 = arg2);\n");
+                            sb.append(pad).append("        this.setField_6351(this.field_6351 = arg3);\n");
+                        }
+                    } else if ("net/minecraft/class_5483$class_1964".equals(targetName)) {
+                        // SpawnerData rewrites parameter 0 before the putfield: MISC cannot spawn.
+                        sb.append(pad).append("        this.setComp_3488(this.comp_3488 = arg0.method_5891() == net.minecraft.class_1311.field_17715 ? net.minecraft.class_1299.field_6093 : arg0);\n");
+                    } else if ("net/minecraft/class_8548".equals(targetName) || "net/minecraft/class_8551".equals(targetName)) {
+                        sb.append(pad).append("        this.setField_1246(this.field_1246 = arg0);\n");
+                    } else if ("net/minecraft/class_85".equals(targetName)) {
+                        sb.append(pad).append("        this.setField_988(this.field_988 = arg2);\n");
+                    } else if ("net/minecraft/class_2370".equals(targetName) && spec.paramTypes.length == 2) {
+                        sb.append(pad).append("        this.setField_41126(this.field_41126 = arg0);\n");
+                        sb.append(pad).append("        this.setField_26732(this.field_26732 = arg1);\n");
+                    } else if ("net/minecraft/class_6649".equals(targetName) || "net/minecraft/class_6650".equals(targetName)) {
+                        sb.append(pad).append("        this.setField_35157(this.field_35157 = arg0);\n");
+                        sb.append(pad).append("        this.setField_").append(targetName.endsWith("6649") ? "35063" : "35066").append("(arg1);\n");
+                    } else if ("net/minecraft/class_6848".equals(targetName)) {
+                        sb.append(pad).append("        this.setField_35157(this.field_35157 = arg0);\n");
+                        sb.append(pad).append("        this.setField_36287(arg1);\n");
+                    } else if ("net/minecraft/class_2754".equals(targetName) || "net/minecraft/class_2758".equals(targetName)) {
+                        sb.append(pad).append("        net.minecraft.ShadowProperties.init(this, arg0, arg1, arg2);\n");
+                    } else if ("net/minecraft/class_2746".equals(targetName)) {
+                        sb.append(pad).append("        net.minecraft.ShadowProperties.init(this, arg0);\n");
+                    } else if ("net/minecraft/class_2769$class_4933".equals(targetName)) {
+                        sb.append(pad).append("        if (!arg0.method_11898().contains(arg1)) throw new IllegalArgumentException(\"Not a value of \" + arg0.method_11899() + \": \" + arg1);\n");
+                    }
                     if ("net/minecraft/world/level/block/Block".equals(c.canonicalName)) {
                         // Real Block ctor builds stateDefinition from properties + the block's
                         // createBlockStateDefinition override; that derivation is not reproduced,
@@ -3263,6 +3396,26 @@ public final class ShadowGenerator {
             // Extra methods for classes whose real superclass is an external library type
             // (e.g. StringRepresentable$StringRepresentableCodec extends DFU MapCodec, so
             // MapCodec.fieldOf(String) is missing in the shadow tree; emit placeholder methods).
+            // Synthetic bridges are not in the emitted mapping. Calls through Property<T>
+            // must dispatch to the concrete overload just like javac's erased overrides.
+            if ("net/minecraft/class_2754".equals(targetName)) {
+                emitPropertyBridges(sb, pad, "Enum", "method_11846", "method_64221");
+            } else if ("net/minecraft/class_2758".equals(targetName)) {
+                emitPropertyBridges(sb, pad, "Integer", "method_11868", "method_64222");
+            } else if ("net/minecraft/class_2746".equals(targetName)) {
+                emitPropertyBridges(sb, pad, "Boolean", "method_11826", "method_64219");
+            }
+            if ("net/minecraft/class_2591".equals(targetName)
+                    && "net/minecraft/world/level/block/entity/BlockEntityType".equals(c.canonicalName)) {
+                // Fabric's supported-block extension is copy-on-write. Never mutate the vanilla set.
+                sb.append(pad).append("    public synchronized void addSupportedBlock(net.minecraft.class_2248 block) {\n")
+                        .append(pad).append("        java.util.Objects.requireNonNull(block);\n")
+                        .append(pad).append("        if (this.field_19315.contains(block)) return;\n")
+                        .append(pad).append("        java.util.Set blocks = new java.util.LinkedHashSet(this.field_19315);\n")
+                        .append(pad).append("        blocks.add(block);\n")
+                        .append(pad).append("        this.setField_19315(this.field_19315 = java.util.Collections.unmodifiableSet(blocks));\n")
+                        .append(pad).append("    }\n");
+            }
             final List<String> extraMethods = extraClassMethods(c.canonicalName);
             if (extraMethods != null) {
                 for (String em : extraMethods) {
@@ -3346,7 +3499,73 @@ public final class ShadowGenerator {
             // final, so reflection seeding is impossible).  Values: Codec.STRING, MapCodec.unit(\"\"),
             // and a concrete StreamCodec shadow object (class_10185._1); actual data codec shapes /
             // wire encode-decode are NOT emulated (documented in heavy-init-round2.md).
-            final String codecInit = codecFieldInitializer(type);
+            if (isInterface && "net/minecraft/class_247".equals(targetName)
+                    && "net/minecraft/world/phys/shapes/BooleanOp".equals(c.canonicalName)) {
+                // Truth table bit index = (first ? 2 : 0) | (second ? 1 : 0).
+                int mask = List.of("field_16897", "field_16885", "field_16893", "field_16894",
+                        "field_16886", "field_16898", "field_16892", "field_16888",
+                        "field_16896", "field_16890", "field_16887", "field_16889",
+                        "field_16891", "field_16899", "field_1366", "field_16895").indexOf(fname);
+                if (mask >= 0) {
+                    sb.append(pad).append("    public static ").append(type).append(' ').append(fname)
+                            .append(" = new net.minecraft.ShadowShapes.Operation(").append(mask).append(");\n");
+                    stats.fields++;
+                    continue;
+                }
+            }
+            final String codecInit = switch (targetName + "." + fname) {
+                case "net/minecraft/class_39.field_667" -> "net.minecraft.ShadowLootFields.LOCATIONS";
+                case "net/minecraft/class_39.field_600" -> "net.minecraft.ShadowLootFields.LOCATION_VIEW";
+                case "net/minecraft/class_173.field_1178" -> "net.minecraft.ShadowLootContexts.REGISTRY";
+                case "net/minecraft/class_173.field_45856" -> "net.minecraft.ShadowLootContexts.CODEC";
+                case "net/minecraft/class_3612.field_15906" -> "net.minecraft.ShadowFluids.bind(new net.minecraft.class_3576())";
+                case "net/minecraft/class_3612.field_15909" -> "net.minecraft.ShadowFluids.bind(new net.minecraft.class_3621.class_3622())";
+                case "net/minecraft/class_3612.field_15910" -> "net.minecraft.ShadowFluids.bind(new net.minecraft.class_3621.class_3623())";
+                case "net/minecraft/class_3612.field_15907" -> "net.minecraft.ShadowFluids.bind(new net.minecraft.class_3616.class_3617())";
+                case "net/minecraft/class_3612.field_15908" -> "net.minecraft.ShadowFluids.bind(new net.minecraft.class_3616.class_3618())";
+                case "net/minecraft/class_8514.field_44638" -> "net.minecraft.ShadowVibrations.RESONANCE";
+                case "net/minecraft/class_8514.field_44639" -> "net.minecraft.ShadowVibrations.FREQUENCIES";
+                case "net/minecraft/class_5712.field_31449" -> "16";
+                case "net/minecraft/class_5712.field_51910" -> "com.mojang.serialization.Codec.lazyInitialized(() -> net.minecraft.class_7923.getField_41171().method_40294())";
+                case "net/minecraft/class_2382.field_11176" -> "new net.minecraft.class_2382(0, 0, 0)";
+                case "net/minecraft/class_1799.field_8037" -> "new net.minecraft.class_1799((Void) null)";
+                case "net/minecraft/class_9323.field_49584" -> "net.minecraft.ShadowComponents.emptyMap()";
+                case "net/minecraft/class_9326.field_49588" -> "net.minecraft.ShadowComponents.emptyPatch()";
+                case "net/minecraft/class_9326$class_9484.field_50235" -> "new net.minecraft.class_9326.class_9484(net.minecraft.class_9323.field_49584, java.util.Set.of())";
+                case "net/minecraft/class_9323.field_50234" -> "com.mojang.serialization.Codec.lazyInitialized(() -> net.minecraft.ShadowComponents.mapCodec(net.minecraft.class_9331.field_50236))";
+                case "net/minecraft/class_9331.field_50236" -> "com.mojang.serialization.Codec.lazyInitialized(() -> net.minecraft.ShadowComponents.persistentTypes())";
+                case "net/minecraft/class_9331.field_49600" -> "com.mojang.serialization.Codec.lazyInitialized(() -> net.minecraft.class_7923.getField_49658().method_39673())";
+                case "net/minecraft/class_9290.field_49340" -> "new net.minecraft.class_9290(java.util.List.of(), java.util.List.of())";
+                case "net/minecraft/class_9285.field_49326" -> "new net.minecraft.class_9285(java.util.List.of())";
+                case "net/minecraft/class_9304.field_49385" -> "net.minecraft.ShadowComponents.emptyEnchantments()";
+                case "net/minecraft/class_12126.field_63413" -> "new net.minecraft.class_12126(net.minecraft.class_12122.field_63399, 6)";
+                case "net/minecraft/class_12127.field_63416" -> "new net.minecraft.class_12127(false, true, 0.2F)";
+                case "net/minecraft/class_5620.field_46589" -> "net.minecraft.ShadowCauldrons.BY_NAME";
+                case "net/minecraft/class_5620.field_46590" -> "net.minecraft.ShadowCauldrons.CODEC";
+                case "net/minecraft/class_5620.field_27775" -> "net.minecraft.ShadowCauldrons.EMPTY";
+                case "net/minecraft/class_5620.field_27776" -> "net.minecraft.ShadowCauldrons.WATER";
+                case "net/minecraft/class_5620.field_27777" -> "net.minecraft.ShadowCauldrons.LAVA";
+                case "net/minecraft/class_5620.field_28011" -> "net.minecraft.ShadowCauldrons.POWDER_SNOW";
+                case "net/minecraft/class_1269.field_5814" -> "new net.minecraft.class_1269.class_9857()";
+                case "net/minecraft/class_1269.field_5811" -> "new net.minecraft.class_1269.class_9859()";
+                case "net/minecraft/class_1269.field_52423" -> "new net.minecraft.class_1269.class_9862()";
+                case "net/minecraft/class_1269$class_9858.field_52424" -> "new net.minecraft.class_1269.class_9858(false, null)";
+                case "net/minecraft/class_1269$class_9858.field_52425" -> "new net.minecraft.class_1269.class_9858(true, null)";
+                case "net/minecraft/class_1269.field_5812", "net/minecraft/class_1269.field_52422", "net/minecraft/class_1269.field_21466" ->
+                    "new net.minecraft.class_1269.class_9860(net.minecraft.class_1269.class_9861."
+                        + ("field_5812".equals(fname) ? "field_52427" : "field_52422".equals(fname) ? "field_52428" : "field_52426")
+                        + ", net.minecraft.class_1269.class_9858.field_52425)";
+                case "net/minecraft/class_10128.field_53779" -> "net.minecraft.class_10128.method_62858().method_62851()";
+                case "net/minecraft/class_10128.field_53780" -> "net.minecraft.class_10128.method_62859().method_62851()";
+                case "net/minecraft/class_10128.field_53783" -> "net.minecraft.class_10128.method_62858().method_62852(0.8f).method_62851()";
+                case "net/minecraft/class_5341.field_51808" -> "net.minecraft.ShadowLootFields.TYPED_CONDITION";
+                case "net/minecraft/class_5341.field_51809" -> "net.minecraft.ShadowLootFields.CONDITION";
+                case "net/minecraft/class_131.field_45831" -> "net.minecraft.ShadowLootFields.TYPED_FUNCTION";
+                case "net/minecraft/class_131.field_50023" -> "net.minecraft.ShadowLootFields.FUNCTION";
+                case "net/minecraft/class_8548.field_45858" -> "net.minecraft.ShadowLootFields.ALL_OF";
+                case "net/minecraft/class_5641.field_45835" -> "net.minecraft.ShadowLootFields.SEQUENCE";
+                default -> codecFieldInitializer(type);
+            };
             if (isInterface) {
                 final String tagInit = tagKeyInitializer(c, f);
                 final String rkInit = interfaceResourceKeyInitializer(c, f);
@@ -3372,7 +3591,20 @@ public final class ShadowGenerator {
             }
             sb.append(type).append(' ').append(fname);
             final String instInit = instanceFieldInitializer(c, f);
-            if (f.isStatic && codecInit != null) {
+            if (f.isStatic && "net/minecraft/class_181".equals(targetName) && "net.minecraft.class_169".equals(type)) {
+                sb.append(" = net.minecraft.class_169.method_64964(\"").append(f.primaryName().toLowerCase(java.util.Locale.ROOT)).append("\")");
+            } else if (f.isStatic && "net/minecraft/class_173".equals(targetName) && "net.minecraft.class_176".equals(type)) {
+                String path = switch (f.primaryName()) {
+                    case "PIGLIN_BARTER" -> "barter";
+                    case "ALL_PARAMS" -> "generic";
+                    default -> f.primaryName().toLowerCase(java.util.Locale.ROOT);
+                };
+                sb.append(" = net.minecraft.ShadowLootContexts.vanilla(\"").append(path).append("\")");
+            } else if (f.isStatic && "net/minecraft/class_2591".equals(targetName) && BLOCK_ENTITY_SUPPORT.containsKey(fname)) {
+                sb.append(" = ").append(BLOCK_ENTITY_SUPPORT.get(fname));
+            } else if (f.isStatic && "net/minecraft/class_10712".equals(targetName) && "field_56318".equals(fname)) {
+                sb.append(" = new net.minecraft.class_10712(false, it.unimi.dsi.fastutil.objects.ReferenceSortedSets.emptySet())");
+            } else if (f.isStatic && codecInit != null) {
                 sb.append(" = ").append(codecInit);
             } else if (!f.isStatic && instInit != null) {
                 sb.append(" = ").append(instInit);
@@ -3456,10 +3688,13 @@ public final class ShadowGenerator {
             if (c.deprecated || m.deprecated) {
                 sb.append(pad).append("    ").append("@Deprecated\n");
             }
+            // Preserve this SAM: mods install real lambdas in the shared interaction maps.
+            boolean cauldronAction = isInterface && "net/minecraft/class_5620".equals(targetName)
+                    && "interact".equals(mname) && !m.isStatic;
             sb.append(pad).append("    public ");
             if (m.isStatic) {
                 sb.append("static ");
-            } else if (isInterface) {
+            } else if (isInterface && !cauldronAction) {
                 sb.append("default ");
             }
             if (typeParams != null && !typeParams.isEmpty()) {
@@ -3476,6 +3711,10 @@ public final class ShadowGenerator {
                 } else {
                     sb.append(p).append(" arg").append(i);
                 }
+            }
+            if (cauldronAction) {
+                sb.append(");\n");
+                continue;
             }
             sb.append(") {\n");
             MethodDispatch dispatchInfo = methodDispatch == null ? null : methodDispatch.get(m.constName);
@@ -3773,6 +4012,22 @@ public final class ShadowGenerator {
                     stats.hierarchy++;
                 }
             }
+        }
+        // Mappings omit JDK supertypes and compiler bridges. Preserve these contracts for
+        // intermediary code using natural-order maps, the registry iterator and worldgen filters.
+        if (emitHierarchy && "net/minecraft/class_2960".equals(c.name(ns))
+                && "net/minecraft/resources/Identifier".equals(c.canonicalName)) {
+            implementsList.add("java.lang.Comparable<net.minecraft.class_2960>");
+        } else if (emitHierarchy && (("net/minecraft/class_2378".equals(c.name(ns))
+                && "net/minecraft/core/Registry".equals(c.canonicalName))
+                || ("net/minecraft/class_9323".equals(c.name(ns))
+                && "net/minecraft/core/component/DataComponentMap".equals(c.canonicalName))
+                || ("net/minecraft/class_6885".equals(c.name(ns))
+                && "net/minecraft/core/HolderSet".equals(c.canonicalName)))) {
+            implementsList.add("java.lang.Iterable");
+        } else if (emitHierarchy && "net/minecraft/class_6646".equals(c.name(ns))
+                && "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate".equals(c.canonicalName)) {
+            implementsList.add("java.util.function.BiPredicate<net.minecraft.class_5281, net.minecraft.class_2338>");
         }
         if (extraCodecInterfaces(c.canonicalName) != null) {
             // Classes whose real superclass is a DFU codec type (StringRepresentableCodec extends
@@ -5410,6 +5665,47 @@ public final class ShadowGenerator {
         } else if ("net/minecraft/resources/ResourceKey".equals(cn)) {
             setter = "field_25137".equals(field) ? "setField_25137"
                     : ("field_25138".equals(field) ? "setField_25138" : null);
+        } else if ("net/minecraft/core/Vec3i".equals(cn) && field.startsWith("field_1117")) {
+            setter = "setField_" + field.substring(6);
+        } else if ("net/minecraft/world/item/SmithingTemplateItem".equals(cn)
+                || "net/minecraft/util/context/ContextKey".equals(cn)
+                || "net/minecraft/core/MappedRegistry".equals(cn)
+                || "net/minecraft/core/HolderSet$Named".equals(cn)
+                || "net/minecraft/core/HolderSet$Direct".equals(cn)
+                || "net/minecraft/world/level/block/entity/BlockEntityType".equals(cn)
+                || "net/minecraft/world/phys/Vec3".equals(cn)
+                || "net/minecraft/world/entity/EntityType$Builder".equals(cn)
+                || "net/minecraft/core/component/DataComponentType$Builder$SimpleType".equals(cn)
+                || "net/minecraft/world/level/storage/loot/entries/LootPoolSingletonContainer".equals(cn)
+                || "net/minecraft/world/level/storage/loot/entries/LootPoolEntryContainer".equals(cn)
+                || "net/minecraft/world/level/storage/loot/functions/SequenceFunction".equals(cn)) {
+            setter = field.startsWith("field_") ? "setField_" + field.substring(6) : null;
+        } else if ("net/minecraft/world/item/equipment/ArmorMaterial".equals(cn)
+                || "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData".equals(cn)
+                || "net/minecraft/world/level/storage/loot/entries/LootPoolEntryType".equals(cn)
+                || "net/minecraft/world/level/storage/loot/functions/LootItemFunctionType".equals(cn)
+                || "net/minecraft/world/level/storage/loot/predicates/LootItemConditionType".equals(cn)
+                || "net/minecraft/world/item/component/Tool".equals(cn)
+                || "net/minecraft/world/item/component/Tool$Rule".equals(cn)
+                || "net/minecraft/world/item/component/Consumable".equals(cn)
+                || "net/minecraft/world/item/consume_effects/PlaySoundConsumeEffect".equals(cn)
+                || "net/minecraft/core/cauldron/CauldronInteraction$InteractionMap".equals(cn)
+                || "net/minecraft/world/InteractionResult$Success".equals(cn)
+                || "net/minecraft/world/InteractionResult$ItemContext".equals(cn)
+                || "net/minecraft/sounds/SoundEvent".equals(cn)
+                || "net/minecraft/world/level/gameevent/GameEvent".equals(cn)
+                || "net/minecraft/core/RegistrationInfo".equals(cn)
+                || "net/minecraft/world/item/enchantment/ConditionalEffect".equals(cn)
+                || "net/minecraft/core/component/TypedDataComponent".equals(cn)
+                || "net/minecraft/core/component/DataComponentPatch$SplitResult".equals(cn)
+                || "net/minecraft/world/item/component/ItemAttributeModifiers".equals(cn)
+                || "net/minecraft/world/item/component/ItemLore".equals(cn)
+                || "net/minecraft/world/item/component/UseEffects".equals(cn)
+                || "net/minecraft/world/item/component/SwingAnimation".equals(cn)
+                || "net/minecraft/world/item/component/TooltipDisplay".equals(cn)
+                || "net/minecraft/world/level/block/state/properties/Property$Value".equals(cn)) {
+            // Record accessors must see the same values as direct reads by widened mod code.
+            setter = field.startsWith("comp_") ? "setComp_" + field.substring(5) : null;
         } else if ("net/minecraft/tags/TagKey".equals(cn)) {
             setter = "comp_326".equals(field) ? "setComp_326"
                     : ("comp_327".equals(field) ? "setComp_327" : null);
@@ -5417,6 +5713,14 @@ public final class ShadowGenerator {
             setter = null;
         }
         return setter == null ? null : "this." + setter + "(" + expr + ");";
+    }
+
+    private static void emitPropertyBridges(StringBuilder sb, String pad, String type,
+            String name, String index) {
+        sb.append(pad).append("    @Override public String method_11901(Comparable v) { return this.")
+                .append(name).append("((").append(type).append(") v); }\n");
+        sb.append(pad).append("    @Override public int method_64218(Comparable v) { return this.")
+                .append(index).append("((").append(type).append(") v); }\n");
     }
 
     /** Extra hand-written methods merged into specific generated classes (external superclass gaps). */

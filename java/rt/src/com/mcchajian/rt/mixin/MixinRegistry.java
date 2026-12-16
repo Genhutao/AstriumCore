@@ -115,6 +115,21 @@ public final class MixinRegistry implements Closeable {
             }
             throw e;
         }
+        if (FireBlockWeaver.MIXIN.equals(mixinFqn)) {
+            if (!FireBlockWeaver.supports(bytes)) {
+                notes.add("skipped " + mixinFqn + " (" + config.sourceEntry()
+                        + "): unsupported FireBlockMixin bytecode; expected fabric-content-registries-v0 10.2.15+4fc5413f3e");
+                return;
+            }
+            // This exact Fabric mixin is lowered directly into FireBlock. It has no handler
+            // holder or dispatch IDs; do not also feed its @Unique field to the v1 scanner.
+            MixinInfo info = new MixinInfo(mixinFqn, config.sourceEntry(), List.of(FireBlockWeaver.TARGET),
+                    List.of(), List.of(), List.of());
+            applications.computeIfAbsent(FireBlockWeaver.TARGET, key -> new ArrayList<>())
+                    .add(new MixinApplication(mixinFqn, FireBlockWeaver.TARGET, info));
+            mixins.add(info);
+            return;
+        }
         final boolean sponge = declaresSpongeMixin(bytes);
         try {
             registerMixinScanned(config, mixinFqn, loader, bytes, sponge);
@@ -340,6 +355,10 @@ public final class MixinRegistry implements Closeable {
             MixinApplication application = list.get(i);
             if (i > 0) {
                 sb.append(", ");
+            }
+            if (FireBlockWeaver.MIXIN.equals(application.mixinFqn())) {
+                sb.append(application.mixinFqn()).append("(inline FireBlockHooks, ctor, burn, spread)");
+                continue;
             }
             sb.append(application.mixinFqn()).append("(inject=")
                     .append(application.info().injects().size())

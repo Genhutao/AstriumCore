@@ -53,6 +53,34 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     private volatile AccessWidener accessWidener;
     /** 是否真实 Fabric intermediary 1.21.11 树（决定是否启用真实值语义改写；旧树不启用）。 */
     private volatile Boolean realIntermediaryTree;
+    private volatile Map<String, Class<?>> fireTypes = Map.of();
+    // A state received from native code carries only a state ID. Fabric's getFabric uses an
+    // IdentityHashMap, so the corresponding Blocks singleton (not a new wrapper) is required.
+    Object[] fireBlocks;
+
+    public boolean needsFireHooks() {
+        return registry.applicationsFor(FireBlockWeaver.TARGET).stream()
+                .anyMatch(app -> FireBlockWeaver.MIXIN.equals(app.mixinFqn())) && realIntermediaryTree();
+    }
+
+    /** Bind only the three exact child-defined types referenced from the woven class. Resolve
+     * without initializing them, outside loadClass, so a child lookup cannot bounce back here. */
+    public void bindFireHooks(ClassLoader mods) throws ClassNotFoundException {
+        if (!needsFireHooks() || !fireTypes.isEmpty() || findLoadedClass("net.minecraft.class_2358") != null) {
+            throw new MixinException("unexpected or late Fabric FireBlockHooks binding");
+        }
+        Map<String, Class<?>> types = new LinkedHashMap<>();
+        for (String internal : List.of(FireBlockWeaver.HOOKS, FireBlockWeaver.ENTRY, FireBlockWeaver.REGISTRY)) {
+            String name = internal.replace('/', '.');
+            Class<?> type = Class.forName(name, false, mods);
+            if (type.getClassLoader() != mods) {
+                throw new MixinException("expected real Fabric module class: " + name);
+            }
+            types.put(name, type);
+        }
+        fireBlocks = new Object[com.mcchajian.rt.BlockRegistry.BLOCK_COUNT];
+        fireTypes = Map.copyOf(types);
+    }
 
     private boolean realIntermediaryTree() {
         Boolean value = realIntermediaryTree;
@@ -116,6 +144,11 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
         String internalName = name.replace('.', '/');
         if (!source.has(internalName)) {
+            Class<?> fabric = fireTypes.get(name);
+            if (fabric != null) {
+                if (resolve) resolveClass(fabric);
+                return fabric;
+            }
             return super.loadClass(name, resolve);
         }
         synchronized (getClassLoadingLock(name)) {
@@ -161,7 +194,9 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             ensureThrowableClassesLoaded();
         }
         if (realTree && RealShadowSemantics.isTarget(internalName)) {
-            final byte[] real = RealShadowSemantics.rewrite(internalName, bytes);
+            ensureStaticSeedsLoaded();
+            final byte[] real = RealShadowSemantics.rewrite(internalName, bytes,
+                    staticSeeds.containsKey("net/minecraft/class_9334"));
             if (real != bytes) {
                 bytes = real;
             }
@@ -181,6 +216,10 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             if (withPlaceholderCtors != bytes) {
                 bytes = withPlaceholderCtors;
             }
+        }
+        // Identity-based users (e.g. BlockEntityType.isValid) also need this without Fabric.
+        if (realTree && FireBlockWeaver.BLOCK.equals(internalName)) {
+            bytes = FireBlockWeaver.retainStateOwner(bytes);
         }
         List<MixinApplication> applications = registry.applicationsFor(internalName);
         if (!applications.isEmpty()) {
@@ -226,11 +265,11 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     //  把**仍为 null 的非 final 静态字段**播种为真实影子对象：
     //    · block -> new Block + shadowBlockIndex(BlockRegistry.findBlock(NAMED))
     //               （Block.defaultBlockState() 的 C++ handler 依 blockIndex 返回真实 state）
-    //    · tool  -> new ToolMaterial(材料耐久/速度/伤害/附魔值；TagKey 参数暂 null)
+    //    · tool  -> new ToolMaterial(BlockTags.*, 耐久/速度/伤害/附魔值, ItemTags.*)
     //    · grc   -> new GameRuleCategory(new Identifier("minecraft", <named lower>))
     //  仅填充原本 null 的字段；未知 Material / final 字段 / 缺表时跳过，真实失败仍显式。
     // ------------------------------------------------------------------
-    private static final java.util.Map<String, java.util.List<String[]>> STATIC_SEEDS =
+    private final java.util.Map<String, java.util.List<String[]>> staticSeeds =
             new java.util.LinkedHashMap<String, java.util.List<String[]>>();
     // instance-level: the named-tree loader must not poison the intermediary loader's seed load
     // (named tree has no static-seeds.tsv; a shared static flag made all seeds silently skip).
@@ -291,10 +330,10 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                 if (cols.length < 4) {
                     continue;
                 }
-                java.util.List<String[]> list = STATIC_SEEDS.get(cols[0]);
+                java.util.List<String[]> list = staticSeeds.get(cols[0]);
                 if (list == null) {
                     list = new java.util.ArrayList<String[]>();
-                    STATIC_SEEDS.put(cols[0], list);
+                    staticSeeds.put(cols[0], list);
                 }
                 list.add(new String[] {cols[1], cols[2], cols[3]});
             }
@@ -303,12 +342,90 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         }
     }
 
+    /** Populate in registry order, not the (alphabetical) field order. In particular,
+     * the sound registry also contains 50 sounds registered by collection factories. */
+    void seedVanillaRegistry(String field, java.util.function.BiConsumer<String, Object> put) {
+        ensureStaticSeedsLoaded();
+        if (field.equals("field_41173") && source.has("net/minecraft/ShadowFluids")) {
+            try {
+                Class<?> fluids = loadClass("net.minecraft.class_3612");
+                String[] ids = {"empty", "flowing_water", "water", "flowing_lava", "lava"};
+                int[] suffix = {15906, 15909, 15910, 15907, 15908};
+                for (int i = 0; i < ids.length; ++i) {
+                    Object fluid = fluids.getField("field_" + suffix[i]).get(null);
+                    if (fluid == null) throw new IllegalStateException("Missing fluid " + ids[i]);
+                    put.accept(ids[i], fluid);
+                }
+                return;
+            } catch (ReflectiveOperationException failure) {
+                throw new MixinException("Cannot bind vanilla fluids", failure);
+            }
+        }
+        if (field.equals("field_41173")) return;
+        boolean sound = "field_41172".equals(field);
+        boolean event = "field_41171".equals(field);
+        boolean component = "field_49658".equals(field);
+        String owner = switch (field) {
+            case "field_41171" -> "net/minecraft/class_5712";
+            case "field_41172" -> "net/minecraft/class_3417";
+            case "field_41190" -> "net/minecraft/class_5134";
+            case "field_49658" -> "net/minecraft/class_9334";
+            default -> throw new IllegalArgumentException("No built-in seed table for " + field);
+        };
+        List<String[]> entries = staticSeeds.get(owner);
+        String kind = component ? "component_type" : event ? "game_event" : sound ? "sound" : "ranged_attribute";
+        if (entries == null || entries.isEmpty() || !entries.getFirst()[1].equals(kind)) {
+            return; // Compatible with trees produced before the server.jar seed plan.
+        }
+        try {
+            if (component) {
+                var factory = loadClass("net.minecraft.ShadowComponents").getMethod("type", String.class);
+                for (String[] entry : entries) {
+                    if ("component_type".equals(entry[1])) put.accept(entry[2], factory.invoke(null, entry[2]));
+                }
+            } else if (sound) {
+                Class<?> identifier = loadClass("net.minecraft.class_2960");
+                var id = identifier.getConstructor(String.class, String.class);
+                var ctor = loadClass("net.minecraft.class_3414").getConstructor(identifier, java.util.Optional.class);
+                int n = 0;
+                for (String name : com.mcchajian.rt.command.builtin.SoundRegistryIds.namesStartingWith("", Integer.MAX_VALUE)) {
+                    if (com.mcchajian.rt.command.builtin.SoundRegistryIds.id(name) != n++) {
+                        throw new IllegalStateException("Out-of-order sound registry: " + name);
+                    }
+                    put.accept(name, ctor.newInstance(id.newInstance("minecraft", name), java.util.Optional.empty()));
+                }
+            } else if (event) {
+                var ctor = loadClass("net.minecraft.class_5712").getConstructor(int.class);
+                for (String[] entry : entries) {
+                    String[] args = entry[2].split("[|]", -1);
+                    put.accept(args[0], ctor.newInstance(Integer.parseInt(args[1])));
+                }
+            } else {
+                Class<?> ranged = loadClass("net.minecraft.class_1329");
+                Class<?> sentiment = loadClass("net.minecraft.class_1320$class_9764");
+                var ctor = ranged.getConstructor(String.class, double.class, double.class, double.class);
+                var setSync = ranged.getMethod("method_26829", boolean.class);
+                var setSentiment = ranged.getMethod("method_60493", sentiment);
+                for (String[] entry : entries) {
+                    String[] args = entry[2].split("[|]", -1);
+                    Object value = ctor.newInstance(args[1], Double.parseDouble(args[2]),
+                            Double.parseDouble(args[3]), Double.parseDouble(args[4]));
+                    setSync.invoke(value, "1".equals(args[5]));
+                    setSentiment.invoke(value, sentiment.getField(args[6]).get(null));
+                    put.accept(args[0], value);
+                }
+            }
+        } catch (ReflectiveOperationException failure) {
+            throw new MixinException("Cannot bind vanilla registry " + owner, failure);
+        }
+    }
+
     private void seedStaticFields(final Class<?> defined, final String internalName) {
         if (!internalName.startsWith("net/minecraft/")) {
             return;
         }
         ensureStaticSeedsLoaded();
-        final java.util.List<String[]> plan = STATIC_SEEDS.get(internalName);
+        final java.util.List<String[]> plan = staticSeeds.get(internalName);
         if (plan == null || plan.isEmpty()) {
             return;
         }
@@ -338,8 +455,11 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                 java.lang.reflect.Method getter = null;
                 java.lang.reflect.Method setter = null;
                 try {
-                    getter = defined.getMethod("getField_" + fieldName);
-                    setter = defined.getMethod("setField_" + fieldName, getter.getReturnType());
+                    // Seed rows contain e.g. field_41170, not just 41170. The rewritten
+                    // GETSTATIC path calls getField_41170, not getField_field_41170.
+                    final String suffix = fieldName.startsWith("field_") ? fieldName.substring(6) : fieldName;
+                    getter = defined.getMethod("getField_" + suffix);
+                    setter = defined.getMethod("setField_" + suffix, getter.getReturnType());
                     getter.setAccessible(true);
                     setter.setAccessible(true);
                 } catch (NoSuchMethodException noAccessor) {
@@ -373,12 +493,13 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                         try {
                             implCls = Class.forName("net.minecraft.class_2358", true,
                                     defined.getClassLoader());
-                        } catch (Throwable ignored) {
-                            implCls = fieldType;
+                        } catch (ClassNotFoundException missing) {
+                            if (!fireTypes.isEmpty()) throw missing;
                         }
                     }
                     final Object block = implCls.getDeclaredConstructor().newInstance();
                     fieldType.getMethod("shadowBlockIndex", int.class).invoke(block, idx);
+                    if (fireBlocks != null) fireBlocks[idx] = block;
                     value = block;
                 } else if ("shell".equals(kind)) {
                     final Class<?> shellCls = Class.forName(named, true, defined.getClassLoader());
@@ -389,6 +510,7 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                         final Class<?> mapCls = Class.forName("net.minecraft.class_2370", true,
                                 defined.getClassLoader());
                         value = mapCls.getDeclaredConstructor().newInstance();
+                        RealShadowRuntime.bindWritableRoot(value);
                     } else if (shellCls.isInterface()
                             && "net.minecraft.class_2941".equals(shellCls.getName())) {
                         // EntityDataSerializer interface: use the concrete ShadowEntityDataSerializer
@@ -407,6 +529,30 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     value = newToolMaterial(defined, named);
                 } else if ("grc".equals(kind)) {
                     value = newGameRuleCategory(defined, named);
+                } else if ("loot_location".equals(kind) || "loot_dye".equals(kind) || "profession_key".equals(kind)) {
+                    String method = switch (kind) {
+                        case "loot_location" -> "method_269";
+                        case "loot_dye" -> "method_61883";
+                        default -> "method_66691";
+                    };
+                    value = defined.getMethod(method, String.class).invoke(null, named);
+                } else if ("component_type".equals(kind)) {
+                    Object registry = RealShadowRuntime.builtinRegistry(loadClass("net.minecraft.class_2378"), "field_49658");
+                    value = java.util.Objects.requireNonNull(RealShadowRuntime.registryGetValue(registry, "minecraft:" + named), named);
+                } else if ("common_components".equals(kind)) {
+                    value = loadClass("net.minecraft.ShadowComponents").getMethod("common").invoke(null);
+                } else if ("sound".equals(kind) || "sound_ref".equals(kind) || "ranged_attribute".equals(kind)
+                        || "game_event".equals(kind)) {
+                    boolean attribute = "ranged_attribute".equals(kind);
+                    boolean event = "game_event".equals(kind);
+                    String path = event || attribute ? named.substring(0, named.indexOf('|')) : named;
+                    Object registry = RealShadowRuntime.builtinRegistry(
+                            loadClass(event ? "net.minecraft.class_7922" : "net.minecraft.class_2378"),
+                            event ? "field_41171" : attribute ? "field_41190" : "field_41172");
+                    String id = "minecraft:" + path;
+                    value = "sound".equals(kind) ? RealShadowRuntime.registryGetValue(registry, id)
+                            : ((java.util.Optional<?>) RealShadowRuntime.registryGetHolder(registry, id)).orElseThrow();
+                    java.util.Objects.requireNonNull(value, id);
                 } else if ("holder".equals(kind)) {
                     // Holder.Reference shadow shell (value not bound; attributes constants only)
                     final Class<?> refCls = Class.forName("net.minecraft.class_6880$class_6883",
@@ -555,41 +701,50 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                         setter.invoke(null, value);
                     }
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable failure) {
+                if ("sound".equals(kind) || "sound_ref".equals(kind) || "ranged_attribute".equals(kind)
+                        || "game_event".equals(kind) || "component_type".equals(kind) || "common_components".equals(kind)
+                        || "loot_location".equals(kind) || "loot_dye".equals(kind) || "profession_key".equals(kind)) {
+                    throw new MixinException("Cannot seed " + internalName + "." + fieldName + " from " + named, failure);
+                }
+                if (!fireTypes.isEmpty() && "block".equals(kind) && "FIRE".equals(named)) {
+                    throw new MixinException("cannot seed Fabric Blocks.FIRE", failure);
+                }
                 // leave null: the real failure remains explicit
             }
         }
     }
 
-    private Object newToolMaterial(final Class<?> owner, final String named) {
-        try {
-            final ClassLoader cl = owner.getClassLoader();
-            final Class<?> tagKey = Class.forName("net.minecraft.class_6862", false, cl);
-            int durability;
-            float speed;
-            float attack;
-            int enchant;
-            switch (named) {
-                case "WOOD": durability = 59; speed = 2.0F; attack = 0.0F; enchant = 15; break;
-                case "STONE": durability = 131; speed = 4.0F; attack = 1.0F; enchant = 5; break;
-                case "IRON": durability = 250; speed = 6.0F; attack = 2.0F; enchant = 14; break;
-                case "DIAMOND": durability = 1561; speed = 8.0F; attack = 3.0F; enchant = 10; break;
-                case "GOLD": durability = 32; speed = 12.0F; attack = 0.0F; enchant = 22; break;
-                case "NETHERITE": durability = 2031; speed = 9.0F; attack = 4.0F; enchant = 15; break;
-                case "COPPER": durability = 190; speed = 5.0F; attack = 1.0F; enchant = 13; break;
-                default: durability = 100; speed = 4.0F; attack = 1.0F; enchant = 10; break;
+    private Object newToolMaterial(Class<?> owner, String named) throws ReflectiveOperationException {
+        // 1.21.11 ToolMaterial constants. Reuse the seeded BlockTags and ItemTags objects,
+        // including WOOD's different spelling, rather than manufacturing unbound keys.
+        record Material(int durability, float speed, float attack, int enchant) {}
+        Material stats = switch (named) {
+            case "WOOD" -> new Material(59, 2, 0, 15);
+            case "STONE" -> new Material(131, 4, 1, 5);
+            case "COPPER" -> new Material(190, 5, 1, 13);
+            case "IRON" -> new Material(250, 6, 2, 14);
+            case "DIAMOND" -> new Material(1561, 8, 3, 10);
+            case "GOLD" -> new Material(32, 12, 0, 22);
+            case "NETHERITE" -> new Material(2031, 9, 4, 15);
+            default -> throw new IllegalArgumentException("unknown ToolMaterial: " + named);
+        };
+        String name = "WOOD".equals(named) ? "WOODEN" : named;
+        Object blocks = toolTag("net/minecraft/class_3481", "block|INCORRECT_FOR_" + name + "_TOOL");
+        Object items = toolTag("net/minecraft/class_3489", "item|" + name + "_TOOL_MATERIALS");
+        Class<?> tag = loadClass("net.minecraft.class_6862");
+        return owner.getConstructor(tag, int.class, float.class, float.class, int.class, tag)
+                .newInstance(blocks, stats.durability(), stats.speed(), stats.attack(), stats.enchant(), items);
+    }
+
+    private Object toolTag(String owner, String name) throws ReflectiveOperationException {
+        Class<?> tags = loadClass(owner.replace('/', '.'));
+        for (String[] entry : staticSeeds.getOrDefault(owner, List.of())) {
+            if ("tagkey".equals(entry[1]) && name.equals(entry[2])) {
+                return java.util.Objects.requireNonNull(tags.getField(entry[0]).get(null), name);
             }
-            try {
-                final java.lang.reflect.Constructor<?> ctor = owner.getDeclaredConstructor(
-                        tagKey, int.class, float.class, float.class, int.class, tagKey);
-                ctor.setAccessible(true);
-                return ctor.newInstance(null, durability, speed, attack, enchant, null);
-            } catch (Throwable noCtor) {
-                return owner.getDeclaredConstructor().newInstance();
-            }
-        } catch (Throwable ignored) {
-            return null;
         }
+        throw new NoSuchFieldException(owner + ": " + name);
     }
 
     private Object newGameRuleCategory(final Class<?> owner, final String named) {

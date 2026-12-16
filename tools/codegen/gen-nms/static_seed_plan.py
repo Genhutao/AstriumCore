@@ -109,9 +109,126 @@ TAG_REGISTRIES = {
 }
 
 
+def vanilla_values(tiny_path, jar_path):
+    """Extract the server's literal registrations, not guessed names from the tiny fields.
+
+    SoundEvents uses both SoundEvent and Reference<SoundEvent> plus two collections.
+    Attributes contains 35 registered RangedAttributes, in numeric registration order.
+    Reject unfamiliar instruction layouts rather than emitting plausible but wrong IDs.
+    """
+    import zipfile
+    from ctor_plan import cp_class, cp_member, insn_len, parse_class, parse_code, parse_tiny
+
+    classes, fields = parse_tiny(tiny_path)
+    owners = {v: k for k, v in classes.items()}
+    mapped = {(owner, name): inter for owner, ff in fields.items() for _, name, inter, _ in ff}
+
+    def assignments(c):
+        cp = c['cp']
+        (body,) = (body for name, _, _, body in c['methods'] if name == '<clinit>')
+        code = parse_code(body)
+        seq, pc = [], 0
+        while pc < len(code):
+            op = code[pc]
+            size = insn_len(code, pc)
+            index = int.from_bytes(code[pc + 1:pc + size], 'big')
+            pc += size
+            if op in (0x12, 0x13, 0x14):
+                kind, value = cp[index]
+                seq.append((kind, cp[value] if kind == 'str' else value))
+            elif op == 0x10:
+                seq.append(('byte', index))
+            elif op in (0x0e, 0x0f):
+                seq.append(('double', float(op - 0x0e)))
+            elif op == 0xbb:
+                cls = cp_class(cp, index)
+                seq.append(('new', classes.get(cls, cls)))
+            elif op == 0xb3:
+                name, desc = cp_member(cp, index)
+                yield mapped[tuple(name.split('.'))], desc, seq
+                seq = []
+            elif op == 0xb2:
+                name, _ = cp_member(cp, index)
+                seq.append(('getstatic', mapped[tuple(name.split('.'))]))
+            elif op in (0xb6, 0xb7, 0xb8):
+                _, desc = cp_member(cp, index)
+                seq.append((op, desc))
+            else:
+                seq.append((op, None))
+
+    with zipfile.ZipFile(jar_path) as jar:
+        # The loot paths include subdirectories and cannot be inferred from constant
+        # names. Both dye maps register 16 additional keys in the same live set.
+        key_type = 'L' + owners['net/minecraft/class_5321'] + ';'
+        for target, kind in (('net/minecraft/class_39', 'loot_location'),
+                             ('net/minecraft/class_3852', 'profession_key')):
+            for field, desc, seq in assignments(parse_class(jar.read(owners[target] + '.class'))):
+                dye = kind == 'loot_location' and desc == 'Ljava/util/Map;'
+                if desc != key_type and not dye:
+                    continue
+                if len(seq) != 2 or seq[0][0] != 'str' or seq[1] != (0xb8, '(Ljava/lang/String;)' + desc):
+                    raise ValueError(f'unsupported {target} key {field}: {seq}')
+                yield target, field, 'loot_dye' if dye else kind, seq[0][1]
+
+        sound = 'net/minecraft/class_3417'
+        attr = 'net/minecraft/class_5134'
+        ref = 'L' + owners['net/minecraft/class_6880$class_6883'] + ';'
+        descs = {'L' + owners['net/minecraft/class_3414'] + ';': 'sound',
+                 'L' + owners['net/minecraft/class_6880'] + ';': 'sound_ref', ref: 'sound_ref'}
+        for field, desc, seq in assignments(parse_class(jar.read(owners[sound] + '.class'))):
+            if desc not in descs:  # goat horns and wolf sound variants are collections, not fields of T
+                continue
+            result = ref if descs[desc] == 'sound_ref' else desc
+            if len(seq) != 2 or seq[0][0] != 'str' or seq[1] != (0xb8, '(Ljava/lang/String;)' + result):
+                raise ValueError(f'unsupported sound registration {field}: {seq}')
+            yield sound, field, descs[desc], seq[0][1]
+
+        event = 'net/minecraft/class_5712'
+        for field, desc, seq in assignments(parse_class(jar.read(owners[event] + '.class'))):
+            if desc != ref:
+                continue
+            explicit = len(seq) == 3 and seq[1][0] == 'byte'
+            signature = '(Ljava/lang/String;' + ('I' if explicit else '') + ')' + ref
+            if len(seq) != 2 + int(explicit) or seq[0][0] != 'str' or seq[-1] != (0xb8, signature):
+                raise ValueError(f'unsupported game event {field}: {seq}')
+            radius = seq[1][1] if explicit else 16
+            yield event, field, 'game_event', f'{seq[0][1]}|{radius}'
+
+        components = 'net/minecraft/class_9334'
+        component = 'L' + owners['net/minecraft/class_9331'] + ';'
+        for field, desc, seq in assignments(parse_class(jar.read(owners[components] + '.class'))):
+            if desc != component:
+                continue
+            # Each builder is an invokedynamic UnaryOperator. IDs are not derivable
+            # from field names (e.g. the last registration is "shulker/color").
+            signature = '(Ljava/lang/String;Ljava/util/function/UnaryOperator;)' + component
+            if len(seq) != 3 or seq[0][0] != 'str' or seq[1:] != [(0xba, None), (0xb8, signature)]:
+                raise ValueError(f'unsupported data component {field}: {seq}')
+            yield components, field, 'component_type', seq[0][1]
+
+        base = 'L' + owners['net/minecraft/class_1320'] + ';'
+        mood = 'L' + owners['net/minecraft/class_1320$class_9764'] + ';'
+        for field, desc, seq in assignments(parse_class(jar.read(owners[attr] + '.class'))):
+            if ([op for op, _ in seq[:8]] != ['str', 'new', 0x59, 'str', 'double', 'double', 'double', 0xb7]
+                    or seq[1][1] != 'net/minecraft/class_1329' or seq[7][1] != '(Ljava/lang/String;DDD)V'
+                    or seq[-1] != (0xb8, '(Ljava/lang/String;' + base + ')' + desc)):
+                raise ValueError(f'unsupported attribute registration {field}: {seq}')
+            setters = seq[8:-1]
+            sync = setters[:2] == [(0x04, None), (0xb6, '(Z)' + base)]
+            if sync:
+                setters = setters[2:]
+            sentiment = 'field_51885'  # Attribute.Sentiment.POSITIVE
+            if setters:
+                if len(setters) != 2 or setters[0][0] != 'getstatic' or setters[1] != (0xb6, '(' + mood + ')' + base):
+                    raise ValueError(f'unsupported attribute flags {field}: {setters}')
+                sentiment = setters[0][1]
+            args = [seq[i][1] for i in (0, 3, 4, 5, 6)] + [int(sync), sentiment]
+            yield attr, field, 'ranged_attribute', '|'.join(map(str, args))
+
+
 def main() -> int:
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: static_seed_plan.py <merged-tiny> <out.tsv>")
+    if len(sys.argv) not in (3, 4):
+        raise SystemExit("usage: static_seed_plan.py <merged-tiny> <out.tsv> [server.jar]")
     tiny_path, out_path = sys.argv[1], sys.argv[2]
     cur_inter = None
     kind = None
@@ -199,6 +316,20 @@ def main() -> int:
                 rows.append((cur_inter, inter_field, "pos", "0,0,0"))
                 continue
             rows.append((cur_inter, inter_field, kind, named))
+    if len(sys.argv) == 4:
+        rows = [r for r in rows if r[2] not in ('holder', 'holder_sound')]
+        registrations = list(vanilla_values(tiny_path, sys.argv[3]))
+        for kinds, expected in ((('sound', 'sound_ref'), 1788), (('ranged_attribute',), 35),
+                                (('game_event',), 60), (('component_type',), 104),
+                                (('profession_key',), 15), (('loot_location',), 117), (('loot_dye',), 2)):
+            group = [(field, data.split('|')[0]) for _, field, kind, data in registrations if kind in kinds]
+            if (len(group) != expected or len({f for f, _ in group}) != expected
+                    or len({path for _, path in group}) != expected):
+                raise ValueError(f'incomplete or duplicate 1.21.11 {kinds} registrations: {len(group)}')
+        rows.extend(registrations)
+        # Only after all component type fields are bound: COMMON_ITEM_COMPONENTS
+        # refers to ten of them and uses the default values of their value classes.
+        rows.append(('net/minecraft/class_9334', 'field_49627', 'common_components', 'COMMON_ITEM_COMPONENTS'))
     with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("# generated by tools/codegen/gen-nms/static_seed_plan.py -- do not edit\n")
         for inter_cls, inter_field, k, named in rows:

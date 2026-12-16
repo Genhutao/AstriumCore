@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Heavy-mod real-join probe (offline login -> config -> PLAY -> in-game content checks).
 
-For heavy Fabric roots that complete strict onInitialize (the-graveyard-fabric,
-streams-reflowing, prefab, friends-and-foes single-root, decocraft, roadweaver,
-roguelikedungeons), this probe:
+For the heavy Fabric roots listed in TARGETS (including roots with known failures),
+this probe:
 
   1. prepares a single-root ``mods`` directory (same closure/hash logic as
      ``screen_heavy.py``) from ``build/heavy-pack/screened.json`` + jars,
@@ -66,6 +65,43 @@ BOT_NAME = 'HeavyProbe'
 # same vanilla path (so a modded-id failure is attributable to the missing entry).
 # ---------------------------------------------------------------------------
 TARGETS = {
+    'cc-tweaked': {
+        'modid': 'computercraft',
+        'archive': 'gu7yAYhd-cc-tweaked-1.21.11-fabric-1.117.1.jar',
+        'blocks': ['computercraft:computer_normal', 'computercraft:disk_drive'],
+        'items': ['computercraft:disk', 'computercraft:pocket_computer_normal'],
+        'entities': [],
+        'commands': ['computercraft dump'],
+        'command_expect': {'computercraft dump': 'registered'},
+        'command_tokens': ['computercraft'],
+        'javadoc': 'CommandComputerCraft.register; normal computer, drive, disk and pocket computer',
+    },
+    'artifacts': {
+        'modid': 'artifacts',
+        'archive': 'P0Mu4wcQ-artifacts-fabric-14.0.3.jar',
+        'blocks': [],
+        'items': ['artifacts:anglers_hat', 'artifacts:bunny_hoppers'],
+        'entities': ['artifacts:mimic'],
+        'commands': [], 'command_expect': {}, 'command_tokens': [],
+        'javadoc': 'Artifacts 14.0.3: accessory items and mimic entity',
+    },
+    'farmers-delight-refabricated': {
+        'modid': 'farmersdelight',
+        'archive': '7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar',
+        'blocks': ['farmersdelight:stove', 'farmersdelight:cooking_pot'],
+        'items': ['farmersdelight:tomato', 'farmersdelight:cabbage'],
+        'entities': ['farmersdelight:rotten_tomato'],
+        'commands': [], 'command_expect': {}, 'command_tokens': [],
+        'javadoc': 'Farmer’s Delight: kitchen blocks, crops and rotten tomato',
+    },
+    'magic-vibe-decorations': {
+        'modid': 'magic_vibe_decorations',
+        'archive': 'MPAgKQOE-magic-vibe-decorations-2.3.3-fabric-1.21.11.jar',
+        'blocks': [],
+        'items': ['magic_vibe_decorations:quartz_columns', 'magic_vibe_decorations:citrine_druze'],
+        'entities': [], 'commands': [], 'command_expect': {}, 'command_tokens': [],
+        'javadoc': 'Magic Vibe Decorations: two decorative items',
+    },
     'the-graveyard-fabric': {
         'modid': 'graveyard',
         'archive': 'QivVPB8W-graveyard-FABRIC-4.0.0+mc1.21.11.jar',
@@ -216,7 +252,7 @@ def classify_command(reply: str) -> str:
 
 
 # --- round2 tri-state helpers (Unknown / Java-only registered / truly usable) ---
-MOD_CMD_TOKENS = ['chronicle', 'horde', 'roguelike', 'roadweaver', 'streams']
+MOD_CMD_TOKENS = sorted({token for target in TARGETS.values() for token in target['command_tokens']})
 # Replies emitted by the ModContentBridge world-boundary layer (design in
 # docs/audits/2026-12-15-heavy-content-round2.md §4.3): a mod id that is in the
 # Java registry but cannot be placed/given/summoned in the vanilla-only world layer.
@@ -908,7 +944,14 @@ def run_slug(slug: str, args) -> dict:
     tgt = TARGETS[slug]
     modid = tgt['modid']
     out_name = getattr(args, 'out_name', None) or slug
-    out = (ROOT / 'build/heavy-join' / out_name).resolve()
+    base = (ROOT / 'build/heavy-join').resolve()
+    out = (base / out_name).resolve()
+    if args.out_name and args.multi_target:
+        # Keep the full evidence for every root, not just the last one.
+        out = (out / slug).resolve()
+    if not out.is_relative_to(base) or out == base:
+        raise ValueError('out-name must select a directory under build/heavy-join')
+    out_name = out.relative_to(base).as_posix()
     out.mkdir(parents=True, exist_ok=True)
     host_log = out / 'host.log'
     for stale in ('host.log', 'wire.json', 'result.json'):
@@ -1574,25 +1617,22 @@ def run_slug(slug: str, args) -> dict:
         'client.config_registry_data_received', 'client.join_game_received',
         'client.sync_position_received', 'client.chunks_received',
         'config.registry_data_has_vanilla_entries'))
-    root_ok = log['root_initialized']
+    root_ok = log['root_initialized'] and not log['root_failed']
 
-    usable_any = any([
-        usable_blocks > 0 if mod_blocks else False,
-        usable_items > 0 if mod_items else False,
-        usable_entities > 0 if mod_entities else False,
-        usable_commands > 0,
-        reg['mod_namespace_entry_count'] > 0,
-        bool(reg['raw_mod_namespace_tokens']),
-        bool(tags_mod_tokens),
-    ])
+    # A token on the wire, a registry entry and an executable command are distinct
+    # observations. None of these alone demonstrates an in-world block/item/entity.
+    world_action = any((usable_blocks, usable_items, usable_entities))
+    wire_evidence = bool(reg['mod_namespace_entry_count'] or reg['raw_mod_namespace_tokens'] or tags_mod_tokens)
     recognized_any = any([
         recognized_blocks > 0, recognized_items > 0, recognized_entities > 0,
         registered_commands > 0, mod_content['has_banner'],
         tree_info['expected_mod_token_visible'],
     ])
-    content_state = ('usable' if usable_any
-                     else ('java_only' if recognized_any else 'none'))
-    content_visible = usable_any          # round1 meaning: truly usable in the world layer
+    content_state = ('world_command_only' if world_action else 'command_only' if usable_commands
+                     else 'wire_only' if wire_evidence else 'java_only' if recognized_any else 'none')
+    # A positive reply does not prove a block state, slot or entity identity.
+    # Do not promote an unverified command reply to an in-world success.
+    content_visible = False
     content_java_only = (content_state == 'java_only')
 
     # bridge checks: did the Java content/command bridge take effect on this root?
@@ -1659,8 +1699,12 @@ def run_slug(slug: str, args) -> dict:
 
     if not (join_ok and root_ok):
         summary = 'JOIN_OR_ROOT_FAILED'
-    elif content_state == 'usable':
-        summary = 'JOIN_OK; root init; mod content TRULY USABLE (see content_summary)'
+    elif content_state == 'world_command_only':
+        summary = 'JOIN_OK; root init; at least one world command succeeded (see content_summary)'
+    elif content_state == 'command_only':
+        summary = 'JOIN_OK; root init; MOD COMMAND ONLY (no world content demonstrated)'
+    elif content_state == 'wire_only':
+        summary = 'JOIN_OK; root init; MOD WIRE DATA ONLY (no world content demonstrated)'
     elif content_state == 'java_only':
         summary = ('JOIN_OK; root init; mod content JAVA-ONLY (commands/registry; '
                    'world layer not usable)')
@@ -1676,6 +1720,10 @@ def run_slug(slug: str, args) -> dict:
         'bridge_status': bridge_status,
         'bridge_checks': bridge_checks,
         'content_state': content_state,
+        'world_command_accepted': world_action,
+        'world_effect_verified': content_visible,
+        'mod_command_accepted': bool(usable_commands),
+        'mod_wire_evidence': wire_evidence,
         'content_visible_in_runtime': content_visible,
         'content_java_only': content_java_only,
         'content_in_java_registry': recognized_any,
@@ -1705,7 +1753,7 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--slug', action='append', default=None,
                     help='target slug (repeatable; default: the 3 required roots)')
-    ap.add_argument('--all', action='store_true', help='run all 7 targets')
+    ap.add_argument('--all', action='store_true', help='run all listed targets')
     ap.add_argument('--host', default='build/lite-host/heavy-r5/final/mcchajian_host.exe')
     ap.add_argument('--shadow', default='build/fabric-intermediary/classes-real-intermediary')
     ap.add_argument('--intermediary-shadow', default=None)
@@ -1739,6 +1787,7 @@ def main() -> int:
     args = ap.parse_args()
 
     slugs = args.slug if args.slug else (ALL_SLUGS if args.all else DEFAULT_SLUGS)
+    args.multi_target = len(slugs) > 1
     bad = [s for s in slugs if s not in TARGETS]
     if bad:
         raise SystemExit('unknown slug(s): %s (known: %s)' % (bad, ', '.join(TARGETS)))

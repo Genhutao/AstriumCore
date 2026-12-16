@@ -18,10 +18,15 @@ def _opt(name):
     return None
 _named_shadow=_opt('--named-shadow')
 _inter_shadow=_opt('--intermediary-shadow')
+_single=_opt('--only')  # one verified root closure, or the combined pack ('large')
+_classes=_opt('--classes')
+_require_roots='--require-roots' in _raw
+if _require_roots: _raw.remove('--require-roots')
 _INIT_STUBS='--init-stubs' in _raw or os.environ.get('ASTRIUM_INIT_STUBS')=='1'
 if '--init-stubs' in _raw: _raw.remove('--init-stubs')
 if _PINNED and '--pinned' in _raw: _raw.remove('--pinned')
-if len(_raw)<2: raise SystemExit('usage: screen_heavy.py <shadow-classes> <host> [--pinned] [--named-shadow DIR] [--intermediary-shadow DIR]')
+if _require_roots and _INIT_STUBS: raise SystemExit('--require-roots requires strict mode (no init stubs)')
+if len(_raw)!=2: raise SystemExit('usage: screen_heavy.py <shadow-classes> <host> [--pinned] [--named-shadow DIR] [--intermediary-shadow DIR] [--only SLUG|large] [--classes DIR] [--require-roots]')
 _shadow_arg, _host_arg = _raw[0], _raw[1]
 rows=json.loads((base/('screened.json' if _PINNED else 'manifest.json')).read_text())['rows']
 by_mod={m['mod']:k for k,m in rows.items()}
@@ -48,7 +53,16 @@ def prepare():
     print('>=200 Java class candidates:',len(roots),[rows[k]['slug'] for k in roots])
     tests={slug:[k] for k in roots for slug in [rows[k]['slug']] if slug in ('roguelikedungeons','big-globe','biomes-o-plenty','cc-tweaked','farmers-delight-refabricated')}
     tests['large']=roots
+    if _single:
+        if _single != 'large':
+            tests = {rows[k]['slug']: [k] for k in roots if rows[k]['slug'] == _single}
+            if not tests:
+                raise SystemExit('unknown root slug: ' + _single)
+        else:
+            tests = {'large': roots}
+    classes = Path(_classes).resolve(strict=True) if _classes else ROOT/'java/rt/build/classes'
     stage=Path(tempfile.mkdtemp(dir=base,prefix='screen-'));print(stage,flush=True)
+    unsuccessful = []
     for slug,keys in tests.items():
         wd=stage/slug; mods=wd/'mods';mods.mkdir(parents=True)
         for k in closure(keys):
@@ -85,10 +99,20 @@ def prepare():
             env['MCCHAJIAN_SHADOW_DIR_INTERMEDIARY']=str(Path(inter).resolve(strict=True))
         if _INIT_STUBS:
             env['MCCHAJIAN_COMPAT_INITSTUBS']='1'
-        cmd=[str(Path(_host_arg).resolve(strict=True)),'40','--fast','--no-probe','--classes',str(ROOT/'java/rt/build/classes')+';'+str(ROOT/'java/demo/build/classes'),'--mods',str(mods),'--mc-version','1.21.11']
+        cmd=[str(Path(_host_arg).resolve(strict=True)),'40','--fast','--no-probe','--classes',str(classes)+';'+str(ROOT/'java/demo/build/classes'),'--mods',str(mods),'--mc-version','1.21.11']
         with (wd/'screen.log').open('wb') as log, LimitedHost(cmd,cwd=wd,env=env,stdout=log,stderr=subprocess.STDOUT,memory=1024,cores=4) as p:
             p.wait(timeout=120)
         text=(wd/'screen.log').read_text(encoding='utf8',errors='replace'); summary=re.findall(r'\[mod\] summary[^\r\n]+',text)
         print(slug,len(keys),len(closure(keys)),p.returncode,p.peak//1048576,summary, 'G1-OK' in text,flush=True)
-        if not summary and 'G1-OK' not in text:raise RuntimeError(text[-550:])
+        if p.returncode != 0 or not summary or 'G1-OK' not in text: raise RuntimeError(text[-550:])
+        # A mod can complete one entrypoint and fail a later one. Never count that as success.
+        initialized = set(re.findall(r'^\[mod\] init id=(\S+)', text, re.M))
+        failed = set(re.findall(r'^\[mod\] FAILED id=(\S+)', text, re.M))
+        ok = [rows[k]['slug'] for k in keys if rows[k]['mod'] in (initialized - failed)]
+        missing = [rows[k]['slug'] for k in keys if rows[k]['slug'] not in ok]
+        print('diagnostic' if _INIT_STUBS else 'strict', f'root-init={len(ok)}/{len(keys)}',
+              'ok=', ok, 'failed-or-missing=', missing, flush=True)
+        unsuccessful.extend(missing)
+    if _require_roots and unsuccessful:
+        raise SystemExit('strict root initialization incomplete: ' + ', '.join(sorted(set(unsuccessful))))
 if __name__=='__main__':prepare()

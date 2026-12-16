@@ -758,9 +758,23 @@ public final class RealShadowRuntime {
     private static final class RegistryData {
         final String registryId;
         boolean rootRegistry;
+        String defaultId;
         final LinkedHashMap<String, Object> byId = new LinkedHashMap<String, Object>();
-        final LinkedHashMap<Object, String> ids = new LinkedHashMap<Object, String>();
-        final LinkedHashMap<String, Integer> numeric = new LinkedHashMap<String, Integer>();
+        final Map<Object, String> ids = new java.util.IdentityHashMap<>();
+        final LinkedHashMap<String, Integer> numeric = new LinkedHashMap<>();
+        final ArrayList<String> byNumber = new ArrayList<>();
+        final Map<String, Object> holders = new java.util.HashMap<>();
+        final Map<String, Object> registrationInfo = new java.util.HashMap<>();
+        final Map<Object, Object> registrationTags = new java.util.HashMap<>();
+
+        Object reference(final String id) {
+            final Object value = byId.get(id);
+            return value == null ? null : holders.computeIfAbsent(id, k -> newHolderReference(resourceKeyFor(this, k), value));
+        }
+
+        String idAt(final int n) {
+            return n < 0 || n >= byNumber.size() ? null : byNumber.get(n);
+        }
 
         RegistryData(final String registryId) {
             this.registryId = registryId;
@@ -771,6 +785,7 @@ public final class RealShadowRuntime {
             if (n == null) {
                 n = Integer.valueOf(numeric.size());
                 numeric.put(id, n);
+                byNumber.add(id);
             }
             return n.intValue();
         }
@@ -779,13 +794,38 @@ public final class RealShadowRuntime {
     private static final Map<Object, RegistryData> REGISTRY_DATA =
             Collections.synchronizedMap(new java.util.IdentityHashMap<Object, RegistryData>());
 
+    /** Fabric's writable root accessor and the public root must see the same registrations. */
+    static void bindWritableRoot(final Object writable) {
+        try {
+            final Class<?> iface = Class.forName("net.minecraft.class_2378", false,
+                    writable.getClass().getClassLoader());
+            final Object root = builtinRegistry(iface, "field_41167");
+            REGISTRY_DATA.put(writable, REGISTRY_DATA.get(root));
+        } catch (ClassNotFoundException missing) {
+            throw new IllegalStateException("WritableRegistry without Registry", missing);
+        }
+    }
+
+    /** Use the actual MappedRegistry.key, including the namespace; never infer it from the class name. */
+    private static RegistryData mappedData(final Object registry) {
+        try {
+            final Object key = registry.getClass().getField("field_41126").get(registry);
+            if (key != null) return new RegistryData(registryIdText(key));
+        } catch (NoSuchFieldException otherRegistry) {
+            // Other third-party implementations have no MappedRegistry key field.
+        } catch (IllegalAccessException inaccessible) {
+            throw new IllegalStateException("Cannot read MappedRegistry.key", inaccessible);
+        }
+        return new RegistryData("unmanaged:" + Integer.toHexString(System.identityHashCode(registry)));
+    }
+
     /** 类初始化顺序：REGISTRY_DATA 必须在首次使用前存在。 */
     private static RegistryData dataOf(final Object registry) {
         RegistryData data = REGISTRY_DATA.get(registry);
         if (data == null && registry != null) {
             data = UNMANAGED_REGISTRY_DATA.get(registry);
             if (data == null) {
-                data = new RegistryData("unmanaged:" + Integer.toHexString(System.identityHashCode(registry)));
+                data = mappedData(registry);
                 final RegistryData prev = UNMANAGED_REGISTRY_DATA.putIfAbsent(registry, data);
                 if (prev != null) {
                     data = prev;
@@ -815,12 +855,39 @@ public final class RealShadowRuntime {
         if (proxy != null) {
             return proxy;
         }
+        // GameEvent owns both the values and their static references. Defining the
+        // value class can therefore bootstrap this registry on the reentrant path.
+        final boolean event = "field_41171".equals(field);
+        if (event && iface.getClassLoader() instanceof ShadowClassLoader loader) {
+            try {
+                loader.loadClass("net.minecraft.class_5712");
+            } catch (ClassNotFoundException error) {
+                throw new IllegalStateException("Missing GameEvent", error);
+            }
+            proxy = map.get(field);
+            if (proxy != null) return proxy;
+        }
         final boolean root = "field_41167".equals(field);
         final String path = root ? "root" : BUILTIN_FIELDS.get(field);
         final String registryId = root ? "minecraft:root"
                 : "minecraft:" + (path == null ? field : path);
         final RegistryData data = new RegistryData(registryId);
         data.rootRegistry = root;
+        // Finish vanilla IDs before publishing the proxy. Reading the registry first must
+        // work just as reading an Attributes/SoundEvents field first does. No mod counters.
+        if (iface.getClassLoader() instanceof ShadowClassLoader loader
+                && (event || field.equals("field_41172") || field.equals("field_41190")
+                    || field.equals("field_41173") || field.equals("field_49658"))) {
+            loader.seedVanillaRegistry(field, (name, value) -> {
+                String id = "minecraft:" + name;
+                if (data.byId.putIfAbsent(id, value) != null || data.ids.put(value, id) != null) {
+                    throw new IllegalStateException("Duplicate vanilla " + registryId + " / " + id);
+                }
+                data.idOf(id);
+            });
+        }
+        if (event && data.byId.containsKey("minecraft:step")) data.defaultId = "minecraft:step";
+        if (field.equals("field_41173") && data.byId.containsKey("minecraft:empty")) data.defaultId = "minecraft:empty";
         proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[] { iface },
                 new RegistryHandler(data));
         REGISTRY_DATA.put(proxy, data);
@@ -851,18 +918,29 @@ public final class RealShadowRuntime {
         return prev != null ? prev : key;
     }
 
-    /** 创建 ResourceKey 真实对象：registryName/identifier 写入生成的两个字段。 */
+    // Vanilla interns (registry, location) with weak values: e.g. the sculk frequency
+    // map uses reference identity. Keep the table local to the defining shadow tree.
+    private static final ClassValue<java.util.concurrent.ConcurrentMap<String, Object>> KEY_INTERN =
+            new ClassValue<>() {
+                @Override protected java.util.concurrent.ConcurrentMap<String, Object> computeValue(Class<?> type) {
+                    return new com.google.common.collect.MapMaker().weakValues().makeMap();
+                }
+            };
+
     static Object newResourceKey(final Class<?> keyClass, final String registryNameText,
                                  final String identifierText) {
+        final var table = KEY_INTERN.get(keyClass);
+        final String identity = registryNameText + '\0' + identifierText;
+        final Object existing = table.get(identity);
+        if (existing != null) return existing;
         try {
             final String[] reg = splitLocation(registryNameText, ':');
             final String[] id = splitLocation(identifierText, ':');
-            final Object key = keyClass.getDeclaredConstructor().newInstance();
-            keyClass.getMethod("setField_25137", shadowClass("net/minecraft/class_2960"))
-                    .invoke(key, newIdentifier(reg[0], reg[1]));
-            keyClass.getMethod("setField_25138", shadowClass("net/minecraft/class_2960"))
-                    .invoke(key, newIdentifier(id[0], id[1]));
-            return key;
+            final Class<?> type = shadowClass("net/minecraft/class_2960");
+            final Object key = keyClass.getConstructor(type, type)
+                    .newInstance(newIdentifier(reg[0], reg[1]), newIdentifier(id[0], id[1]));
+            final Object raced = table.putIfAbsent(identity, key);
+            return raced == null ? key : raced;
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("real-shadow: cannot create ResourceKey("
                     + registryNameText + " / " + identifierText + "): " + e, e);
@@ -958,9 +1036,15 @@ public final class RealShadowRuntime {
                     + " in " + data.registryId);
         }
         synchronized (data) {
-            if (data.byId.containsKey(id)) {
+            if (data.byId.containsKey(id) || (data.rootRegistry && builtinFieldFor(id) != null)) {
                 throw new IllegalStateException("Adding duplicate key '" + id + "' for registry "
                         + data.registryId);
+            }
+            final Object forward = data.holders.get(id);
+            if (forward != null) {
+                writePlainField(forward, "field_36453", value);
+                writeSlot(forward, "setField_36453", "field_36453", Object.class, value);
+                HOLDER_VALUE.put(forward, value);
             }
             data.byId.put(id, value);
             data.ids.put(value, id);
@@ -968,6 +1052,114 @@ public final class RealShadowRuntime {
         }
         recordContent(data, id, value);
         return value;
+    }
+
+    /** Bootstrap lookups allow forward references; ordinary get() must still report absent until bound. */
+    public static Object registrationLookup(final Object registry) {
+        final RegistryData data = dataOf(java.util.Objects.requireNonNull(registry));
+        final Class<?> getter = shadowClass("net/minecraft/class_7871");
+        return Proxy.newProxyInstance(getter.getClassLoader(), new Class<?>[]{getter}, (self, method, args) -> {
+            final String name = method.getName();
+            switch (name) {
+                case "toString": return "RegistrationLookup[" + data.registryId + "]";
+                case "hashCode": return System.identityHashCode(self);
+                case "equals": return self == args[0];
+                case "method_46735":
+                case "method_46733": {
+                    final Object tag = java.util.Objects.requireNonNull(args[0], "registration tag");
+                    synchronized (data) {
+                        Object set = data.registrationTags.get(tag);
+                        if (set == null) {
+                            set = shadowClass("net/minecraft/class_6885$class_6888")
+                                    .getConstructor(shadowClass("net/minecraft/class_7876"), shadowClass("net/minecraft/class_6862"))
+                                    .newInstance(registry, tag);
+                            data.registrationTags.put(tag, set);
+                        }
+                        return "method_46733".equals(name) ? Optional.of(set) : set;
+                    }
+                }
+                case "method_46747":
+                case "method_46746": {
+                    final String id = registryIdText(args[0]);
+                    synchronized (data) {
+                        final Object reference = data.holders.computeIfAbsent(id,
+                                k -> newHolderReference(args[0], data.byId.get(k)));
+                        return "method_46746".equals(name) ? Optional.of(reference) : reference;
+                    }
+                }
+                default: throw new UnsupportedOperationException("Unknown registration lookup method: " + method);
+            }
+        });
+    }
+
+    private static String builtinFieldFor(final String id) {
+        return id.startsWith("minecraft:") ? BUILTIN_PATH_TO_FIELD.get(id.substring(10)) : null;
+    }
+
+    public static Object registerForHolder(final Object registry, final Object key, final Object value) {
+        return mappedRegister(registry, key, value, null);
+    }
+
+    public static Object mappedRegister(final Object registry, final Object key, final Object value,
+                                        final Object info) {
+        final RegistryData data = dataOf(registry);
+        final String id = registryIdText(key);
+        synchronized (data) {
+            registryRegister(registry, key, value);
+            if (info != null) data.registrationInfo.put(id, info);
+            return data.reference(id);
+        }
+    }
+
+    public static Object registryGetHolder(final Object registry, final Object key) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) {
+            return Optional.ofNullable(data.reference(registryIdText(key)));
+        }
+    }
+
+    public static Object registryByNumber(final Object registry, final int n) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) { return data.byId.get(data.idAt(n)); }
+    }
+
+    public static Object registryHolderByNumber(final Object registry, final int n) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) { return Optional.ofNullable(data.reference(data.idAt(n))); }
+    }
+
+    public static Object registryInfo(final Object registry, final Object key) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) { return Optional.ofNullable(data.registrationInfo.get(registryIdText(key))); }
+    }
+
+    public static int registrySize(final Object registry) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) { return data.byId.size(); }
+    }
+
+    public static boolean registryEmpty(final Object registry) { return registrySize(registry) == 0; }
+
+    public static Object registryIterator(final Object registry) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) { return Collections.unmodifiableCollection(new ArrayList<>(data.byId.values())).iterator(); }
+    }
+
+    public static Object registryElements(final Object registry) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) {
+            final ArrayList<Object> holders = new ArrayList<>(data.byId.size());
+            for (String id : data.byId.keySet()) holders.add(data.reference(id));
+            return holders.stream();
+        }
+    }
+
+    public static Object registryWrap(final Object registry, final Object value) {
+        final RegistryData data = dataOf(registry);
+        synchronized (data) {
+            final String id = data.ids.get(value);
+            return id == null ? holderDirect(value) : data.reference(id);
+        }
     }
 
     private static final class RegistryHandler implements InvocationHandler {
@@ -986,20 +1178,33 @@ public final class RealShadowRuntime {
                     && ("method_63535".equals(name) || "method_10223".equals(name)
                         || "method_17966".equals(name) || "method_29107".equals(name)
                         || "method_31189".equals(name) || "method_10250".equals(name)
-                        || "method_35842".equals(name))) {
+                        || "method_35842".equals(name) || "method_46746".equals(name))) {
                 // BuiltInRegistries.REGISTRY (root): getValue/get/getOptional/containsKey(id)
                 // resolves to the same managed proxy as the corresponding BuiltInRegistries.X field.
                 final String full = registryIdText(args[0]);
-                final int colon = full.indexOf(':');
-                final String regPath = colon >= 0 ? full.substring(colon + 1) : full;
-                final String targetField = BUILTIN_PATH_TO_FIELD.get(regPath);
-                final Object reg = targetField == null ? null
-                        : builtinRegistry(shadowClass("net/minecraft/class_2378"), targetField);
+                final String targetField = builtinFieldFor(full);
+                final Object reg;
+                if (targetField != null) {
+                    try {
+                        final Class<?> owner = shadowClass("net/minecraft/class_7923");
+                        reg = builtinRegistry(owner.getField(targetField).getType(), targetField);
+                    } catch (NoSuchFieldException missing) {
+                        throw new IllegalStateException("Missing registry field " + targetField, missing);
+                    }
+                } else {
+                    synchronized (data) { reg = data.byId.get(full); }
+                }
                 if ("method_10250".equals(name) || "method_35842".equals(name)) {
                     return Boolean.valueOf(reg != null);
                 }
-                if ("method_10223".equals(name) || "method_17966".equals(name)
-                        || "method_31189".equals(name)) {
+                if ("method_10223".equals(name) || "method_46746".equals(name)) {
+                    if (reg == null) return Optional.empty();
+                    synchronized (data) {
+                        return Optional.of(data.holders.computeIfAbsent(full,
+                                k -> newHolderReference(resourceKeyFor(data, k), reg)));
+                    }
+                }
+                if ("method_17966".equals(name) || "method_31189".equals(name)) {
                     return Optional.ofNullable(reg);
                 }
                 return reg;
@@ -1022,19 +1227,26 @@ public final class RealShadowRuntime {
                     case "method_10250": // containsKey(Identifier)
                     case "method_35842": // containsKey(ResourceKey)
                         return Boolean.valueOf(data.byId.containsKey(registryIdText(args[0])));
-                    case "method_63535": // getValue(Identifier)
+                    case "method_10137": // DefaultedRegistry.getDefaultKey
+                        return identifierFor(data, data.defaultId);
+                    case "method_63535": // getValue(Identifier); getOptional must NOT fall back.
+                        return data.byId.getOrDefault(registryIdText(args[0]), data.byId.get(data.defaultId));
                     case "method_29107": // getValue(ResourceKey)
                         return data.byId.get(registryIdText(args[0]));
-                    case "method_10223": // get(Identifier) -> Optional
-                    case "method_17966": // getOptional(Identifier)
+                    case "method_10223": // get(Identifier) -> Optional<Holder.Reference>
+                    case "method_46746": // get(ResourceKey) -> Optional<Holder.Reference>
+                        return registryGetHolder(proxy, args[0]);
+                    case "method_17966": // getOptional(Identifier) -> Optional<T>
                     case "method_31189": // getOptional(ResourceKey)
-                    case "method_46746": // RegistryLookup.get(ResourceKey) -> Optional (values, not Holder)
                         return Optional.ofNullable(data.byId.get(registryIdText(args[0])));
+                    case "method_10200": return data.byId.getOrDefault(data.idAt((int) args[0]), data.byId.get(data.defaultId));
+                    case "method_10204": return data.byId.size();
+                    case "method_35863": return data.byId.isEmpty();
                     case "method_10221": // getKey(value) -> Identifier
-                        return identifierFor(data, data.ids.get(args[0]));
+                        return identifierFor(data, data.ids.getOrDefault(args[0], data.defaultId));
                     case "method_10206": // getId(value)
                     {
-                        final String id = data.ids.get(args[0]);
+                        final String id = data.ids.getOrDefault(args[0], data.defaultId);
                         return Integer.valueOf(id == null ? -1 : data.idOf(id));
                     }
                     case "method_29113": // getResourceKey(value) -> Optional<ResourceKey>
@@ -1071,18 +1283,24 @@ public final class RealShadowRuntime {
                         }
                         return Collections.unmodifiableSet(keys);
                     }
+                    case "iterator": // Keep insertion order; never expose a mutable/live registry view.
+                        return Collections.unmodifiableList(new ArrayList<Object>(data.byId.values())).iterator();
                     case "method_10220": // stream()
-                    case "method_42017": // stream() (alternate)
                         return new ArrayList<Object>(data.byId.values()).stream();
+                    case "method_42017": // listElements() -> Stream<Holder.Reference>
+                        return registryElements(proxy);
                     case "method_46765": // key() -> ResourceKey<? extends Registry<T>>
-                        return resourceKeyFor(data, data.registryId);
+                        return newResourceKey(shadowClass("net/minecraft/class_5321"), "minecraft:root", data.registryId);
                     case "method_40276": // freeze() -> this
                     case "method_40274":
                         return proxy;
                     case "method_60385": // getAny()
+                        return data.defaultId == null ? registryHolderByNumber(proxy, 0)
+                                : Optional.of(data.reference(data.defaultId));
                     case "method_40265": // get(int)
+                        return registryHolderByNumber(proxy, (int) args[0]);
                     case "method_57058": // registrationInfo(ResourceKey)
-                        return Optional.empty();
+                        return registryInfo(proxy, args[0]);
                     case "method_10240": // getRandom(RandomSource) -> 非空时确定性取首条
                         return data.byId.isEmpty() ? Optional.empty()
                                 : Optional.ofNullable(new ArrayList<Object>(data.byId.values()).get(0));
@@ -1102,15 +1320,9 @@ public final class RealShadowRuntime {
                         }
                         return v;
                     }
-                    case "method_39673": // byNameCodec -> real DFU Codec (Codec.STRING placeholder;
-                    case "method_40294": // holderByNameCodec      name/value mapping not built)
-                        try {
-                            return Class.forName("com.mojang.serialization.Codec")
-                                    .getField("STRING").get(null);
-                        } catch (ReflectiveOperationException codecMissing) {
-                            throw new UnsupportedOperationException("real-shadow registry "
-                                    + data.registryId + ": Codec.STRING unavailable");
-                        }
+                    case "method_39673": // byNameCodec
+                    case "method_40294": // holderByNameCodec
+                        return InvocationHandler.invokeDefault(proxy, method);
                     case "method_40295": // asHolderIdMap
                     case "method_57059": // referenceHolderWithLifecycle
                     case "method_40269": // createIntrusiveHolder
@@ -1122,7 +1334,7 @@ public final class RealShadowRuntime {
                     case "method_47983": // wrapAsHolder(value) -> Holder.Reference
                     {
                         if ("method_47983".equals(name)) {
-                            return holderForValue(args[0]);
+                            return registryWrap(proxy, args[0]);
                         }
                         final String id = registryIdText(args[0]);
                         final Object v = data.byId.get(id);
@@ -1130,10 +1342,7 @@ public final class RealShadowRuntime {
                             throw new IllegalStateException("Missing key in " + data.registryId
                                     + ": " + id);
                         }
-                        final Object rk = args[0] != null
-                                && args[0].getClass().getName().endsWith("class_5321")
-                                ? args[0] : resourceKeyFor(data, id);
-                        return newHolderReference(rk, v);
+                        return data.reference(id);
                     }
                     case "keys":
                         throw new UnsupportedOperationException("real-shadow registry "
@@ -2001,6 +2210,7 @@ public final class RealShadowRuntime {
             final Class<?> cls = shadowClass("net/minecraft/class_6880$class_6883");
             final Object holder = cls.getDeclaredConstructor().newInstance();
             if (key != null) {
+                writePlainField(holder, "field_36452", key);
                 try {
                     cls.getMethod("setField_36452", shadowClass("net/minecraft/class_5321"))
                             .invoke(holder, key);
@@ -2009,6 +2219,7 @@ public final class RealShadowRuntime {
                 }
             }
             if (value != null) {
+                writePlainField(holder, "field_36453", value);
                 HOLDER_VALUE.put(holder, value);
                 try {
                     cls.getMethod("setField_36453", Object.class).invoke(holder, value);
@@ -2139,6 +2350,10 @@ public final class RealShadowRuntime {
             return true;
         }
         try {
+            if (a.getClass().getName().endsWith("class_5321") && b.getClass() == a.getClass()) {
+                final String[] left = resourceKeyParts(a);
+                return left != null && java.util.Arrays.equals(left, resourceKeyParts(b));
+            }
             return registryIdText(a).equals(registryIdText(b));
         } catch (Throwable t) {
             return a.equals(b);
@@ -2773,8 +2988,7 @@ public final class RealShadowRuntime {
 
     /** DataComponentType 简单属性读取（SimpleType class_9333 的字段）。 */
     public static boolean dataComponentIsTransient(final Object type) {
-        final Object v = readField(type, "field_63630");
-        return Boolean.TRUE.equals(v) ? false : false;
+        return readField(type, "field_49604") == null;
     }
 
     public static boolean dataComponentIgnoreSwapAnimation(final Object type) {
@@ -2783,11 +2997,7 @@ public final class RealShadowRuntime {
     }
 
     public static Object dataComponentCodec(final Object type) {
-        final Object codec = readField(type, "field_49604");
-        if (codec != null) {
-            return codec;
-        }
-        return java.util.Optional.empty();
+        return readField(type, "field_49604");
     }
 
     public static Object dataComponentStreamCodec(final Object type) {

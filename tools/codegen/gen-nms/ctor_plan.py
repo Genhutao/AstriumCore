@@ -160,6 +160,7 @@ def walk(code, cp):
                 targets.add(p+off)
         p+=l
     stack=[]; events=[]; pc=0
+    written=set()  # a reassigned parameter is no longer the original ctor input
     def pop():
         return stack.pop() if stack else ('U',)
     def push(v): stack.append(v)
@@ -167,6 +168,13 @@ def walk(code, cp):
         if pc in targets: stack.clear()
         op=code[pc]
         if insn_len(code,pc)<=0: break
+        if 0x36 <= op <= 0x3a or op == 0x84:
+            written.add(code[pc+1])
+            if op in (0x37, 0x39): written.add(code[pc+1]+1)
+        elif 0x3b <= op <= 0x4e:
+            index = (op-0x3b) % 4
+            written.add(index)
+            if (op-0x3b)//4 in (1,3): written.add(index+1)
         if 0x02<=op<=0x08: push(('C','int',op-3))
         elif op==0x09: push(('C','long',0))
         elif op==0x0a: push(('C','long',1))
@@ -180,18 +188,17 @@ def walk(code, cp):
         elif op==0x11: push(('C','int',struct.unpack_from('>h',code,pc+1)[0]))
         elif op==0x12: push(('C','ldc',cp_const(cp,code[pc+1])))
         elif op==0x13: push(('C','ldc',cp_const(cp,struct.unpack_from('>H',code,pc+1)[0])))
-        elif op in (0x14,0x15,0x16,0x17,0x18,0x19): push(('U',))
-        elif 0x1a<=op<=0x1d: push(('L',op-0x1a))
-        elif 0x1e<=op<=0x21: push(('L',op-0x1e))
-        elif 0x22<=op<=0x25: push(('L',op-0x22))
-        elif 0x26<=op<=0x29: push(('L',op-0x26))
-        elif 0x2a<=op<=0x2d: push(('L',op-0x2a))
+        elif op==0x14: push(('U',))  # ldc2_w is a constant, not a local
+        elif 0x15<=op<=0x19:
+            # iload/lload/fload/dload/aload use an explicit JVM local index. The
+            # old walker lost every record component beyond the first 3 slots.
+            push(('L',code[pc+1]) if code[pc+1] not in written else ('U',))
+        elif 0x1a<=op<=0x2d:
+            index = (op-0x1a) % 4
+            push(('L',index) if index not in written else ('U',))
         elif 0x2e<=op<=0x35: pop(); pop(); push(('U',))
-        elif 0x36<=op<=0x3a: pop()
-        elif 0x3b<=op<=0x3e: pop()
-        elif 0x3f<=op<=0x42: pop(); pop(); pop()
-        elif 0x43<=op<=0x4a: pop(); pop(); push(('U',))
-        elif 0x4b<=op<=0x56: pop(); pop(); pop()
+        elif 0x36<=op<=0x4e: pop()  # one stack entry per value, also for long/double
+        elif 0x4f<=op<=0x56: pop(); pop(); pop()
         elif 0x57<=op<=0x58: pop()
         elif op==0x59:
             v=pop(); push(v); push(v)
@@ -339,6 +346,49 @@ SPECIAL_ASSIGNS = {
         'comp_2185=arg0;comp_2186=arg1;comp_2189=arg2',
 }
 
+def block_entity_support(c, classes, field_by_off):
+    """Read BlockEntityType.<clinit>'s register(id, factory, Blocks.*...) arrays.
+
+    A shadow constructor does not reproduce class initializers. Emit only the proven
+    type -> supported-block edges, not an invented factory or a writable global set.
+    Reject an unexpected array shape rather than silently dropping blocks.
+    """
+    owner, cp = c['name'], c['cp']
+    (payload,) = (data for name, _, _, data in c['methods'] if name == '<clinit>')
+    code = parse_code(payload)
+    desc = 'L' + owner + ';'
+    expected = {name for name, dtype, flags in c['fields'] if dtype == desc and flags & 8}
+    found = {}
+    pc, prev = 0, None
+    blocks, array_size, stores = [], None, 0
+    while pc < len(code):
+        op = code[pc]
+        if op == 0xbd:  # ANEWARRAY Block
+            item = cp_class(cp, struct.unpack_from('>H', code, pc+1)[0])
+            if classes.get(item) == 'net/minecraft/class_2248':
+                size = code[prev]
+                if array_size is not None or not (0x03 <= size <= 0x08 or size == 0x10):
+                    raise ValueError('unexpected BlockEntityType registration size')
+                array_size = code[prev+1] if size == 0x10 else size - 3
+        elif op == 0x53 and array_size is not None:  # AASTORE
+            stores += 1
+        elif op in (0xb2, 0xb3):
+            member, dtype = cp_member(cp, struct.unpack_from('>H', code, pc+1)[0])
+            src, name = member.rsplit('.', 1)
+            if op == 0xb2 and classes.get(src) == 'net/minecraft/class_2246' and array_size is not None:
+                blocks.append(field_by_off[(src, dtype, name)])
+            if op == 0xb3 and src == owner and dtype == desc:
+                if not blocks or len(blocks) != stores or stores != array_size or code[prev] != 0xb8:
+                    raise ValueError('incomplete BlockEntityType registration ' + name)
+                found[name] = blocks
+                blocks, array_size, stores = [], None, 0
+        prev, pc = pc, pc + insn_len(code, pc)
+    if set(found) != expected:
+        raise ValueError('missing BlockEntityType registrations')
+    return ['#block-entity\t%s\t%s' % (field_by_off[(owner, desc, n)], ','.join(values))
+            for n, values in sorted(found.items())]
+
+
 def main():
     if len(sys.argv) != 4:
         raise SystemExit('usage: ctor_plan.py <server-jar> <merged-tiny> <out.tsv>')
@@ -357,7 +407,7 @@ def main():
     names = set(z.namelist())
     parsed_super = {}
     parsed_fields = {}
-    parsed_classes = {}
+    initializers = []
     rows = []
     skipped_ctors = 0
     skipped_classes = 0
@@ -375,6 +425,8 @@ def main():
         except Exception:
             skipped_classes += 1
             continue
+        if inter == 'net/minecraft/class_2591':
+            initializers = block_entity_support(c, classes, field_by_off)
         parsed_super[off] = c['super']
         parsed_fields[off] = fields.get(off, [])
         access = c['access']
@@ -486,8 +538,9 @@ def main():
             rows.append('%s\t%s\t%s' % (inter, ','.join(jtypes), assign_text))
     with open(out_path, 'w', encoding='utf8', newline='\n') as fh:
         fh.write('# generated by tools/codegen/gen-nms/ctor_plan.py -- do not edit\n')
-        for row in rows:
+        for row in initializers + rows:
             fh.write(row + '\n')
+    print('block-entity support sets:', len(initializers))
     ctor_count = len(rows)
     class_count = len(set(r.split('\t')[0] for r in rows))
     print('ctor-plan: classes=%d constructors=%d skipped-ctors=%d skipped-classes=%d out=%s'

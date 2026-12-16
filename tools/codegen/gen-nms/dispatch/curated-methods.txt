@@ -878,18 +878,21 @@ net/minecraft/world/level/block/Block#asBlock:()Lnet/minecraft/world/level/block
 # registry key + location (fields comp_326/comp_327, the record components).
 net/minecraft/tags/TagKey#create:(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey;	java_native	stmts:net.minecraft.class_6862 t = new net.minecraft.class_6862(); t.comp_326 = arg0; t.comp_327 = arg1; t.setComp_326(arg0); t.setComp_327(arg1); return t;
 # SoundEvent.createVariableRangeEvent(Identifier) -> SoundEvent(location, empty range).
-net/minecraft/sounds/SoundEvent#createVariableRangeEvent:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/sounds/SoundEvent;	java_native	stmts:net.minecraft.class_3414 e = new net.minecraft.class_3414(); e.setComp_3319(arg0); return e;
+net/minecraft/sounds/SoundEvent#createVariableRangeEvent:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/sounds/SoundEvent;	java_native	expr:new net.minecraft.class_3414(arg0, java.util.Optional.empty())
 # DataComponentType.builder() -> real DataComponentType.Builder shadow object; the builder
 # setters store the codec/stream codec on the builder fields and return this; build() emits a
 # SimpleType (class_9333) carrying those values.
 net/minecraft/core/component/DataComponentType#builder:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:return new net.minecraft.class_9331.class_9332();
-net/minecraft/core/component/DataComponentType$Builder#persistent:(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:setCodec(arg0); return this;
-net/minecraft/core/component/DataComponentType$Builder#networkSynchronized:(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:setStreamCodec(arg0); return this;
-net/minecraft/core/component/DataComponentType$Builder#cacheEncoding:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:field_51517 = true; return this;
-net/minecraft/core/component/DataComponentType$Builder#ignoreSwapAnimation:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:field_63629 = true; return this;
-net/minecraft/core/component/DataComponentType$Builder#build:()Lnet/minecraft/core/component/DataComponentType;	java_native	stmts:net.minecraft.class_9331.class_9332.class_9333 t = new net.minecraft.class_9331.class_9332.class_9333(); t.field_49604 = field_49602; t.field_49605 = field_49603; t.field_63630 = field_63629; return t;
+net/minecraft/core/component/DataComponentType$Builder#persistent:(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:this.setField_49602(this.field_49602 = arg0); return this;
+net/minecraft/core/component/DataComponentType$Builder#networkSynchronized:(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:this.setField_49603(this.field_49603 = arg0); return this;
+net/minecraft/core/component/DataComponentType$Builder#cacheEncoding:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:this.setField_51517(this.field_51517 = true); return this;
+net/minecraft/core/component/DataComponentType$Builder#ignoreSwapAnimation:()Lnet/minecraft/core/component/DataComponentType$Builder;	java_native	stmts:this.setField_63629(this.field_63629 = true); return this;
+net/minecraft/core/component/DataComponentType$Builder#build:()Lnet/minecraft/core/component/DataComponentType;	java_native	expr:new net.minecraft.class_9331.class_9332.class_9333(this.field_49602, this.field_49603, this.field_63629)
+net/minecraft/core/component/DataComponentType$Builder$SimpleType#codec:()Lcom/mojang/serialization/Codec;	java_native	expr:this.field_49604
+net/minecraft/core/component/DataComponentType$Builder$SimpleType#streamCodec:()Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:this.field_49605
+net/minecraft/core/component/DataComponentType$Builder$SimpleType#ignoreSwapAnimation:()Z	java_native	expr:this.field_63630
 # Item.Properties.setId(ResourceKey) -> store the id into field_54117 and return this.
-net/minecraft/world/item/Item$Properties#setId:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	stmts:setId(arg0); return this;
+net/minecraft/world/item/Item$Properties#setId:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	stmts:this.setField_54117(this.field_54117 = arg0); return this;
 # FeatureFlagSet.of(): cached EMPTY; of(FeatureFlag)/of(FeatureFlag, FeatureFlag...) build a real
 # set from the flags' universe + masks (public shadow fields field_40163/field_40164).
 net/minecraft/world/flag/FeatureFlagSet#of:()Lnet/minecraft/world/flag/FeatureFlagSet;	java_native	stmts:if (net.minecraft.class_7699.field_40173 == null) { net.minecraft.class_7699.field_40173 = new net.minecraft.class_7699(); } return net.minecraft.class_7699.field_40173;
@@ -918,8 +921,92 @@ net/minecraft/util/StringRepresentable#fromEnumWithMapping:(Ljava/util/function/
 # Util.make(Supplier): real semantics = return supplier.get().
 net/minecraft/util/Util#make:(Ljava/util/function/Supplier;)Ljava/lang/Object;	java_native	expr:arg0.get()
 # Direction / Direction.Axis toString: enum name lowercased (vanilla "down"/"x").
-net/minecraft/core/Direction#toString:()Ljava/lang/String;	java_native	expr:this.name().toLowerCase(java.util.Locale.ROOT)
-net/minecraft/core/Direction$Axis#toString:()Ljava/lang/String;	java_native	expr:this.name().toLowerCase(java.util.Locale.ROOT)
+# Intermediary enum names are field_NNN, not the serialized block property names.
+net/minecraft/core/Direction#toString:()Ljava/lang/String;	java_native	expr:this.method_15434()
+net/minecraft/core/Direction#getName:()Ljava/lang/String;	java_native	expr:this.method_15434()
+net/minecraft/core/Direction#getSerializedName:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.direction(this.ordinal())
+net/minecraft/core/Direction$Axis#toString:()Ljava/lang/String;	java_native	expr:this.method_15434()
+net/minecraft/core/Direction$Axis#getName:()Ljava/lang/String;	java_native	expr:this.method_15434()
+net/minecraft/core/Direction$Axis#getSerializedName:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.axis(this.ordinal())
+# 1.21.11 ArmorMaterial record and enums (ArmorType ordinals are not EquipmentSlot IDs).
+net/minecraft/world/item/equipment/ArmorType#getName:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.armorName(this.ordinal())
+net/minecraft/world/item/equipment/ArmorType#getSerializedName:()Ljava/lang/String;	java_native	expr:this.method_48400()
+net/minecraft/world/item/equipment/ArmorType#getDurability:(I)I	java_native	expr:net.minecraft.ShadowEnumValues.armorUnit(this.ordinal()) * arg0
+net/minecraft/world/item/equipment/ArmorType#getSlot:()Lnet/minecraft/world/entity/EquipmentSlot;	java_native	expr:net.minecraft.ShadowEnumValues.armorSlot(this.ordinal())
+net/minecraft/world/item/equipment/ArmorMaterial#durability:()I	java_native	expr:this.getComp_3166()
+net/minecraft/world/item/equipment/ArmorMaterial#defense:()Ljava/util/Map;	java_native	expr:this.getComp_2298()
+net/minecraft/world/item/equipment/ArmorMaterial#enchantmentValue:()I	java_native	expr:this.getComp_3167()
+net/minecraft/world/item/equipment/ArmorMaterial#equipSound:()Lnet/minecraft/core/Holder;	java_native	expr:this.getComp_2300()
+net/minecraft/world/item/equipment/ArmorMaterial#toughness:()F	java_native	expr:this.getComp_2303()
+net/minecraft/world/item/equipment/ArmorMaterial#knockbackResistance:()F	java_native	expr:this.getComp_2304()
+net/minecraft/world/item/equipment/ArmorMaterial#repairIngredient:()Lnet/minecraft/tags/TagKey;	java_native	expr:this.getComp_2301()
+net/minecraft/world/item/equipment/ArmorMaterial#assetId:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:this.getComp_3168()
+net/minecraft/world/entity/EquipmentSlot#getName:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.slotName(this.ordinal())
+net/minecraft/world/entity/EquipmentSlot#getSerializedName:()Ljava/lang/String;	java_native	expr:this.method_5923()
+net/minecraft/world/entity/EquipmentSlot#byName:(Ljava/lang/String;)Lnet/minecraft/world/entity/EquipmentSlot;	java_native	expr:net.minecraft.ShadowEnumValues.bySlotName(arg0)
+net/minecraft/world/entity/EquipmentSlot#getIndex:()I	java_native	expr:net.minecraft.ShadowEnumValues.slotIndex(this.ordinal())
+net/minecraft/world/entity/EquipmentSlot#getIndex:(I)I	java_native	expr:this.method_5927() + arg0
+net/minecraft/world/entity/EquipmentSlot#getId:()I	java_native	expr:net.minecraft.ShadowEnumValues.slotId(this.ordinal())
+net/minecraft/world/entity/EquipmentSlot#getFilterBit:(I)I	java_native	expr:this.method_63622() + arg0
+net/minecraft/world/entity/EquipmentSlot#getType:()Lnet/minecraft/world/entity/EquipmentSlot$Type;	java_native	expr:net.minecraft.ShadowEnumValues.slotType(this.ordinal())
+net/minecraft/world/entity/EquipmentSlot#isArmor:()Z	java_native	expr:this.ordinal() >= 2 && this.ordinal() <= 6
+net/minecraft/world/entity/EquipmentSlot#canIncreaseExperience:()Z	java_native	expr:this.ordinal() != 7
+# Descriptions and data component constraints used by smithing templates and CC terminals.
+net/minecraft/util/Util#makeDescriptionId:(Ljava/lang/String;Lnet/minecraft/resources/Identifier;)Ljava/lang/String;	java_native	expr:arg1 == null ? arg0 + ".unregistered_sadface" : arg0 + "." + arg1.method_12836() + "." + arg1.method_12832().replace('/', '.')
+net/minecraft/util/ExtraCodecs#intRange:(II)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.INT.validate(i -> i >= arg0 && i <= arg1 ? com.mojang.serialization.DataResult.success(i) : com.mojang.serialization.DataResult.error(() -> "Value must be within range [" + arg0 + ";" + arg1 + "]: " + i))
+# Worldgen predicates preserve the actual offset, tag and dynamic state check (no constant matches).
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesTag:(Lnet/minecraft/tags/TagKey;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:new net.minecraft.class_6848(new net.minecraft.class_2382(0, 0, 0), arg0)
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesTag:(Lnet/minecraft/core/Vec3i;Lnet/minecraft/tags/TagKey;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:new net.minecraft.class_6848(arg0, arg1)
+net/minecraft/world/level/levelgen/blockpredicates/MatchingBlockTagPredicate#test:(Lnet/minecraft/world/level/block/state/BlockState;)Z	java_native	expr:arg0.method_26164(this.field_36287)
+net/minecraft/world/level/levelgen/blockpredicates/StateTestingPredicate#test:(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/core/BlockPos;)Z	java_native	expr:this.method_38893(arg0.method_8320(arg1.method_10081(this.field_35157)))
+net/minecraft/world/level/levelgen/placement/BlockPredicateFilter#forPredicate:(Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;)Lnet/minecraft/world/level/levelgen/placement/BlockPredicateFilter;	java_native	expr:new net.minecraft.class_6658(arg0)
+net/minecraft/world/level/levelgen/placement/BlockPredicateFilter#shouldPlace:(Lnet/minecraft/world/level/levelgen/placement/PlacementContext;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z	java_native	expr:this.field_35076.test(arg0.field_25857, arg2)
+net/minecraft/world/level/block/state/properties/AttachFace#getSerializedName:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.face(this.ordinal())
+net/minecraft/world/item/DyeColor#getName:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.dye(this.ordinal())
+net/minecraft/world/item/DyeColor#getSerializedName:()Ljava/lang/String;	java_native	expr:this.method_7792()
+net/minecraft/world/item/DyeColor#toString:()Ljava/lang/String;	java_native	expr:this.method_7792()
+net/minecraft/world/item/DyeColor#getId:()I	java_native	expr:this.ordinal()
+net/minecraft/world/item/DyeColor#byId:(I)Lnet/minecraft/world/item/DyeColor;	java_native	expr:net.minecraft.class_1767.shadowFromOrdinal(arg0 >= 0 && arg0 < 16 ? arg0 : 0)
+net/minecraft/world/item/DyeColor#byName:(Ljava/lang/String;Lnet/minecraft/world/item/DyeColor;)Lnet/minecraft/world/item/DyeColor;	java_native	expr:net.minecraft.ShadowEnumValues.byDyeName(arg0, arg1)
+# Smithing templates retain translated labels and the two ordered icon lists.
+net/minecraft/world/item/SmithingTemplateItem#createArmorTrimTemplate:(Lnet/minecraft/world/item/Item$Properties;)Lnet/minecraft/world/item/SmithingTemplateItem;	java_native	expr:net.minecraft.ShadowSmithing.template(arg0, false)
+net/minecraft/world/item/SmithingTemplateItem#createNetheriteUpgradeTemplate:(Lnet/minecraft/world/item/Item$Properties;)Lnet/minecraft/world/item/SmithingTemplateItem;	java_native	expr:net.minecraft.ShadowSmithing.template(arg0, true)
+net/minecraft/world/item/SmithingTemplateItem#getBaseSlotDescription:()Lnet/minecraft/network/chat/Component;	java_native	expr:this.field_41970
+net/minecraft/world/item/SmithingTemplateItem#getAdditionSlotDescription:()Lnet/minecraft/network/chat/Component;	java_native	expr:this.field_41971
+net/minecraft/world/item/SmithingTemplateItem#getBaseSlotEmptyIcons:()Ljava/util/List;	java_native	expr:this.field_41972
+net/minecraft/world/item/SmithingTemplateItem#getAdditionalSlotEmptyIcons:()Ljava/util/List;	java_native	expr:this.field_41973
+net/minecraft/world/level/storage/loot/entries/LootPoolSingletonContainer#singletonFields:(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;	java_native	expr:net.minecraft.ShadowLootFields.singleton(arg0)
+net/minecraft/world/level/storage/loot/entries/LootPoolEntryContainer#commonFields:(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;	java_native	expr:net.minecraft.ShadowLootFields.common(arg0)
+net/minecraft/world/level/storage/loot/predicates/LootItemConditionType#codec:()Lcom/mojang/serialization/MapCodec;	java_native	expr:this.comp_1878
+net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#codec:()Lcom/mojang/serialization/MapCodec;	java_native	expr:this.comp_1858
+# Formatting names, RGB values, control strings and both lookup directions.
+net/minecraft/ChatFormatting#toString:()Ljava/lang/String;	java_native	expr:"§" + this.method_36145()
+net/minecraft/ChatFormatting#getChar:()C	java_native	expr:net.minecraft.ShadowEnumValues.chatCode(this.ordinal())
+net/minecraft/ChatFormatting#getId:()I	java_native	expr:this.ordinal() < 16 ? this.ordinal() : -1
+net/minecraft/ChatFormatting#isColor:()Z	java_native	expr:this.ordinal() < 16
+net/minecraft/ChatFormatting#isFormat:()Z	java_native	expr:this.ordinal() >= 16 && this.ordinal() < 21
+net/minecraft/ChatFormatting#getColor:()Ljava/lang/Integer;	java_native	expr:net.minecraft.ShadowEnumValues.chatColor(this.ordinal())
+net/minecraft/ChatFormatting#getName:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.chatName(this.ordinal())
+net/minecraft/ChatFormatting#getSerializedName:()Ljava/lang/String;	java_native	expr:this.method_537()
+net/minecraft/ChatFormatting#stripFormatting:(Ljava/lang/String;)Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.stripChat(arg0)
+net/minecraft/ChatFormatting#cleanName:(Ljava/lang/String;)Ljava/lang/String;	java_native	expr:net.minecraft.ShadowEnumValues.cleanChatName(arg0)
+net/minecraft/ChatFormatting#getByCode:(C)Lnet/minecraft/ChatFormatting;	java_native	expr:net.minecraft.ShadowEnumValues.byCode(arg0)
+net/minecraft/ChatFormatting#getById:(I)Lnet/minecraft/ChatFormatting;	java_native	expr:arg0 < 0 ? net.minecraft.class_124.field_1070 : arg0 < 16 ? net.minecraft.class_124.shadowFromOrdinal(arg0) : null
+net/minecraft/ChatFormatting#getByName:(Ljava/lang/String;)Lnet/minecraft/ChatFormatting;	java_native	expr:net.minecraft.ShadowEnumValues.byChatName(arg0)
+net/minecraft/ChatFormatting#getNames:(ZZ)Ljava/util/Collection;	java_native	expr:net.minecraft.ShadowEnumValues.chatNames(arg0, arg1)
+# Copy-on-change hidden tooltip components, using the original identity-set semantics.
+net/minecraft/world/item/component/TooltipDisplay#hideTooltip:()Z	java_native	expr:this.comp_3600
+net/minecraft/world/item/component/TooltipDisplay#hiddenComponents:()Ljava/util/SequencedSet;	java_native	expr:this.comp_3601
+net/minecraft/world/item/component/TooltipDisplay#shows:(Lnet/minecraft/core/component/DataComponentType;)Z	java_native	expr:!this.comp_3600 && !this.comp_3601.contains(arg0)
+net/minecraft/world/item/component/TooltipDisplay#withHidden:(Lnet/minecraft/core/component/DataComponentType;Z)Lnet/minecraft/world/item/component/TooltipDisplay;	java_native	stmts:if (this.comp_3601.contains(arg0) == arg1) return this; java.util.SequencedSet hidden = new it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet(this.comp_3601); if (arg1) hidden.add(arg0); else hidden.remove(arg0); return new net.minecraft.class_10712(this.comp_3600, hidden);
+net/minecraft/world/item/component/TooltipDisplay#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_10712 d && this.comp_3600 == d.comp_3600 && this.comp_3601.equals(d.comp_3601))
+net/minecraft/world/item/component/TooltipDisplay#hashCode:()I	java_native	expr:31 * java.lang.Boolean.hashCode(this.comp_3600) + this.comp_3601.hashCode()
+net/minecraft/world/item/component/TooltipDisplay#toString:()Ljava/lang/String;	java_native	expr:"TooltipDisplay[hideTooltip=" + this.comp_3600 + ", hiddenComponents=" + this.comp_3601 + "]"
+# All signed ints use the unsigned, non-ZigZag Minecraft VarInt format.
+net/minecraft/network/VarInt#getByteSize:(I)I	java_native	expr:(38 - java.lang.Integer.numberOfLeadingZeros(arg0 | 1)) / 7
+net/minecraft/network/VarInt#hasContinuationBit:(B)Z	java_native	expr:(arg0 & 128) != 0
+net/minecraft/network/VarInt#read:(Lio/netty/buffer/ByteBuf;)I	java_native	stmts:int value = 0; for (int i = 0; ; i++) { int b = arg0.readUnsignedByte(); if (i == 5) throw new RuntimeException("VarInt too big"); value |= (b & 127) << (i * 7); if (b < 128) return value; }
+net/minecraft/network/VarInt#write:(Lio/netty/buffer/ByteBuf;I)Lio/netty/buffer/ByteBuf;	java_native	stmts:while ((arg1 & ~127) != 0) { arg0.writeByte((arg1 & 127) | 128); arg1 >>>= 7; } return arg0.writeByte(arg1);
 # SoundEvent record identity (location=comp_3319, range=comp_3320); Fabric
 # registry/event code compares SoundEvents by value (hashCode/equals).
 net/minecraft/sounds/SoundEvent#hashCode:()I	java_native	stmts:return java.util.Objects.hash(this.comp_3319, this.comp_3320);
@@ -1058,7 +1145,7 @@ net/minecraft/world/level/block/state/BlockBehaviour$Properties#effectiveDrops:(
 net/minecraft/world/level/block/state/BlockBehaviour$Properties#effectiveDescriptionId:()Ljava/lang/String;	java_native	expr:"block.minecraft.placeholder"
 net/minecraft/world/entity/EntityType$Builder#attach:(Lnet/minecraft/world/entity/EntityAttachment;FFF)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
 net/minecraft/world/entity/EntityType$Builder#attach:(Lnet/minecraft/world/entity/EntityAttachment;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
-net/minecraft/world/entity/EntityType$Builder#build:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;	java_native	expr:new net.minecraft.class_1299()
+net/minecraft/world/entity/EntityType$Builder#build:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;	java_native	stmts:net.minecraft.class_1299 type = new net.minecraft.class_1299(); type.setField_6094(type.field_6094 = this.field_6149); type.setField_6101(type.field_6101 = this.field_6148); return type;
 net/minecraft/world/entity/EntityType$Builder#canSpawnFarFromPlayer:()Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
 net/minecraft/world/entity/EntityType$Builder#clientTrackingRange:(I)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
 net/minecraft/world/entity/EntityType$Builder#createNothing:(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:new net.minecraft.class_1299.class_1300()
@@ -1070,7 +1157,7 @@ net/minecraft/world/entity/EntityType$Builder#noLootTable:()Lnet/minecraft/world
 net/minecraft/world/entity/EntityType$Builder#noSave:()Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
 net/minecraft/world/entity/EntityType$Builder#noSummon:()Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
 net/minecraft/world/entity/EntityType$Builder#notInPeaceful:()Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
-net/minecraft/world/entity/EntityType$Builder#of:(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:new net.minecraft.class_1299.class_1300()
+net/minecraft/world/entity/EntityType$Builder#of:(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:new net.minecraft.class_1299.class_1300(arg0, arg1)
 net/minecraft/world/entity/EntityType$Builder#passengerAttachments:([F)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
 net/minecraft/world/entity/EntityType$Builder#passengerAttachments:([Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
 net/minecraft/world/entity/EntityType$Builder#requiredFeatures:([Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/entity/EntityType$Builder;	java_native	expr:this
@@ -1120,16 +1207,22 @@ net/minecraft/world/entity/EntityDimensions#height:()F	java_native	expr:this.com
 net/minecraft/world/entity/EntityDimensions#scale:(F)Lnet/minecraft/world/entity/EntityDimensions;	java_native	stmts:net.minecraft.class_4048 d = new net.minecraft.class_4048(this.comp_2185 * arg0, this.comp_2186 * arg0, false); d.comp_2185 = this.comp_2185 * arg0; d.comp_2186 = this.comp_2186 * arg0; d.comp_2187 = this.comp_2187 * arg0; d.comp_2189 = this.comp_2189; return d;
 net/minecraft/world/entity/EntityDimensions#scale:(FF)Lnet/minecraft/world/entity/EntityDimensions;	java_native	stmts:net.minecraft.class_4048 d = new net.minecraft.class_4048(this.comp_2185 * arg0, this.comp_2186 * arg1, false); d.comp_2185 = this.comp_2185 * arg0; d.comp_2186 = this.comp_2186 * arg1; d.comp_2187 = this.comp_2187 * arg1; d.comp_2189 = this.comp_2189; return d;
 net/minecraft/world/entity/EntityDimensions#width:()F	java_native	expr:this.comp_2185
-net/minecraft/world/level/block/Block#box:(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#block:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#box:(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#create:(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#create:(Lnet/minecraft/world/phys/AABB;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#empty:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#join:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#joinUnoptimized:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#or:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
-net/minecraft/world/phys/shapes/Shapes#or:(Lnet/minecraft/world/phys/shapes/VoxelShape;[Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
+net/minecraft/world/level/block/entity/BlockEntityType#isValid:(Lnet/minecraft/world/level/block/state/BlockState;)Z	java_native	expr:this.field_19315.contains(arg0.field_24739 != null ? arg0.field_24739 : arg0.method_26204())
+net/minecraft/world/level/block/Block#box:(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.blockBox(arg0, arg1, arg2, arg3, arg4, arg5)
+net/minecraft/world/phys/shapes/Shapes#block:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.block()
+net/minecraft/world/phys/shapes/Shapes#box:(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.box(arg0, arg1, arg2, arg3, arg4, arg5)
+net/minecraft/world/phys/shapes/Shapes#create:(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.create(arg0, arg1, arg2, arg3, arg4, arg5)
+net/minecraft/world/phys/shapes/Shapes#create:(Lnet/minecraft/world/phys/AABB;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.create(arg0.field_1323, arg0.field_1322, arg0.field_1321, arg0.field_1320, arg0.field_1325, arg0.field_1324)
+net/minecraft/world/phys/shapes/Shapes#empty:()Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.empty()
+net/minecraft/world/phys/shapes/Shapes#join:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.join(arg0, arg1, arg2)
+net/minecraft/world/phys/shapes/Shapes#joinUnoptimized:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.join(arg0, arg1, arg2)
+net/minecraft/world/phys/shapes/Shapes#joinIsNotEmpty:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Z	java_native	expr:!net.minecraft.ShadowShapes.join(arg0, arg1, arg2).method_1110()
+net/minecraft/world/phys/shapes/Shapes#or:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.or(arg0, arg1)
+net/minecraft/world/phys/shapes/Shapes#or:(Lnet/minecraft/world/phys/shapes/VoxelShape;[Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.or(arg0, arg1)
+net/minecraft/util/ARGB#as8BitChannel:(F)I	java_native	expr:(int)Math.floor(arg0 * 255.0F)
+net/minecraft/util/ARGB#color:(IIII)I	java_native	expr:((arg0 & 255) << 24) | ((arg1 & 255) << 16) | ((arg2 & 255) << 8) | (arg3 & 255)
+net/minecraft/util/ARGB#color:(III)I	java_native	expr:net.minecraft.class_9848.method_61324(255, arg0, arg1, arg2)
+net/minecraft/util/ARGB#colorFromFloat:(FFFF)I	java_native	expr:net.minecraft.class_9848.method_61324(net.minecraft.class_9848.method_61326(arg0), net.minecraft.class_9848.method_61326(arg1), net.minecraft.class_9848.method_61326(arg2), net.minecraft.class_9848.method_61326(arg3))
 net/minecraft/world/phys/shapes/Shapes#rotate:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lcom/mojang/math/OctahedralGroup;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
 net/minecraft/world/phys/shapes/Shapes#rotate:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lcom/mojang/math/OctahedralGroup;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:new net.minecraft.class_265()
 net/minecraft/util/ByIdMap#continuous:(Ljava/util/function/ToIntFunction;[Ljava/lang/Object;Lnet/minecraft/util/ByIdMap$OutOfBoundsStrategy;)Ljava/util/function/IntFunction;	java_native	stmts:return (java.util.function.IntFunction) (i -> null);
@@ -1179,31 +1272,31 @@ net/minecraft/world/level/block/state/StateHolder#setValue:(Lnet/minecraft/world
 net/minecraft/world/level/block/Block#registerDefaultState:(Lnet/minecraft/world/level/block/state/BlockState;)V	java_native	stmts:this.field_10646 = arg0; this.setField_10646(arg0);
 # ============================================================================
 #  group: java_native: round4h item properties / enum property / serializer
-# Item.Properties builders return this (values not tracked; real Item ctor derivation not
-# reproduced); EnumProperty.create -> shell with empty value list; EntityDataSerializer
+# Item.Properties components, durability, stack limits, rarity, food and attributes are
+# stored in the prototype. Remaining expr:this chains lack derived components. EntityDataSerializer
 # .forValueType -> null placeholder (interface with no concrete generated impl).
 net/minecraft/world/item/Item$Properties#fireResistant:()Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#useCooldown:(F)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#stacksTo:(I)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#stacksTo:(I)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50071, arg0)
 net/minecraft/world/item/Item$Properties#jukeboxPlayable:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#repairable:(Lnet/minecraft/tags/TagKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#spawnEgg:(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#equippable:(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#food:(Lnet/minecraft/world/food/FoodProperties;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#food:(Lnet/minecraft/world/food/FoodProperties;Lnet/minecraft/world/item/component/Consumable;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#food:(Lnet/minecraft/world/food/FoodProperties;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50075, arg0).method_57349(net.minecraft.class_9334.field_53964, net.minecraft.class_10128.field_53779)
+net/minecraft/world/item/Item$Properties#food:(Lnet/minecraft/world/food/FoodProperties;Lnet/minecraft/world/item/component/Consumable;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50075, arg0).method_57349(net.minecraft.class_9334.field_53964, arg1)
 net/minecraft/world/item/Item$Properties#usingConvertsTo:(Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#rarity:(Lnet/minecraft/world/item/Rarity;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#rarity:(Lnet/minecraft/world/item/Rarity;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50073, arg0)
 net/minecraft/world/item/Item$Properties#pickaxe:(Lnet/minecraft/world/item/ToolMaterial;FF)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#spear:(Lnet/minecraft/world/item/ToolMaterial;FFFFFFFFF)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#tool:(Lnet/minecraft/world/item/ToolMaterial;Lnet/minecraft/tags/TagKey;FFF)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#attributes:(Lnet/minecraft/world/item/component/ItemAttributeModifiers;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#attributes:(Lnet/minecraft/world/item/component/ItemAttributeModifiers;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_49636, arg0)
 net/minecraft/world/item/Item$Properties#wolfArmor:(Lnet/minecraft/world/item/equipment/ArmorMaterial;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#humanoidArmor:(Lnet/minecraft/world/item/equipment/ArmorMaterial;Lnet/minecraft/world/item/equipment/ArmorType;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#overrideDescription:(Ljava/lang/String;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#component:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#component:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;	java_native	stmts:this.field_49265.method_57840(arg0, arg1); return this;
 net/minecraft/world/item/Item$Properties#requiredFeatures:([Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#useBlockDescriptionPrefix:()Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#durability:(I)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#durability:(I)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50072, arg0).method_7889(1).method_57349(net.minecraft.class_9334.field_49629, 0)
 net/minecraft/world/item/Item$Properties#trimMaterial:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#equippableUnswappable:(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#craftRemainder:(Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
@@ -1216,7 +1309,42 @@ net/minecraft/world/item/Item$Properties#hoe:(Lnet/minecraft/world/item/ToolMate
 net/minecraft/world/item/Item$Properties#nautilusArmor:(Lnet/minecraft/world/item/equipment/ArmorMaterial;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#shovel:(Lnet/minecraft/world/item/ToolMaterial;FF)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#sword:(Lnet/minecraft/world/item/ToolMaterial;FF)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/level/block/state/properties/EnumProperty#create:(Ljava/lang/String;Ljava/lang/Class;)Lnet/minecraft/world/level/block/state/properties/EnumProperty;	java_native	stmts:return new net.minecraft.class_2754(arg0, arg1, java.util.List.of());
+# Fabric 1.21.11: all four factories build the same ordered, checked property.
+net/minecraft/world/level/block/state/properties/EnumProperty#create:(Ljava/lang/String;Ljava/lang/Class;)Lnet/minecraft/world/level/block/state/properties/EnumProperty;	java_native	expr:new net.minecraft.class_2754(arg0, arg1, java.util.Arrays.asList(arg1.getEnumConstants()))
+net/minecraft/world/level/block/state/properties/EnumProperty#create:(Ljava/lang/String;Ljava/lang/Class;Ljava/util/List;)Lnet/minecraft/world/level/block/state/properties/EnumProperty;	java_native	expr:new net.minecraft.class_2754(arg0, arg1, arg2)
+net/minecraft/world/level/block/state/properties/EnumProperty#create:(Ljava/lang/String;Ljava/lang/Class;[Ljava/lang/Enum;)Lnet/minecraft/world/level/block/state/properties/EnumProperty;	java_native	expr:new net.minecraft.class_2754(arg0, arg1, java.util.Arrays.asList(arg2))
+net/minecraft/world/level/block/state/properties/EnumProperty#create:(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Predicate;)Lnet/minecraft/world/level/block/state/properties/EnumProperty;	java_native	expr:new net.minecraft.class_2754(arg0, arg1, java.util.Arrays.stream(arg1.getEnumConstants()).filter(arg2).toList())
+net/minecraft/world/level/block/state/properties/EnumProperty#getPossibleValues:()Ljava/util/List;	java_native	expr:this.field_12595
+net/minecraft/world/level/block/state/properties/EnumProperty#getInternalIndex:(Ljava/lang/Enum;)I	java_native	expr:this.field_54329[arg0.ordinal()]
+net/minecraft/world/level/block/state/properties/EnumProperty#getValue:(Ljava/lang/String;)Ljava/util/Optional;	java_native	expr:java.util.Optional.ofNullable(this.field_12596.get(arg0))
+net/minecraft/world/level/block/state/properties/EnumProperty#getName:(Ljava/lang/Enum;)Ljava/lang/String;	java_native	expr:((net.minecraft.class_3542)arg0).method_15434()
+net/minecraft/world/level/block/state/properties/EnumProperty#generateHashCode:()I	java_native	expr:31 * super.method_11799() + this.field_12595.hashCode()
+net/minecraft/world/level/block/state/properties/EnumProperty#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_2754 x && super.equals(x) && this.field_12595.equals(x.field_12595))
+net/minecraft/world/level/block/state/properties/Property#getValueClass:()Ljava/lang/Class;	java_native	expr:this.field_24742
+net/minecraft/world/level/block/state/properties/Property#getName:()Ljava/lang/String;	java_native	expr:this.field_24743
+net/minecraft/world/level/block/state/properties/Property#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_2769 x && this.field_24742 == x.field_24742 && this.field_24743.equals(x.field_24743))
+net/minecraft/world/level/block/state/properties/Property#generateHashCode:()I	java_native	expr:31 * this.field_24742.hashCode() + this.field_24743.hashCode()
+net/minecraft/world/level/block/state/properties/Property#hashCode:()I	java_native	stmts:if (this.field_24744 == null) { this.setField_24744(this.field_24744 = this.method_11799()); } return this.field_24744;
+net/minecraft/world/level/block/state/properties/Property#toString:()Ljava/lang/String;	java_native	expr:com.google.common.base.MoreObjects.toStringHelper(this).add("name", this.field_24743).add("clazz", this.field_24742).add("values", this.method_11898()).toString()
+net/minecraft/world/level/block/state/properties/Property#codec:()Lcom/mojang/serialization/Codec;	java_native	expr:this.field_24745
+net/minecraft/world/level/block/state/properties/Property#valueCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:this.field_25670
+net/minecraft/world/level/block/state/properties/Property#value:(Ljava/lang/Comparable;)Lnet/minecraft/world/level/block/state/properties/Property$Value;	java_native	expr:new net.minecraft.class_2769.class_4933(this, arg0)
+net/minecraft/world/level/block/state/properties/Property#getAllValues:()Ljava/util/stream/Stream;	java_native	expr:this.method_11898().stream().map(v -> this.method_30042((java.lang.Comparable)v))
+net/minecraft/world/level/block/state/properties/Property$Value#property:()Lnet/minecraft/world/level/block/state/properties/Property;	java_native	expr:this.comp_70
+net/minecraft/world/level/block/state/properties/Property$Value#value:()Ljava/lang/Comparable;	java_native	expr:this.comp_71
+net/minecraft/world/level/block/state/properties/Property$Value#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_2769.class_4933 x && this.comp_70.equals(x.comp_70) && this.comp_71.equals(x.comp_71))
+net/minecraft/world/level/block/state/properties/Property$Value#hashCode:()I	java_native	expr:31 * this.comp_70.hashCode() + this.comp_71.hashCode()
+net/minecraft/world/level/block/state/properties/Property$Value#toString:()Ljava/lang/String;	java_native	expr:this.comp_70.method_11899() + "=" + this.comp_70.method_11901(this.comp_71)
+net/minecraft/world/level/block/state/properties/BooleanProperty#getPossibleValues:()Ljava/util/List;	java_native	expr:java.util.List.of(true, false)
+net/minecraft/world/level/block/state/properties/BooleanProperty#getName:(Ljava/lang/Boolean;)Ljava/lang/String;	java_native	expr:arg0.toString()
+net/minecraft/world/level/block/state/properties/BooleanProperty#getInternalIndex:(Ljava/lang/Boolean;)I	java_native	expr:arg0 ? 0 : 1
+net/minecraft/world/level/block/state/properties/BooleanProperty#getValue:(Ljava/lang/String;)Ljava/util/Optional;	java_native	expr:net.minecraft.ShadowProperties.parseBoolean(arg0)
+net/minecraft/world/level/block/state/properties/IntegerProperty#getPossibleValues:()Ljava/util/List;	java_native	expr:this.field_12614
+net/minecraft/world/level/block/state/properties/IntegerProperty#getName:(Ljava/lang/Integer;)Ljava/lang/String;	java_native	expr:arg0.toString()
+net/minecraft/world/level/block/state/properties/IntegerProperty#getInternalIndex:(Ljava/lang/Integer;)I	java_native	expr:arg0 <= this.field_37656 ? arg0 - this.field_37655 : -1
+net/minecraft/world/level/block/state/properties/IntegerProperty#getValue:(Ljava/lang/String;)Ljava/util/Optional;	java_native	expr:net.minecraft.ShadowProperties.parseInteger(this, arg0)
+net/minecraft/world/level/block/state/properties/IntegerProperty#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_2758 x && super.equals(x) && this.field_12614.equals(x.field_12614))
+net/minecraft/world/level/block/state/properties/IntegerProperty#generateHashCode:()I	java_native	expr:31 * super.method_11799() + this.field_12614.hashCode()
 net/minecraft/network/syncher/EntityDataSerializer#forValueType:(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/syncher/EntityDataSerializer;	java_native	expr:new net.minecraft.ShadowEntityDataSerializer(arg0)
 
 # ============================================================================
@@ -1316,9 +1444,26 @@ net/minecraft/nbt/CompoundTag#get:(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;	ja
 # AttributeSupplier.Builder.add -> this (modifiers not tracked; builder shell returned).
 net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#add:(Lnet/minecraft/core/Holder;D)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	expr:this
 net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder#add:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder;	java_native	expr:this
-# Attribute.setSyncable -> this; getDescriptionId -> stable synthetic id.
-net/minecraft/world/entity/ai/attributes/Attribute#setSyncable:(Z)Lnet/minecraft/world/entity/ai/attributes/Attribute;	java_native	expr:this
-net/minecraft/world/entity/ai/attributes/Attribute#getDescriptionId:()Ljava/lang/String;	java_native	stmts:return "attribute.name.attr_" + Integer.toHexString(System.identityHashCode(this));
+# Mutable sculk frequency table: vanilla and Fabric use the same ResourceKey identities.
+net/minecraft/world/level/gameevent/GameEvent#notificationRadius:()I	java_native	expr:this.comp_2193
+net/minecraft/world/level/gameevent/GameEvent#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_5712 e && this.comp_2193 == e.comp_2193
+net/minecraft/world/level/gameevent/GameEvent#hashCode:()I	java_native	expr:Integer.hashCode(this.comp_2193)
+net/minecraft/world/level/gameevent/GameEvent#toString:()Ljava/lang/String;	java_native	expr:"GameEvent[notificationRadius=" + this.comp_2193 + "]"
+net/minecraft/world/level/gameevent/GameEvent#bootstrap:(Lnet/minecraft/core/Registry;)Lnet/minecraft/core/Holder;	java_native	expr:net.minecraft.class_5712.field_28174
+net/minecraft/world/level/gameevent/vibrations/VibrationSystem#getGameEventFrequency:(Lnet/minecraft/core/Holder;)I	java_native	expr:net.minecraft.ShadowVibrations.frequency(arg0)
+net/minecraft/world/level/gameevent/vibrations/VibrationSystem#getGameEventFrequency:(Lnet/minecraft/resources/ResourceKey;)I	java_native	expr:net.minecraft.ShadowVibrations.FREQUENCIES.getInt(arg0)
+net/minecraft/world/level/gameevent/vibrations/VibrationSystem#getResonanceEventByFrequency:(I)Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.ShadowVibrations.RESONANCE.get(arg0 - 1)
+net/minecraft/world/level/gameevent/vibrations/VibrationSystem#getRedstoneStrengthForDistance:(FI)I	java_native	expr:Math.max(1, 15 - (int)Math.floor((15.0 / arg1) * arg0))
+# Attribute values, translation keys and ranges from vanilla constructor arguments.
+net/minecraft/world/entity/ai/attributes/Attribute#setSyncable:(Z)Lnet/minecraft/world/entity/ai/attributes/Attribute;	java_native	stmts:this.setField_23698(this.field_23698 = arg0); return this;
+net/minecraft/world/entity/ai/attributes/Attribute#setSentiment:(Lnet/minecraft/world/entity/ai/attributes/Attribute$Sentiment;)Lnet/minecraft/world/entity/ai/attributes/Attribute;	java_native	stmts:this.setField_51884(this.field_51884 = arg0); return this;
+net/minecraft/world/entity/ai/attributes/Attribute#getDescriptionId:()Ljava/lang/String;	java_native	expr:this.field_23699
+net/minecraft/world/entity/ai/attributes/Attribute#getDefaultValue:()D	java_native	expr:this.field_23697
+net/minecraft/world/entity/ai/attributes/Attribute#isClientSyncable:()Z	java_native	expr:this.field_23698
+net/minecraft/world/entity/ai/attributes/Attribute#sanitizeValue:(D)D	java_native	expr:arg0
+net/minecraft/world/entity/ai/attributes/RangedAttribute#getMinValue:()D	java_native	expr:this.field_6353
+net/minecraft/world/entity/ai/attributes/RangedAttribute#getMaxValue:()D	java_native	expr:this.field_6351
+net/minecraft/world/entity/ai/attributes/RangedAttribute#sanitizeValue:(D)D	java_native	expr:Double.isNaN(arg0) ? this.field_6353 : Math.min(Math.max(this.field_6353, arg0), this.field_6351)
 # CompoundTag.getCompound/getList -> Optional.ofNullable(map.get); getAllKeys -> keySet.
 net/minecraft/nbt/CompoundTag#getCompound:(Ljava/lang/String;)Ljava/util/Optional;	java_native	stmts:return java.util.Optional.ofNullable(this.field_11515 == null ? null : this.field_11515.get(arg0));
 net/minecraft/nbt/CompoundTag#getList:(Ljava/lang/String;)Ljava/util/Optional;	java_native	stmts:return java.util.Optional.ofNullable(this.field_11515 == null ? null : this.field_11515.get(arg0));
@@ -1390,10 +1535,13 @@ net/minecraft/world/entity/SpawnPlacements#register:(Lnet/minecraft/world/entity
 
 # Loot condition/function record types: identity hashCode/equals/toString (mods put them in maps/
 # sets during init; structural record equality not needed for identity-based registries).
-net/minecraft/world/level/storage/loot/predicates/LootItemConditionType#hashCode:()I	java_native	expr:System.identityHashCode(this)
-net/minecraft/world/level/storage/loot/predicates/LootItemConditionType#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0
-net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#hashCode:()I	java_native	expr:System.identityHashCode(this)
-net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0
+net/minecraft/world/level/storage/loot/entries/LootPoolEntryType#codec:()Lcom/mojang/serialization/MapCodec;	java_native	expr:this.comp_1847
+net/minecraft/world/level/storage/loot/entries/LootPoolEntryType#hashCode:()I	java_native	expr:java.util.Objects.hashCode(this.comp_1847)
+net/minecraft/world/level/storage/loot/entries/LootPoolEntryType#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_5338 other && java.util.Objects.equals(this.comp_1847, other.comp_1847))
+net/minecraft/world/level/storage/loot/predicates/LootItemConditionType#hashCode:()I	java_native	expr:java.util.Objects.hashCode(this.comp_1878)
+net/minecraft/world/level/storage/loot/predicates/LootItemConditionType#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_5342 other && java.util.Objects.equals(this.comp_1878, other.comp_1878))
+net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#hashCode:()I	java_native	expr:java.util.Objects.hashCode(this.comp_1858)
+net/minecraft/world/level/storage/loot/functions/LootItemFunctionType#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_5339 other && java.util.Objects.equals(this.comp_1858, other.comp_1858))
 
 # MobSpawnSettings.SpawnerData record accessors (graveyard spawn definitions read them).
 net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData#type:()Lnet/minecraft/world/entity/EntityType;	java_native	expr:this.comp_3488
@@ -1451,7 +1599,45 @@ net/minecraft/core/RegistryCodecs#homogeneousList:(Lnet/minecraft/resources/Reso
 #  group: java_native: round5c holder set / extra codecs
 # ============================================================================
 # HolderSet.empty() -> real ListBacked HolderSet shell (class_6885$class_6887 implements HolderSet).
-net/minecraft/core/HolderSet#empty:()Lnet/minecraft/core/HolderSet;	java_native	expr:new net.minecraft.class_6885.class_6887()
+net/minecraft/core/HolderSet#empty:()Lnet/minecraft/core/HolderSet;	java_native	expr:net.minecraft.class_6885.method_40242(java.util.List.of())
+net/minecraft/core/HolderSet#direct:(Ljava/util/List;)Lnet/minecraft/core/HolderSet$Direct;	java_native	expr:new net.minecraft.class_6885.class_6886(java.util.List.copyOf(arg0))
+net/minecraft/core/HolderSet#direct:([Lnet/minecraft/core/Holder;)Lnet/minecraft/core/HolderSet$Direct;	java_native	expr:net.minecraft.class_6885.method_40242(java.util.Arrays.asList(arg0))
+net/minecraft/core/HolderSet#direct:(Ljava/util/function/Function;Ljava/util/Collection;)Lnet/minecraft/core/HolderSet$Direct;	java_native	expr:net.minecraft.class_6885.method_40242(arg1.stream().map(arg0).toList())
+net/minecraft/core/HolderSet#direct:(Ljava/util/function/Function;[Ljava/lang/Object;)Lnet/minecraft/core/HolderSet$Direct;	java_native	expr:net.minecraft.class_6885.method_40244(arg0, java.util.Arrays.asList(arg1))
+net/minecraft/core/HolderSet$Direct#contents:()Ljava/util/List;	java_native	expr:this.field_36457
+net/minecraft/core/HolderSet$Direct#contains:(Lnet/minecraft/core/Holder;)Z	java_native	expr:this.field_36457.contains(arg0)
+net/minecraft/core/HolderSet$Direct#isBound:()Z	java_native	expr:true
+net/minecraft/core/HolderSet$Direct#unwrapKey:()Ljava/util/Optional;	java_native	expr:java.util.Optional.empty()
+net/minecraft/core/HolderSet$Direct#unwrap:()Lcom/mojang/datafixers/util/Either;	java_native	expr:com.mojang.datafixers.util.Either.right(this.field_36457)
+net/minecraft/core/HolderSet$Direct#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_6885.class_6886 d && this.field_36457.equals(d.field_36457))
+net/minecraft/core/HolderSet$Direct#hashCode:()I	java_native	expr:this.field_36457.hashCode()
+net/minecraft/core/HolderSet$Direct#toString:()Ljava/lang/String;	java_native	expr:"DirectSet[" + this.field_36457 + "]"
+net/minecraft/core/HolderSet$ListBacked#iterator:()Ljava/util/Iterator;	java_native	expr:this.method_40249().iterator()
+net/minecraft/core/HolderSet$ListBacked#spliterator:()Ljava/util/Spliterator;	java_native	expr:this.method_40249().spliterator()
+net/minecraft/core/HolderSet$ListBacked#stream:()Ljava/util/stream/Stream;	java_native	expr:this.method_40249().stream()
+net/minecraft/core/HolderSet$ListBacked#get:(I)Lnet/minecraft/core/Holder;	java_native	expr:(net.minecraft.class_6880)this.method_40249().get(arg0)
+net/minecraft/core/HolderSet$ListBacked#size:()I	java_native	expr:this.method_40249().size()
+net/minecraft/core/HolderSet$Named#key:()Lnet/minecraft/tags/TagKey;	java_native	expr:this.field_36459
+net/minecraft/core/HolderSet$Named#unwrapKey:()Ljava/util/Optional;	java_native	expr:java.util.Optional.of(this.field_36459)
+net/minecraft/core/HolderSet$Named#unwrap:()Lcom/mojang/datafixers/util/Either;	java_native	expr:com.mojang.datafixers.util.Either.left(this.field_36459)
+net/minecraft/core/HolderSet$Named#isBound:()Z	java_native	expr:this.field_36460 != null
+net/minecraft/core/HolderSet$Named#contents:()Ljava/util/List;	java_native	stmts:if (this.field_36460 == null) throw new IllegalStateException("Trying to access unbound tag '" + this.field_36459 + "' from registry " + this.field_40936); return this.field_36460;
+net/minecraft/core/HolderSet$Named#bind:(Ljava/util/List;)V	java_native	stmts:this.setField_36460(this.field_36460 = java.util.List.copyOf(arg0));
+net/minecraft/core/HolderSet$Named#contains:(Lnet/minecraft/core/Holder;)Z	java_native	expr:arg0.method_40220(this.field_36459)
+net/minecraft/core/HolderSet$Named#toString:()Ljava/lang/String;	java_native	expr:"NamedSet(" + this.field_36459 + ")[" + this.field_36460 + "]"
+net/minecraft/world/item/component/Tool$Rule#blocks:()Lnet/minecraft/core/HolderSet;	java_native	expr:this.comp_2501
+net/minecraft/world/item/component/Tool$Rule#speed:()Ljava/util/Optional;	java_native	expr:this.comp_2502
+net/minecraft/world/item/component/Tool$Rule#correctForDrops:()Ljava/util/Optional;	java_native	expr:this.comp_2503
+net/minecraft/world/item/component/Tool$Rule#minesAndDrops:(Lnet/minecraft/core/HolderSet;F)Lnet/minecraft/world/item/component/Tool$Rule;	java_native	expr:new net.minecraft.class_9424.class_9425(arg0, java.util.Optional.of(arg1), java.util.Optional.of(true))
+net/minecraft/world/item/component/Tool$Rule#deniesDrops:(Lnet/minecraft/core/HolderSet;)Lnet/minecraft/world/item/component/Tool$Rule;	java_native	expr:new net.minecraft.class_9424.class_9425(arg0, java.util.Optional.empty(), java.util.Optional.of(false))
+net/minecraft/world/item/component/Tool$Rule#overrideSpeed:(Lnet/minecraft/core/HolderSet;F)Lnet/minecraft/world/item/component/Tool$Rule;	java_native	expr:new net.minecraft.class_9424.class_9425(arg0, java.util.Optional.of(arg1), java.util.Optional.empty())
+net/minecraft/world/item/component/Tool#rules:()Ljava/util/List;	java_native	expr:this.comp_2498
+net/minecraft/world/item/component/Tool#defaultMiningSpeed:()F	java_native	expr:this.comp_2499
+net/minecraft/world/item/component/Tool#damagePerBlock:()I	java_native	expr:this.comp_2500
+net/minecraft/world/item/component/Tool#canDestroyBlocksInCreative:()Z	java_native	expr:this.comp_3480
+net/minecraft/world/item/component/Tool#getMiningSpeed:(Lnet/minecraft/world/level/block/state/BlockState;)F	java_native	stmts:for (Object obj : this.comp_2498) { net.minecraft.class_9424.class_9425 rule = (net.minecraft.class_9424.class_9425)obj; if (rule.comp_2502.isPresent() && arg0.method_40143(rule.comp_2501)) return (float)rule.comp_2502.get(); } return this.comp_2499;
+net/minecraft/world/item/component/Tool#isCorrectForDrops:(Lnet/minecraft/world/level/block/state/BlockState;)Z	java_native	stmts:for (Object obj : this.comp_2498) { net.minecraft.class_9424.class_9425 rule = (net.minecraft.class_9424.class_9425)obj; if (rule.comp_2503.isPresent() && arg0.method_40143(rule.comp_2501)) return (boolean)rule.comp_2503.get(); } return false;
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#is:(Lnet/minecraft/core/HolderSet;)Z	java_native	stmts:if (arg0 instanceof net.minecraft.class_6885.class_6888 named) return this.method_26164(named.field_36459); Object owner = this.field_24739 != null ? this.field_24739 : this.method_26204(); for (int i = 0; i < arg0.method_40247(); ++i) { if (arg0.method_40240(i).comp_349() == owner) return true; } return false;
 # ExtraCodecs.nonEmptyHolderSet(Codec) -> arg0 (validation wrapper not applied).
 net/minecraft/util/ExtraCodecs#nonEmptyHolderSet:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
 
@@ -1460,10 +1646,9 @@ net/minecraft/util/ExtraCodecs#nonEmptyHolderSet:(Lcom/mojang/serialization/Code
 # ============================================================================
 # Equippable.builder(EquipmentSlot) -> real Equippable.Builder shell (class_10192$class_10217).
 net/minecraft/world/item/equipment/Equippable#builder:(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/equipment/Equippable$Builder;	java_native	expr:new net.minecraft.class_10192.class_10217()
-# Registry.byNameCodec()/holderByNameCodec() on interface -> real DFU Codec.STRING placeholder
-# (name<->value mapping not built; managed proxies also handle byNameCodec in RealShadowRuntime).
-net/minecraft/core/Registry#byNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
-net/minecraft/core/Registry#holderByNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
+# Both the concrete MappedRegistry and managed proxies use this live name/value codec.
+net/minecraft/core/Registry#byNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:net.minecraft.ShadowRegistryCodecs.byName(this, false)
+net/minecraft/core/Registry#holderByNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:net.minecraft.ShadowRegistryCodecs.byName(this, true)
 # LootItemConditionalFunction.commonFields(Instance): real DFU 9.0.19 group(...) P1
 # (Codec.STRING.listOf().optionalFieldOf("conditions", List.of()).forGetter(getter));
 # artifacts' ReplaceWithLootTableFunction chains .and(...) on the returned P1 (was null -> NPE).
@@ -1497,13 +1682,37 @@ net/minecraft/world/entity/EntityType#toShortString:()Ljava/lang/String;	java_na
 # ============================================================================
 #  group: java_native: round5g data component map codec
 # ============================================================================
-net/minecraft/core/component/DataComponentMap#makeCodec:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
-net/minecraft/core/component/DataComponentMap#makeCodec:(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:arg0
+net/minecraft/core/component/DataComponentMap#makeCodec:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:net.minecraft.ShadowComponents.mapCodec(arg0)
 
 # ============================================================================
 #  group: java_native: round5h consumables / registry fixed codec
 # ============================================================================
-net/minecraft/world/item/component/Consumables#defaultFood:()Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	expr:new net.minecraft.class_10124.class_10125()
+net/minecraft/world/item/component/Consumables#defaultFood:()Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	expr:net.minecraft.class_10124.method_62850()
+net/minecraft/world/item/component/Consumables#defaultDrink:()Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	expr:net.minecraft.class_10124.method_62850().method_62853(net.minecraft.class_1839.field_8946).method_62855(net.minecraft.class_3417.field_20613).method_62856(false)
+net/minecraft/world/item/component/Consumable#builder:()Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	expr:new net.minecraft.class_10124.class_10125()
+net/minecraft/world/item/component/Consumable#consumeSeconds:()F	java_native	expr:this.comp_3085
+net/minecraft/world/item/component/Consumable#animation:()Lnet/minecraft/world/item/ItemUseAnimation;	java_native	expr:this.comp_3086
+net/minecraft/world/item/component/Consumable#sound:()Lnet/minecraft/core/Holder;	java_native	expr:this.comp_3087
+net/minecraft/world/item/component/Consumable#hasConsumeParticles:()Z	java_native	expr:this.comp_3088
+net/minecraft/world/item/component/Consumable#onConsumeEffects:()Ljava/util/List;	java_native	expr:this.comp_3089
+net/minecraft/world/item/component/Consumable#consumeTicks:()I	java_native	expr:(int)(this.comp_3085 * 20.0F)
+net/minecraft/world/item/component/Consumable#shouldEmitParticlesAndSounds:(I)Z	java_native	stmts:int ticks = this.method_62841(); return ticks - arg0 > (int)(ticks * 0.21875F) && arg0 % 4 == 0;
+net/minecraft/world/item/consume_effects/PlaySoundConsumeEffect#sound:()Lnet/minecraft/core/Holder;	java_native	expr:this.comp_3098
+
+# Cauldron maps and interaction results: preserve distinct outcomes and item context.
+net/minecraft/core/cauldron/CauldronInteraction#newInteractionMap:(Ljava/lang/String;)Lnet/minecraft/core/cauldron/CauldronInteraction$InteractionMap;	java_native	expr:net.minecraft.ShadowCauldrons.register(arg0)
+net/minecraft/core/cauldron/CauldronInteraction$InteractionMap#name:()Ljava/lang/String;	java_native	expr:this.comp_1981
+net/minecraft/core/cauldron/CauldronInteraction$InteractionMap#map:()Ljava/util/Map;	java_native	expr:this.comp_1982
+net/minecraft/world/InteractionResult#consumesAction:()Z	java_native	expr:this instanceof net.minecraft.class_1269.class_9860
+net/minecraft/world/InteractionResult$Success#consumesAction:()Z	java_native	expr:true
+net/minecraft/world/InteractionResult$Success#swingSource:()Lnet/minecraft/world/InteractionResult$SwingSource;	java_native	expr:this.comp_2909
+net/minecraft/world/InteractionResult$Success#itemContext:()Lnet/minecraft/world/InteractionResult$ItemContext;	java_native	expr:this.comp_2910
+net/minecraft/world/InteractionResult$Success#wasItemInteraction:()Z	java_native	expr:this.comp_2910.comp_2907
+net/minecraft/world/InteractionResult$Success#heldItemTransformedTo:()Lnet/minecraft/world/item/ItemStack;	java_native	expr:this.comp_2910.comp_2908
+net/minecraft/world/InteractionResult$Success#heldItemTransformedTo:(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/InteractionResult$Success;	java_native	expr:new net.minecraft.class_1269.class_9860(this.comp_2909, new net.minecraft.class_1269.class_9858(true, arg0))
+net/minecraft/world/InteractionResult$Success#withoutItem:()Lnet/minecraft/world/InteractionResult$Success;	java_native	expr:new net.minecraft.class_1269.class_9860(this.comp_2909, net.minecraft.class_1269.class_9858.field_52424)
+net/minecraft/world/InteractionResult$ItemContext#wasItemInteraction:()Z	java_native	expr:this.comp_2907
+net/minecraft/world/InteractionResult$ItemContext#heldItemTransformedTo:()Lnet/minecraft/world/item/ItemStack;	java_native	expr:this.comp_2908
 net/minecraft/resources/RegistryFixedCodec#create:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/RegistryFixedCodec;	java_native	expr:new net.minecraft.class_6899()
 # RegistryFixedCodec is a record (ResourceKey registryKey): toString must not dispatch (String
 # return cannot cross the C++ ABI); cc-tweaked UpgradeManager logs/uses it.
@@ -1512,15 +1721,14 @@ net/minecraft/resources/RegistryFixedCodec#toString:()Ljava/lang/String;	java_na
 # ============================================================================
 #  group: java_native: round6 Consumable$Builder chain (fish-of-thieves)
 # ============================================================================
-# Real builder methods store the argument in the builder field and return this; defaults
-# from the real no-arg ctor (consumeSeconds=1.6F etc.) are not replayed (documented).
-net/minecraft/world/item/component/Consumable$Builder#consumeSeconds:(F)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setConsumeSeconds(arg0); return this;
-net/minecraft/world/item/component/Consumable$Builder#animation:(Lnet/minecraft/world/item/ItemUseAnimation;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setAnimation(arg0); return this;
-net/minecraft/world/item/component/Consumable$Builder#sound:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setSound(arg0); return this;
-net/minecraft/world/item/component/Consumable$Builder#hasConsumeParticles:(Z)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setHasConsumeParticles(arg0); return this;
-net/minecraft/world/item/component/Consumable$Builder#onConsume:(Lnet/minecraft/world/item/consume_effects/ConsumeEffect;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:if (this.getField_53778() == null) { this.setField_53778(new java.util.ArrayList()); } this.getField_53778().add(arg0); return this;
+# Defaults from the server constructor, synchronized with widened fields for accessors.
+net/minecraft/world/item/component/Consumable$Builder#consumeSeconds:(F)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:this.setField_53774(this.field_53774 = arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#animation:(Lnet/minecraft/world/item/ItemUseAnimation;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:this.setField_53775(this.field_53775 = arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#sound:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:this.setField_53776(this.field_53776 = arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#hasConsumeParticles:(Z)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:this.setField_53777(this.field_53777 = arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#onConsume:(Lnet/minecraft/world/item/consume_effects/ConsumeEffect;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:this.field_53778.add(arg0); return this;
 net/minecraft/world/item/component/Consumable$Builder#soundAfterConsume:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:return onConsume(new net.minecraft.class_10136(arg0));
-net/minecraft/world/item/component/Consumable$Builder#build:()Lnet/minecraft/world/item/component/Consumable;	java_native	stmts:java.util.List __list = this.getField_53778(); if (__list == null) { __list = new java.util.ArrayList(); } return new net.minecraft.class_10124(this.getField_53774(), this.getField_53775(), this.getField_53776(), this.getField_53777(), __list);
+net/minecraft/world/item/component/Consumable$Builder#build:()Lnet/minecraft/world/item/component/Consumable;	java_native	expr:new net.minecraft.class_10124(this.field_53774, this.field_53775, this.field_53776, this.field_53777, this.field_53778)
 
 # ============================================================================
 #  group: java_native: round6 StringRepresentable.keys (thermoo/frostiful)
@@ -1548,7 +1756,7 @@ net/minecraft/sounds/SoundEvent#fixedRange:()Ljava/util/Optional;	java_native	ex
 net/minecraft/sounds/SoundEvent#location:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.getComp_3319()
 # createFixedRangeEvent(id, range): real returns a SoundEvent carrying both location and
 # fixedRange Optional<Float>; a C++ ref dispatch would hand back an empty shell (location null).
-net/minecraft/sounds/SoundEvent#createFixedRangeEvent:(Lnet/minecraft/resources/Identifier;F)Lnet/minecraft/sounds/SoundEvent;	java_native	stmts:net.minecraft.class_3414 e = new net.minecraft.class_3414(); e.setComp_3319(arg0); e.setComp_3320(java.util.Optional.of(java.lang.Float.valueOf(arg1))); return e;
+net/minecraft/sounds/SoundEvent#createFixedRangeEvent:(Lnet/minecraft/resources/Identifier;F)Lnet/minecraft/sounds/SoundEvent;	java_native	expr:new net.minecraft.class_3414(arg0, java.util.Optional.of(arg1))
 # LerpFunction factories: generated static factories on the interface cannot be dispatched
 # (return type is the generated interface); return concrete ShadowLerpFunction shells with
 # real Step/Constant/Float/Degrees apply semantics (release only; color -> linear).
@@ -1585,7 +1793,7 @@ net/minecraft/world/item/component/ItemAttributeModifiers$Builder#build:()Lnet/m
 net/minecraft/world/item/component/ItemAttributeModifiers$Builder#add:(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;)Lnet/minecraft/world/item/component/ItemAttributeModifiers$Builder;	java_native	stmts:if (this.getField_49331() == null) { this.setField_49331(com.google.common.collect.ImmutableList.builder()); } this.getField_49331().add(new net.minecraft.class_9285.class_9287(arg0, arg1, arg2)); return this;
 net/minecraft/world/item/component/ItemAttributeModifiers$Builder#add:(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;Lnet/minecraft/world/item/component/ItemAttributeModifiers$Display;)Lnet/minecraft/world/item/component/ItemAttributeModifiers$Builder;	java_native	stmts:if (this.getField_49331() == null) { this.setField_49331(com.google.common.collect.ImmutableList.builder()); } this.getField_49331().add(new net.minecraft.class_9285.class_9287(arg0, arg1, arg2, arg3)); return this;
 net/minecraft/world/item/component/ItemAttributeModifiers#modifiers:()Ljava/util/List;	java_native	expr:this.getComp_2393()
-net/minecraft/world/item/component/ItemAttributeModifiers#hashCode:()I	java_native	stmts:return java.util.Objects.hash(this.getComp_2393());
+net/minecraft/world/item/component/ItemAttributeModifiers#hashCode:()I	java_native	expr:this.comp_2393.hashCode()
 net/minecraft/world/item/component/ItemAttributeModifiers#equals:(Ljava/lang/Object;)Z	java_native	stmts:if (!(arg0 instanceof net.minecraft.class_9285)) { return false; } return java.util.Objects.equals(this.getComp_2393(), ((net.minecraft.class_9285) arg0).getComp_2393());
 net/minecraft/world/item/component/ItemAttributeModifiers$Entry#attribute:()Lnet/minecraft/core/Holder;	java_native	expr:this.getComp_2395()
 net/minecraft/world/item/component/ItemAttributeModifiers$Entry#modifier:()Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;	java_native	expr:this.getComp_2396()
@@ -1602,3 +1810,194 @@ net/minecraft/world/level/block/DispenserBlock#registerBehavior:(Lnet/minecraft/
 # registerProjectileBehavior(ItemLike): vanilla registers a projectile dispense behavior; not
 # emulated (no-op) -- mods calling it only add projectile behavior.
 net/minecraft/world/level/block/DispenserBlock#registerProjectileBehavior:(Lnet/minecraft/world/level/ItemLike;)V	java_native	stmts:return;
+
+# Real component prototypes, identity-keyed patches and stack value semantics.
+net/minecraft/core/component/DataComponentGetter#getOrDefault:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;	java_native	stmts:Object value = this.method_58694(arg0); return value == null ? arg1 : value;
+net/minecraft/core/component/DataComponentGetter#getTyped:(Lnet/minecraft/core/component/DataComponentType;)Lnet/minecraft/core/component/TypedDataComponent;	java_native	stmts:Object value = this.method_58694(arg0); return value == null ? null : new net.minecraft.class_9336(arg0, value);
+net/minecraft/core/component/DataComponentHolder#get:(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;	java_native	expr:this.method_57353().method_58694(arg0)
+net/minecraft/core/component/DataComponentHolder#getOrDefault:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;	java_native	expr:this.method_57353().method_58695(arg0, arg1)
+net/minecraft/core/component/DataComponentHolder#has:(Lnet/minecraft/core/component/DataComponentType;)Z	java_native	expr:this.method_57353().method_57832(arg0)
+net/minecraft/core/component/DataComponentHolder#getAllOfType:(Ljava/lang/Class;)Ljava/util/stream/Stream;	java_native	expr:net.minecraft.ShadowComponents.stream(this.method_57353()).map(c -> c.comp_2444).filter(arg0::isInstance)
+net/minecraft/core/component/DataComponentType#codecOrThrow:()Lcom/mojang/serialization/Codec;	java_native	stmts:com.mojang.serialization.Codec codec = this.method_57875(); if (codec == null) throw new IllegalStateException(this + " is not a persistent component"); return codec;
+net/minecraft/core/component/DataComponentType$Builder$SimpleType#toString:()Ljava/lang/String;	java_native	stmts:var id = net.minecraft.class_7923.getField_49658().method_10221(this); return id == null ? "[unregistered " + super.toString() + "]" : id.toString();
+net/minecraft/core/component/DataComponentMap#builder:()Lnet/minecraft/core/component/DataComponentMap$Builder;	java_native	expr:new net.minecraft.class_9323.class_9324()
+net/minecraft/core/component/DataComponentMap#has:(Lnet/minecraft/core/component/DataComponentType;)Z	java_native	expr:this.method_58694(arg0) != null
+net/minecraft/core/component/DataComponentMap#isEmpty:()Z	java_native	expr:this.method_57835() == 0
+net/minecraft/core/component/DataComponentMap#size:()I	java_native	expr:this.method_57831().size()
+net/minecraft/core/component/DataComponentMap#stream:()Ljava/util/stream/Stream;	java_native	expr:net.minecraft.ShadowComponents.stream(this)
+net/minecraft/core/component/DataComponentMap#iterator:()Ljava/util/Iterator;	java_native	expr:net.minecraft.ShadowComponents.iterator(this)
+net/minecraft/core/component/DataComponentMap#composite:(Lnet/minecraft/core/component/DataComponentMap;Lnet/minecraft/core/component/DataComponentMap;)Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:net.minecraft.ShadowComponents.composite(arg0, arg1)
+net/minecraft/core/component/DataComponentMap#filter:(Ljava/util/function/Predicate;)Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:net.minecraft.ShadowComponents.filter(this, arg0)
+net/minecraft/core/component/DataComponentMap#makeCodecFromMap:(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;	java_native	expr:net.minecraft.ShadowComponents.fromMapCodec(arg0)
+net/minecraft/core/component/DataComponentMap$Builder#set:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentMap$Builder;	java_native	stmts:this.method_58756(arg0, arg1); return this;
+net/minecraft/core/component/DataComponentMap$Builder#setUnchecked:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)V	java_native	stmts:java.util.Objects.requireNonNull(arg0); if (arg1 != null) this.field_49587.put(arg0, arg1); else this.field_49587.remove(arg0);
+net/minecraft/core/component/DataComponentMap$Builder#addAll:(Lnet/minecraft/core/component/DataComponentMap;)Lnet/minecraft/core/component/DataComponentMap$Builder;	java_native	expr:net.minecraft.ShadowComponents.addAll(this, arg0)
+net/minecraft/core/component/DataComponentMap$Builder#build:()Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:net.minecraft.ShadowComponents.build(this.field_49587)
+net/minecraft/core/component/DataComponentMap$Builder#buildFromMapTrusted:(Ljava/util/Map;)Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:net.minecraft.ShadowComponents.build(arg0)
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#get:(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;	java_native	expr:this.comp_2440.get(arg0)
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#keySet:()Ljava/util/Set;	java_native	expr:this.comp_2440.keySet()
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#has:(Lnet/minecraft/core/component/DataComponentType;)Z	java_native	expr:this.comp_2440.containsKey(arg0)
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#size:()I	java_native	expr:this.comp_2440.size()
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#map:()Lit/unimi/dsi/fastutil/objects/Reference2ObjectMap;	java_native	expr:this.comp_2440
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#iterator:()Ljava/util/Iterator;	java_native	expr:net.minecraft.ShadowComponents.iterator(this)
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_9323.class_9324.class_9325 that && this.comp_2440.equals(that.comp_2440)
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#hashCode:()I	java_native	expr:this.comp_2440.hashCode()
+net/minecraft/core/component/DataComponentMap$Builder$SimpleMap#toString:()Ljava/lang/String;	java_native	expr:this.comp_2440.toString()
+net/minecraft/core/component/DataComponentPatch#builder:()Lnet/minecraft/core/component/DataComponentPatch$Builder;	java_native	expr:new net.minecraft.class_9326.class_9327()
+net/minecraft/core/component/DataComponentPatch#get:(Lnet/minecraft/core/component/DataComponentType;)Ljava/util/Optional;	java_native	expr:(java.util.Optional)this.field_49591.get(arg0)
+net/minecraft/core/component/DataComponentPatch#entrySet:()Ljava/util/Set;	java_native	expr:this.field_49591.entrySet()
+net/minecraft/core/component/DataComponentPatch#size:()I	java_native	expr:this.field_49591.size()
+net/minecraft/core/component/DataComponentPatch#isEmpty:()Z	java_native	expr:this.field_49591.isEmpty()
+net/minecraft/core/component/DataComponentPatch#forget:(Ljava/util/function/Predicate;)Lnet/minecraft/core/component/DataComponentPatch;	java_native	expr:net.minecraft.ShadowComponents.forget(this, arg0)
+net/minecraft/core/component/DataComponentPatch#split:()Lnet/minecraft/core/component/DataComponentPatch$SplitResult;	java_native	expr:net.minecraft.ShadowComponents.split(this)
+net/minecraft/core/component/DataComponentPatch#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_9326 that && this.field_49591.equals(that.field_49591)
+net/minecraft/core/component/DataComponentPatch#hashCode:()I	java_native	expr:this.field_49591.hashCode()
+net/minecraft/core/component/DataComponentPatch$Builder#build:()Lnet/minecraft/core/component/DataComponentPatch;	java_native	expr:net.minecraft.ShadowComponents.snapshot(this.field_49593)
+net/minecraft/core/component/DataComponentPatch$Builder#remove:(Lnet/minecraft/core/component/DataComponentType;)Lnet/minecraft/core/component/DataComponentPatch$Builder;	java_native	stmts:this.field_49593.put(arg0, java.util.Optional.empty()); return this;
+net/minecraft/core/component/DataComponentPatch$Builder#set:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentPatch$Builder;	java_native	stmts:this.field_49593.put(arg0, java.util.Optional.of(arg1)); return this;
+net/minecraft/core/component/DataComponentPatch$Builder#set:(Lnet/minecraft/core/component/TypedDataComponent;)Lnet/minecraft/core/component/DataComponentPatch$Builder;	java_native	expr:this.method_57854(arg0.comp_2443, arg0.comp_2444)
+net/minecraft/core/component/PatchedDataComponentMap#setAll:(Lnet/minecraft/core/component/DataComponentMap;)V	java_native	stmts:net.minecraft.ShadowComponents.setAll(this, arg0);
+net/minecraft/core/component/PatchedDataComponentMap#fromPatch:(Lnet/minecraft/core/component/DataComponentMap;Lnet/minecraft/core/component/DataComponentPatch;)Lnet/minecraft/core/component/PatchedDataComponentMap;	java_native	expr:net.minecraft.ShadowComponents.fromPatch(arg0, arg1)
+net/minecraft/core/component/PatchedDataComponentMap#applyPatch:(Lnet/minecraft/core/component/DataComponentPatch;)V	java_native	stmts:net.minecraft.ShadowComponents.apply(this, arg0);
+net/minecraft/core/component/PatchedDataComponentMap#applyPatch:(Lnet/minecraft/core/component/DataComponentType;Ljava/util/Optional;)V	java_native	stmts:this.method_57938(arg0, arg1.orElse(null));
+net/minecraft/core/component/PatchedDataComponentMap#get:(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;	java_native	expr:net.minecraft.ShadowComponents.get(this, arg0)
+net/minecraft/core/component/PatchedDataComponentMap#set:(Lnet/minecraft/core/component/TypedDataComponent;)Ljava/lang/Object;	java_native	expr:this.method_57938(arg0.comp_2443, arg0.comp_2444)
+net/minecraft/core/component/PatchedDataComponentMap#keySet:()Ljava/util/Set;	java_native	expr:net.minecraft.ShadowComponents.keys(this)
+net/minecraft/core/component/PatchedDataComponentMap#restorePatch:(Lnet/minecraft/core/component/DataComponentPatch;)V	java_native	stmts:net.minecraft.ShadowComponents.restore(this, arg0);
+net/minecraft/core/component/PatchedDataComponentMap#set:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;	java_native	expr:net.minecraft.ShadowComponents.set(this, arg0, arg1, false)
+net/minecraft/core/component/PatchedDataComponentMap#size:()I	java_native	expr:net.minecraft.ShadowComponents.size(this)
+net/minecraft/core/component/PatchedDataComponentMap#hasNonDefault:(Lnet/minecraft/core/component/DataComponentType;)Z	java_native	expr:this.field_49655.containsKey(arg0)
+net/minecraft/core/component/PatchedDataComponentMap#remove:(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;	java_native	expr:net.minecraft.ShadowComponents.set(this, arg0, null, true)
+net/minecraft/core/component/PatchedDataComponentMap#clearPatch:()V	java_native	stmts:this.method_59772(net.minecraft.class_9326.field_49588);
+net/minecraft/core/component/PatchedDataComponentMap#asPatch:()Lnet/minecraft/core/component/DataComponentPatch;	java_native	expr:net.minecraft.ShadowComponents.asPatch(this)
+net/minecraft/core/component/PatchedDataComponentMap#copy:()Lnet/minecraft/core/component/PatchedDataComponentMap;	java_native	expr:net.minecraft.ShadowComponents.copy(this)
+net/minecraft/core/component/PatchedDataComponentMap#toImmutableMap:()Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:this.field_49655.isEmpty() ? this.field_49654 : this.method_57941()
+net/minecraft/core/component/PatchedDataComponentMap#ensureMapOwnership:()V	java_native	stmts:net.minecraft.ShadowComponents.own(this);
+net/minecraft/core/component/PatchedDataComponentMap#iterator:()Ljava/util/Iterator;	java_native	expr:net.minecraft.ShadowComponents.patchedIterator(this)
+net/minecraft/core/component/PatchedDataComponentMap#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_9335 that && this.field_49654.equals(that.field_49654) && this.field_49655.equals(that.field_49655))
+net/minecraft/core/component/PatchedDataComponentMap#hashCode:()I	java_native	expr:this.field_49654.hashCode() + this.field_49655.hashCode() * 31
+net/minecraft/core/component/TypedDataComponent#createUnchecked:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/TypedDataComponent;	java_native	expr:new net.minecraft.class_9336(arg0, arg1)
+net/minecraft/core/component/TypedDataComponent#fromEntryUnchecked:(Ljava/util/Map$Entry;)Lnet/minecraft/core/component/TypedDataComponent;	java_native	expr:new net.minecraft.class_9336((net.minecraft.class_9331)arg0.getKey(), arg0.getValue())
+net/minecraft/core/component/TypedDataComponent#applyTo:(Lnet/minecraft/core/component/PatchedDataComponentMap;)V	java_native	stmts:arg0.method_74942(this);
+net/minecraft/core/component/DataComponentPatch$SplitResult#added:()Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:this.comp_2554
+net/minecraft/core/component/DataComponentPatch$SplitResult#removed:()Ljava/util/Set;	java_native	expr:this.comp_2555
+net/minecraft/core/component/DataComponentPatch$SplitResult#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_9326.class_9484 that && java.util.Objects.equals(this.comp_2554, that.comp_2554) && java.util.Objects.equals(this.comp_2555, that.comp_2555))
+net/minecraft/core/component/DataComponentPatch$SplitResult#hashCode:()I	java_native	expr:31 * (java.util.Objects.hashCode(this.comp_2554)) + java.util.Objects.hashCode(this.comp_2555)
+net/minecraft/core/component/TypedDataComponent#type:()Lnet/minecraft/core/component/DataComponentType;	java_native	expr:this.comp_2443
+net/minecraft/core/component/TypedDataComponent#value:()Ljava/lang/Object;	java_native	expr:this.comp_2444
+net/minecraft/core/component/TypedDataComponent#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_9336 that && java.util.Objects.equals(this.comp_2443, that.comp_2443) && java.util.Objects.equals(this.comp_2444, that.comp_2444))
+net/minecraft/core/component/TypedDataComponent#hashCode:()I	java_native	expr:31 * (java.util.Objects.hashCode(this.comp_2443)) + java.util.Objects.hashCode(this.comp_2444)
+net/minecraft/world/item/component/SwingAnimation#type:()Lnet/minecraft/world/item/SwingAnimationType;	java_native	expr:this.comp_4975
+net/minecraft/world/item/component/SwingAnimation#duration:()I	java_native	expr:this.comp_4976
+net/minecraft/world/item/component/SwingAnimation#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_12126 that && java.util.Objects.equals(this.comp_4975, that.comp_4975) && java.util.Objects.equals(this.comp_4976, that.comp_4976))
+net/minecraft/world/item/component/SwingAnimation#hashCode:()I	java_native	expr:31 * (java.util.Objects.hashCode(this.comp_4975)) + java.util.Objects.hashCode(this.comp_4976)
+net/minecraft/world/item/component/UseEffects#canSprint:()Z	java_native	expr:this.comp_4977
+net/minecraft/world/item/component/UseEffects#interactVibrations:()Z	java_native	expr:this.comp_5230
+net/minecraft/world/item/component/UseEffects#speedMultiplier:()F	java_native	expr:this.comp_4978
+net/minecraft/world/item/component/UseEffects#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_12127 that && java.util.Objects.equals(this.comp_4977, that.comp_4977) && java.util.Objects.equals(this.comp_5230, that.comp_5230) && java.util.Objects.equals(this.comp_4978, that.comp_4978))
+net/minecraft/world/item/component/UseEffects#hashCode:()I	java_native	expr:31 * (31 * (java.util.Objects.hashCode(this.comp_4977)) + java.util.Objects.hashCode(this.comp_5230)) + java.util.Objects.hashCode(this.comp_4978)
+net/minecraft/world/item/component/ItemLore#lines:()Ljava/util/List;	java_native	expr:this.comp_2400
+net/minecraft/world/item/component/ItemLore#styledLines:()Ljava/util/List;	java_native	expr:this.comp_2401
+net/minecraft/world/item/component/ItemLore#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_9290 that && java.util.Objects.equals(this.comp_2400, that.comp_2400) && java.util.Objects.equals(this.comp_2401, that.comp_2401))
+net/minecraft/world/item/component/ItemLore#hashCode:()I	java_native	expr:31 * (java.util.Objects.hashCode(this.comp_2400)) + java.util.Objects.hashCode(this.comp_2401)
+net/minecraft/world/item/enchantment/ItemEnchantments#keySet:()Ljava/util/Set;	java_native	expr:java.util.Collections.unmodifiableSet(this.field_49389.keySet())
+net/minecraft/world/item/enchantment/ItemEnchantments#entrySet:()Ljava/util/Set;	java_native	expr:java.util.Collections.unmodifiableSet(this.field_49389.object2IntEntrySet())
+net/minecraft/world/item/enchantment/ItemEnchantments#getLevel:(Lnet/minecraft/core/Holder;)I	java_native	expr:this.field_49389.getInt(arg0)
+net/minecraft/world/item/enchantment/ItemEnchantments#size:()I	java_native	expr:this.field_49389.size()
+net/minecraft/world/item/enchantment/ItemEnchantments#isEmpty:()Z	java_native	expr:this.field_49389.isEmpty()
+net/minecraft/world/item/enchantment/ItemEnchantments#hashCode:()I	java_native	expr:this.field_49389.hashCode()
+net/minecraft/world/item/enchantment/ItemEnchantments#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_9304 that && this.field_49389.equals(that.field_49389)
+net/minecraft/world/item/Item#components:()Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:this.field_49263 == null ? net.minecraft.class_9334.field_49627 : this.field_49263
+net/minecraft/world/item/Item#getDefaultMaxStackSize:()I	java_native	expr:(Integer)this.method_57347().method_58695(net.minecraft.class_9334.field_50071, 1)
+net/minecraft/world/item/Item#getDefaultInstance:()Lnet/minecraft/world/item/ItemStack;	java_native	expr:new net.minecraft.class_1799(this)
+net/minecraft/world/item/Item$Properties#buildAndValidateComponents:(Lnet/minecraft/network/chat/Component;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:net.minecraft.ShadowStacks.validate(this.field_49265.method_57840(net.minecraft.class_9334.field_50239, arg0).method_57840(net.minecraft.class_9334.field_54199, arg1).method_57838())
+net/minecraft/world/item/ItemStack#isEmpty:()Z	java_native	expr:this == net.minecraft.class_1799.field_8037 || this.field_8031 <= 0 || this.field_8038 == net.minecraft.class_1802.field_8162
+net/minecraft/world/item/ItemStack#getItem:()Lnet/minecraft/world/item/Item;	java_native	expr:this.method_7960() ? net.minecraft.class_1802.field_8162 : this.field_8038
+net/minecraft/world/item/ItemStack#getCount:()I	java_native	expr:this.method_7960() ? 0 : this.field_8031
+net/minecraft/world/item/ItemStack#setCount:(I)V	java_native	stmts:this.setField_8031(this.field_8031 = arg0);
+net/minecraft/world/item/ItemStack#grow:(I)V	java_native	stmts:this.method_7939(this.method_7947() + arg0);
+net/minecraft/world/item/ItemStack#shrink:(I)V	java_native	stmts:this.method_7933(-arg0);
+net/minecraft/world/item/ItemStack#limitSize:(I)V	java_native	stmts:if (!this.method_7960() && this.method_7947() > arg0) this.method_7939(arg0);
+net/minecraft/world/item/ItemStack#getPopTime:()I	java_native	expr:this.field_8030
+net/minecraft/world/item/ItemStack#setPopTime:(I)V	java_native	stmts:this.setField_8030(this.field_8030 = arg0);
+net/minecraft/world/item/ItemStack#copy:()Lnet/minecraft/world/item/ItemStack;	java_native	expr:net.minecraft.ShadowStacks.copy(this, this.field_8031)
+net/minecraft/world/item/ItemStack#copyWithCount:(I)Lnet/minecraft/world/item/ItemStack;	java_native	expr:net.minecraft.ShadowStacks.copy(this, arg0)
+net/minecraft/world/item/ItemStack#copyAndClear:()Lnet/minecraft/world/item/ItemStack;	java_native	stmts:var result = this.method_7972(); if (!this.method_7960()) this.method_7939(0); return result;
+net/minecraft/world/item/ItemStack#split:(I)Lnet/minecraft/world/item/ItemStack;	java_native	stmts:int count = java.lang.Math.min(arg0, this.method_7947()); var result = this.method_46651(count); this.method_7934(count); return result;
+net/minecraft/world/item/ItemStack#transmuteCopy:(Lnet/minecraft/world/level/ItemLike;)Lnet/minecraft/world/item/ItemStack;	java_native	expr:this.method_56701(arg0, this.method_7947())
+net/minecraft/world/item/ItemStack#transmuteCopy:(Lnet/minecraft/world/level/ItemLike;I)Lnet/minecraft/world/item/ItemStack;	java_native	expr:net.minecraft.ShadowStacks.transmute(this, arg0, arg1)
+net/minecraft/world/item/ItemStack#getItemHolder:()Lnet/minecraft/core/Holder;	java_native	expr:this.method_7909().method_40131()
+net/minecraft/world/item/ItemStack#is:(Lnet/minecraft/world/item/Item;)Z	java_native	expr:this.method_7909() == arg0
+net/minecraft/world/item/ItemStack#is:(Lnet/minecraft/core/Holder;)Z	java_native	expr:this.method_7909() == arg0.comp_349()
+net/minecraft/world/item/ItemStack#getMaxStackSize:()I	java_native	expr:(Integer)this.method_58695(net.minecraft.class_9334.field_50071, 1)
+net/minecraft/world/item/ItemStack#isStackable:()Z	java_native	expr:this.method_7914() > 1 && (!this.method_7963() || !this.method_7986())
+net/minecraft/world/item/ItemStack#isDamageableItem:()Z	java_native	expr:this.method_57826(net.minecraft.class_9334.field_50072) && !this.method_57826(net.minecraft.class_9334.field_49630) && this.method_57826(net.minecraft.class_9334.field_49629)
+net/minecraft/world/item/ItemStack#isDamaged:()Z	java_native	expr:this.method_7963() && this.method_7919() > 0
+net/minecraft/world/item/ItemStack#getDamageValue:()I	java_native	expr:java.lang.Math.clamp((Integer)this.method_58695(net.minecraft.class_9334.field_49629, 0), 0, this.method_7936())
+net/minecraft/world/item/ItemStack#setDamageValue:(I)V	java_native	stmts:this.method_57379(net.minecraft.class_9334.field_49629, java.lang.Math.clamp(arg0, 0, this.method_7936()));
+net/minecraft/world/item/ItemStack#getMaxDamage:()I	java_native	expr:(Integer)this.method_58695(net.minecraft.class_9334.field_50072, 0)
+net/minecraft/world/item/ItemStack#isBroken:()Z	java_native	expr:this.method_7963() && this.method_7919() >= this.method_7936()
+net/minecraft/world/item/ItemStack#nextDamageWillBreak:()Z	java_native	expr:this.method_7963() && this.method_7919() >= this.method_7936() - 1
+net/minecraft/world/item/ItemStack#getComponents:()Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:this.method_7960() ? net.minecraft.class_9323.field_49584 : this.field_49270
+net/minecraft/world/item/ItemStack#getPrototype:()Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:this.method_7960() ? net.minecraft.class_9323.field_49584 : this.method_7909().method_57347()
+net/minecraft/world/item/ItemStack#getComponentsPatch:()Lnet/minecraft/core/component/DataComponentPatch;	java_native	expr:this.method_7960() ? net.minecraft.class_9326.field_49588 : this.field_49270.method_57940()
+net/minecraft/world/item/ItemStack#immutableComponents:()Lnet/minecraft/core/component/DataComponentMap;	java_native	expr:this.method_7960() ? net.minecraft.class_9323.field_49584 : this.field_49270.method_65769()
+net/minecraft/world/item/ItemStack#hasNonDefault:(Lnet/minecraft/core/component/DataComponentType;)Z	java_native	expr:(!this.method_7960() && this.field_49270.method_65890(arg0))
+net/minecraft/world/item/ItemStack#set:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;	java_native	expr:this.field_49270.method_57938(arg0, arg1)
+net/minecraft/world/item/ItemStack#set:(Lnet/minecraft/core/component/TypedDataComponent;)Ljava/lang/Object;	java_native	expr:this.field_49270.method_74942(arg0)
+net/minecraft/world/item/ItemStack#remove:(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;	java_native	expr:this.field_49270.method_57939(arg0)
+net/minecraft/world/item/ItemStack#update:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;Ljava/util/function/UnaryOperator;)Ljava/lang/Object;	java_native	expr:this.method_57379(arg0, arg2.apply(this.method_58695(arg0, arg1)))
+net/minecraft/world/item/ItemStack#update:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;	java_native	expr:this.method_57379(arg0, arg3.apply(this.method_58695(arg0, arg1), arg2))
+net/minecraft/world/item/ItemStack#applyComponents:(Lnet/minecraft/core/component/DataComponentPatch;)V	java_native	stmts:this.field_49270.method_57936(arg0);
+net/minecraft/world/item/ItemStack#applyComponents:(Lnet/minecraft/core/component/DataComponentMap;)V	java_native	stmts:this.field_49270.method_57933(arg0);
+net/minecraft/world/item/ItemStack#hashItemAndComponents:(Lnet/minecraft/world/item/ItemStack;)I	java_native	expr:arg0 == null ? 0 : 31 * (31 + arg0.method_7909().hashCode()) + arg0.method_57353().hashCode()
+net/minecraft/world/item/ItemStack#hashStackList:(Ljava/util/List;)I	java_native	expr:net.minecraft.ShadowStacks.hashList(arg0)
+net/minecraft/world/item/ItemStack#isSameItem:(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z	java_native	expr:arg0.method_31574(arg1.method_7909())
+net/minecraft/world/item/ItemStack#isSameItemSameComponents:(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z	java_native	expr:net.minecraft.class_1799.method_7984(arg0, arg1) && ((arg0.method_7960() && arg1.method_7960()) || java.util.Objects.equals(arg0.field_49270, arg1.field_49270))
+net/minecraft/world/item/ItemStack#matches:(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z	java_native	expr:arg0 == arg1 || (arg0.method_7947() == arg1.method_7947() && net.minecraft.class_1799.method_31577(arg0, arg1))
+net/minecraft/world/item/ItemStack#matchesIgnoringComponents:(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;Ljava/util/function/Predicate;)Z	java_native	expr:net.minecraft.ShadowStacks.matchesIgnoring(arg0, arg1, arg2)
+
+# Context validation, conditional effects and worldgen state predicates.
+net/minecraft/util/context/ContextKey#vanilla:(Ljava/lang/String;)Lnet/minecraft/util/context/ContextKey;	java_native	expr:new net.minecraft.class_169(net.minecraft.class_2960.method_60656(arg0))
+net/minecraft/util/context/ContextKey#name:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.field_1162
+net/minecraft/util/context/ContextKey#toString:()Ljava/lang/String;	java_native	expr:"<parameter " + this.field_1162 + ">"
+net/minecraft/world/level/storage/loot/parameters/LootContextParamSets#register:(Ljava/lang/String;Ljava/util/function/Consumer;)Lnet/minecraft/util/context/ContextKeySet;	java_native	expr:net.minecraft.ShadowLootContexts.register(arg0, arg1)
+net/minecraft/util/context/ContextKeySet#required:()Ljava/util/Set;	java_native	expr:this.field_1216
+net/minecraft/util/context/ContextKeySet#allowed:()Ljava/util/Set;	java_native	expr:this.field_54892
+net/minecraft/util/context/ContextKeySet#toString:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowLootContexts.describe(this)
+net/minecraft/util/context/ContextKeySet$Builder#required:(Lnet/minecraft/util/context/ContextKey;)Lnet/minecraft/util/context/ContextKeySet$Builder;	java_native	expr:net.minecraft.ShadowLootContexts.add(this, arg0, true)
+net/minecraft/util/context/ContextKeySet$Builder#optional:(Lnet/minecraft/util/context/ContextKey;)Lnet/minecraft/util/context/ContextKeySet$Builder;	java_native	expr:net.minecraft.ShadowLootContexts.add(this, arg0, false)
+net/minecraft/util/context/ContextKeySet$Builder#build:()Lnet/minecraft/util/context/ContextKeySet;	java_native	expr:new net.minecraft.class_176(this.field_1218, this.field_1217)
+net/minecraft/world/level/storage/loot/LootContextUser#getReferencedContextParams:()Ljava/util/Set;	java_native	expr:java.util.Set.of()
+net/minecraft/world/level/storage/loot/predicates/CompositeLootItemCondition#test:(Lnet/minecraft/world/level/storage/loot/LootContext;)Z	java_native	expr:net.minecraft.ShadowLootContexts.test(this, arg0)
+net/minecraft/world/item/enchantment/ConditionalEffect#codec:(Lcom/mojang/serialization/Codec;Lnet/minecraft/util/context/ContextKeySet;)Lcom/mojang/serialization/Codec;	java_native	expr:net.minecraft.ShadowLootContexts.codec(arg0, arg1)
+net/minecraft/world/item/enchantment/ConditionalEffect#conditionCodec:(Lnet/minecraft/util/context/ContextKeySet;)Lcom/mojang/serialization/Codec;	java_native	expr:net.minecraft.ShadowLootContexts.conditionCodec(arg0)
+net/minecraft/world/item/enchantment/ConditionalEffect#matches:(Lnet/minecraft/world/level/storage/loot/LootContext;)Z	java_native	expr:net.minecraft.ShadowLootContexts.matches(this, arg0)
+net/minecraft/world/item/enchantment/ConditionalEffect#effect:()Ljava/lang/Object;	java_native	expr:this.comp_2680
+net/minecraft/world/item/enchantment/ConditionalEffect#requirements:()Ljava/util/Optional;	java_native	expr:this.comp_2681
+net/minecraft/world/item/enchantment/ConditionalEffect#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_9698 that && java.util.Objects.equals(this.comp_2680, that.comp_2680) && java.util.Objects.equals(this.comp_2681, that.comp_2681)
+net/minecraft/world/item/enchantment/ConditionalEffect#hashCode:()I	java_native	expr:31 * java.util.Objects.hashCode(this.comp_2680) + java.util.Objects.hashCode(this.comp_2681)
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesBlocks:(Lnet/minecraft/core/Vec3i;Ljava/util/List;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:new net.minecraft.class_6649(arg0, net.minecraft.class_6885.method_40244(b -> net.minecraft.class_7923.getField_41175().method_47983(b), arg1))
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesBlocks:(Lnet/minecraft/core/Vec3i;[Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:net.minecraft.class_6646.method_38881(arg0, java.util.List.of(arg1))
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesBlocks:([Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:net.minecraft.class_6646.method_43288(net.minecraft.class_2382.field_11176, arg0)
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesBlocks:(Ljava/util/List;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:net.minecraft.class_6646.method_38881(net.minecraft.class_2382.field_11176, arg0)
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesFluids:(Lnet/minecraft/core/Vec3i;[Lnet/minecraft/world/level/material/Fluid;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:net.minecraft.class_6646.method_38886(arg0, java.util.List.of(arg1))
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesFluids:([Lnet/minecraft/world/level/material/Fluid;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:net.minecraft.class_6646.method_43289(net.minecraft.class_2382.field_11176, arg0)
+net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate#matchesFluids:(Lnet/minecraft/core/Vec3i;Ljava/util/List;)Lnet/minecraft/world/level/levelgen/blockpredicates/BlockPredicate;	java_native	expr:new net.minecraft.class_6650(arg0, net.minecraft.class_6885.method_40244(f -> net.minecraft.class_7923.getField_41173().method_47983(f), arg1))
+net/minecraft/world/level/levelgen/blockpredicates/MatchingBlocksPredicate#test:(Lnet/minecraft/world/level/block/state/BlockState;)Z	java_native	expr:arg0.method_40143(this.field_35063)
+net/minecraft/world/level/levelgen/blockpredicates/MatchingFluidsPredicate#test:(Lnet/minecraft/world/level/block/state/BlockState;)Z	java_native	expr:arg0.method_26227().method_40179(this.field_35066)
+net/minecraft/world/level/material/FluidState#getType:()Lnet/minecraft/world/level/material/Fluid;	java_native	expr:(net.minecraft.class_3611)this.field_24739
+net/minecraft/world/level/material/FluidState#is:(Lnet/minecraft/core/HolderSet;)Z	java_native	expr:arg0.method_40241(this.method_15772().method_40178())
+net/minecraft/world/level/material/FluidState#is:(Lnet/minecraft/world/level/material/Fluid;)Z	java_native	expr:this.method_15772() == arg0
+net/minecraft/world/level/material/FluidState#isEmpty:()Z	java_native	expr:this.method_15772() == net.minecraft.class_3612.field_15906
+net/minecraft/world/level/material/FluidState#isSource:()Z	java_native	expr:this.method_15772() == net.minecraft.class_3612.field_15910 || this.method_15772() == net.minecraft.class_3612.field_15908
+net/minecraft/world/level/material/Fluid#defaultFluidState:()Lnet/minecraft/world/level/material/FluidState;	java_native	expr:this.field_15903
+net/minecraft/world/level/material/Fluid#registerDefaultState:(Lnet/minecraft/world/level/material/FluidState;)V	java_native	stmts:this.setField_15903(this.field_15903 = arg0);
+net/minecraft/world/level/material/Fluid#builtInRegistryHolder:()Lnet/minecraft/core/Holder$Reference;	java_native	expr:(net.minecraft.class_6880.class_6883)net.minecraft.class_7923.getField_41173().method_47983(this)
+
+# Real villager profession keys and built-in loot table ID registration.
+net/minecraft/world/entity/npc/villager/VillagerProfession#createKey:(Ljava/lang/String;)Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.class_5321.method_29179(net.minecraft.class_7924.getField_41234(), net.minecraft.class_2960.method_60656(arg0))
+net/minecraft/world/level/storage/loot/BuiltInLootTables#register:(Ljava/lang/String;)Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.class_39.method_271(net.minecraft.class_5321.method_29179(net.minecraft.class_7924.getField_50079(), net.minecraft.class_2960.method_60656(arg0)))
+net/minecraft/world/level/storage/loot/BuiltInLootTables#all:()Ljava/util/Set;	java_native	expr:net.minecraft.ShadowLootFields.LOCATION_VIEW
+net/minecraft/world/level/storage/loot/BuiltInLootTables#register:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.ShadowLootFields.register(arg0)
+net/minecraft/world/level/storage/loot/BuiltInLootTables#makeDyeKeyMap:(Ljava/lang/String;)Ljava/util/Map;	java_native	expr:net.minecraft.ShadowLootFields.dyeKeys(arg0)
