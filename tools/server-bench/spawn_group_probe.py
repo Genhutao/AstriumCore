@@ -110,6 +110,11 @@ public final class Groups {
         for (String name : new String[]{"barnacle", "crab", "glare", "iceologer", "illusioner", "mauler", "moobloom",
                 "penguin", "rascal", "tuff_golem", "wildfire"}) {
             var type = (class_1299)class_7923.field_41177.method_17966(key(name)).orElseThrow();
+            var egg = (class_1826)class_7923.field_41178.method_17966(key(name + "_spawn_egg")).orElseThrow();
+            var stack = new class_1799(egg);
+            require(egg.method_8015(stack) == type && egg.method_8018(stack, type) && egg == class_1826.method_8019(type)
+                    && egg.method_57347().method_58694(class_9334.field_54199).equals(key(name + "_spawn_egg"))
+                    && stack.method_7914() == 64, "egg registration or prototype " + name);
             var a = class_5135.method_26873(type);
             require(a != null && class_5135.method_26875(type) && suppliers.add(a) && a.method_26862(class_5134.field_23716) > 0,
                     "missing registered supplier " + name);
@@ -120,6 +125,11 @@ public final class Groups {
         }
         var ice = (class_1299)class_7923.field_41177.method_17966(key("ice_chunk")).orElseThrow();
         require(!class_5135.method_26875(ice) && class_5135.field_23730.size() == 103, "nonliving chunk or vanilla suppliers");
+        require(class_1826.method_8019(ice) == null && class_1826.field_8914.size() == 98
+                && class_1826.method_8019(class_1299.field_6093) == class_1802.field_8493, "egg baseline");
+        require(com.faboslav.friendsandfoes.common.mixin.SpawnEggItemAccessor.friendsandfoes$getSpawnEggs()
+                == class_1826.getField_8914(), "original BY_ID accessor");
+        System.out.println("[spawn-groups] eggs=87+11 accessor=live ice=absent");
         var map = new class_5131(class_5135.method_26873(class_1299.field_6097));
         var effect = (class_1291)class_7923.field_41174.method_17966(key("reach")).orElseThrow();
         var range = class_5134.field_47758;
@@ -131,6 +141,28 @@ public final class Groups {
         effect.method_5562(map);
         require(map.method_26852(range) == 4.5 && map.method_45329(range).method_6195().isEmpty(), "restored reach");
         System.out.println("[spawn-groups] attributes=92+11 crab=23 ice=0 reach=4.5/5.5/6.5/4.5");
+    }
+    static void beaconAndGifts() throws Exception {
+        var reach = (class_6880)class_7923.field_41174.method_10223(key("reach")).orElseThrow();
+        var tiers = class_2580.field_11801;
+        var valid = class_2580.field_11798;
+        require(tiers == class_2580.getField_11801() && tiers.equals(java.util.List.of(
+                java.util.List.of(class_1294.field_5904, class_1294.field_5917, reach),
+                java.util.List.of(class_1294.field_5907, class_1294.field_5913),
+                java.util.List.of(class_1294.field_5910), java.util.List.of(class_1294.field_5924))), "beacon tiers");
+        require(valid == class_2580.getField_11798() && valid.size() == 7 && class_2580.method_53251(reach) == reach
+                && class_2580.method_53251((class_6880)class_7923.field_41174.method_10223(key("glide")).orElseThrow()) == null,
+                "beacon whitelist");
+        // Reflection exercises the interface's own bytecode, not just rewritten invokestatic callers.
+        var mixins = "com.faboslav.friendsandfoes.common.mixin.";
+        require(Class.forName(mixins + "BeaconBlockEntityAccessor").getMethod("friendsandfoes$getValidEffects").invoke(null) == valid
+                && Class.forName(mixins + "SpawnEggItemAccessor").getMethod("friendsandfoes$getSpawnEggs").invoke(null) == class_1826.field_8914,
+                "static bridge bodies");
+        var gifts = class_4243.field_18984;
+        var loot = (class_5321)gifts.get(class_5321.method_29179(class_7924.field_41234, key("beekeeper")));
+        require(gifts == class_4243.getField_18984() && gifts.size() == 14 && gifts.get(class_3852.field_17056) == class_39.field_19066
+                && loot != null && loot.method_29177().equals(key("gameplay/hero_of_the_village/beekeeper_gift")), "beekeeper gift");
+        System.out.println("[spawn-groups] beacon=3/2/1/1 valid=7 gifts=13+1");
     }
     static void profession() {
         var job = (class_3852)class_7923.field_41195.method_17966(key("beekeeper")).orElseThrow();
@@ -168,6 +200,7 @@ public final class Groups {
         hives();
         effects();
         profession();
+        beaconAndGifts();
         attributes();
         groups[8] = null;
         require(class_1311.values()[8] != null && codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(10)).error().isPresent()
@@ -232,6 +265,9 @@ def main():
             or failed - {'friendsandfoes'} or not re.search(r'^\[mod\] summary .* jar-errors=0 ', text, re.M)
             or '[spawn-groups] effects=3 potions=6 reach=1/2 seconds=180/180' not in text
             or '[spawn-groups] attributes=92+11 crab=23 ice=0 reach=4.5/5.5/6.5/4.5' not in text
+            or '[spawn-groups] beacon=3/2/1/1 valid=7 gifts=13+1' not in text
+            or 'transform net/minecraft/class_1826 <- com.faboslav.friendsandfoes.common.mixin.SpawnEggItemAccessor' not in text
+            or '[spawn-groups] eggs=87+11 accessor=live ice=absent' not in text
             or '[spawn-groups] profession=beekeeper requested=honeycomb secondary=0' not in text
             or not 0 <= entry < observed < text.find('[mod] init id=groups-check ')
             or (root and 'crab=12 indexed=264' not in text)

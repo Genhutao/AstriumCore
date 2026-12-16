@@ -560,6 +560,13 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     fieldType.getMethod("shadowBlockIndex", int.class).invoke(block, idx);
                     if (fireBlocks != null) fireBlocks[idx] = block;
                     value = block;
+                } else if ("spawn_egg".equals(kind)) {
+                    int split = named.indexOf('|');
+                    ClassLoader loader = defined.getClassLoader();
+                    Class<?> entities = Class.forName("net.minecraft.class_1299", true, loader);
+                    Object type = entities.getField(named.substring(split + 1)).get(null);
+                    value = Class.forName("net.minecraft.ShadowEggs", true, loader)
+                            .getMethod("vanilla", String.class, entities).invoke(null, named.substring(0, split), type);
                 } else if ("shell".equals(kind)) {
                     final Class<?> shellCls = Class.forName(named, true, defined.getClassLoader());
                     if (shellCls.isInterface()
@@ -761,7 +768,7 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     }
                 }
             } catch (Throwable failure) {
-                if ("sound".equals(kind) || "sound_ref".equals(kind) || "ranged_attribute".equals(kind)
+                if ("spawn_egg".equals(kind) || "sound".equals(kind) || "sound_ref".equals(kind) || "ranged_attribute".equals(kind)
                         || "game_event".equals(kind) || "component_type".equals(kind) || "common_components".equals(kind)
                         || "loot_location".equals(kind) || "loot_dye".equals(kind) || "profession_key".equals(kind)) {
                     throw new MixinException("Cannot seed " + internalName + "." + fieldName + " from " + named, failure);

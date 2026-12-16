@@ -153,6 +153,35 @@ def vanilla_values(tiny_path, jar_path):
                 seq.append((op, None))
 
     with zipfile.ZipFile(jar_path) as jar:
+        # Items.<clinit> calls registerSpawnEgg(EntityType) for each real egg. Validate
+        # both owners and names; do not invent an egg for every entity in the registry.
+        items = owners['net/minecraft/class_1802']
+        entities = owners['net/minecraft/class_1299']
+        item_class = parse_class(jar.read(items + '.class'))
+        cp = item_class['cp']
+        (body,) = (body for name, _, _, body in item_class['methods'] if name == '<clinit>')
+        code = parse_code(body)
+        egg_sig = '(L' + entities + ';)L' + owners['net/minecraft/class_1792'] + ';'
+        (register,) = (p[3] for line in pathlib.Path(tiny_path).read_text(encoding='utf-8').splitlines()
+                       if len(p := line.split('\t')) == 6 and p[1] == 'm' and p[2] == egg_sig
+                       and p[5] == 'registerSpawnEgg')
+        names = {(owner, off): named for owner in (items, entities) for _, off, _, named in fields[owner]}
+        pc, prev, prev2 = 0, None, None
+        while pc < len(code):
+            op = code[pc]
+            member = cp_member(cp, int.from_bytes(code[pc+1:pc+3], 'big')) if op in (0xb2, 0xb3, 0xb8) else None
+            if prev == (0xb8, (items + '.' + register, egg_sig)):
+                if not prev2 or prev2[0] != 0xb2 or op != 0xb3:
+                    raise ValueError('unexpected spawn egg registration instruction sequence')
+                source = tuple(prev2[1][0].split('.'))
+                target = tuple(member[0].split('.'))
+                if (source[0] != entities or target[0] != items or names[target] != names[source] + '_SPAWN_EGG'
+                        or prev2[1][1] != 'L' + entities + ';' or member[1] != egg_sig.split(')')[1]):
+                    raise ValueError(f'unexpected spawn egg binding: {source} -> {target}')
+                yield classes[items], mapped[target], 'spawn_egg', names[target].lower() + '|' + mapped[source]
+            prev2, prev = prev, (op, member)
+            pc += insn_len(code, pc)
+
         # The loot paths include subdirectories and cannot be inferred from constant
         # names. Both dye maps register 16 additional keys in the same live set.
         key_type = 'L' + owners['net/minecraft/class_5321'] + ';'
@@ -316,12 +345,14 @@ def main() -> int:
         rows = [r for r in rows if r[2] not in ('holder', 'holder_sound')]
         registrations = list(vanilla_values(tiny_path, sys.argv[3]))
         for kinds, expected in ((('sound', 'sound_ref'), 1788), (('ranged_attribute',), 35),
-                                (('game_event',), 60), (('component_type',), 104),
+                                (('game_event',), 60), (('component_type',), 104), (('spawn_egg',), 87),
                                 (('profession_key',), 15), (('loot_location',), 117), (('loot_dye',), 2)):
             group = [(field, data.split('|')[0]) for _, field, kind, data in registrations if kind in kinds]
             if (len(group) != expected or len({f for f, _ in group}) != expected
                     or len({path for _, path in group}) != expected):
                 raise ValueError(f'incomplete or duplicate 1.21.11 {kinds} registrations: {len(group)}')
+        eggs = {(owner, field) for owner, field, kind, _ in registrations if kind == 'spawn_egg'}
+        rows = [r for r in rows if r[:2] not in eggs]
         rows.extend(registrations)
         # Only after all component type fields are bound: COMMON_ITEM_COMPONENTS
         # refers to ten of them and uses the default values of their value classes.

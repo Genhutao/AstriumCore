@@ -1273,7 +1273,7 @@ net/minecraft/world/item/Item$Properties#useCooldown:(F)Lnet/minecraft/world/ite
 net/minecraft/world/item/Item$Properties#stacksTo:(I)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50071, arg0)
 net/minecraft/world/item/Item$Properties#jukeboxPlayable:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#repairable:(Lnet/minecraft/tags/TagKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#spawnEgg:(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#spawnEgg:(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_49609, net.minecraft.class_11580.method_72535(arg0, new net.minecraft.class_2487()))
 net/minecraft/world/item/Item$Properties#equippable:(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#food:(Lnet/minecraft/world/food/FoodProperties;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50075, arg0).method_57349(net.minecraft.class_9334.field_53964, net.minecraft.class_10128.field_53779)
 net/minecraft/world/item/Item$Properties#food:(Lnet/minecraft/world/food/FoodProperties;Lnet/minecraft/world/item/component/Consumable;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50075, arg0).method_57349(net.minecraft.class_9334.field_53964, arg1)
@@ -2339,3 +2339,24 @@ net/minecraft/world/entity/ai/attributes/AttributeMap#assignBaseValues:(Lnet/min
 net/minecraft/world/entity/ai/attributes/AttributeMap#assignPermanentModifiers:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;)V	java_native	stmts:net.minecraft.ShadowAttributes.assign(this, arg0, (dest, source) -> dest.method_61434(source.method_61435()));
 net/minecraft/world/effect/MobEffect#removeAttributeModifiers:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;)V	java_native	stmts:net.minecraft.ShadowAttributes.effect(this, arg0, 0, false);
 net/minecraft/world/effect/MobEffect#addAttributeModifiers:(Lnet/minecraft/world/entity/ai/attributes/AttributeMap;I)V	java_native	stmts:net.minecraft.ShadowAttributes.effect(this, arg0, arg1, true);
+
+# Spawn egg prototypes and stack overrides. Entity/world operations remain separate.
+net/minecraft/world/item/SpawnEggItem#byId:(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/item/SpawnEggItem;	java_native	expr:(net.minecraft.class_1826)net.minecraft.ShadowEggs.registered().get(arg0)
+net/minecraft/world/item/SpawnEggItem#eggs:()Ljava/lang/Iterable;	java_native	expr:com.google.common.collect.Iterables.unmodifiableIterable(net.minecraft.ShadowEggs.registered().values())
+net/minecraft/world/item/SpawnEggItem#getType:(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/entity/EntityType;	java_native	expr:net.minecraft.ShadowEggs.type(arg0)
+net/minecraft/world/item/SpawnEggItem#spawnsEntity:(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/EntityType;)Z	java_native	expr:java.util.Objects.equals(this.method_8015(arg0), arg1)
+net/minecraft/world/item/SpawnEggItem#requiredFeatures:()Lnet/minecraft/world/flag/FeatureFlagSet;	java_native	expr:net.minecraft.ShadowEggs.features(this)
+net/minecraft/world/entity/EntityType#requiredFeatures:()Lnet/minecraft/world/flag/FeatureFlagSet;	java_native	expr:this.field_40115
+net/minecraft/world/item/component/TypedEntityData#of:(Ljava/lang/Object;Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/item/component/TypedEntityData;	java_native	expr:new net.minecraft.class_11580(arg0, arg1)
+net/minecraft/world/item/component/TypedEntityData#type:()Ljava/lang/Object;	java_native	expr:this.field_61362
+net/minecraft/world/item/component/TypedEntityData#contains:(Ljava/lang/String;)Z	java_native	expr:this.field_61363.method_10545(arg0)
+net/minecraft/world/item/component/TypedEntityData#stripId:(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/nbt/CompoundTag;	java_native	expr:net.minecraft.ShadowEggs.stripId(arg0)
+net/minecraft/world/item/component/TypedEntityData#getUnsafe:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:this.field_61363
+net/minecraft/world/item/component/TypedEntityData#tag:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:this.field_61363
+net/minecraft/world/item/component/TypedEntityData#copyTagWithoutId:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:this.field_61363.method_10553()
+net/minecraft/world/item/component/TypedEntityData#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 == this || arg0 instanceof net.minecraft.class_11580 that && this.field_61362 == that.field_61362 && this.field_61363.equals(that.field_61363)
+net/minecraft/world/item/component/TypedEntityData#hashCode:()I	java_native	expr:31 * this.field_61362.hashCode() + this.field_61363.hashCode()
+net/minecraft/nbt/CompoundTag#copy:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:net.minecraft.ShadowEggs.copy(this)
+net/minecraft/nbt/CompoundTag#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || arg0 instanceof net.minecraft.class_2487 that && net.minecraft.ShadowEggs.values(this).equals(net.minecraft.ShadowEggs.values(that))
+net/minecraft/nbt/CompoundTag#hashCode:()I	java_native	expr:net.minecraft.ShadowEggs.values(this).hashCode()
+net/minecraft/world/level/block/entity/BeaconBlockEntity#filterEffect:(Lnet/minecraft/core/Holder;)Lnet/minecraft/core/Holder;	java_native	expr:arg0 != null && net.minecraft.class_2580.field_11798.contains(arg0) ? arg0 : null

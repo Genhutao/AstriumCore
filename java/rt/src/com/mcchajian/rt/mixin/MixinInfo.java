@@ -285,16 +285,18 @@ public final class MixinInfo {
         private final String methodDesc;
         private final boolean isStatic;
         private final boolean isInvoker;
+        private final boolean mutable;
         private final String memberName;
         private final String rawValue;
         private volatile Object resolved;
 
         AccessorSpec(String methodName, String methodDesc, boolean isStatic, boolean isInvoker,
-                     String rawValue, String memberName) {
+                     boolean mutable, String rawValue, String memberName) {
             this.methodName = methodName;
             this.methodDesc = methodDesc;
             this.isStatic = isStatic;
             this.isInvoker = isInvoker;
+            this.mutable = mutable;
             this.rawValue = rawValue == null ? "" : rawValue;
             this.memberName = memberName;
         }
@@ -324,6 +326,8 @@ public final class MixinInfo {
         public String rawValue() {
             return rawValue;
         }
+
+        boolean mutable() { return mutable; }
 
         Object resolved() {
             return resolved;

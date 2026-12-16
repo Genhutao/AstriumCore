@@ -1151,6 +1151,82 @@ public final class ShadowValuesProbe {
         }
     }
 
+    private static void beaconAndGifts() {
+        var tiers = List.of(List.of(class_1294.field_5904, class_1294.field_5917),
+                List.of(class_1294.field_5907, class_1294.field_5913), List.of(class_1294.field_5910), List.of(class_1294.field_5924));
+        require(tiers.equals(class_2580.field_11801) && class_2580.getField_11801() == class_2580.field_11801
+                && class_2580.getField_11798() == class_2580.field_11798 && class_2580.field_11798.size() == 6,
+                "beacon tier order and mirrors");
+        for (var tier : tiers) for (var effect : tier) require(class_2580.method_53251(effect) == effect, "beacon whitelist");
+        require(class_2580.method_53251(class_1294.field_5909) == null && class_2580.method_53251(null) == null, "beacon rejection");
+        rejects(UnsupportedOperationException.class, () -> class_2580.field_11801.clear());
+        var gifts = class_4243.field_18984;
+        require(gifts == class_4243.getField_18984() && gifts.size() == 13 && !gifts.containsKey(class_3852.field_17051)
+                && !gifts.containsKey(class_3852.field_17062), "working professions only");
+        gifts.forEach((key, gift) -> require(((class_5321)gift).method_29177().toString().equals(
+                "minecraft:gameplay/hero_of_the_village/" + ((class_5321)key).method_29177().toString().substring(10) + "_gift"),
+                "profession/loot pairing"));
+        rejects(UnsupportedOperationException.class, gifts::clear);
+    }
+
+    private static void eggs() {
+        var eggs = class_1826.method_8017();
+        var index = class_1826.field_8914;
+        require(index instanceof java.util.IdentityHashMap && index == class_1826.getField_8914()
+                && index.size() == 87 && !index.containsKey(null), "vanilla egg table");
+        require(class_1826.method_8019(class_1299.field_6093) == class_1802.field_8493
+                && class_1826.method_8019(class_1299.field_6116) == class_1802.field_40865
+                && class_1826.method_8019(class_1299.field_6050) == class_1802.field_8093
+                && class_1826.method_8019(class_1299.field_6085) == class_1802.field_8433
+                && class_1826.method_8019(null) == null && class_1826.method_8019(class_1299.field_6097) == null,
+                "vanilla and unregistered types");
+        var unique = new java.util.HashSet<>();
+        for (Object value : eggs) {
+            var egg = (class_1826) value;
+            var stack = new class_1799(egg);
+            var type = egg.method_8015(stack);
+            var data = (class_11580)stack.method_58694(class_9334.field_49609);
+            require(unique.add(type) && egg.method_8018(stack, type) && egg == class_1826.method_8019(type)
+                    && type == data.getField_61362() && data.method_72539() == data.getField_61363()
+                    && data.method_72539().method_33133() && stack.method_7914() == 64, "typed egg");
+        }
+        require(unique.size() == 87, "all vanilla eggs");
+        var it = eggs.iterator();
+        it.next(); rejects(UnsupportedOperationException.class, it::remove);
+        var tag = new class_2487();
+        var nested = new class_2487();
+        nested.method_10582("id", "outer-only");
+        tag.method_10566("nested", nested);
+        tag.method_10582("id", "ignored");
+        var pig = class_1299.field_6093;
+        var data = class_11580.method_72535(pig, tag);
+        var copy = data.method_72540();
+        require(tag.method_10545("id") && !data.method_72536("id") && data.method_72536("nested")
+                && data.method_72539() != tag && data.method_72539() != copy && data.method_72539().equals(copy)
+                && data.hashCode() == 31 * pig.hashCode() + copy.hashCode(), "outer id stripped, deep copy");
+        var nestedCopy = (class_2487)copy.method_10580("nested");
+        nestedCopy.method_10582("changed", "copy");
+        require(nestedCopy.method_10545("id") && !nested.method_10545("changed") && !data.method_72539().equals(copy)
+                && data.equals(class_11580.method_72535(pig, tag)) && !data.equals(class_11580.method_72535(class_1299.field_6085, tag)),
+                "nested tag independence and type identity");
+        var cow = (class_1826)class_1802.field_8433;
+        var stack = new class_1799(cow);
+        stack.method_57379(class_9334.field_49609, data);
+        require(cow.method_8018(stack, pig) && !cow.method_8018(stack, class_1299.field_6085)
+                && cow.method_8015(new class_1799(cow)) == class_1299.field_6085, "stack overrides do not mutate prototype");
+        stack.method_57381(class_9334.field_49609);
+        require(cow.method_8015(stack) == null && cow.method_8018(stack, null), "removed entity data");
+        var noType = new class_1826(new class_1792.class_1793());
+        require(noType.method_8015(new class_1799(noType)) == null && index.size() == 87, "no phantom key");
+        var type = new class_1299();
+        type.field_40115 = new class_7699();
+        var custom = new class_1826(new class_1792.class_1793().method_72499(type));
+        require(custom == class_1826.method_8019(type) && custom.method_45322() == type.field_40115
+                && com.google.common.collect.Iterables.size(eggs) == 88, "live view and feature delegation");
+        var replacement = new class_1826(new class_1792.class_1793().method_72499(type));
+        require(replacement == class_1826.method_8019(type) && index.size() == 88, "last egg for same type");
+    }
+
     private static void blockLifetime() {
         var shell = temporaryBlock(false);
         var complete = temporaryBlock(true);
@@ -1165,7 +1241,7 @@ public final class ShadowValuesProbe {
     }
 
     public static void check() throws Exception {
-        uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
+        eggs(); beaconAndGifts(); uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
         spawnGroups(); identityMaps(); trackedData(); blockProperties(); blockItems(); blockLifetime(); effects(); attributes();
         network(); properties(); records(); placement(); loot(); blockTypes(); registration();
         System.out.println("[shadow-values] PASS checks=" + checked);

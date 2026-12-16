@@ -47,11 +47,10 @@ import org.objectweb.asm.tree.VarInsnNode;
  * calls are already served by the rewritten mixin body; they are also redirected when the
  * mixin class cannot be loaded.</p>
  *
- * <p><b>Known limitation</b> (documented in docs/audits/2026-12-15-mixin-accessor.md):
- * annotation values are used verbatim. Mixin jars remapped to intermediary (Fabric API)
- * carry intermediary names (e.g. {@code field_13328}) and resolve; jars whose annotations
- * still carry named/yarn names need a refmap/tiny translation, which is not implemented
- * here — those declarations are skipped with a note.</p>
+ * <p>Accessors prefer an exact intermediary name. For non-public fields and static collections, generated
+ * intermediary classes also carry a class-retained Mojang name. Decode only that exact
+ * target's metadata, never infer a field from its type or from a partial selector. This is
+ * not a general Yarn refmap. @Mutable requires a writable static field and a matching slot setter.</p>
  */
 public final class AccessorSupport {
 
@@ -218,45 +217,28 @@ public final class AccessorSupport {
     /** Replaces AssertionError stubs in the mixin class's own accessor/invoker methods. */
     private static boolean rewriteMixinBodies(ClassNode mixin, MixinInfo info) {
         boolean changed = false;
-        String targetInternal = info.targets().isEmpty() ? null : info.targets().get(0);
-        if (targetInternal == null) {
-            return false;
-        }
         for (MixinInfo.AccessorSpec spec : info.accessors()) {
-            Object obj = spec.resolved();
-            if (!(obj instanceof Resolved)) {
-                continue; // unresolved -> skipped at target; leave stub as-is
-            }
+            if (!(spec.resolved() instanceof Resolved r) || !r.isStatic) continue;
             MethodNode method = findMethod(mixin, spec.methodName(), spec.methodDesc());
-            if (method == null || !isAssertionStub(method)) {
-                continue; // abstract (instance accessor) or a user-written real body
+            if (method == null || !isAssertionStub(method)) continue;
+            // Static references in lambdas and classes linked before resolution do not
+            // necessarily pass through rewriteCallers. Use the validated public bridge,
+            // not a direct getstatic on a potentially private member of another class.
+            method.instructions.clear();
+            method.tryCatchBlocks.clear();
+            method.localVariables = null;
+            int slot = 0;
+            for (Type arg : Type.getArgumentTypes(method.desc)) {
+                method.instructions.add(new VarInsnNode(loadOpcode(arg), slot));
+                slot += arg.getSize();
             }
-            if (!(spec.resolved() instanceof Resolved)) {
-                // Unresolved (@Accessor value is a named name without refmap/tiny translation):
-                // replace the AssertionError stub with an explicit, diagnosable failure instead
-                // of leaving "@Accessor untransformed" behind.
-                method.instructions.clear();
-                method.tryCatchBlocks.clear();
-                method.localVariables = null;
-                method.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.NEW,
-                        "java/lang/UnsupportedOperationException"));
-                method.instructions.add(new InsnNode(Opcodes.DUP));
-                method.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(
-                        "mixin " + info.mixinFqn() + "#" + spec.methodName()
-                                + " unresolved (@" + (spec.isInvoker() ? "Invoker" : "Accessor")
-                                + "(\"" + spec.rawValue() + "\") value is not an intermediary "
-                                + "name; refmap/tiny translation not implemented)"));
-                method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(
-                        Opcodes.INVOKESPECIAL, "java/lang/UnsupportedOperationException",
-                        "<init>", "(Ljava/lang/String;)V", false));
-                method.instructions.add(new InsnNode(Opcodes.ATHROW));
-                method.maxLocals = 1;
-                method.maxStack = 3;
-                method.access = (method.access & ~(Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE))
-                        | Opcodes.ACC_PUBLIC;
-                changed = true;
-                continue;
-            }
+            Type ret = Type.getReturnType(method.desc);
+            method.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, r.ownerInternal,
+                    method.name, method.desc, false));
+            method.instructions.add(new InsnNode(returnOpcode(ret)));
+            method.maxLocals = slot;
+            method.maxStack = Math.max(slot, ret.getSize());
+            changed = true;
         }
         return changed;
     }
@@ -375,7 +357,7 @@ public final class AccessorSupport {
                 }
                 int locals = (targetStatic ? 0 : 1) + argSlotCount(args);
                 return new Resolved(target.name, m.name, m.desc, targetStatic, true, false,
-                        locals, Math.max(locals, 1));
+                        locals, Math.max(locals, ret.getSize()));
             }
             throw new UnsupportedMixinFeatureException("@Invoker", location,
                     "target method " + target.name + "#" + spec.memberName() + spec.methodDesc()
@@ -397,6 +379,19 @@ public final class AccessorSupport {
                 break;
             }
         }
+        if (field == null && (getter || spec.mutable())) {
+            for (FieldNode candidate : target.fields) {
+                if (candidate.invisibleAnnotations == null) continue;
+                for (var mapping : candidate.invisibleAnnotations) {
+                    if (!"Lgen_nms/shadow/MappedName;".equals(mapping.desc) || mapping.values == null
+                            || mapping.values.size() != 2 || !"value".equals(mapping.values.get(0))
+                            || !spec.memberName().equals(mapping.values.get(1))) continue;
+                    if (field != null) throw new UnsupportedMixinFeatureException("@Accessor", location,
+                            "ambiguous mapped field " + target.name + "#" + spec.memberName());
+                    field = candidate;
+                }
+            }
+        }
         if (field == null) {
             throw new UnsupportedMixinFeatureException("@Accessor", location,
                     "target field " + target.name + "#" + spec.memberName()
@@ -415,9 +410,21 @@ public final class AccessorSupport {
                     "field type mismatch on " + target.name + "#" + field.name + ": target is "
                             + field.desc + " but accessor uses " + wanted.getDescriptor());
         }
+        if (setter && (field.access & Opcodes.ACC_FINAL) != 0) {
+            throw new UnsupportedMixinFeatureException("@Accessor", location, "cannot write a final field " + field.name);
+        }
+        if (spec.mutable()) {
+            MethodNode mirror = findMethod(target, "setField_" + field.name.substring(field.name.indexOf('_') + 1), spec.methodDesc());
+            if (!setter || !fieldStatic || !target.name.startsWith("net/minecraft/class_")
+                    || !field.name.startsWith("field_") || mirror == null || mirror.name.equals(spec.methodName())
+                    || (mirror.access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != Opcodes.ACC_STATIC) {
+                throw new UnsupportedMixinFeatureException("@Mutable", location,
+                        "no generated static setter for " + target.name + "#" + field.name);
+            }
+        }
         int locals = (fieldStatic ? 0 : 1) + argSlotCount(args);
         return new Resolved(target.name, field.name, field.desc, fieldStatic, false, setter,
-                locals, Math.max(locals, 1));
+                locals, Math.max(locals, ret.getSize()));
     }
 
     private static int argSlotCount(Type[] args) {
@@ -453,6 +460,13 @@ public final class AccessorSupport {
                 code.add(new VarInsnNode(Opcodes.ALOAD, 0));
             }
             code.add(new VarInsnNode(loadOpcode(args[0]), r.isStatic ? 0 : 1));
+            if (spec.mutable()) {
+                // Generated fields are already widened and non-final. Publish to the slot
+                // before the plain field, just as both representations were initialized.
+                code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, r.ownerInternal,
+                        "setField_" + r.memberName.substring("field_".length()), spec.methodDesc(), false));
+                code.add(new VarInsnNode(loadOpcode(args[0]), 0));
+            }
             code.add(new FieldInsnNode(r.isStatic ? Opcodes.PUTSTATIC : Opcodes.PUTFIELD,
                     r.ownerInternal, r.memberName, r.memberDesc));
             code.add(new InsnNode(Opcodes.RETURN));
@@ -515,16 +529,21 @@ public final class AccessorSupport {
 
     /** True when the method body is the Sponge "untransformed @Accessor" AssertionError stub. */
     static boolean isAssertionStub(MethodNode method) {
-        for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
-             insn = insn.getNext()) {
-            if (insn instanceof TypeInsnNode) {
-                String desc = ((TypeInsnNode) insn).desc;
-                if (desc != null && desc.endsWith("AssertionError")) {
-                    return true;
-                }
-            }
+        // Do not replace real code that happens to contain an assertion on one branch.
+        int step = 0;
+        for (AbstractInsnNode insn : method.instructions) {
+            int op = insn.getOpcode();
+            if (op < 0) continue;
+            if (step == 0 && op == Opcodes.NEW && insn instanceof TypeInsnNode t
+                    && "java/lang/AssertionError".equals(t.desc)) step = 1;
+            else if (step == 1 && op == Opcodes.DUP) step = 2;
+            else if (step == 2 && op == Opcodes.LDC) step = 3;
+            else if ((step == 2 || step == 3) && op == Opcodes.INVOKESPECIAL && insn instanceof MethodInsnNode m
+                    && "java/lang/AssertionError".equals(m.owner) && "<init>".equals(m.name)) step = 4;
+            else if (step == 4 && op == Opcodes.ATHROW) step = 5;
+            else return false;
         }
-        return false;
+        return step == 5;
     }
 
     /** Derives a member name from the method name when the annotation value is empty. */

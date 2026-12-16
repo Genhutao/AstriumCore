@@ -3462,6 +3462,9 @@ public final class ShadowGenerator {
                         }
                         case "net/minecraft/class_9329" -> sb.append(pad).append("        setField_49598(this.field_49598 = java.util.List.copyOf(arg0));\n");
                         case "net/minecraft/class_4481" -> sb.append(pad).append("        ShadowBlockItems.hive(this, null);\n");
+                        case "net/minecraft/class_1826" -> sb.append(pad).append("        ShadowEggs.init(this, arg0);\n");
+                        case "net/minecraft/class_11580" -> sb.append(pad).append("        setField_61362(arg0); setField_61363(this.field_61363 = ShadowEggs.stripId(arg1));\n");
+                        case "net/minecraft/class_2487" -> sb.append(pad).append("        setField_11515(this.field_11515);\n");
                         case "net/minecraft/class_1324", "net/minecraft/class_5131" -> sb.append(pad).append("        ShadowAttributes.init(this);\n");
                         case "net/minecraft/class_5132" -> sb.append(pad).append("        setField_23713(this.field_23713);\n");
                         case "net/minecraft/class_1291", "net/minecraft/class_1289" -> {
@@ -3792,6 +3795,14 @@ public final class ShadowGenerator {
                 stats.fields++;
                 continue;
             }
+            // Keep the original non-public or static reference member name in the class file only. ASM can resolve
+            // a named @Accessor without keeping a second mapping table or a second field alive.
+            if (emitHierarchy && fname.startsWith("field_") && f.primaryName() != null
+                    && !fname.equals(f.primaryName()) && f.primaryName().equals(sanitizeIdent(f.primaryName()))
+                    && f.access >= 0 && ((f.access & ClassFileIndex.ACC_PUBLIC) == 0
+                        || (f.isStatic && type.startsWith("java.util.")))) {
+                sb.append(pad).append("    @gen_nms.shadow.MappedName(\"").append(f.primaryName()).append("\")\n");
+            }
             // Fabric mods compiled against intermediary bytecode access mapped fields directly
             // (`getstatic`/`putstatic`/`getfield`/`putfield` on `field_*`); emitting them
             // `private` makes the JVM throw IllegalAccessError.  Widen every mapped field to
@@ -3853,6 +3864,26 @@ public final class ShadowGenerator {
             if (slots != null) for (String suffix : slots.split(" ")) {
                 sb.append(pad).append("    static { setField_").append(suffix).append("(field_").append(suffix).append("); }\n");
             }
+        }
+        if (emitHierarchy && "net/minecraft/class_2580".equals(targetName)) {
+            sb.append(pad).append("    static {\n");
+            sb.append(pad).append("        var tiers = java.util.List.of(java.util.List.of(class_1294.field_5904, class_1294.field_5917), java.util.List.of(class_1294.field_5907, class_1294.field_5913), java.util.List.of(class_1294.field_5910), java.util.List.of(class_1294.field_5924));\n");
+            sb.append(pad).append("        setField_11801(field_11801 = tiers);\n");
+            sb.append(pad).append("        setField_11798(field_11798 = tiers.stream().flatMap(java.util.Collection::stream).collect(java.util.stream.Collectors.toSet()));\n");
+            sb.append(pad).append("    }\n");
+        }
+        if (emitHierarchy && "net/minecraft/class_4243".equals(targetName)) {
+            // GiveGiftToHero.GIFTS: the 13 working professions, not NONE or NITWIT.
+            sb.append(pad).append("    static { setField_18984(field_18984 = com.google.common.collect.ImmutableMap.builder()\n");
+            int gift = 19062;
+            for (int profession : new int[]{17052,17053,17054,17055,17056,17057,17058,17059,17060,17061,17063,17064,17065}) {
+                sb.append(pad).append("        .put(class_3852.field_").append(profession)
+                        .append(", class_39.field_").append(gift++).append(")\n");
+            }
+            sb.append(pad).append("        .build()); }\n");
+        }
+        if (emitHierarchy && "net/minecraft/class_1826".equals(targetName)) {
+            sb.append(pad).append("    static { setField_8914(field_8914 = new java.util.IdentityHashMap<>()); }\n");
         }
         if (emitHierarchy && "net/minecraft/class_5135".equals(targetName)) {
             // Fabric's mutable identity map must start with the server's actual 92 suppliers.
@@ -4543,6 +4574,10 @@ public final class ShadowGenerator {
             LayoutModel layout, long dispatchFingerprint) throws IOException {
         Path dir = root.resolve(SHADOW_PKG_DIR);
         Files.createDirectories(dir);
+        Files.writeString(dir.resolve("MappedName.java"), "package " + SHADOW_PKG + ";\n"
+                + "@java.lang.annotation.Target(java.lang.annotation.ElementType.FIELD)\n"
+                + "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.CLASS)\n"
+                + "public @interface MappedName { String value(); }\n", StandardCharsets.UTF_8);
         Files.write(dir.resolve("ShadowMemory.java"),
                 shadowMemorySource(layout.staticBytes).getBytes(StandardCharsets.UTF_8));
         Files.write(dir.resolve("ShadowBase.java"),

@@ -193,6 +193,7 @@ public final class MixinScanner {
                 private Collector shadow;
                 private Collector accessor;
                 private Collector invoker;
+                private boolean mutable;
 
                 @Override
                 public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
@@ -209,6 +210,10 @@ public final class MixinScanner {
                     if (DESC_SHADOW.equals(annotationDesc) || SPONGE_SHADOW.equals(annotationDesc)) {
                         shadow = new Collector();
                         return shadow;
+                    }
+                    if ((SPONGE_PKG + "Mutable;").equals(annotationDesc)) {
+                        mutable = true;
+                        return null;
                     }
                     if (DESC_ACCESSOR.equals(annotationDesc)
                             || SPONGE_ACCESSOR.equals(annotationDesc)) {
@@ -262,17 +267,24 @@ public final class MixinScanner {
                         modifyVariables.add(buildModifyVariable(name, descriptor,
                                 modifyVariable.values(), location));
                     }
+                    if (mutable && (accessor == null || invoker != null || shadow != null
+                            || inject != null || modifyVariable != null || (access & Opcodes.ACC_STATIC) == 0
+                            || Type.getArgumentTypes(descriptor).length != 1
+                            || Type.getReturnType(descriptor).getSort() != Type.VOID)) {
+                        throw new UnsupportedMixinFeatureException("@Mutable", location,
+                                "only static accessor setters with a generated slot mirror are supported");
+                    }
                     if (accessor != null && invoker != null) {
                         throw new UnsupportedMixinFeatureException("@Accessor + @Invoker", location,
                                 "a method cannot be both an accessor and an invoker");
                     }
                     if (accessor != null) {
                         accessors.add(buildAccessor(name, descriptor, access, accessor.values(),
-                                false, location));
+                                false, mutable, location));
                     }
                     if (invoker != null) {
                         accessors.add(buildAccessor(name, descriptor, access, invoker.values(),
-                                true, location));
+                                true, false, location));
                     }
                 }
             };
@@ -363,7 +375,7 @@ public final class MixinScanner {
         }
 
         private MixinInfo.AccessorSpec buildAccessor(String methodName, String methodDesc, int access,
-                                                     Map<String, Object> values, boolean invoker,
+                                                     Map<String, Object> values, boolean invoker, boolean mutable,
                                                      String location) {
             Object raw = values.get("value");
             if (raw != null && !(raw instanceof String)) {
@@ -391,7 +403,7 @@ public final class MixinScanner {
             }
             boolean getter = !invoker && args.length == 0;
             String member = AccessorSupport.deriveMemberName(value, methodName, invoker, getter);
-            return new MixinInfo.AccessorSpec(methodName, methodDesc, isStatic, invoker, value, member);
+            return new MixinInfo.AccessorSpec(methodName, methodDesc, isStatic, invoker, mutable, value, member);
         }
 
         private String singleAt(Object value, boolean headOnly, String what, String location) {
