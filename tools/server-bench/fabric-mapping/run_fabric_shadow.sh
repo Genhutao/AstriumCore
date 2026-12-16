@@ -153,6 +153,8 @@ else
     echo "TREE-JAVAC: FAIL" >&2
     exit 1
   fi
+  "$PY" -B "$(winpath "$ROOT/tools/codegen/gen-nms/netty_buffers.py")" "$(winpath "$MERGED_TINY")" \
+    "$(winpath "$SERVER_JAR")" "$(winpath "$STAGE")" --libraries "$(winpath "$LIB_DIR")"
   mv "$STAGE" "$OUT_ROOT/classes-real-intermediary"
   echo "TREE-JAVAC: OK ($(find "$OUT_ROOT/classes-real-intermediary" -name '*.class' | wc -l | tr -d ' ') classes)"
 fi
