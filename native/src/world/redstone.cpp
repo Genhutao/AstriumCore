@@ -21,6 +21,7 @@
 // ============================================================================
 #include "redstone.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string_view>
 
 #include <algorithm>
 
@@ -294,6 +296,8 @@ struct World {
     uint32_t powered_block = 0;  // redstone_block（PoweredBlock）
     RepeaterDesc repeater;
     ComparatorDesc comparator;
+    bool comparator_insulator[kMetaBlocks] = {};  // FULL 支撑面但原版禁止隔块读取
+    int64_t pump_tick = 0;
     ObserverDesc observer;
     PistonDesc piston;
     PistonDesc sticky_piston;
@@ -319,6 +323,14 @@ struct World {
 };
 
 World g;
+
+// 只在安装期按注册表生成；比较器读数不是红石电源，不加入 g.sources。
+// store 的状态域是 u16；-1 表示无状态读数，0 仍须覆盖普通红石输入。
+std::array<int8_t, UINT16_MAX + 1u> g_state_analog;
+
+int state_analog_signal(uint32_t state) {
+    return state < g_state_analog.size() ? g_state_analog[state] : -1;
+}
 
 // ---------------------------------------------------------------------------
 // round2 模块内静态表（只在 tick 线程访问；实体表由 set_entities 写、tick 读）
@@ -1330,6 +1342,16 @@ int diode_alternate_signal(mc_chunk_store* store, int64_t x, int64_t y, int64_t 
     return best;
 }
 
+int analog_signal(mc_chunk_store* store, int x, int y, int z, uint32_t state) {
+    const int signal = state_analog_signal(state);
+    return signal >= 0 ? signal : container_analog_signal(store, x, y, z, state);
+}
+
+bool comparator_conductor(uint32_t state) {
+    const uint32_t block = block_of(state);
+    return !(block < kMetaBlocks && g.comparator_insulator[block]) && is_conductor_state(state);
+}
+
 // 比较器输入（ComparatorBlock.getInputSignal）：先普通输入；back 方块的 analog 输出优先；
 // back 为导体且普通输入 <15 时，再取 back 后方一格（第 2 格）的 analog 输出（物品展示框未接）。
 int comparator_input_signal(mc_chunk_store* store, int64_t x, int64_t y, int64_t z,
@@ -1338,14 +1360,14 @@ int comparator_input_signal(mc_chunk_store* store, int64_t x, int64_t y, int64_t
     int i = diode_input_signal(store, x, y, z, facing);
     const int64_t bx = x + kDx[facing], by = y + kDy[facing], bz = z + kDz[facing];
     const uint32_t bs = get_state(store, bx, by, bz);
-    const int analog = container_analog_signal(store, static_cast<int>(bx), static_cast<int>(by),
-                                               static_cast<int>(bz), bs);
+    const int analog = analog_signal(store, static_cast<int>(bx), static_cast<int>(by),
+                                     static_cast<int>(bz), bs);
     if (analog >= 0) return analog;
-    if (i < 15 && is_conductor_state(bs)) {
+    if (i < 15 && comparator_conductor(bs)) {
         const int64_t cx = bx + kDx[facing], cy = by + kDy[facing], cz = bz + kDz[facing];
         const uint32_t cs = get_state(store, cx, cy, cz);
-        const int analog2 = container_analog_signal(store, static_cast<int>(cx), static_cast<int>(cy),
-                                                    static_cast<int>(cz), cs);
+        const int analog2 = analog_signal(store, static_cast<int>(cx), static_cast<int>(cy),
+                                          static_cast<int>(cz), cs);
         if (analog2 >= 0) i = analog2;
     }
     return i;
@@ -3218,6 +3240,69 @@ bool roundtrip_ok(const PropLayout& l) {
     return true;
 }
 
+// 1.21.11 各 Block.getAnalogOutputSignal。按属性名和值名建表，不假设 level 从 0
+// 起算，也不把 facing、waterlogged、powered 等无关属性混入读数。
+bool init_state_analog() {
+    g_state_analog.fill(-1);
+    for (uint32_t b = 0; b < mc_reg_block_count(); ++b) {
+        const char* raw = mc_reg_block_name(b);
+        if (raw == nullptr) return false;
+        const std::string_view name(raw);
+        // Blocks.java 的 isRedstoneConductor(Blocks::never) 优先于默认态 FULL 近似。
+        if (b < kMetaBlocks) {
+            g.comparator_insulator[b] = name == "glass" || name.ends_with("_glass") ||
+                name.ends_with("_leaves") || name == "ice" || name == "frosted_ice" ||
+                name == "glowstone" || name == "sea_lantern" || name == "beacon" ||
+                name == "observer" || name.ends_with("copper_grate") || name.ends_with("copper_bulb");
+        }
+        const char* property = nullptr;
+        int constant = -1;
+        if (name == "cauldron") constant = 0;
+        else if (name == "lava_cauldron") constant = 3;
+        else if (name.ends_with("candle_cake")) constant = 14;
+        else if (name == "water_cauldron" || name == "powder_snow_cauldron" || name == "composter") property = "level";
+        else if (name == "cake") property = "bites";
+        else if (name == "respawn_anchor") property = "charges";
+        else if (name == "bee_nest" || name == "beehive") property = "honey_level";
+        else if (name == "end_portal_frame") property = "eye";
+        else if (name.ends_with("copper_bulb")) property = "lit";
+        else if (name.ends_with("copper_golem_statue")) property = "copper_golem_pose";
+        else continue;
+
+        const uint32_t first = mc_reg_block_min_state(b), last = mc_reg_block_max_state(b);
+        if (first > last || last >= g_state_analog.size()) return false;
+        if (property == nullptr) {
+            std::fill_n(g_state_analog.data() + first, last - first + 1u, static_cast<int8_t>(constant));
+            continue;
+        }
+        PropLayout layout;
+        if (layout_init(b, &layout) != 0 || !roundtrip_ok(layout)) return false;
+        const int index = prop_index(layout, property);
+        if (index < 0) return false;
+        const auto prop = static_cast<uint32_t>(index);
+        for (uint32_t state = first; state <= last; ++state) {
+            const char* label = mc_reg_prop_value_name(b, prop, digit_of(layout, prop, state));
+            if (label == nullptr) return false;
+            const std::string_view value(label);
+            int signal = -1;
+            if (value == "true" || value == "false") signal = value == "true" ? 15 : 0;
+            else if (value == "standing") signal = 1;
+            else if (value == "sitting") signal = 2;
+            else if (value == "running") signal = 3;
+            else if (value == "star") signal = 4;
+            else if (value.size() == 1 && value[0] >= '0' && value[0] <= '8') {
+                const int n = value[0] - '0';
+                if (name == "cake") signal = (7 - n) * 2;
+                else if (name == "respawn_anchor") signal = n * 15 / 4;
+                else signal = n;
+            }
+            if (signal < 0 || signal > 15) return false;
+            g_state_analog[state] = static_cast<int8_t>(signal);
+        }
+    }
+    return true;
+}
+
 bool init_wire(const char* name) {
     const int32_t b = mc_reg_find_block(name);
     if (b < 0) return false;
@@ -3597,6 +3682,8 @@ void collect_buttons(void) {
     }
 }
 
+void notify_analog_change(mc_chunk_store* store, int x, int y, int z, int64_t now);
+
 // ---------------------------------------------------------------------------
 // 世界变更通知实现（见 redstone.h）。
 //   placement_ticks=true  = 玩家/物品放置语义（vanilla setPlacedBy/getStateForPlacement）：
@@ -3609,6 +3696,11 @@ void collect_buttons(void) {
 void on_world_change_impl(int x, int y, int z, uint32_t old_state, uint32_t new_state,
                           bool placement_ticks) {
     if (!g.ready || g.store == nullptr) return;
+    // 六邻居更新到导体即停止；状态源变更或移除还要通知导体另一侧的比较器。
+    // 空闲时宿主会跳过 updates_tick，不能以过期的引擎刻为两刻延迟的起点。
+    if (state_analog_signal(old_state) != state_analog_signal(new_state)) {
+        notify_analog_change(g.store, x, y, z, std::max(g.pump_tick, current_tick64()));
+    }
     // moving_piston 被外部覆盖/已落终态：清掉遗留动画终态（动画自身落终态时已 take 过）。
     if (is_moving_piston(old_state)) anim_forget(x, y, z);
     if (placement_ticks && mc_world_updates_ready() != 0) {
@@ -3755,23 +3847,21 @@ void on_world_change_impl(int x, int y, int z, uint32_t old_state, uint32_t new_
     }
 }
 
-// 容器内容变化 → 相邻比较器排刻（tick 线程；见 redstone.h）。
-void container_notify_impl(mc_chunk_store* store, int x, int y, int z, int64_t now) {
+// Level.updateNeighbourForOutputSignal：容器内容和状态型读数共用水平四向通知。
+void notify_analog_change(mc_chunk_store* store, int x, int y, int z, int64_t now) {
     if (!g.ready || store == nullptr || mc_world_updates_ready() == 0) return;
     for (int i = 0; i < 4; ++i) {
         const int dir = kHoriz[i];
-        const int nx = x + kDx[dir], ny = y + kDy[dir], nz = z + kDz[dir];
-        const uint32_t ns = get_state(store, nx, ny, nz);
-        if (is_comparator(ns)) {
-            comparator_schedule_if_needed(store, nx, ny, nz, ns, now);
-            continue;
+        int64_t nx = static_cast<int64_t>(x) + kDx[dir];
+        int64_t nz = static_cast<int64_t>(z) + kDz[dir];
+        uint32_t ns = get_state(store, nx, y, nz);
+        if (!is_comparator(ns) && comparator_conductor(ns)) {
+            nx += kDx[dir];
+            nz += kDz[dir];
+            ns = get_state(store, nx, y, nz);
         }
-        if (is_conductor_state(ns)) {
-            const int n2x = nx + kDx[dir], n2y = ny + kDy[dir], n2z = nz + kDz[dir];
-            const uint32_t n2s = get_state(store, n2x, n2y, n2z);
-            if (is_comparator(n2s)) {
-                comparator_schedule_if_needed(store, n2x, n2y, n2z, n2s, now);
-            }
+        if (is_comparator(ns)) {  // get_state 越界返回 air，不会窄化越界坐标。
+            comparator_schedule_if_needed(store, static_cast<int>(nx), y, static_cast<int>(nz), ns, now);
         }
     }
 }
@@ -3807,7 +3897,7 @@ void container_ring_drain(int64_t now) {
     const uint32_t n = g_container_ring.tail - g_container_ring.head;
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t slot = g_container_ring.head & (kContainerRingCap - 1u);
-        container_notify_impl(g.store, g_container_ring.x[slot], g_container_ring.y[slot],
+        notify_analog_change(g.store, g_container_ring.x[slot], g_container_ring.y[slot],
                               g_container_ring.z[slot], now);
         ++g_container_ring.head;
     }
@@ -3848,7 +3938,7 @@ int mc_redstone_install(struct mc_chunk_store* store) {
         g.powered_block = static_cast<uint32_t>(b);
     }
     if (!init_repeater("repeater", &g.repeater)) return -1;
-    if (!init_comparator("comparator", &g.comparator)) return -1;
+    if (!init_comparator("comparator", &g.comparator) || !init_state_analog()) return -1;
     if (!init_observer("observer", &g.observer)) return -1;
     if (!init_piston("piston", &g.piston)) return -1;
     if (!init_piston("sticky_piston", &g.sticky_piston)) return -1;
@@ -4019,6 +4109,7 @@ int mc_redstone_interact(struct mc_chunk_store* store, int x, int y, int z, uint
 void mc_redstone_tick_pump(uint64_t tick_index) {
     if (!g.ready) return;
     const int64_t base = static_cast<int64_t>(tick_index);
+    g.pump_tick = base;
     // 容器点击 commit（连接线程登记）→ 相邻比较器排刻（due = base+2）。
     container_ring_drain(base);
     // ---- round2：压力板实体踩踏（tick 线程；实体快照 → 候选格 → 受跟踪板）----
@@ -4156,7 +4247,7 @@ void mc_redstone_on_world_change(int x, int y, int z, uint32_t old_state, uint32
 }
 
 void mc_redstone_notify_container_change(int x, int y, int z) {
-    container_notify_impl(g.store, x, y, z, current_tick64());
+    notify_analog_change(g.store, x, y, z, current_tick64());
 }
 
 void mc_redstone_queue_container_change(int x, int y, int z) {

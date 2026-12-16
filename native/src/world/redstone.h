@@ -20,8 +20,10 @@
 //    - 中继器：delay 1..4（=2/4/6/8 tick）、locked（侧向二极管输入）、定向输出、
 //      放置 tick 1、右键循环 delay、短脉冲展宽（DiodeBlock.tick 的补偿排刻）；
 //    - 比较器：compare/subtract、侧输入（非二极管：红石块/线功率/信号源强信号）、
-//      容器读数（mc::containers：chest/trapped_chest/furnace/blast_furnace/smoker，
-//      item 最大堆叠按 items.json 表；双箱/漏斗/发射器等容器未接 → 0，见遗留）、
+//      读取 mc::containers 支持的容器（物品堆叠按 items.json）及方块状态读数：
+//      各炼药锅、堆肥桶、蛋糕/蜡烛蛋糕、重生锚、蜂巢/蜂箱、末地传送门框、铜灯和
+//      铜傀儡雕像；可隔一个导体读取，读数为 0 也覆盖普通输入。仅读取已有状态，
+//      不在此实现进食、堆肥、给锚充能等改变状态的操作；
 //      2 tick 延迟、输出信号缓存（无 BlockEntity 持久化，见遗留）、右键切模式；
 //    - 观察者：朝向检测（缓存 front 状态）→ 2 tick 脉冲（2 tick 高 + 2 tick 低）；
 //    - 活塞/粘性活塞：push 12 上限、不可推方块（obsidian/crying_obsidian/respawn_anchor/
@@ -38,8 +40,7 @@
 //       活塞移动同一 tick 直接落终态（最终状态与原版一致；动画中间态没有）；
 //       被 DESTROY 的方块直接消失（不产生掉落实体/掉落物）；
 //    3. 比较器输出信号无 BlockEntity 持久化：跨重启/重载后按输入即时重算（缓存表仅在进程内）；
-//       双箱、漏斗、发射器/投掷器、酿造台、唱片机等 analog 源未接（只接 mc::containers 支持的
-//       chest/trapped_chest/furnace/blast_furnace/smoker）；物品展示框 analog 未接；
+//       双箱合并读数、唱片机、物品展示框等依赖方块实体或实体的特殊 analog 源未接；
 //    4. 方向性/状态级 face-sturdy：元数据表按**默认 state** 采样；slab/stairs/trapdoor 等
 //       状态改变时支撑面差异未逐 state 建模（完整方块/hopper/trapdoor 已按默认态精确）；
 //    5. Bukkit 事件：PlayerInteractEvent（右键红石元件）与 BlockRedstoneEvent 未派发
