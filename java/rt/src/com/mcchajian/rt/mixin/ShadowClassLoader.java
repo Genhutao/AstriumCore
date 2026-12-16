@@ -54,6 +54,24 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     /** 是否真实 Fabric intermediary 1.21.11 树（决定是否启用真实值语义改写；旧树不启用）。 */
     private volatile Boolean realIntermediaryTree;
     private volatile Map<String, Class<?>> fireTypes = Map.of();
+    private volatile RegistryEventBridge registryHooks;
+
+    public boolean needsRegistryHooks() {
+        return realIntermediaryTree() && registry.applicationsFor("net/minecraft/class_2370").stream()
+                .anyMatch(app -> "net.fabricmc.fabric.mixin.registry.sync.MappedRegistryAccessor".equals(app.mixinFqn()));
+    }
+
+    public void bindRegistryHooks(ClassLoader mods) throws ClassNotFoundException {
+        if (!needsRegistryHooks() || registryHooks != null || findLoadedClass("net.minecraft.class_2370") != null
+                || findLoadedClass("net.minecraft.class_7923") != null) {
+            throw new MixinException("unexpected or late Fabric ListenableRegistry binding");
+        }
+        registryHooks = new RegistryEventBridge(mods);
+    }
+
+    RegistryEventBridge registryHooks() {
+        return registryHooks;
+    }
     // A state received from native code carries only a state ID. Fabric's getFabric uses an
     // IdentityHashMap, so the corresponding Blocks singleton (not a new wrapper) is required.
     Object[] fireBlocks;
@@ -145,6 +163,12 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         String internalName = name.replace('.', '/');
         if (!source.has(internalName)) {
             Class<?> fabric = fireTypes.get(name);
+            // Only the two types in the woven descriptors are visible from the parent.
+            RegistryEventBridge hooks = registryHooks;
+            if (hooks != null) {
+                if (RegistryEventBridge.LISTENABLE.equals(name)) fabric = hooks.listenable;
+                if (RegistryEventBridge.EVENT.equals(name)) fabric = hooks.event;
+            }
             if (fabric != null) {
                 if (resolve) resolveClass(fabric);
                 return fabric;
@@ -196,7 +220,7 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         if (realTree && RealShadowSemantics.isTarget(internalName)) {
             ensureStaticSeedsLoaded();
             final byte[] real = RealShadowSemantics.rewrite(internalName, bytes,
-                    staticSeeds.containsKey("net/minecraft/class_9334"));
+                    staticSeeds.containsKey("net/minecraft/class_9334"), registryHooks != null);
             if (real != bytes) {
                 bytes = real;
             }

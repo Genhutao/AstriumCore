@@ -988,6 +988,18 @@ public final class ModLoader {
         // before that first defineClass; never create a second copy for the shadow namespace.
         final ShadowNamespace.Kind inter = ShadowNamespace.Kind.INTERMEDIARY;
         final ModMixinBinder binderInter = BINDERS.get(inter);
+        // Registry sync is independent of the content/fire module. The concrete registry
+        // is a preload target, so bind its real child-loader interface before finishRegistration.
+        if (binderInter != null && binderInter.shadowLoader().needsRegistryHooks()) {
+            propagateFailures();
+            if (!FAILURES.containsKey("fabric-registry-sync-v0")) {
+                try {
+                    binderInter.shadowLoader().bindRegistryHooks(sharedLoader(shared, inter));
+                } catch (IOException | ClassNotFoundException e) {
+                    throw new ModException("Fabric registry hooks binding failed: " + e, e);
+                }
+            }
+        }
         if (binderInter != null && binderInter.shadowLoader().needsFireHooks()) {
             propagateFailures();
             try {

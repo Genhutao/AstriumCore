@@ -766,6 +766,21 @@ public final class RealShadowRuntime {
         final Map<String, Object> holders = new java.util.HashMap<>();
         final Map<String, Object> registrationInfo = new java.util.HashMap<>();
         final Map<Object, Object> registrationTags = new java.util.HashMap<>();
+        RegistryEventBridge.Events events; // shared by the writable and public root handles
+
+        synchronized RegistryEventBridge.Events events(Object registry) {
+            if (events == null) {
+                // MappedRegistry can be subclassed by a mod: follow its defining parent.
+                ClassLoader owner = registry.getClass().getClassLoader();
+                while (owner != null && !(owner instanceof ShadowClassLoader)) owner = owner.getParent();
+                if (!(owner instanceof ShadowClassLoader loader) || loader.registryHooks() == null
+                        || !loader.registryHooks().listenable.isInstance(registry)) {
+                    throw new IllegalArgumentException("Unsupported registry: " + registryId);
+                }
+                events = loader.registryHooks().new Events();
+            }
+            return events;
+        }
 
         Object reference(final String id) {
             final Object value = byId.get(id);
@@ -888,8 +903,10 @@ public final class RealShadowRuntime {
         }
         if (event && data.byId.containsKey("minecraft:step")) data.defaultId = "minecraft:step";
         if (field.equals("field_41173") && data.byId.containsKey("minecraft:empty")) data.defaultId = "minecraft:empty";
-        proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[] { iface },
-                new RegistryHandler(data));
+        final RegistryEventBridge hooks = iface.getClassLoader() instanceof ShadowClassLoader loader
+                ? loader.registryHooks() : null;
+        final Class<?>[] interfaces = hooks == null ? new Class<?>[]{iface} : new Class<?>[]{iface, hooks.listenable};
+        proxy = Proxy.newProxyInstance(iface.getClassLoader(), interfaces, new RegistryHandler(data));
         REGISTRY_DATA.put(proxy, data);
         final Object prev = map.putIfAbsent(field, proxy);
         if (prev != null) {
@@ -1020,6 +1037,20 @@ public final class RealShadowRuntime {
      */
     public static Object registryRegister(final Object registry, final Object key,
                                           final Object value) {
+        return registerEntry(registry, key, value, null, false);
+    }
+
+    public static Object registryAddEvent(Object registry) {
+        return dataOf(registry).events(registry).add;
+    }
+
+    public static Object registryRemapEvent(Object registry) {
+        return dataOf(registry).events(registry).remap;
+    }
+
+    // All overloads commit in one place. Publish after the value, reverse mapping, numeric id,
+    // holder and registration info are visible. No user callback runs under the registry lock.
+    private static Object registerEntry(Object registry, Object key, Object value, Object info, boolean holder) {
         if (registry == null) {
             throw new NullPointerException("real-shadow registry: registry argument is null "
                     + "(BuiltInRegistries field was not initialized or is not a managed registry)");
@@ -1035,10 +1066,17 @@ public final class RealShadowRuntime {
             throw new NullPointerException("real-shadow registry: value is null for " + id
                     + " in " + data.registryId);
         }
+        final int rawId;
+        final Object result;
+        final RegistryEventBridge.Events events;
         synchronized (data) {
             if (data.byId.containsKey(id) || (data.rootRegistry && builtinFieldFor(id) != null)) {
                 throw new IllegalStateException("Adding duplicate key '" + id + "' for registry "
                         + data.registryId);
+            }
+            if (data.ids.containsKey(value)) {
+                throw new IllegalStateException("Adding duplicate value '" + id + "' for registry "
+                        + data.registryId + " (already registered as " + data.ids.get(value) + ")");
             }
             final Object forward = data.holders.get(id);
             if (forward != null) {
@@ -1048,10 +1086,18 @@ public final class RealShadowRuntime {
             }
             data.byId.put(id, value);
             data.ids.put(value, id);
-            data.idOf(id);
+            rawId = data.idOf(id);
+            if (info != null) data.registrationInfo.put(id, info);
+            result = holder ? data.reference(id) : value;
+            events = data.events;
+            recordContent(data, id, value);
         }
-        recordContent(data, id, value);
-        return value;
+        if (events != null) {
+            final Object location = key instanceof String ? identifierParse(id)
+                    : key.getClass().getName().equals("net.minecraft.class_5321") ? resourceKeyIdentifier(key) : key;
+            events.added(rawId, location, value);
+        }
+        return result;
     }
 
     /** Bootstrap lookups allow forward references; ordinary get() must still report absent until bound. */
@@ -1102,13 +1148,7 @@ public final class RealShadowRuntime {
 
     public static Object mappedRegister(final Object registry, final Object key, final Object value,
                                         final Object info) {
-        final RegistryData data = dataOf(registry);
-        final String id = registryIdText(key);
-        synchronized (data) {
-            registryRegister(registry, key, value);
-            if (info != null) data.registrationInfo.put(id, info);
-            return data.reference(id);
-        }
+        return registerEntry(registry, key, value, info, true);
     }
 
     public static Object registryGetHolder(final Object registry, final Object key) {
@@ -1210,6 +1250,8 @@ public final class RealShadowRuntime {
                 return reg;
             }
             switch (name) {
+                case RegistryEventBridge.ADD: return registryAddEvent(proxy);
+                case RegistryEventBridge.REMAP: return registryRemapEvent(proxy);
                 case "addAlias": // 1.21.11 Registry.addAlias(alias, target): alias table not tracked
                     return null;
                 case "toString":

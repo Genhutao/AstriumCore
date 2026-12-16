@@ -221,10 +221,11 @@ public final class RealShadowSemantics {
      * 对目标影子类做真实语义改写；非目标类返回原数组（零拷贝）。
      */
     public static byte[] rewrite(final String internalName, final byte[] bytes) {
-        return rewrite(internalName, bytes, false);
+        return rewrite(internalName, bytes, false, false);
     }
 
-    static synchronized byte[] rewrite(final String internalName, final byte[] bytes, boolean stackComponents) {
+    static synchronized byte[] rewrite(final String internalName, final byte[] bytes, boolean stackComponents,
+                                       boolean listenableRegistries) {
         if (!isTarget(internalName)) {
             return bytes;
         }
@@ -248,7 +249,7 @@ public final class RealShadowSemantics {
         } else if (REGISTRY.equals(internalName)) {
             changed = rewriteRegistry(cn);
         } else if (MAPPED_REGISTRY.equals(internalName)) {
-            changed = rewriteMappedRegistry(cn);
+            changed = rewriteMappedRegistry(cn) + (listenableRegistries ? addRegistryEvents(cn) : 0);
         } else if (BUILTIN.equals(internalName)) {
             changed = rewriteBuiltinRegistries(cn);
         } else if (REGISTRIES.equals(internalName)) {
@@ -665,6 +666,20 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_31140", "(L" + RESOURCE_KEY + ";)" + obj, "registryGetValueOrThrow", "O");
         n += toHelper(cn, "method_10220", "()Ljava/util/stream/Stream;", "registryStream", "java/util/stream/Stream");
         return n;
+    }
+
+    // Only actual mapped registries are listenable. Do not change the Registry interface:
+    // ListenableRegistry.get must still reject arbitrary third-party implementations.
+    private static int addRegistryEvents(ClassNode cn) {
+        cn.interfaces.add(RegistryEventBridge.LISTENABLE.replace('.', '/'));
+        String event = RegistryEventBridge.EVENT.replace('.', '/');
+        String desc = "()L" + event + ";";
+        for (String name : List.of(RegistryEventBridge.ADD, RegistryEventBridge.REMAP)) {
+            if (find(cn, name, desc) != null) throw new MixinException("Duplicate registry hook " + name);
+            cn.methods.add(new MethodNode(Opcodes.ACC_PUBLIC, name, desc, null, null));
+        }
+        return toHelper(cn, RegistryEventBridge.ADD, desc, "registryAddEvent", event)
+                + toHelper(cn, RegistryEventBridge.REMAP, desc, "registryRemapEvent", event);
     }
 
     /** FabricRegistryBuilder creates concrete MappedRegistry instances. Link their reads and writes
