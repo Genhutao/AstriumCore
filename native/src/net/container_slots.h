@@ -11,7 +11,7 @@ inline constexpr int kMaxTopSlots = 54;
 inline constexpr int kOutsideSlot = -999;
 
 // task-193: hopper（5 槽菜单）与 dispenser/dropper（3×3=9 槽菜单）复用通用容器槽序。
-enum class MenuKind { inventory, chest, crafting, furnace, hopper, dispenser };
+enum class MenuKind { inventory, chest, crafting, furnace, hopper, dispenser, brewing };
 enum class ClickType { pickup = 0, quick_move = 1, swap = 2 };
 enum class Owner { none, player, top, cursor, drop };
 enum class Equipment { none, head, chest, legs, feet, offhand };

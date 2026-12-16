@@ -25,8 +25,7 @@
 //           - 输出 sector offset 超 24 位（0xFFFFFF）-> MC_WS_ERR_BOUNDS
 //           - 源 region 头/偏移表损坏（越界、截断、半条目）-> MC_WS_ERR_CORRUPT
 //    2) level.dat 写回：
-//       · 只改我们管理的字段（Time/DayTime/weather：rainTime/raining/
-//         thunderTime/thundering/clearWeatherTime），其余标签**逐字节保留**；
+//       · 只改 patch 指定的时间、天气、难度、昼夜循环及世界出生点，保留其余标签；
 //       · 写前把原文件备份为 <level.dat>.bak；
 //       · gzip 压缩（自校验 CRC32/ISIZE），写后重新解压+解析校验；
 //       · 校验失败 -> 从 .bak 还原并返回错误（绝不留下半写文件）；
@@ -241,6 +240,13 @@ typedef struct mc_ws_leveldat_patch {
     int32_t difficulty_locked;
 } mc_ws_leveldat_patch;
 
+// Separate argument: existing callers pass exactly sizeof(mc_ws_leveldat_patch).
+typedef struct mc_ws_spawn_patch {
+    int32_t spawn_pos[3];
+    float   spawn_yaw;
+    float   spawn_pitch;
+} mc_ws_spawn_patch;
+
 typedef struct mc_ws_leveldat_stats {
     int32_t valid;            // 1 = 成功
     int32_t original_tags;    // 修改前 Data 的直接子标签数
@@ -263,6 +269,11 @@ typedef struct mc_ws_leveldat_stats {
 int mc_world_save_leveldat(const char* level_dat_path,
                            const mc_ws_leveldat_patch* patch,
                            mc_ws_leveldat_stats* out);
+// Writes both patches in one transaction. A null spawn leaves the record untouched.
+int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
+                                      const mc_ws_leveldat_patch* patch,
+                                      const mc_ws_spawn_patch* spawn,
+                                      mc_ws_leveldat_stats* out);
 
 // ============================================================================
 // 6) 进程级脏区块登记（P0 持久化接线：方块变更 -> 停服/World.save() 落盘）

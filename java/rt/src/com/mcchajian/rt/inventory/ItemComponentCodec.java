@@ -59,6 +59,7 @@ public final class ItemComponentCodec {
     static final int CUSTOM_MODEL_DATA = 17;
     static final int REPAIR_COST = 19;
     static final int ENCHANTMENT_GLINT_OVERRIDE = 21;
+    static final int POTION_CONTENTS = 49;
 
     /** 空补丁的真实字节（{@code DataComponentPatch.EMPTY} 的编码）。 */
     public static final byte[] EMPTY_PATCH = {0, 0};
@@ -215,6 +216,7 @@ public final class ItemComponentCodec {
         if (meta.glintOverride != null) {
             ++count;
         }
+        if (meta.potionContents != null) ++count;
         writeVarInt(out, count);
         // removed 组件数（恒 0）—— 必须紧跟 added 计数（真实 codec
         // DataComponentPatch$3.encode 的顺序：added, removed, 然后逐条 added/removed）。
@@ -265,6 +267,10 @@ public final class ItemComponentCodec {
             writeVarInt(out, ENCHANTMENT_GLINT_OVERRIDE);
             append(out, boolValue(meta.glintOverride));
         }
+        if (meta.potionContents != null) {
+            writeVarInt(out, POTION_CONTENTS);
+            append(out, meta.potionContents.wire());
+        }
         return out.toByteArray();
     }
 
@@ -304,6 +310,9 @@ public final class ItemComponentCodec {
             for (int i = 0; i < added; ++i) {
                 final int id = readVarInt(in);
                 switch (id) {
+                    case POTION_CONTENTS:
+                        meta.potionContents = BasePotionContents.read(in);
+                        break;
                     case CUSTOM_DATA: {
                         final Nbt.Tag tag = Nbt.readTag(in);
                         if (!(tag instanceof Nbt.CompoundTag)) {
@@ -493,6 +502,7 @@ public final class ItemComponentCodec {
             root.put("minecraft:enchantment_glint_override",
                     new Nbt.ByteTag((byte) (meta.glintOverride.booleanValue() ? 1 : 0)));
         }
+        if (meta.potionContents != null) root.put("minecraft:potion_contents", meta.potionContents.disk());
         return toSnbt(root);
     }
 

@@ -211,6 +211,7 @@ public final class ItemComponentDefaults {
         if (entry < 0) {
             return null;
         }
+        if (typeId == ItemComponentCodec.POTION_CONTENTS) return BasePotionContents.EMPTY;
         final int kind = BLOB[entry + 1] & 0xFF;
         final int payload = entry + 2;
         switch (kind) {
@@ -274,7 +275,7 @@ public final class ItemComponentDefaults {
     /** 该组件是否存在且值对象已实现（诊断/消息用）。 */
     public static boolean isImplemented(final int itemIndex, final int typeId) {
         final int entry = findEntry(itemIndex, typeId);
-        return entry >= 0 && (BLOB[entry + 1] & 0xFF) != KIND_NONE;
+        return entry >= 0 && (typeId == ItemComponentCodec.POTION_CONTENTS || (BLOB[entry + 1] & 0xFF) != KIND_NONE);
     }
 
     /** 组件 key（诊断/消息用）；类型表里没有返回 {@code "unknown@"+id}。 */

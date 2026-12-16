@@ -2390,9 +2390,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Load the same native spawn for Bukkit, PLAY join/respawn and metadata saves.
+    // Non-network test hosts can read the world but must not rewrite it on shutdown.
+    const bool serving = !opt.net_disabled && (opt.net_enabled || std::getenv("MC_NET_PORT") != nullptr);
+    mc_leveldat ld{};
+    double spawn_pitch = 0.0;
+    const bool have_level = !level_dat_path.empty() &&
+        mc_leveldat_load_with_pitch(level_dat_path.c_str(), &ld, &spawn_pitch) == MC_LEVELDAT_OK;
+    mc::net::PlayWorldSpawn spawn;
+    if (have_level && ld.has_spawn_pos) {
+        spawn = {ld.spawn_x, ld.spawn_y, ld.spawn_z,
+                 static_cast<float>(ld.spawn_angle), static_cast<float>(spawn_pitch)};
+    }
+    mc::net::play_init_world_spawn(spawn, serving && have_level ? level_dat_path : std::string{});
+
     // ---- N1：启动 SLP 监听（纯 C++，独立线程；不阻塞 tick）----
     // g_net 已在上面（统一清理路径）提前声明：所有 return 路径都必须经它收尾。
-    if (!opt.net_disabled && (opt.net_enabled || std::getenv("MC_NET_PORT") != nullptr)) {
+    if (serving) {
         const std::uint16_t port = (opt.net_port != 0)
                                        ? static_cast<std::uint16_t>(opt.net_port)
                                        : mc::net::resolve_port(argc, argv);
@@ -2428,13 +2442,8 @@ int main(int argc, char** argv) {
                                       &level_seed);
                 join_cfg.level_seed = level_seed;
             }
-            // P0 出生点接线：世界存档 level.dat 的 Data.SpawnX/Y/Z（经典）或
-            // spawn.pos（新式）+ SpawnAngle 才是权威出生点；无存档数据时保持
-            // play_state 的既有默认（has_spawn=0），默认输出/行为逐字不变。
             if (!level_dat_path.empty()) {
-                mc_leveldat ld{};
-                const int ldr = mc_leveldat_load(level_dat_path.c_str(), &ld);
-                if (ldr == MC_LEVELDAT_OK && (ld.has_difficulty || ld.has_difficulty_locked)) {
+                if (have_level && (ld.has_difficulty || ld.has_difficulty_locked)) {
                     auto state = mc::net::play_difficulty_state();
                     if (ld.has_difficulty) {
                         state.difficulty = ld.difficulty;
@@ -2444,19 +2453,10 @@ int main(int argc, char** argv) {
                     }
                     mc::net::play_store_difficulty_state(state);
                 }
-                if (ldr == MC_LEVELDAT_OK && ld.has_spawn_pos != 0) {
-                    join_cfg.has_spawn = 1;
-                    join_cfg.spawn_x = static_cast<double>(ld.spawn_x);
-                    join_cfg.spawn_y = static_cast<double>(ld.spawn_y);
-                    join_cfg.spawn_z = static_cast<double>(ld.spawn_z);
-                    if (ld.has_spawn_angle != 0) {
-                        join_cfg.spawn_yaw = static_cast<float>(ld.spawn_angle);
-                    }
-                    std::printf("[world] spawn=(%d,%d,%d) yaw=%.1f source=level.dat\n",
-                                static_cast<int>(ld.spawn_x), static_cast<int>(ld.spawn_y),
-                                static_cast<int>(ld.spawn_z),
-                                static_cast<double>(ld.spawn_angle));
-                } else if (ldr == MC_LEVELDAT_OK) {
+                if (have_level && ld.has_spawn_pos) {
+                    std::printf("[world] spawn=(%d,%d,%d) yaw=%.1f pitch=%.1f source=level.dat\n",
+                                spawn.x, spawn.y, spawn.z, spawn.yaw, spawn.pitch);
+                } else if (have_level) {
                     std::printf("[world] spawn: level.dat 无 SpawnX/Y/Z 或 spawn.pos，"
                                 "保持运行时默认\n");
                 } else {
@@ -2500,21 +2500,12 @@ int main(int argc, char** argv) {
 
     // N6：世界时间/天气（单写者 = 本 tick 线程）。level.dat 缺失 -> 晴天 + MC_WORLD_TIME 回退。
     mc_worldtime world_time{};
-    bool world_leveldat_loaded = false;  // 1 = level.dat 成功解析（退出写回的前置条件）
     {
-        char world_err[256] = {};
-        int wrc = MC_LEVELDAT_ERR_ARG;
-        if (!level_dat_path.empty()) {
-            wrc = mc_worldtime_init_from_file(&world_time, level_dat_path.c_str(),
-                                              world_err, sizeof(world_err));
-        } else {
-            mc_worldtime_init(&world_time, nullptr);
-        }
-        if (wrc != MC_LEVELDAT_OK) {
+        // Spawn, difficulty and time must use the same successful level.dat snapshot.
+        mc_worldtime_init(&world_time, have_level ? &ld : nullptr);
+        if (!have_level) {
             mc_worldtime_set_day_time(&world_time, mc::net::resolve_play_world_time());
         }
-        // N6：只有真的从 level.dat 读到状态才在退出时写回（损坏/缺失存档不动它）。
-        world_leveldat_loaded = (wrc == MC_LEVELDAT_OK);
         if (g_net != nullptr) {   // 保持默认（无网）输出不变
             std::printf("[world] worldtime time=%lld day_time=%d daylight_cycle=%d weather_known=%d raining=%d thundering=%d\n",
                         static_cast<long long>(mc_worldtime_full_time(&world_time)),
@@ -2946,12 +2937,12 @@ int main(int argc, char** argv) {
     // ---- N6（新接线）：时间 / 天气持久化 --------------------------------------
     // 时机：g_net->stop() 之后（连接线程已排空、世界状态不再被 tick 推进）、
     //       mc_bridge_destroy() 之前（写回是纯文件事务，不需要 bridge / JVM）。
-    // 只写受管字段（Time / DayTime / rainTime / thunderTime / clearWeatherTime /
-    // raining / thundering），保留全部原有标签；.bak 备份 + 写后回读校验（失败自动
+    // 只写受管字段（时间、天气、昼夜循环、难度及有修改的世界出生点），
+    // 保留全部原有标签；.bak 备份 + 写后回读校验（失败自动
     // 从 .bak 还原），实现见 native/src/world/worldsave.cpp 的 mc_world_save_leveldat。
     // 只在"真实服务端会话 + level.dat 成功加载"时执行：默认（无网）输出与
     // --load-world / --store-attach 的只读路径逐字不变、不碰任何存档文件。
-    if (net_session_ran && world_leveldat_loaded) {
+    if (net_session_ran && have_level) {
         mc_ws_leveldat_patch ld_patch{};
         ld_patch.set_time = 1;
         ld_patch.time = mc_worldtime_game_time(&world_time);
@@ -2977,7 +2968,7 @@ int main(int argc, char** argv) {
             ld_patch.thundering = mc_worldtime_thundering(&world_time);
         }
         mc_ws_leveldat_stats ld_stats{};
-        const int ld_rc = mc_world_save_leveldat(level_dat_path.c_str(), &ld_patch, &ld_stats);
+        const int ld_rc = mc::net::play_save_world_metadata(ld_stats, &ld_patch);
         if (ld_rc != MC_WS_OK) {
             std::fprintf(stderr, "[worldsave] level.dat 写回失败 rc=%d: %s\n", ld_rc,
                          ld_stats.error);

@@ -2376,6 +2376,59 @@ std::int32_t ld_count_preserved(mc_nbt_tag* data,
 }
 
 constexpr const char* kAdvanceTime = "minecraft:advance_time";
+constexpr const char* kSpawnDimension = "minecraft:overworld";
+constexpr const char* kLegacySpawnCoords[] = {"SpawnX", "SpawnY", "SpawnZ"};
+
+// Update the nested record in place: addons may attach unknown tags under spawn.
+// Legacy fields take priority in old readers, so keep any that exist consistent.
+bool ld_patch_spawn(mc_nbt_tag* data, const mc_ws_spawn_patch& patch, std::int32_t& added) {
+    auto* spawn = w_find(data, "spawn");
+    if (!spawn) {
+        if (!w_add(data, mc_nbt_new_compound("spawn"))) return false;
+        spawn = w_find(data, "spawn");
+        ++added;
+    }
+    if (mc_nbt_type(spawn) != MC_NBT_COMPOUND ||
+        !w_set_child(spawn, mc_nbt_new_int_array("pos", patch.spawn_pos, 3)) ||
+        !w_set_child(spawn, mc_nbt_new_float("yaw", patch.spawn_yaw)) ||
+        !w_set_child(spawn, mc_nbt_new_float("pitch", patch.spawn_pitch)) ||
+        !w_set_child(spawn, mc_nbt_new_string("dimension", kSpawnDimension))) return false;
+    if (!w_find(data, "paperSpawnDimension")) ++added;
+    if (!w_set_child(data, mc_nbt_new_string("paperSpawnDimension", kSpawnDimension))) return false;
+    for (int i = 0; i < 3; ++i) {
+        const char* key = kLegacySpawnCoords[i];
+        if (w_find(data, key) && !w_set_child(data, mc_nbt_new_int(key, patch.spawn_pos[i]))) return false;
+    }
+    return !w_find(data, "SpawnAngle") ||
+           w_set_child(data, mc_nbt_new_float("SpawnAngle", patch.spawn_yaw));
+}
+
+bool ld_spawn_ok(mc_nbt_tag* data, const mc_ws_spawn_patch* requested) {
+    if (!requested) return true;
+    const auto& patch = *requested;
+    const auto dimension_ok = [](mc_nbt_tag* tag) {
+        const char* id = mc_nbt_get_string(tag);
+        return id && std::strcmp(id, kSpawnDimension) == 0;
+    };
+    const auto angle_ok = [](const mc_nbt_tag* tag, float expected) {
+        return tag && mc_nbt_type(tag) == MC_NBT_FLOAT && mc_nbt_get_double(tag, 0) == expected;
+    };
+    auto* spawn = w_find(data, "spawn");
+    if (!spawn || !dimension_ok(w_find(spawn, "dimension")) ||
+        !dimension_ok(w_find(data, "paperSpawnDimension")) ||
+        !angle_ok(w_find(spawn, "yaw"), patch.spawn_yaw) ||
+        !angle_ok(w_find(spawn, "pitch"), patch.spawn_pitch)) return false;
+    const auto* pos = w_find(spawn, "pos");
+    if (!pos || mc_nbt_type(pos) != MC_NBT_INT_ARRAY || mc_nbt_array_len(pos) != 3) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (mc_nbt_array_at(pos, i, 0) != patch.spawn_pos[i]) return false;
+        if (const auto* legacy = w_find(data, kLegacySpawnCoords[i])) {
+            if (mc_nbt_type(legacy) != MC_NBT_INT || mc_nbt_get_int(legacy, 0) != patch.spawn_pos[i]) return false;
+        }
+    }
+    const auto* angle = w_find(data, "SpawnAngle");
+    return !angle || angle_ok(angle, patch.spawn_yaw);
+}
 
 bool ld_patch_advance_time(mc_nbt_tag* data, bool advance, std::int32_t& tags_added) {
     auto* rules = w_find(data, "game_rules");
@@ -2432,6 +2485,13 @@ bool ld_patch_values_ok(mc_nbt_tag* data, const LdFieldDesc* fields, std::size_t
 extern "C" int mc_world_save_leveldat(const char* level_dat_path,
                                       const mc_ws_leveldat_patch* patch,
                                       mc_ws_leveldat_stats* out) {
+    return mc_world_save_leveldat_with_spawn(level_dat_path, patch, nullptr, out);
+}
+
+extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
+                                                 const mc_ws_leveldat_patch* patch,
+                                                 const mc_ws_spawn_patch* spawn_patch,
+                                                 mc_ws_leveldat_stats* out) {
     mc_ws_leveldat_stats local{};
     if (out == nullptr) {
         out = &local;
@@ -2461,7 +2521,7 @@ extern "C" int mc_world_save_leveldat(const char* level_dat_path,
             ++requested;
         }
     }
-    if (requested == 0 && !patch->set_advance_time) {
+    if (requested == 0 && !patch->set_advance_time && !spawn_patch) {
         ld_set_error(out, MC_WS_ERR_ARG, "patch specifies no managed field");
         return MC_WS_ERR_ARG;
     }
@@ -2549,6 +2609,13 @@ extern "C" int mc_world_save_leveldat(const char* level_dat_path,
             ++tags_added;
         }
     }
+    if (spawn_patch) {
+        if (!ld_patch_spawn(data, *spawn_patch, tags_added)) {
+            ld_set_error(out, MC_WS_ERR_DATA, "cannot update world spawn");
+            return MC_WS_ERR_DATA;
+        }
+        ++fields_written;
+    }
     if (patch->set_advance_time) {
         if (!ld_patch_advance_time(data, patch->advance_time != 0, tags_added)) {
             ld_set_error(out, MC_WS_ERR_DATA, "cannot update advance_time game rule");
@@ -2584,7 +2651,8 @@ extern "C" int mc_world_save_leveldat(const char* level_dat_path,
                          preserved, original_tags);
             return MC_WS_ERR_VERIFY;
         }
-        if (!ld_patch_values_ok(cdata, fields, n_fields) || !ld_advance_time_ok(cdata, *patch)) {
+        if (!ld_patch_values_ok(cdata, fields, n_fields) || !ld_advance_time_ok(cdata, *patch) ||
+            !ld_spawn_ok(cdata, spawn_patch)) {
             ld_set_error(out, MC_WS_ERR_VERIFY,
                          "patched field value self-check failed");
             return MC_WS_ERR_VERIFY;
@@ -2647,7 +2715,8 @@ extern "C" int mc_world_save_leveldat(const char* level_dat_path,
                         const std::int32_t preserved =
                             ld_count_preserved(r_data, original_names);
                         const bool values_ok = ld_patch_values_ok(r_data, fields, n_fields)
-                                               && ld_advance_time_ok(r_data, *patch);
+                                               && ld_advance_time_ok(r_data, *patch)
+                                               && ld_spawn_ok(r_data, spawn_patch);
                         std::int64_t tv = 0;
                         std::int64_t dva = 0;
                         (void)w_get_i64(w_find(r_data, "Time"), tv);

@@ -116,6 +116,8 @@ typedef struct mc_leveldat {
 // out 会被整体覆盖（先清零再填），调用方无需预先初始化。
 // 失败后 out 内所有数值字段均为 0、valid=0 —— 调用方必须检查返回值。
 int mc_leveldat_load(const char* path, mc_leveldat* out);
+// Optional spawn.pitch output, zero for legacy data. Keep the old C struct layout.
+int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitch);
 
 // 释放/清空（结构体无堆分配，等价于清零；nullptr 安全，可重复调用）。
 void mc_leveldat_free(mc_leveldat* out);

@@ -14,8 +14,8 @@ import org.bukkit.command.CommandSender;
  * 原子 rename；失败抛 {@code IllegalStateException}，绝不静默成功）。
  *
  * <p><b>诚实边界</b>：本运行时玩家数据由 native 会话在断线/停服时落盘，
- * {@code McServer.savePlayers()} 是明确 UOE；因此本命令只保存<b>世界脏区块</b>（不声称
- * 强制写回在线玩家存档）。{@code flush} 参数在 vanilla 中用于强制刷盘；本运行时的
+ * {@code McServer.savePlayers()} 是明确 UOE；因此本命令保存世界脏区块和改动过的世界出生点，
+ * 不强制写回在线玩家存档。{@code flush} 参数在 vanilla 中用于强制刷盘；本运行时的
  * {@code worldSave()} 本身是同步 + fsync 落盘，两种形式走同一条真实路径。
  *
  * <p>权限：{@code minecraft.command.save-all}（默认 OP；vanilla 权限等级 4）。
@@ -44,7 +44,7 @@ public final class SaveAllCommand implements BuiltinCommand {
 
     @Override
     public String description() {
-        return "把世界脏区块真实写回存档（worldSave；不含玩家存档强制写回）";
+        return "把世界脏区块和出生点写回存档（不含玩家存档强制写回）";
     }
 
     @Override

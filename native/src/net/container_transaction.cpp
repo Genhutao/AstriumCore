@@ -113,8 +113,12 @@ bool may_take(const void* context, SlotAddress address, const Stack&) noexcept {
            !(policy.player_flags[address.index] & kBindingCurse);
 }
 
-bool may_place(const void* context, SlotAddress address, const Stack&) noexcept {
-    return static_cast<const Policy*>(context)->permits_address(address);
+bool may_place(const void* context, SlotAddress address, const Stack& stack) noexcept {
+    const auto& policy = *static_cast<const Policy*>(context);
+    if (address.owner == Owner::top && policy.options.brewing_slot) {
+        return policy.options.brewing_slot(address.index, stack.item_id);
+    }
+    return policy.permits_address(address);
 }
 
 bool can_write(const void* context, SlotAddress address, const Stack& before, const Stack& after,
@@ -130,7 +134,8 @@ bool can_write(const void* context, SlotAddress address, const Stack& before, co
         case Owner::player: break;
         case Owner::top: if (!options.allow_top) return false; break;
         case Owner::cursor:
-            if (!options.allow_cursor || before.components != Components::prototype) return false;
+            if (!options.allow_cursor || (before.components != Components::prototype &&
+                                          !options.allow_potion_payloads)) return false;
             break;
         case Owner::drop:
             return options.allow_drop && after.components == Components::prototype;
@@ -139,7 +144,7 @@ bool can_write(const void* context, SlotAddress address, const Stack& before, co
     if (source.owner != Owner::player && source.owner != Owner::top && source.owner != Owner::cursor) {
         return false;
     }
-    if (after.components == Components::prototype) return true;
+    if (after.components == Components::prototype || options.allow_potion_payloads) return true;
     if (options.allow_top_to_player_patch && source.owner == Owner::top &&
         address.owner == Owner::player) return true;
     return source.owner == address.owner &&
@@ -204,7 +209,8 @@ bool prepare_click(const container_slots::Snapshot& native_snapshot, container_s
     snapshot.top_count = native_snapshot.top_count;
     snapshot.selected_hotbar = selected_hotbar;
     snapshot.cursor = native_snapshot.cursor;
-    if (descriptors.size() != kDescriptorInts || snapshot.top_count < 0 ||
+    if ((snapshot.menu == MenuKind::brewing && !options.brewing_slot) ||
+        descriptors.size() != kDescriptorInts || snapshot.top_count < 0 ||
         snapshot.top_count > kMaxTopSlots || selected_hotbar < 0 || selected_hotbar >= 9 ||
         player_limit <= 0 || options.top_limit <= 0) {
         return false;

@@ -168,6 +168,8 @@
 
 // store 是 C ABI 的不透明结构（bridge/store.h 里的 typedef struct mc_chunk_store）
 struct mc_chunk_store;
+struct mc_ws_leveldat_patch;
+struct mc_ws_leveldat_stats;
 
 namespace mc::net {
 
@@ -801,16 +803,24 @@ struct PlayJoinGameConfig {
     std::int32_t view_distance = kPlayDebugViewDistance;       // 6.
     std::int32_t simulation_distance = kPlayDebugViewDistance; // 7.
     std::int64_t level_seed = 0;                // 13. Hashed Seed 的种子来源
-    // P0 出生点（来源 = 世界存档 level.dat 的 Data.SpawnX/Y/Z + SpawnAngle）。
-    // has_spawn=0：没有世界存档数据 -> 保持既有 fixture 默认（8.5/−59/8.5），
-    // 保证默认（无网/无存档）行为逐字不变；1 时 spawn_* 为存档方块坐标（x/z 会被
-    // make_play_session 加成方块中心 +0.5，y 为脚部高度）。
-    std::int32_t has_spawn = 0;
-    double spawn_x = 8.5;
-    double spawn_y = -59.0;
-    double spawn_z = 8.5;
-    float spawn_yaw = 0.0F;
 };
+
+// Block coordinates, never a player's saved position or the centered landing point.
+// The host currently serves a single dimension (minecraft:overworld).
+struct PlayWorldSpawn {
+    std::int32_t x = 8, y = -59, z = 8;
+    float yaw = 0.0F, pitch = 0.0F;
+    bool operator==(const PlayWorldSpawn&) const = default;
+};
+
+// Initialize before binding Java; only a successfully loaded server world has a save path.
+void play_init_world_spawn(PlayWorldSpawn spawn, const std::string& level_path);
+PlayWorldSpawn play_world_spawn();
+void play_store_world_spawn(PlayWorldSpawn spawn);  // acceptor: under the broadcast mutex
+bool play_change_world_spawn(PlayWorldSpawn spawn); // Bukkit/command; broadcasts changes only
+// World.save() with no other fields, or shutdown with a time/weather patch.
+int play_save_world_metadata(mc_ws_leveldat_stats& stats,
+                             const mc_ws_leveldat_patch* other_fields = nullptr);
 
 // 设置 Join Game 全局字段（宿主在 net start 之前调用；参数越界时内部 clamp）。
 void play_set_join_game_config(const PlayJoinGameConfig& config) noexcept;
@@ -2242,7 +2252,8 @@ void append_play_stored_window_contents(WriteBuffer& out, std::int32_t entity_id
                                        std::int32_t window_id, std::int32_t state_id,
                                        const PlayInventoryItem* items,
                                        const std::int32_t* local_slots, std::size_t count,
-                                       std::span<const std::vector<std::uint8_t>> top_patches);
+                                       std::span<const std::vector<std::uint8_t>> top_patches,
+                                       std::span<const std::uint8_t> cursor = {});
 
 // Clientbound Block Action(0x07)：position(i64 packed) + u8(byte1) + u8(byte2)
 //   + VarInt(blockId)。

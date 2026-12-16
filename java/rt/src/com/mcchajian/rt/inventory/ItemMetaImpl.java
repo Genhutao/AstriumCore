@@ -66,6 +66,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
     Integer repairCost;
     /** {@code enchantment_glint_override}。 */
     Boolean glintOverride;
+    BasePotionContents potionContents;
     /** {@code custom_data}（= PDC 根 compound；空 compound 也视为无组件）。 */
     Nbt.CompoundTag customData;
     /** 数据版本（legacy CraftMetaItem 语义；只保存，不参与编码）。 */
@@ -90,6 +91,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         copy.maxStackSize = maxStackSize;
         copy.repairCost = repairCost;
         copy.glintOverride = glintOverride;
+        copy.potionContents = potionContents;
         copy.customData = (customData == null) ? null : copyCompound(customData);
         copy.version = version;
         return copy;
@@ -105,7 +107,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
     public boolean isEmpty() {
         return customName == null && itemName == null && lore == null && enchantments == null
                 && damage == null && !unbreakable && customModelData == null && maxStackSize == null
-                && repairCost == null && glintOverride == null
+                && repairCost == null && glintOverride == null && potionContents == null
                 && (customData == null || customData.isEmpty());
     }
 
@@ -960,6 +962,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                 && maxStackSize == other.maxStackSize
                 && repairCost == other.repairCost
                 && glintOverride == other.glintOverride
+                && java.util.Objects.equals(potionContents, other.potionContents)
                 && compoundEqual(customData, other.customData);
     }
 
@@ -1029,6 +1032,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         hash = 31 * hash + (customName == null ? 0 : GsonComponentSerializer.gson().serialize(customName).hashCode());
         hash = 31 * hash + (lore == null ? 0 : lore.hashCode());
         hash = 31 * hash + (enchantments == null ? 0 : enchantments.hashCode());
+        hash = 31 * hash + java.util.Objects.hashCode(potionContents);
         hash = 31 * hash + (damage == null ? 0 : damage);
         hash = 31 * hash + (unbreakable ? 1 : 0);
         hash = 31 * hash + (customModelData == null ? 0 : customModelData);
@@ -1107,6 +1111,8 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                 return repairCost;
             case 21:
                 return glintOverride;
+            case ItemComponentCodec.POTION_CONTENTS:
+                return potionContents;
             default:
                 return null;
         }
@@ -1166,6 +1172,16 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                     throw new IllegalArgumentException("enchantment_glint_override 需要 Boolean: " + value.getClass());
                 }
                 glintOverride = (Boolean) value;
+                break;
+            case ItemComponentCodec.POTION_CONTENTS:
+                if (value == null) {
+                    potionContents = null;
+                } else if (value instanceof io.papermc.paper.datacomponent.item.PotionContents p
+                        && p.customColor() == null && p.customName() == null && p.customEffects().isEmpty()) {
+                    potionContents = new BasePotionContents(p.potion());
+                } else {
+                    throw new IllegalArgumentException("unsupported potion contents");
+                }
                 break;
             default:
                 throw new IllegalArgumentException("未实现的组件 id=" + id + "（不能写入假值）");

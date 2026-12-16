@@ -44,6 +44,8 @@ struct Options {
     const void* classification_context = nullptr;
     bool (*is_smeltable)(const void*, const container_slots::Stack&) noexcept = nullptr;
     bool (*is_fuel)(const void*, const container_slots::Stack&) noexcept = nullptr;
+    bool allow_potion_payloads = false;  // Only when the caller can commit the validated potion payload.
+    bool (*brewing_slot)(int slot, int item_id) noexcept = nullptr;
 };
 
 struct PreparedClick {

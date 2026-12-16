@@ -1162,6 +1162,24 @@ jint JNICALL mc_jni_worldDifficulty(JNIEnv* env, jclass) {
     MC_JNI_GUARD_END(env, "mc_jni_worldDifficulty", 0)
 }
 
+jdoubleArray JNICALL mc_jni_worldSpawn(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    const auto spawn = mc::net::play_world_spawn();
+    const jdouble values[]{static_cast<double>(spawn.x), static_cast<double>(spawn.y),
+                           static_cast<double>(spawn.z), spawn.yaw, spawn.pitch};
+    jdoubleArray result = env->NewDoubleArray(5);
+    if (result) env->SetDoubleArrayRegion(result, 0, 5, values);
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSpawn", nullptr)
+}
+
+jboolean JNICALL mc_jni_worldSetSpawn(JNIEnv* env, jclass, jint x, jint y, jint z,
+                                      jfloat yaw, jfloat pitch) {
+    MC_JNI_GUARD_BEGIN
+    return mc::net::play_change_world_spawn({x, y, z, yaw, pitch}) ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldSetSpawn", JNI_FALSE)
+}
+
 void JNICALL mc_jni_worldSetDifficulty(JNIEnv* env, jclass, jint difficulty) {
     MC_JNI_GUARD_BEGIN
     (void)mc::net::play_change_world_difficulty(difficulty);
@@ -1236,6 +1254,13 @@ void JNICALL mc_jni_worldtimeClearWeather(JNIEnv* env, jclass) {
 // ---------------------------------------------------------------------------
 jint JNICALL mc_jni_worldSave(JNIEnv* env, jclass) {
     MC_JNI_GUARD_BEGIN
+    // A spawn-only edit must be persisted even with no dirty terrain.
+    mc_ws_leveldat_stats metadata{};
+    const int save_rc = mc::net::play_save_world_metadata(metadata);
+    if (save_rc != MC_WS_OK) {
+        std::fprintf(stderr, "[worldsave] World.save() level.dat rc=%d: %s\n", save_rc, metadata.error);
+        return static_cast<jint>(save_rc);
+    }
     struct mc_chunk_store* const store = mc_store_current();
     if (store == nullptr) {
         return 0;  // 本进程没有权威 store（无 --store-attach）：没有可落盘的世界
@@ -2526,7 +2551,30 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
     };
 
-    const jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
+    jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
+    // Old test runtimes have neither method. Do not let a missing optional pair
+    // prevent boot, but fail a mismatched or incomplete new bridge registration.
+    if (rc == JNI_OK) {
+        if (env_->GetStaticMethodID(local, "worldSpawn", "()[D")) {
+            JNINativeMethod spawn_methods[] = {
+                {const_cast<char*>("worldSpawn"), const_cast<char*>("()[D"), to_jni_fn(&mc_jni_worldSpawn)},
+                {const_cast<char*>("worldSetSpawn"), const_cast<char*>("(IIIFF)Z"), to_jni_fn(&mc_jni_worldSetSpawn)},
+            };
+            rc = env_->RegisterNatives(local, spawn_methods, 2);
+        } else {
+            jthrowable pending = env_->ExceptionOccurred();
+            env_->ExceptionClear();
+            jclass missing = env_->FindClass("java/lang/NoSuchMethodError");
+            if (!pending || !missing || !env_->IsInstanceOf(pending, missing)) {
+                if (pending && missing) env_->Throw(pending);
+                rc = JNI_ERR;
+            } else {
+                std::fprintf(stderr, "[host] legacy NativeBridge: world spawn JNI unavailable\n");
+            }
+            if (missing) env_->DeleteLocalRef(missing);
+            if (pending) env_->DeleteLocalRef(pending);
+        }
+    }
     env_->DeleteLocalRef(local);
     if (rc != JNI_OK) {
         error = "RegisterNatives returned " + std::to_string(static_cast<int>(rc));

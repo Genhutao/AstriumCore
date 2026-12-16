@@ -108,6 +108,7 @@ public final class NetworkCommandTree {
     static final int PARSER_ENTITY = 6;
     static final int PARSER_BLOCK_POS = 8;
     static final int PARSER_VEC3 = 10;
+    static final int PARSER_ROTATION = 29; // minecraft:rotation, 1.21.11 ArgumentTypeInfos
     static final int PARSER_GAMEMODE = 42;
     static final int PARSER_TIME = 43;
     static final int PARSER_RESOURCE_KEY = 47;
@@ -588,6 +589,16 @@ public final class NetworkCommandTree {
                 final int targets = tree.argument("targets", PARSER_ENTITY, "e:3");
                 tree.executable(targets);
                 tree.child(literal, targets);
+                break;
+            }
+            case "setworldspawn": {
+                tree.executable(literal);
+                final int pos = tree.argument("pos", PARSER_BLOCK_POS, "-");
+                tree.executable(pos);
+                tree.child(literal, pos);
+                final int rotation = tree.argument("rotation", PARSER_ROTATION, "-");
+                tree.executable(rotation);
+                tree.child(pos, rotation);
                 break;
             }
             case "spawnpoint": {

@@ -64,7 +64,7 @@ int mc_container_get_slot_nbt(struct mc_chunk_store* store, int x, int y, int z,
                               int* payload_len_out);
 
 // 酿造台读取辅助（探针/宿主）：仅当坐标是 brewing_stand BE 时成功。
-//   mc_brewing_state: 写 BrewTime（0..20）与 Fuel（剩余酿造次数）；返回 0/-1。
+//   mc_brewing_state: 写 BrewTime（0..400）与 Fuel（剩余酿造次数）；返回 0/-1。
 //   mc_brewing_potion: 读 slot 的 potion 状态（如 "minecraft:healing"；非药水返回 -1）。
 int mc_brewing_state(struct mc_chunk_store* store, int x, int y, int z, int* brew_time_out,
                      int* fuel_out);
@@ -136,7 +136,7 @@ struct Snapshot {
     int transfer_cooldown = 0;  // hopper: NBT TransferCooldown（服务端 tick 冷却）
     bool triggered = false;     // dispenser/dropper: NBT Triggered 兼容镜像（状态以方块状态为准）
     // 容器第二轮（task-193）：brewing_stand 计时（NBT BrewTime / Fuel）。
-    int brew_time = 0;          // 剩余酿造 tick（20gt/次；0 = 未在酿造）
+    int brew_time = 0;          // 剩余酿造 tick（400gt/次；0 = 未在酿造）
     int brew_fuel = 0;          // 剩余可酿造次数（烈焰粉每次充能 20）
 };
 

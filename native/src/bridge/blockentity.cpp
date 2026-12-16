@@ -328,6 +328,7 @@ struct Entry {
     bool powered_prev = false;  // dispenser/dropper 红石上升沿检测
     int action_delay = 0;       // 4gt 触发延迟
     bool action_fired = false;  // 本次充能周期是否已发射
+    std::string brew_ingredient;  // Item at start, not a reference to the mutable slot.
 };
 using Chunk = std::map<Position, Entry>;
 using World = std::map<std::pair<int, int>, Chunk>;
@@ -376,8 +377,8 @@ int container_slots(Kind kind) {
     switch (kind) {
         case Kind::furnace:
         case Kind::blast_furnace:
-        case Kind::smoker:
-        case Kind::brewing_stand: return 3;
+        case Kind::smoker: return 3;
+        case Kind::brewing_stand: return BREWING_SLOT_COUNT;
         case Kind::hopper: return 5;
         case Kind::dispenser:
         case Kind::dropper: return 9;
@@ -646,9 +647,13 @@ bool canonical_item_id(const char* in, std::string& out) {
 int insert_one_stack(Snapshot& snap, const int* allowed, int allowed_count, const std::string& id,
                      const std::vector<std::uint8_t>& payload) {
     const int max_stack = item_max_stack_by_name(id.c_str());
+    const auto accepts = [&](int slot) {
+        return !brewing_kind(snap.kind) || (brewing::may_place(slot, id.c_str()) &&
+            (slot >= BREWING_BOTTLES || snap.slots[slot].count == 0));
+    };
     for (int k = 0; k < allowed_count; ++k) {
         const int s = allowed[k];
-        if (s < 0 || s >= snap.slot_count) continue;
+        if (s < 0 || s >= snap.slot_count || !accepts(s)) continue;
         Stack& st = snap.slots[static_cast<std::size_t>(s)];
         if (st.count > 0 && st.id == id && st.payload == payload && st.count < max_stack) {
             ++st.count;
@@ -657,7 +662,7 @@ int insert_one_stack(Snapshot& snap, const int* allowed, int allowed_count, cons
     }
     for (int k = 0; k < allowed_count; ++k) {
         const int s = allowed[k];
-        if (s < 0 || s >= snap.slot_count) continue;
+        if (s < 0 || s >= snap.slot_count || !accepts(s)) continue;
         Stack& st = snap.slots[static_cast<std::size_t>(s)];
         if (st.count <= 0 && st.id.empty() && st.payload.empty()) {
             st.id = id;
@@ -796,6 +801,11 @@ Status decode_entity(mc_nbt_tag* entity, Entry& entry) {
         auto& stack = entry.snapshot.slots[slot];
         if (stack.count != 0 || !decode_stack(item, stack)) return Status::unreadable;
     }
+    if (brewing_kind(kind) && entry.snapshot.brew_time > 0) {
+        // Vanilla persists no separate recipe. Never infer a legacy layout from slots 1/2:
+        // those are real bottle slots, including when slots 3/4 are empty.
+        entry.brew_ingredient = entry.snapshot.slots[BREWING_SLOT_INGREDIENT].id;
+    }
     return Status::ok;
 }
 
@@ -864,6 +874,12 @@ Status update_entity(const Edit& edit, Entry& next) {
             slot_updates[update.slot] != nullptr ||
             (update.after.count <= 0 && update.after != Stack{})) {
             return Status::invalid;
+        }
+        if (brewing_kind(next.snapshot.kind) && update.after.count > 0) {
+            const bool remainder = update.slot == BREWING_SLOT_INGREDIENT &&
+                                   update.after.id == "minecraft:glass_bottle" && update.after.count == 1;
+            if (!remainder && (!brewing::may_place(update.slot, update.after.id.c_str()) ||
+                (update.slot < BREWING_BOTTLES && update.after.count != 1))) return Status::invalid;
         }
         slot_updates[update.slot] = &update.after;
         changed_slots |= next.snapshot.slots[update.slot] != update.after;
@@ -1334,7 +1350,15 @@ Entry* ensure_entry_locked(const mc_chunk_store* store, Position pos) {
 
 // 容器槽位过滤：furnace 族上方/下方只允许 output(2) 被拉、input(0) 被推；
 // 其余容器（chest/hopper/dispenser/dropper）全部槽位可读写（简化 vanilla 侧面规则）。
-int source_slots_for(Kind kind, int* out) {
+int source_slots_for(const Snapshot& source, int* out) {
+    const Kind kind = source.kind;
+    if (brewing_kind(kind)) {
+        for (int i = 0; i < BREWING_BOTTLES; ++i) out[i] = i;
+        const auto& remainder = source.slots[BREWING_SLOT_INGREDIENT].id;
+        if (remainder != "minecraft:glass_bottle" && remainder != "glass_bottle") return BREWING_BOTTLES;
+        out[3] = BREWING_SLOT_INGREDIENT;
+        return 4;
+    }
     if (furnace(kind)) {
         out[0] = 2;
         return 1;
@@ -1344,7 +1368,16 @@ int source_slots_for(Kind kind, int* out) {
     return n;
 }
 
-int dest_slots_for(Kind kind, int* out) {
+int dest_slots_for(Kind kind, int dy, int* out) {
+    if (brewing_kind(kind)) {
+        if (dy < 0) {
+            out[0] = BREWING_SLOT_INGREDIENT;
+            return 1;
+        }
+        for (int i = 0; i < BREWING_BOTTLES; ++i) out[i] = i;
+        out[3] = dy == 0 ? BREWING_SLOT_FUEL : BREWING_SLOT_INGREDIENT;
+        return 4;
+    }
     if (furnace(kind)) {
         out[0] = 0;
         return 1;
@@ -1398,6 +1431,83 @@ void emit_entry_change(std::vector<ContainerTickChange>& out, const Entry& entry
     change.state_changed = state_changed;
     change.block_state = block_state;
     out.push_back(std::move(change));
+}
+
+// BrewingStandBlockEntity.serverTick. Hold the repository lock from recipe selection
+// through publication: either all matching bottles, the reagent and the timers change,
+// or none do. A failed remainder reservation leaves the last tick retryable.
+void tick_brewing_stand(mc_chunk_store* store, Position pos, std::uint32_t state, Entry& entry,
+                        std::vector<ContainerTickChange>& out) {
+    const Snapshot before = entry.snapshot;
+    Snapshot next = before;
+    auto& fuel = next.slots[BREWING_SLOT_FUEL];
+    auto& ingredient = next.slots[BREWING_SLOT_INGREDIENT];
+    if (next.brew_fuel <= 0 && fuel.count > 0 && brewing_is_fuel(fuel.id.c_str())) {
+        decrement_slot(fuel);
+        next.brew_fuel = BREWING_FUEL_USES;
+    }
+    bool brewable = false;
+    for (int slot = 0; slot < BREWING_BOTTLES && ingredient.count > 0; ++slot) {
+        auto& bottle = next.slots[slot];
+        char potion[96], item[64], result[96];
+        if (bottle.count != 1 || !brewing_potion_from_payload(bottle.id.c_str(),
+                bottle.payload.data(), bottle.payload.size(), potion, sizeof(potion)) ||
+            !brewing_find_recipe(bottle.id.c_str(), potion, ingredient.id.c_str(), item,
+                                 sizeof(item), result, sizeof(result))) continue;
+        brewable = true;
+        if (before.brew_time != 1) break;
+        // Vanilla mix creates a new potion; non-matching slots retain their exact NBT.
+        std::array<unsigned char, 512> bytes{};
+        const auto n = brewing_build_payload(item, result, bytes.data(), bytes.size());
+        if (!n) return;
+        bottle.id = item;
+        bottle.payload.assign(bytes.data(), bytes.data() + n);
+    }
+    std::string started;
+    std::optional<mc_itemdrop_batch> remainder;
+    if (next.brew_time > 0) {
+        --next.brew_time;
+        if (!next.brew_time && brewable) {
+            const bool returns_glass = ingredient.id == "minecraft:dragon_breath" ||
+                                       ingredient.id == "dragon_breath";
+            decrement_slot(ingredient);
+            if (returns_glass) {
+                if (ingredient.count == 0) {
+                    ingredient = Stack{"minecraft:glass_bottle", 1, {}};
+                } else {
+                    const mc_itemdrop_batch_entry glass{
+                        furnace_item_id_by_name("minecraft:glass_bottle"), 1, nullptr, 0};
+                    if (remainder.emplace().reserve(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5,
+                                                    &glass, 1) != MC_ITEMDROP_OK) return;
+                }
+            }
+        } else if (!brewable || ingredient.id != entry.brew_ingredient) {
+            next.brew_time = 0;
+        }
+    } else if (brewable && next.brew_fuel > 0) {
+        --next.brew_fuel;
+        next.brew_time = BREWING_TICKS_PER_BREW;
+        started = ingredient.id;
+    }
+    const bool slots_changed = before.slots != next.slots;
+    const bool changed = slots_changed || before.brew_time != next.brew_time ||
+                         before.brew_fuel != next.brew_fuel;
+    if (changed) {
+        if (!apply_edits_locked(entry, pos, before, next, nullptr, nullptr,
+                                &next.brew_time, &next.brew_fuel)) return;
+        if (!started.empty()) entry.brew_ingredient = std::move(started);
+        if (!next.brew_time) entry.brew_ingredient.clear();
+        if (remainder) remainder->publish();
+    }
+    constexpr const char* names[] = {"has_bottle_0", "has_bottle_1", "has_bottle_2"};
+    auto updated = state;
+    for (int i = 0; i < BREWING_BOTTLES; ++i) {
+        (void)state_with_prop_value(updated, names[i], next.slots[i].count ? "true" : "false", &updated);
+    }
+    const bool toggled = updated != state && mc::store_detail::compare_exchange(
+        store, pos.x, pos.y, pos.z, state, updated) != 0;
+    if (toggled) (void)mc_world_dirty_mark_block(pos.x, pos.y, pos.z);
+    if (changed || toggled) emit_entry_change(out, entry, pos, slots_changed, toggled, updated);
 }
 
 // 物品名 -> 可放置方块（dispenser 的"可放置方块"行为）：先同名方块，再少量特殊映射。
@@ -1482,74 +1592,8 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
             std::uint32_t state = mc_store_get(store, pos.x, pos.y, pos.z);
             if (kind_of_state(state) != kind) continue;
 
-            // ============================ brewing stand ============================
-            // task-193：3 槽（0 bottle / 1 ingredient / 2 fuel）；烈焰粉每次充能
-            // 20 次酿造；每 tick 递减 BrewTime，到 0 时按配方转换 bottle（消耗 1 个
-            // ingredient）；20gt/次（任务约定值；vanilla 为 400gt，见审计）。
             if (brewing_kind(kind)) {
-                const Snapshot before = ep->snapshot;
-                Snapshot next = before;
-                // vanilla BrewingStandBlockEntity：fuel<=0 且燃料槽有烈焰粉 -> 立即充能。
-                if (next.brew_fuel <= 0 && next.slots[2].count > 0 &&
-                    next.slots[2].id == "minecraft:blaze_powder") {
-                    decrement_slot(next.slots[2]);
-                    next.brew_fuel = BREWING_FUEL_USES;
-                }
-                std::string out_item;
-                std::string out_potion;
-                const auto resolve = [&](const Snapshot& snap) -> bool {
-                    if (snap.slots[0].count <= 0 || snap.slots[1].count <= 0) return false;
-                    char potion[96] = {};
-                    if (brewing_potion_from_payload(
-                            snap.slots[0].id.c_str(), snap.slots[0].payload.data(),
-                            snap.slots[0].payload.size(), potion, sizeof(potion)) != 1) {
-                        return false;
-                    }
-                    char item_buf[64] = {};
-                    char potion_buf[96] = {};
-                    if (brewing_find_recipe(snap.slots[0].id.c_str(), potion,
-                                            snap.slots[1].id.c_str(), item_buf,
-                                            sizeof(item_buf), potion_buf,
-                                            sizeof(potion_buf)) != 1) {
-                        return false;
-                    }
-                    out_item = item_buf;
-                    out_potion = potion_buf;
-                    return true;
-                };
-                const bool brewable = resolve(next);
-                if (next.brew_time > 0) {
-                    --next.brew_time;
-                    if (next.brew_time == 0) {
-                        if (brewable) {
-                            std::array<unsigned char, 512> payload{};
-                            const std::size_t n = brewing_build_payload(
-                                out_item.c_str(), out_potion.c_str(), payload.data(),
-                                payload.size());
-                            if (n > 0) {
-                                next.slots[0].id = out_item;
-                                next.slots[0].payload.assign(
-                                    payload.begin(),
-                                    payload.begin() + static_cast<std::ptrdiff_t>(n));
-                                decrement_slot(next.slots[1]);
-                            }
-                        }
-                    } else if (!brewable) {
-                        next.brew_time = 0;  // 原料/瓶子中途被取走：取消（vanilla 同语义）
-                    }
-                } else if (brewable && next.brew_fuel > 0) {
-                    --next.brew_fuel;
-                    next.brew_time = BREWING_TICKS_PER_BREW;
-                }
-                const bool slots_diff = !diff_slot_edits(before, next).empty();
-                const bool timers_diff = next.brew_time != before.brew_time ||
-                                         next.brew_fuel != before.brew_fuel;
-                if (slots_diff || timers_diff) {
-                    if (apply_edits_locked(*ep, pos, before, next, nullptr, nullptr,
-                                           &next.brew_time, &next.brew_fuel)) {
-                        emit_entry_change(out, *ep, pos, slots_diff, false, 0);
-                    }
-                }
+                tick_brewing_stand(store, pos, state, *ep, out);
                 continue;
             }
 
@@ -1594,16 +1638,16 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                 Snapshot dst_before = dep->snapshot;
                                 Snapshot dst = dst_before;
                                 int allowed[kMaxSlots];
-                                const int n = dest_slots_for(dest_kind, allowed);
+                                const int n = dest_slots_for(dest_kind, dy, allowed);
                                 for (int s = 0; s < hop.slot_count; ++s) {
                                     Stack& st = hop.slots[static_cast<std::size_t>(s)];
                                     if (st.count <= 0) continue;
                                     const int ds = insert_one_stack(dst, allowed, n, st.id,
                                                                     st.payload);
                                     if (ds < 0) continue;
-                                    decrement_slot(st);
                                     if (apply_edits_locked(*dep, dest_pos, dst_before, dst,
                                                            nullptr, nullptr)) {
+                                        decrement_slot(st);
                                         emit_entry_change(out, *dep, dest_pos, true, false, 0);
                                         slots_changed = true;
                                         moved = true;
@@ -1626,7 +1670,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                 Snapshot src_before = sep->snapshot;
                                 Snapshot src = src_before;
                                 int allowed[kMaxSlots];
-                                const int n = source_slots_for(src_kind, allowed);
+                                const int n = source_slots_for(src, allowed);
                                 int hop_allowed[kMaxSlots];
                                 const int hn = std::min(hop.slot_count, kMaxSlots);
                                 for (int i = 0; i < hn; ++i) hop_allowed[i] = i;
@@ -1635,12 +1679,14 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                     if (ss < 0 || ss >= src.slot_count) continue;
                                     Stack& st = src.slots[static_cast<std::size_t>(ss)];
                                     if (st.count <= 0) continue;
-                                    const int hs = insert_one_stack(hop, hop_allowed, hn, st.id,
+                                    auto candidate = hop;
+                                    const int hs = insert_one_stack(candidate, hop_allowed, hn, st.id,
                                                                     st.payload);
                                     if (hs < 0) continue;
                                     decrement_slot(st);
                                     if (apply_edits_locked(*sep, src_pos, src_before, src,
                                                            nullptr, nullptr)) {
+                                        hop = std::move(candidate);
                                         emit_entry_change(out, *sep, src_pos, true, false, 0);
                                         slots_changed = true;
                                         moved = true;
@@ -1663,7 +1709,9 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                 mc_itemdrop_view view{};
                                 // mc_itemdrop_view_at: 1 = 有效，0 = 空槽/无效。
                                 if (mc_itemdrop_view_at(slots[i], &view) <= 0) continue;
-                                if (view.item_id <= 0 || view.count <= 0) continue;
+                                // A wire DataComponentPatch is not a disk stack payload. Leave
+                                // patched drops intact for normal pickup instead of stripping NBT.
+                                if (view.item_id <= 0 || view.count <= 0 || view.nbt_len != 0) continue;
                                 const bool in_x = view.x >= static_cast<double>(pos.x) &&
                                                   view.x < static_cast<double>(pos.x + 1);
                                 const bool in_z = view.z >= static_cast<double>(pos.z) &&
@@ -1802,7 +1850,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                                     Snapshot dst_before = dep->snapshot;
                                     Snapshot dst = dst_before;
                                     int allowed[kMaxSlots];
-                                    const int n = dest_slots_for(dk, allowed);
+                                    const int n = dest_slots_for(dk, dy, allowed);
                                     const int ds = insert_one_stack(dst, allowed, n, item.id,
                                                                     item.payload);
                                     if (ds >= 0 &&

@@ -1,4 +1,3 @@
-// Brewing stand rules (task-193). See brewing_rules.h.
 #include "brewing_rules.h"
 
 #include "../bridge/nbt.h"
@@ -6,217 +5,147 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
-
-constexpr const char* kPotion = "minecraft:potion";
-constexpr const char* kSplash = "minecraft:splash_potion";
-constexpr const char* kLingering = "minecraft:lingering_potion";
-constexpr const char* kWater = "minecraft:water";
-
-const char* short_name(const char* id) {
-    if (id == nullptr) return "";
-    return std::strncmp(id, "minecraft:", 10) == 0 ? id + 10 : id;
-}
-
-std::string full_potion(const char* state) {
-    if (state == nullptr || state[0] == '\0') return kWater;
-    if (std::strncmp(state, "minecraft:", 10) == 0) return state;
-    return std::string("minecraft:") + state;
-}
-
-std::string short_potion(const char* state) {
-    return short_name(full_potion(state).c_str());
-}
-
-bool copy_out(const std::string& value, char* out, std::size_t cap) {
-    if (out == nullptr || cap == 0 || value.size() + 1 > cap) return false;
-    std::memcpy(out, value.c_str(), value.size() + 1);
-    return true;
-}
-
-std::string long_or_empty(const std::string& base) {
-    // Potion states that have a redstone "long_" variant.
-    static const char* const kLongable[] = {
-        "night_vision",   "invisibility", "leaping",       "fire_resistance",
-        "swiftness",      "slowness",     "turtle_master", "water_breathing",
-        "poison",         "regeneration", "strength",      "weakness",
-        "slow_falling",
-    };
-    for (const char* name : kLongable) {
-        if (base == name) return std::string("long_") + name;
-    }
-    return {};
-}
-
-std::string strong_or_empty(const std::string& base) {
-    // Potion states that have a glowstone "strong_" variant.
-    static const char* const kStrongable[] = {
-        "healing", "harming", "poison", "regeneration", "strength",
-        "swiftness", "leaping", "slowness", "turtle_master",
-    };
-    for (const char* name : kStrongable) {
-        if (base == name) return std::string("strong_") + name;
-    }
-    return {};
-}
-
-// Fermented spider eye corruption ("corrupt"): returns empty when unsupported.
-std::string corrupt_or_empty(const std::string& base) {
-    if (base == "night_vision") return "invisibility";
-    if (base == "invisibility") return "night_vision";
-    if (base == "leaping") return "slowness";
-    if (base == "swiftness") return "slowness";
-    if (base == "healing") return "harming";
-    if (base == "harming") return "healing";
-    if (base == "poison") return "harming";
-    if (base == "long_night_vision") return "long_invisibility";
-    if (base == "long_invisibility") return "long_night_vision";
-    if (base == "long_swiftness") return "long_slowness";
-    if (base == "long_leaping") return "long_slowness";
-    if (base == "long_poison") return "harming";
-    if (base == "strong_healing") return "strong_harming";
-    if (base == "strong_poison") return "strong_harming";
-    if (base == "strong_harming") return "strong_healing";
-    return {};
-}
-
-// Awkward + ingredient -> effect (vanilla BrewingRecipeRegistry).
-std::string awkward_or_empty(const std::string& ingredient) {
-    if (ingredient == "sugar") return "swiftness";
-    if (ingredient == "rabbit_foot") return "leaping";
-    if (ingredient == "glistering_melon_slice") return "healing";
-    if (ingredient == "spider_eye") return "poison";
-    if (ingredient == "pufferfish") return "water_breathing";
-    if (ingredient == "magma_cream") return "fire_resistance";
-    if (ingredient == "golden_carrot") return "night_vision";
-    if (ingredient == "blaze_powder") return "strength";
-    if (ingredient == "ghast_tear") return "regeneration";
-    if (ingredient == "turtle_helmet") return "turtle_master";
-    if (ingredient == "phantom_membrane") return "slow_falling";
-    if (ingredient == "fermented_spider_eye") return "weakness";
-    return {};
-}
-
 using Tag = std::unique_ptr<mc_nbt_tag, decltype(&mc_nbt_free)>;
 Tag own(mc_nbt_tag* node) { return Tag(node, mc_nbt_free); }
 
+std::string_view path(const char* id) noexcept {
+    std::string_view name = id ? id : "";
+    if (name.starts_with("minecraft:")) name.remove_prefix(10);
+    return name.find(':') == name.npos ? name : std::string_view{};
+}
+
+bool bottle(std::string_view name) noexcept {
+    return name == "potion" || name == "splash_potion" || name == "lingering_potion";
+}
+
+// PotionBrewing.addVanillaMixes. addStartMix adds *both* water -> mundane
+// and awkward -> effect. The slot predicate uses this same table, not a second list.
+struct Mix { std::string_view from, ingredient, to; };
+constexpr Mix mixes[] = {
+    {"water", "glowstone_dust", "thick"}, {"water", "redstone", "mundane"},
+    {"water", "nether_wart", "awkward"}, {"water", "fermented_spider_eye", "weakness"},
+    {"water", "breeze_rod", "mundane"}, {"awkward", "breeze_rod", "wind_charged"},
+    {"water", "slime_block", "mundane"}, {"awkward", "slime_block", "oozing"},
+    {"water", "stone", "mundane"}, {"awkward", "stone", "infested"},
+    {"water", "cobweb", "mundane"}, {"awkward", "cobweb", "weaving"},
+    {"awkward", "golden_carrot", "night_vision"}, {"night_vision", "redstone", "long_night_vision"},
+    {"night_vision", "fermented_spider_eye", "invisibility"},
+    {"long_night_vision", "fermented_spider_eye", "long_invisibility"},
+    {"invisibility", "redstone", "long_invisibility"},
+    {"water", "magma_cream", "mundane"}, {"awkward", "magma_cream", "fire_resistance"},
+    {"fire_resistance", "redstone", "long_fire_resistance"},
+    {"water", "rabbit_foot", "mundane"}, {"awkward", "rabbit_foot", "leaping"},
+    {"leaping", "redstone", "long_leaping"}, {"leaping", "glowstone_dust", "strong_leaping"},
+    {"leaping", "fermented_spider_eye", "slowness"},
+    {"long_leaping", "fermented_spider_eye", "long_slowness"},
+    {"slowness", "redstone", "long_slowness"}, {"slowness", "glowstone_dust", "strong_slowness"},
+    {"awkward", "turtle_helmet", "turtle_master"}, {"turtle_master", "redstone", "long_turtle_master"},
+    {"turtle_master", "glowstone_dust", "strong_turtle_master"},
+    {"swiftness", "fermented_spider_eye", "slowness"},
+    {"long_swiftness", "fermented_spider_eye", "long_slowness"},
+    {"water", "sugar", "mundane"}, {"awkward", "sugar", "swiftness"},
+    {"swiftness", "redstone", "long_swiftness"}, {"swiftness", "glowstone_dust", "strong_swiftness"},
+    {"awkward", "pufferfish", "water_breathing"}, {"water_breathing", "redstone", "long_water_breathing"},
+    {"water", "glistering_melon_slice", "mundane"}, {"awkward", "glistering_melon_slice", "healing"},
+    {"healing", "glowstone_dust", "strong_healing"}, {"healing", "fermented_spider_eye", "harming"},
+    {"strong_healing", "fermented_spider_eye", "strong_harming"},
+    {"harming", "glowstone_dust", "strong_harming"}, {"poison", "fermented_spider_eye", "harming"},
+    {"long_poison", "fermented_spider_eye", "harming"},
+    {"strong_poison", "fermented_spider_eye", "strong_harming"},
+    {"water", "spider_eye", "mundane"}, {"awkward", "spider_eye", "poison"},
+    {"poison", "redstone", "long_poison"}, {"poison", "glowstone_dust", "strong_poison"},
+    {"water", "ghast_tear", "mundane"}, {"awkward", "ghast_tear", "regeneration"},
+    {"regeneration", "redstone", "long_regeneration"},
+    {"regeneration", "glowstone_dust", "strong_regeneration"},
+    {"water", "blaze_powder", "mundane"}, {"awkward", "blaze_powder", "strength"},
+    {"strength", "redstone", "long_strength"}, {"strength", "glowstone_dust", "strong_strength"},
+    {"weakness", "redstone", "long_weakness"}, {"awkward", "phantom_membrane", "slow_falling"},
+    {"slow_falling", "redstone", "long_slow_falling"},
+};
+
+bool registered(std::string_view name) noexcept {
+    if (name == "luck") return true;  // registered but unbrewable
+    for (const auto& mix : mixes) if (name == mix.from || name == mix.to) return true;
+    return false;
+}
+
+bool copy_id(std::string_view name, char* out, size_t cap) {
+    if (!out || cap < name.size() + 11) return false;
+    std::memcpy(out, "minecraft:", 10);
+    std::memcpy(out + 10, name.data(), name.size());
+    out[name.size() + 10] = '\0';
+    return true;
+}
 }  // namespace
 
+bool mc::brewing::may_place(int slot, const char* item) noexcept {
+    const auto name = path(item);
+    if (slot >= 0 && slot < BREWING_BOTTLES) return bottle(name) || name == "glass_bottle";
+    if (slot == BREWING_SLOT_FUEL) return name == "blaze_powder";
+    if (slot != BREWING_SLOT_INGREDIENT) return false;
+    if (name == "gunpowder" || name == "dragon_breath") return true;
+    for (const auto& mix : mixes) if (name == mix.ingredient) return true;
+    return false;
+}
+
 extern "C" int brewing_is_fuel(const char* item) {
-    return std::strcmp(short_name(item), "blaze_powder") == 0 ? 1 : 0;
+    return mc::brewing::may_place(BREWING_SLOT_FUEL, item);
 }
 
 extern "C" int brewing_find_recipe(const char* bottle_item, const char* bottle_potion,
                                    const char* ingredient_item, char* out_item,
                                    size_t item_cap, char* out_potion, size_t potion_cap) {
-    if (bottle_item == nullptr || ingredient_item == nullptr || out_item == nullptr ||
-        out_potion == nullptr || item_cap == 0 || potion_cap == 0) {
-        return 0;
-    }
-    const std::string bottle(short_name(bottle_item));
-    const bool is_potion = bottle == "potion";
-    const bool is_splash = bottle == "splash_potion";
-    const bool is_lingering = bottle == "lingering_potion";
-    if (!is_potion && !is_splash && !is_lingering) return 0;
-
-    const std::string ingredient(short_name(ingredient_item));
-    const std::string state(short_potion(bottle_potion));
-    std::string out_p = state;
-    std::string out_bottle = bottle;
-
-    if (ingredient == "gunpowder") {
-        // Only a regular potion becomes a splash potion; splash/lingering are unchanged.
-        if (!is_potion) return 0;
-        out_bottle = "splash_potion";
-    } else if (ingredient == "dragon_breath") {
-        // Only a splash potion becomes a lingering potion.
-        if (!is_splash) return 0;
-        out_bottle = "lingering_potion";
-    } else if (ingredient == "redstone") {
-        if (state == "water") {
-            out_p = "mundane";
-        } else {
-            auto next = long_or_empty(state);
-            if (next.empty()) return 0;
-            out_p = next;
-        }
-    } else if (ingredient == "glowstone_dust") {
-        if (state == "water") {
-            out_p = "thick";
-        } else {
-            auto next = strong_or_empty(state);
-            if (next.empty()) return 0;
-            out_p = next;
-        }
-    } else if (ingredient == "fermented_spider_eye") {
-        if (state == "water") {
-            out_p = "weakness";
-        } else {
-            auto next = corrupt_or_empty(state);
-            if (next.empty()) return 0;
-            out_p = next;
-        }
-    } else if (state == "water") {
-        if (ingredient == "nether_wart") {
-            out_p = "awkward";
-        } else {
-            return 0;
-        }
-    } else if (state == "awkward") {
-        auto next = awkward_or_empty(ingredient);
-        if (next.empty()) return 0;
-        out_p = next;
+    auto item = path(bottle_item);
+    auto potion = path(bottle_potion);
+    const auto ingredient = path(ingredient_item);
+    if (!bottle(item) || !registered(potion)) return 0;
+    if (ingredient == "gunpowder" && item == "potion") {
+        item = "splash_potion";
+    } else if (ingredient == "dragon_breath" && item == "splash_potion") {
+        item = "lingering_potion";
     } else {
-        // Effect potions accept only redstone / glowstone / fermented spider eye
-        // (handled above); no other ingredient mixes exist in vanilla.
-        return 0;
+        std::string_view result;
+        for (const auto& mix : mixes) {
+            if (mix.from == potion && mix.ingredient == ingredient) {
+                result = mix.to;
+                break;
+            }
+        }
+        if (result.empty()) return 0;
+        potion = result;
     }
-
-    const std::string out_item_id = "minecraft:" + out_bottle;
-    const std::string out_potion_id = "minecraft:" + out_p;
-    if (!copy_out(out_item_id, out_item, item_cap) ||
-        !copy_out(out_potion_id, out_potion, potion_cap)) {
-        return 0;
-    }
-    return 1;
+    return copy_id(item, out_item, item_cap) && copy_id(potion, out_potion, potion_cap);
 }
 
 extern "C" int brewing_potion_from_payload(const char* item, const unsigned char* payload,
                                            size_t len, char* out, size_t cap) {
-    if (item == nullptr || out == nullptr || cap == 0) return 0;
-    const std::string bottle(short_name(item));
-    if (bottle != "potion" && bottle != "splash_potion" && bottle != "lingering_potion") {
-        return 0;
+    if (!bottle(path(item)) || !payload || !len) return 0;
+    Tag root = own(mc_nbt_parse(payload, len));
+    if (!root || mc_nbt_type(root.get()) != MC_NBT_COMPOUND) return 0;
+    auto* components = mc_nbt_find(root.get(), "components");
+    // This codec creates a fresh vanilla base potion. Do not replace an unsupported
+    // custom stack with a plain result or strip data from a foreign save.
+    if (mc_nbt_count(root.get()) != 1 || mc_nbt_type(components) != MC_NBT_COMPOUND ||
+        mc_nbt_count(components) != 1) return 0;
+    auto* contents = mc_nbt_find(components, "minecraft:potion_contents");
+    if (!contents) contents = mc_nbt_find(components, "potion_contents");
+    // PotionContents.CODEC accepts a direct potion id as an alternative to FULL_CODEC.
+    if (mc_nbt_type(contents) == MC_NBT_COMPOUND) {
+        if (mc_nbt_count(contents) != 1) return 0;
+        contents = mc_nbt_find(contents, "potion");
     }
-    std::string state = kWater;
-    if (payload != nullptr && len > 0) {
-        Tag root = own(mc_nbt_parse(payload, len));
-        if (!root || mc_nbt_type(root.get()) != MC_NBT_COMPOUND) return 0;
-        auto* components = mc_nbt_find(root.get(), "components");
-        if (components != nullptr && mc_nbt_type(components) == MC_NBT_COMPOUND) {
-            auto* contents = mc_nbt_find(components, "minecraft:potion_contents");
-            if (contents != nullptr && mc_nbt_type(contents) == MC_NBT_COMPOUND) {
-                const char* value = mc_nbt_get_string(mc_nbt_find(contents, "potion"));
-                if (value != nullptr && value[0] != '\0') {
-                    state = full_potion(value);
-                }
-            }
-        }
-    }
-    if (!copy_out(state, out, cap)) return 0;
-    return 1;
+    const auto state = path(mc_nbt_get_string(contents));
+    return registered(state) && copy_id(state, out, cap);
 }
 
 extern "C" size_t brewing_build_payload(const char* item, const char* potion,
                                         unsigned char* out, size_t cap) {
-    if (item == nullptr || out == nullptr || cap == 0) return 0;
-    const std::string bottle(short_name(item));
-    if (bottle != "potion" && bottle != "splash_potion" && bottle != "lingering_potion") {
-        return 0;
-    }
-    const std::string state = full_potion(potion);
+    if (!bottle(path(item)) || !registered(path(potion)) || !out || !cap) return 0;
+    const std::string state = "minecraft:" + std::string(path(potion));
     Tag root = own(mc_nbt_new_compound(nullptr));
     Tag components = own(mc_nbt_new_compound("components"));
     Tag contents = own(mc_nbt_new_compound("minecraft:potion_contents"));
@@ -229,8 +158,7 @@ extern "C" size_t brewing_build_payload(const char* item, const char* potion,
     if (!mc_nbt_append(root.get(), components.get())) return 0;
     (void)components.release();
     std::vector<std::uint8_t> bytes;
-    if (!mc_nbt::serialize_to(root.get(), bytes) || bytes.empty()) return 0;
-    if (bytes.size() > cap) return 0;
+    if (!mc_nbt::serialize_to(root.get(), bytes) || bytes.empty() || bytes.size() > cap) return 0;
     std::memcpy(out, bytes.data(), bytes.size());
     return bytes.size();
 }

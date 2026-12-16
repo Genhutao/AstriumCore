@@ -298,6 +298,64 @@ public final class InventoryBridge {
         return result;
     }
 
+    // Called re-entrantly by the native planner under this inventory's monitor. Never
+    // reconstruct a clicked player stack from the client's prediction or a registry id.
+    private static byte[] playerPotionPayload(int entityId, int index, int id) {
+        PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null || !Thread.holdsLock(inventory) || index < 0 || index >= InventoryLayout.SIZE
+                || !inventory.isContainerItemReliable(index)) return null;
+        ItemStack stack = inventory.internalItem(index);
+        if (stack == null || stack.getAmount() != 1 || stack.getMaxStackSize() != 1
+                || ItemRegistryIds.idOf(stack.getType()) != id || !isPotion(stack.getType())) return null;
+        return ContainerStackCodec.encodeDiskStack(stack);
+    }
+
+    private static boolean isPotion(Material type) {
+        return type == Material.POTION || type == Material.SPLASH_POTION || type == Material.LINGERING_POTION;
+    }
+
+    // Called only after the native creative-mode gate and the untrusted, length-prefixed
+    // component codec have validated a single base potion. Reject unsupported combinations.
+    private static int setCreativePotion(int entityId, int menuSlot, int itemId, int potionId) {
+        PlayerInventoryImpl inventory = inventoryOf(entityId);
+        ensureItemTables();
+        if (inventory == null || itemId <= 0 || itemId >= itemMaterials.length
+                || !isPotion(itemMaterials[itemId])) return CREATIVE_SET_BAD_ITEM;
+        try {
+            int slot = InventoryLayout.localSlotOf(menuSlot);
+            ItemStack stack = new ItemStack(itemMaterials[itemId], 1);
+            ItemMetaImpl meta = new ItemMetaImpl();
+            meta.potionContents = BasePotionContents.byId(potionId);
+            if (!stack.setItemMeta(meta) || !stack.hasItemMeta()) return CREATIVE_SET_BAD_ITEM;
+            synchronized (inventory) {
+                if (inventoryOf(entityId) != inventory || !inventory.isContainerItemReliable(slot)) {
+                    return CREATIVE_SET_BAD_SLOT;
+                }
+                inventory.setInternalItem(slot, stack);
+            }
+            return CREATIVE_SET_APPLIED;
+        } catch (IllegalArgumentException invalid) {
+            return CREATIVE_SET_BAD_ITEM;
+        }
+    }
+
+    // No partial insertion: the native caller drops the complete cursor if storage is full.
+    private static boolean returnMenuCursor(int entityId, String id, int count, byte[] payload) {
+        PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) return false;
+        ItemStack stack = ContainerStackCodec.decodeDiskStack(id, count, payload);
+        synchronized (inventory) {
+            if (inventoryOf(entityId) != inventory) return false;
+            for (int i = 0; i < 36; ++i) {
+                if (inventory.isContainerItemReliable(i) && inventory.internalItem(i) == null) {
+                    inventory.setInternalItem(i, stack);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     private static String storedPrototypeId(final int id) {
         ensureItemTables();
         if (id <= 0 || id >= itemMaterials.length || itemMaterials[id] == null) return null;
@@ -351,6 +409,11 @@ public final class InventoryBridge {
                 }
                 normalizeContainerPatch(normalized, prototype);
                 if (!normalized.isEmpty()) {
+                    // The one cross-owner exception is an unstackable, non-default potion.
+                    // It cannot be consumed by a merge, and playerPotionPayload round-trips
+                    // its original, unnormalized patch before either inventory is changed.
+                    if (isPotion(material) && normalized.potionContents != null && max == 1
+                            && stack.getAmount() == 1) flags &= ~HAS_RAW_PATCH;
                     descriptors[row + 3] = COMPONENT_KNOWN;
                     int identity = slot + 1;
                     for (int prior = 0; prior < slot; prior++) {
@@ -380,7 +443,8 @@ public final class InventoryBridge {
         ItemComponentCodec.CUSTOM_DATA, ItemComponentCodec.MAX_STACK_SIZE, ItemComponentCodec.DAMAGE,
         ItemComponentCodec.UNBREAKABLE, ItemComponentCodec.CUSTOM_NAME, ItemComponentCodec.ITEM_NAME,
         ItemComponentCodec.LORE, ItemComponentCodec.ENCHANTMENTS, ItemComponentCodec.CUSTOM_MODEL_DATA,
-        ItemComponentCodec.REPAIR_COST, ItemComponentCodec.ENCHANTMENT_GLINT_OVERRIDE
+        ItemComponentCodec.REPAIR_COST, ItemComponentCodec.ENCHANTMENT_GLINT_OVERRIDE,
+        ItemComponentCodec.POTION_CONTENTS
     };
 
     private static void normalizeContainerPatch(final ItemMetaImpl patch, final int prototype) {
@@ -543,10 +607,9 @@ public final class InventoryBridge {
                 if (identity == 0) {
                     replacement = new ItemStack(material, count);
                 } else {
-                    if (owner != OWNER_TOP || identity < 0) {
-                        return -1L;
-                    }
-                    final byte[] payload = readContainerTopPayload(transaction, index, id, identity);
+                    if (identity < 0) return -1L;
+                    final byte[] payload = readContainerTopPayload(transaction,
+                            owner == OWNER_CURSOR ? -1 : index, id, identity);
                     if (payload == null) {
                         return -1L;
                     }

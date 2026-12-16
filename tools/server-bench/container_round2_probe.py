@@ -187,12 +187,12 @@ def run_brewing_ctypes(lib, region, ck):
         def ensure_fuel(x, y, z):
             rc, bt, fu = brew_state(x, y, z)
             if rc == 0 and fu <= 0:
-                set_nbt(x, y, z, 2, 'minecraft:blaze_powder', 1)
+                set_nbt(x, y, z, 4, 'minecraft:blaze_powder', 1)
 
-        def brew(x, y, z, bottle_item, bottle_potion, ingredient, ticks=21):
+        def brew(x, y, z, bottle_item, bottle_potion, ingredient, ticks=401):
             ensure_fuel(x, y, z)
             set_bottle(x, y, z, bottle_item, bottle_potion)
-            set_nbt(x, y, z, 1, ingredient, 1)
+            assert set_nbt(x, y, z, 3, ingredient, 1) == 0
             tick(ticks)
             return potion(x, y, z)
 
@@ -206,17 +206,27 @@ def run_brewing_ctypes(lib, region, ck):
         ck.check('brewing.empty_slots', rc0 == 0 and cnt0 == 0,
                  f'slot0={item0}x{cnt0}')
 
-        # ---- 2) water -> awkward: fuel top-up + 20gt timer ---------------------
+        # Old 3-slot writers must not corrupt bottle slots. Test an unmatched third
+        # bottle in the same batch; its complete payload must remain untouched.
+        ck.check('brewing.five_slots_and_legacy_rejected',
+                 all(get_nbt(*P1, i)[0] == 0 for i in range(5)) and get_nbt(*P1, 5)[0] != 0 and
+                 set_nbt(*P1, 1, 'minecraft:nether_wart', 1) != 0 and
+                 set_nbt(*P1, 2, 'minecraft:blaze_powder', 1) != 0 and
+                 set_nbt(*P1, 2, 'minecraft:glass_bottle', 2) != 0 and
+                 set_nbt(*P1, 4, 'minecraft:stone', 1) != 0, 'slots 0..2/3/4')
         set_bottle(*P1, 'minecraft:potion', 'minecraft:water')
-        set_nbt(*P1, 1, 'minecraft:nether_wart', 1)
-        set_nbt(*P1, 2, 'minecraft:blaze_powder', 1)
+        assert set_nbt(*P1, 1, 'minecraft:splash_potion', 1, nbt_potion_payload('minecraft:water')) == 0
+        assert set_nbt(*P1, 2, 'minecraft:potion', 1, nbt_potion_payload('minecraft:healing')) == 0
+        third = get_nbt(*P1, 2)
+        set_nbt(*P1, 3, 'minecraft:nether_wart', 1)
+        set_nbt(*P1, 4, 'minecraft:blaze_powder', 1)
         tick(1)
         _, bt1, fu1 = brew_state(*P1)
-        _, _, fuel_cnt, _ = get_nbt(*P1, 2)
+        _, _, fuel_cnt, _ = get_nbt(*P1, 4)
         ck.check('brewing.fuel_topup_and_start',
-                 (bt1, fu1) == (20, 19) and fuel_cnt == 0,
+                 (bt1, fu1) == (400, 19) and fuel_cnt == 0,
                  f'brew={bt1} fuel={fu1} fuel_slot={fuel_cnt}')
-        tick(19)
+        tick(399)
         _, bt18, _ = brew_state(*P1)
         _, pot18 = potion(*P1)
         ck.check('brewing.timer_holds_at_1gt', bt18 == 1 and pot18 == 'minecraft:water',
@@ -224,11 +234,17 @@ def run_brewing_ctypes(lib, region, ck):
         tick(1)
         _, bt_done, fu_done = brew_state(*P1)
         _, pot_done = potion(*P1)
-        _, _, ing_cnt, _ = get_nbt(*P1, 1)
+        _, _, ing_cnt, _ = get_nbt(*P1, 3)
         ck.check('brewing.water_to_awkward',
                  pot_done == 'minecraft:awkward' and ing_cnt == 0 and
                  (bt_done, fu_done) == (0, 19),
                  f'potion={pot_done} ingredient={ing_cnt} state=({bt_done},{fu_done})')
+
+        ck.check('brewing.two_of_three_preserve_unmatched',
+                 potion(*P1, 1)[1] == 'minecraft:awkward' and get_nbt(*P1, 2) == third,
+                 f'splash={potion(*P1, 1)} third={potion(*P1, 2)}')
+        for i in (1, 2):
+            assert set_nbt(*P1, i, None, 0) == 0
 
         # ---- 3) awkward -> healing / regeneration / strength / swiftness / poison
         effects = [
@@ -260,8 +276,8 @@ def run_brewing_ctypes(lib, region, ck):
         # gunpowder: potion -> splash_potion, potion state kept
         ensure_fuel(*P1)
         set_bottle(*P1, 'minecraft:potion', 'minecraft:swiftness')
-        set_nbt(*P1, 1, 'minecraft:gunpowder', 1)
-        tick(21)
+        set_nbt(*P1, 3, 'minecraft:gunpowder', 1)
+        tick(401)
         _, splash_item, _, _ = get_nbt(*P1, 0)
         _, splash_pot = potion(*P1)
         ck.check('brewing.gunpowder_to_splash',
@@ -271,13 +287,13 @@ def run_brewing_ctypes(lib, region, ck):
         # dragon breath: splash -> lingering, state kept
         ensure_fuel(*P1)
         set_bottle(*P1, 'minecraft:splash_potion', 'minecraft:swiftness')
-        set_nbt(*P1, 1, 'minecraft:dragon_breath', 1)
-        tick(21)
+        set_nbt(*P1, 3, 'minecraft:dragon_breath', 1)
+        tick(401)
         _, ling_item, _, _ = get_nbt(*P1, 0)
         _, ling_pot = potion(*P1)
         ck.check('brewing.dragon_breath_to_lingering',
                  ling_item == 'minecraft:lingering_potion' and
-                 ling_pot == 'minecraft:swiftness',
+                 ling_pot == 'minecraft:swiftness' and get_nbt(*P1, 3)[1:3] == ('minecraft:glass_bottle', 1),
                  f'item={ling_item} potion={ling_pot}')
 
         # ---- 5) water variants + invalid recipe --------------------------------
@@ -296,18 +312,18 @@ def run_brewing_ctypes(lib, region, ck):
         P2 = (4, 250, 2)
         place(*P2, BREW)
         set_bottle(*P2, 'minecraft:potion', 'minecraft:water')
-        set_nbt(*P2, 1, 'minecraft:sugar', 1)
+        set_nbt(*P2, 3, 'minecraft:sugar', 1)
         tick(3)
         _, bt_inv, fu_inv = brew_state(*P2)
         _, pot_inv = potion(*P2)
-        _, _, ing_inv, _ = get_nbt(*P2, 1)
+        _, _, ing_inv, _ = get_nbt(*P2, 3)
         ck.check('brewing.invalid_recipe_no_brew',
                  bt_inv == 0 and fu_inv == 0 and pot_inv == 'minecraft:water' and
                  ing_inv == 1,
                  f'brew={bt_inv} fuel={fu_inv} potion={pot_inv} ingredient={ing_inv}')
         # awkward + redstone is not a vanilla recipe either
         set_bottle(*P2, 'minecraft:potion', 'minecraft:awkward')
-        set_nbt(*P2, 1, 'minecraft:redstone', 1)
+        set_nbt(*P2, 3, 'minecraft:redstone', 1)
         tick(3)
         _, bt_inv2, _ = brew_state(*P2)
         _, pot_inv2 = potion(*P2)
@@ -320,20 +336,20 @@ def run_brewing_ctypes(lib, region, ck):
         place(*P3, BREW)
         ensure_fuel(*P3)  # 1 blaze powder -> 20 uses
         set_bottle(*P3, 'minecraft:potion', 'minecraft:awkward')
-        set_nbt(*P3, 1, 'minecraft:sugar', 1)
-        tick(21)  # use #1 -> fuel 19
+        set_nbt(*P3, 3, 'minecraft:sugar', 1)
+        tick(401)  # use #1 -> fuel 19
         _, got_first = potion(*P3)
         # 19 more brews exhaust the blaze powder (fuel 19 -> 0)
         ok_all = got_first == 'minecraft:swiftness'
         for _ in range(19):
             set_bottle(*P3, 'minecraft:potion', 'minecraft:awkward')
-            set_nbt(*P3, 1, 'minecraft:sugar', 1)
-            tick(21)
+            set_nbt(*P3, 3, 'minecraft:sugar', 1)
+            tick(401)
             _, got_i = potion(*P3)
             ok_all = ok_all and got_i == 'minecraft:swiftness'
         _, bt_f, fu_f = brew_state(*P3)
         set_bottle(*P3, 'minecraft:potion', 'minecraft:awkward')
-        set_nbt(*P3, 1, 'minecraft:sugar', 1)
+        set_nbt(*P3, 3, 'minecraft:sugar', 1)
         tick(5)
         _, bt_empty, fu_empty = brew_state(*P3)
         _, pot_empty = potion(*P3)
@@ -341,11 +357,11 @@ def run_brewing_ctypes(lib, region, ck):
                  ok_all and fu_f == 0 and bt_empty == 0 and fu_empty == 0 and
                  pot_empty == 'minecraft:awkward',
                  f'20_brews_ok={ok_all} fuel_after={fu_f} stalled=({bt_empty},{fu_empty})')
-        set_nbt(*P3, 2, 'minecraft:blaze_powder', 1)
+        set_nbt(*P3, 4, 'minecraft:blaze_powder', 1)
         tick(1)
         _, bt_re, fu_re = brew_state(*P3)
         ck.check('brewing.blaze_powder_recharge',
-                 (bt_re, fu_re) == (20, 19),
+                 (bt_re, fu_re) == (400, 19),
                  f'brew={bt_re} fuel={fu_re}')
 
         # ---- 7) cancel when ingredient removed mid-brew ------------------------
@@ -353,49 +369,70 @@ def run_brewing_ctypes(lib, region, ck):
         place(*P4, BREW)
         ensure_fuel(*P4)
         set_bottle(*P4, 'minecraft:potion', 'minecraft:water')
-        set_nbt(*P4, 1, 'minecraft:nether_wart', 1)
+        set_nbt(*P4, 3, 'minecraft:nether_wart', 1)
         tick(1)
         _, bt_c1, _ = brew_state(*P4)
-        set_nbt(*P4, 1, None, 0)
+        set_nbt(*P4, 3, None, 0)
         tick(1)
         _, bt_c2, _ = brew_state(*P4)
         _, pot_c2 = potion(*P4)
         tick(25)
         _, pot_c3 = potion(*P4)
         ck.check('brewing.cancel_mid_brew',
-                 bt_c1 == 20 and bt_c2 == 0 and pot_c2 == 'minecraft:water' and
+                 bt_c1 == 400 and bt_c2 == 0 and pot_c2 == 'minecraft:water' and
                  pot_c3 == 'minecraft:water',
                  f'start={bt_c1} after_remove={bt_c2} potion={pot_c3}')
+
+        set_nbt(*P4, 3, 'minecraft:nether_wart', 1)
+        tick()
+        set_nbt(*P4, 3, 'minecraft:redstone', 1)  # also valid for water
+        tick()
+        ck.check('brewing.change_valid_ingredient_cancels_no_refund',
+                 brew_state(*P4) == (0, 0, 18) and potion(*P4)[1] == 'minecraft:water', str(brew_state(*P4)))
+        set_nbt(*P4, 0, 'minecraft:potion', 1)  # prototype is EMPTY, *not* water
+        tick(402)
+        ck.check('brewing.empty_component_not_water',
+                 brew_state(*P4) == (0, 0, 18) and not get_nbt(*P4, 0)[3] and get_nbt(*P4, 3)[2] == 1,
+                 str(brew_state(*P4)))
+
+        # Unsupported component fields in a foreign save must not be silently stripped.
+        custom = nbt_potion_payload('minecraft:water')[:-3] + b'\x03\x00\x0ccustom_color\x00\x01\x02\x03' + bytes(3)
+        assert set_nbt(*P4, 0, 'minecraft:potion', 1, custom) == 0
+        tick(401)
+        ck.check('brewing.unsupported_patch_unchanged', get_nbt(*P4, 0)[3] == custom and
+                 brew_state(*P4) == (0, 0, 18) and get_nbt(*P4, 3)[2] == 1, str(brew_state(*P4)))
 
         # ---- 8) NBT persistence: save -> reload (BrewTime/Fuel/Items) ----------
         P5 = (10, 250, 2)
         place(*P5, BREW)
         set_bottle(*P5, 'minecraft:potion', 'minecraft:water')
-        set_nbt(*P5, 1, 'minecraft:nether_wart', 1)
-        set_nbt(*P5, 2, 'minecraft:blaze_powder', 1)
-        tick(1)  # brew=20, fuel=19, fuel slot consumed
+        set_nbt(*P5, 3, 'minecraft:nether_wart', 1)
+        set_nbt(*P5, 4, 'minecraft:blaze_powder', 2)
+        for i, item in ((1, 'splash_potion'), (2, 'lingering_potion')):
+            assert set_nbt(*P5, i, 'minecraft:' + item, 1, nbt_potion_payload('minecraft:water')) == 0
+        tick(1)  # brew=400, fuel=19; one powder remains in slot 4
         _, bt_save, fu_save = brew_state(*P5)
         H = (2, 252, 4)
         place(*H, HOPPER)
         rc_h = set_nbt(*H, 0, 'minecraft:stone', 3)
         save_rc = lib.mc_world_save_all(store, os.fsencode(str(dst)), 2, None)
         ck.check('brewing.save_before_reload',
-                 bt_save == 20 and fu_save == 19 and rc_h == 0 and save_rc == 0,
+                 bt_save == 400 and fu_save == 19 and rc_h == 0 and save_rc == 0,
                  f'brew={bt_save} fuel={fu_save} save_rc={save_rc}')
         lib.mc_store_destroy(store)
 
         store = open_store()
         rc_after, bt_after, fu_after = brew_state(*P5)
         _, item_after, cnt_after, payload_after = get_nbt(*P5, 0)
-        _, ing_after, ing_cnt_after, _ = get_nbt(*P5, 1)
+        _, ing_after, ing_cnt_after, _ = get_nbt(*P5, 3)
         ck.check('brewing.benbt_reload_state',
-                 rc_after == 0 and (bt_after, fu_after) == (20, 19) and
+                 rc_after == 0 and (bt_after, fu_after) == (400, 19) and
                  item_after == 'minecraft:potion' and cnt_after == 1 and
                  ing_after == 'minecraft:nether_wart' and ing_cnt_after == 1 and
                  b'minecraft:water' in payload_after,
                  f'state=({bt_after},{fu_after}) slot0={item_after}x{cnt_after} '
-                 f'slot1={ing_after}x{ing_cnt_after}')
-        tick(19)
+                 f'slot3={ing_after}x{ing_cnt_after}')
+        tick(399)
         _, bt_mid, _ = brew_state(*P5)
         _, pot_mid = potion(*P5)
         tick(1)
@@ -405,12 +442,43 @@ def run_brewing_ctypes(lib, region, ck):
                  bt_mid == 1 and pot_mid == 'minecraft:water' and
                  pot_end == 'minecraft:awkward' and ing_cnt_after == 1 and
                  (bt_end, fu_end) == (0, 19),
-                 f't+19 brew={bt_mid} potion={pot_mid} -> final={pot_end} state=({bt_end},{fu_end})')
+                 f't+399 brew={bt_mid} potion={pot_mid} -> final={pot_end} state=({bt_end},{fu_end})')
+        after = [get_nbt(*P5, i) for i in range(5)]
+        ck.check('brewing.all_three_single_charge',
+                 all(potion(*P5, i)[1] == 'minecraft:awkward' for i in range(3)) and
+                 [x[2] for x in after] == [1, 1, 1, 0, 1] and after[4][1] == 'minecraft:blaze_powder',
+                 str([x[1:3] for x in after]))
+        assert lib.mc_world_save_all(store, os.fsencode(str(dst)), 2, None) == 0
+        lib.mc_store_destroy(store)
+        store = open_store()
+        ck.check('brewing.finished_reload', after == [get_nbt(*P5, i) for i in range(5)] and
+                 brew_state(*P5) == (0, 0, 19), 'all five stacks and fuel unchanged')
         # hopper slot persisted too (checked on the reloaded store)
         rc_hs, item_hs, cnt_hs, _ = get_nbt(*H, 0)
         ck.check('hopper.slot_persisted_reload',
                  rc_hs == 0 and item_hs == 'minecraft:stone' and cnt_hs == 3,
                  f'slot0={item_hs}x{cnt_hs}')
+
+        # Top hopper pushes only ingredient; bottom hopper pulls bottles (including
+        # their NBT) and the glass remainder, never wart or blaze powder.
+        stand, top, bottom = (12, 250, 10), (12, 251, 10), (12, 249, 10)
+        for location, kind in ((stand, BREW), (top, HOPPER), (bottom, HOPPER)):
+            place(*location, kind)
+        # Stone is a real infested-potion reagent in 1.21.11. Dirt is not.
+        assert set_nbt(*top, 0, 'minecraft:dirt', 2) == 0
+        assert set_nbt(*top, 1, 'minecraft:nether_wart', 1) == 0
+        assert set_nbt(*stand, 4, 'minecraft:blaze_powder', 2) == 0
+        tick(10)
+        ck.check('brewing.hopper_top_filter', get_nbt(*top, 0)[2] == 2 and get_nbt(*top, 1)[2] == 0
+                 and get_nbt(*stand, 3)[1:3] == ('minecraft:nether_wart', 1)
+                 and get_nbt(*stand, 4)[1:3] == ('minecraft:blaze_powder', 1)
+                 and get_nbt(*bottom, 0)[2] == 0,
+                 str([(loc, [get_nbt(*loc, i)[1:3] for i in range(5)]) for loc in (top, stand, bottom)]))
+        assert set_bottle(*stand, 'minecraft:potion', 'minecraft:healing') == 0
+        original = get_nbt(*stand, 0)
+        tick(12)
+        ck.check('brewing.hopper_bottle_payload', get_nbt(*bottom, 0) == original and get_nbt(*stand, 0)[2] == 0
+                 and get_nbt(*stand, 3)[2] == 1 and get_nbt(*stand, 4)[2] == 1, str(get_nbt(*bottom, 0)[1:3]))
 
         # ---- 9) break removes the block entity (air write) ---------------------
         lib.mc_store_set(store, P5[0], P5[1], P5[2], 0)

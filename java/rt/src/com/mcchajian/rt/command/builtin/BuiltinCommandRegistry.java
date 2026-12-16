@@ -55,6 +55,7 @@ public final class BuiltinCommandRegistry {
             new GiveCommand(),
             new ClearCommand(),
             new SpawnPointCommand(),
+            new SetWorldSpawnCommand(),
             // ---- 第二批：世界编辑（真实 store 写入 + BlockUpdate）----
             new SetBlockCommand(),
             new FillCommand(),
@@ -200,8 +201,6 @@ public final class BuiltinCommandRegistry {
      */
     private static String missingReason(final String name) {
         switch (name) {
-            case "setworldspawn":
-                return "缺出生点写入数据源（第四轮复核）：McWorld.getSpawnLocation 只读 level.dat 的 SpawnX/Y/Z（只读快照，无写回 API）；NativeBridge 无 spawn 写 JNI；World#setSpawnLocation 三个重载均明确 UOE；worldSave 只写 region 脏区块、不改 level.dat 出生点；仅改 Java 缓存或只写 level.dat 都不能让运行时出生点生效（会伪装成功），故不实现；/spawnpoint 只改单个玩家重生点";
             case "datapack":
                 return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
             case "timings":

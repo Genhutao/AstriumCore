@@ -126,14 +126,13 @@ std::atomic<std::int32_t> g_join_max_players{20};
 std::atomic<std::int32_t> g_join_view_distance{kPlayDebugViewDistance};
 std::atomic<std::int32_t> g_join_simulation_distance{kPlayDebugViewDistance};
 std::atomic<std::int64_t> g_join_level_seed{0};
-// P0 出生点（来源 = 世界存档 level.dat 的 Data.SpawnX/Y/Z + SpawnAngle）。
-// has_spawn=0 = 没有世界存档数据 -> 保持既有 fixture 默认（8.5 / -59 / 8.5），
-// 保证"默认（无网/无存档）输出与行为逐字不变"。
-std::atomic<std::int32_t> g_join_spawn_known{0};
-std::atomic<double> g_join_spawn_x{8.5};
-std::atomic<double> g_join_spawn_y{-59.0};
-std::atomic<double> g_join_spawn_z{8.5};
-std::atomic<double> g_join_spawn_yaw{0.0};
+// Position and rotation are published together. Save callbacks and shutdown serialize
+// their read/patch/write transactions, without holding the snapshot lock during I/O.
+std::mutex g_spawn_mutex;
+PlayWorldSpawn g_spawn;
+bool g_spawn_dirty = false;
+std::mutex g_metadata_save_mutex;
+std::string g_level_path;
 
 // Pack the difficulty ID and lock bit so readers take a coherent snapshot.
 constexpr std::int32_t kDifficultyLockBit = 4;
@@ -188,16 +187,46 @@ void play_set_join_game_config(const PlayJoinGameConfig& config) noexcept {
                                std::memory_order_relaxed);
     g_join_simulation_distance.store(simulation_distance, std::memory_order_relaxed);
     g_join_level_seed.store(config.level_seed, std::memory_order_relaxed);
-    // P0 出生点：只在 has_spawn 时覆盖（否则保持既有位置计算/回退）。
-    const bool spawn_known = config.has_spawn != 0;
-    g_join_spawn_known.store(spawn_known ? 1 : 0, std::memory_order_relaxed);
-    if (spawn_known) {
-        g_join_spawn_x.store(config.spawn_x, std::memory_order_relaxed);
-        g_join_spawn_y.store(config.spawn_y, std::memory_order_relaxed);
-        g_join_spawn_z.store(config.spawn_z, std::memory_order_relaxed);
-        g_join_spawn_yaw.store(static_cast<double>(config.spawn_yaw),
-                               std::memory_order_relaxed);
+}
+
+void play_init_world_spawn(PlayWorldSpawn spawn, const std::string& level_path) {
+    std::lock_guard save_lock(g_metadata_save_mutex);
+    std::lock_guard state_lock(g_spawn_mutex);
+    g_level_path = level_path;
+    g_spawn = spawn;
+    g_spawn_dirty = false;
+}
+
+PlayWorldSpawn play_world_spawn() {
+    std::lock_guard lock(g_spawn_mutex);
+    return g_spawn;
+}
+
+void play_store_world_spawn(PlayWorldSpawn spawn) {
+    std::lock_guard lock(g_spawn_mutex);
+    g_spawn = spawn;
+    g_spawn_dirty = true;
+}
+
+int play_save_world_metadata(mc_ws_leveldat_stats& stats, const mc_ws_leveldat_patch* other_fields) {
+    std::lock_guard save_lock(g_metadata_save_mutex);
+    const mc_ws_leveldat_patch empty{};
+    PlayWorldSpawn spawn;
+    bool dirty;
+    {
+        std::lock_guard lock(g_spawn_mutex);
+        if (!g_spawn_dirty && !other_fields) return MC_WS_OK;
+        spawn = g_spawn;
+        dirty = g_spawn_dirty;
     }
+    const mc_ws_spawn_patch patch{{spawn.x, spawn.y, spawn.z}, spawn.yaw, spawn.pitch};
+    const int rc = mc_world_save_leveldat_with_spawn(g_level_path.c_str(),
+        other_fields ? other_fields : &empty, dirty ? &patch : nullptr, &stats);
+    if (rc == MC_WS_OK && dirty) {
+        std::lock_guard lock(g_spawn_mutex);
+        if (spawn == g_spawn) g_spawn_dirty = false; // do not lose concurrent commands
+    }
+    return rc;
 }
 
 PlayJoinGameConfig play_join_game_config() noexcept {
@@ -207,14 +236,6 @@ PlayJoinGameConfig play_join_game_config() noexcept {
     config.simulation_distance =
         g_join_simulation_distance.load(std::memory_order_relaxed);
     config.level_seed = g_join_level_seed.load(std::memory_order_relaxed);
-    config.has_spawn = g_join_spawn_known.load(std::memory_order_relaxed);
-    if (config.has_spawn != 0) {
-        config.spawn_x = g_join_spawn_x.load(std::memory_order_relaxed);
-        config.spawn_y = g_join_spawn_y.load(std::memory_order_relaxed);
-        config.spawn_z = g_join_spawn_z.load(std::memory_order_relaxed);
-        config.spawn_yaw =
-            static_cast<float>(g_join_spawn_yaw.load(std::memory_order_relaxed));
-    }
     return config;
 }
 
@@ -254,20 +275,13 @@ PlaySession make_play_session(std::uint64_t connection_index) noexcept {
     session.hashed_seed = mc_net_join_game_hashed_seed(config.level_seed);
     session.is_flat = 1;  // fixture 是超平坦世界（isFlat=true，与 Paper 抓包一致）
     session.teleport_id = 1;
-    session.spawn_x = 8.5;
-    session.spawn_y = -59.0;  // y=-60 是草方块，可站立面在 -59（fixture 实测）
-    session.spawn_z = 8.5;
-    // P0 出生点修复：世界存档 level.dat 的 Data.SpawnX/Y/Z + SpawnAngle 才是
-    // 权威出生点（多群系/正常地形世界里硬编码 (8.5,-59,8.5) 会把玩家生成在地下）。
-    // x/z 取方块中心（vanilla 落点 = 方块坐标 + 0.5）；y 按存档值（脚部高度）。
-    // 0x5F(Set Default Spawn Position) 仍由 play_block_coord 取整回方块坐标。
-    // 无存档数据（has_spawn=0）时保持既有 fixture 默认，行为逐字不变。
-    if (config.has_spawn != 0) {
-        session.spawn_x = config.spawn_x + 0.5;
-        session.spawn_y = config.spawn_y;
-        session.spawn_z = config.spawn_z + 0.5;
-        session.spawn_yaw = config.spawn_yaw;
-    }
+    // Only the player lands at the block center; 0x5F uses the integer block position.
+    const auto spawn = play_world_spawn();
+    session.spawn_x = spawn.x + 0.5;
+    session.spawn_y = spawn.y;
+    session.spawn_z = spawn.z + 0.5;
+    session.spawn_yaw = spawn.yaw;
+    session.spawn_pitch = spawn.pitch;
     // fix-reconnect-state（A2）：进服首帧位置默认 = 世界出生点；有 playerdata 存档时
     // 由 acceptor 覆盖成存档 Pos（与 spawn_* 分离，0x5F/重生仍用世界出生点）。
     session.start_x = session.spawn_x;
@@ -275,8 +289,8 @@ PlaySession make_play_session(std::uint64_t connection_index) noexcept {
     session.start_z = session.spawn_z;
     session.start_yaw = session.spawn_yaw;
     session.start_pitch = session.spawn_pitch;
-    session.center_cx = 0;
-    session.center_cz = 0;
+    session.center_cx = static_cast<int>(std::floor(session.start_x / 16.0));
+    session.center_cz = static_cast<int>(std::floor(session.start_z / 16.0));
     session.world_age = kPlayDefaultWorldAge;
     session.world_time = resolve_play_world_time();
     return session;
@@ -4599,7 +4613,8 @@ void append_play_stored_window_contents(WriteBuffer& out, std::int32_t entity_id
                                        std::int32_t window_id, std::int32_t state_id,
                                        const PlayInventoryItem* items,
                                        const std::int32_t* local_slots, std::size_t count,
-                                       std::span<const std::vector<std::uint8_t>> top_patches) {
+                                       std::span<const std::vector<std::uint8_t>> top_patches,
+                                       std::span<const std::uint8_t> cursor) {
     WriteBuffer payload;
     payload.append_varint(window_id);
     payload.append_varint(state_id);
@@ -4618,7 +4633,8 @@ void append_play_stored_window_contents(WriteBuffer& out, std::int32_t entity_id
             payload.append(patch.data(), patch.size());
         }
     }
-    payload.append_varint(0);  // Cursor transactions are not enabled for this window.
+    if (cursor.empty()) payload.append_varint(0);
+    else payload.append(cursor.data(), cursor.size());
     packet_append(out, kPlayClientboundContainerSetContent, payload.data(), payload.size());
 }
 

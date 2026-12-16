@@ -175,6 +175,7 @@ public final class ContainerStackCodec {
                 || !Objects.equals(meta.damage, restored.damage)
                 || !Objects.equals(meta.repairCost, restored.repairCost)
                 || !Objects.equals(meta.glintOverride, restored.glintOverride)
+                || !Objects.equals(meta.potionContents, restored.potionContents)
                 || meta.unbreakable != restored.unbreakable
                 || !Objects.equals(meta.customName, restored.customName)
                 || !Objects.equals(meta.itemName, restored.itemName)
@@ -235,6 +236,9 @@ public final class ContainerStackCodec {
                 components.put("minecraft:custom_model_data", model);
             }
             putInt(components, "minecraft:repair_cost", meta.repairCost);
+            if (meta.potionContents != null) {
+                components.put("minecraft:potion_contents", meta.potionContents.disk());
+            }
             if (meta.glintOverride != null) {
                 components.putByte("minecraft:enchantment_glint_override", (byte) (meta.glintOverride ? 1 : 0));
             }
@@ -380,6 +384,7 @@ public final class ContainerStackCodec {
                         }
                         case CUSTOM_MODEL_DATA -> wire = customModelDataValue(value);
                         case ENCHANTMENT_GLINT_OVERRIDE -> wire = boolValue(bool(value));
+                        case POTION_CONTENTS -> wire = potionContents(value).wire();
                         default -> throw invalid("unsupported component " + key);
                     }
                     added.put(type, wire);
@@ -402,6 +407,18 @@ public final class ContainerStackCodec {
         }
         return new Encoded(prototype.itemId(), max,
                 traits(equipment, max, prototype.emptyBucket(), bundle, binding, true), wire.toByteArray());
+    }
+
+    private static BasePotionContents potionContents(Value value) {
+        if (value.type() == TAG_COMPOUND) {
+            final var fields = value.compound();
+            if (fields.isEmpty()) return BasePotionContents.EMPTY;
+            if (fields.size() != 1 || !fields.containsKey("potion")) {
+                throw invalid("unsupported custom potion contents");
+            }
+            value = fields.get("potion");
+        }
+        return BasePotionContents.byName(vanillaPath(value.string()));
     }
 
     private static String vanillaPath(final String key) {

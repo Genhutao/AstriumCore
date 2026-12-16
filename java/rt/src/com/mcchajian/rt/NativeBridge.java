@@ -107,13 +107,13 @@ public final class NativeBridge {
     public static native void queueEngineChange(int x, int y, int z, int oldState, int newState);
 
     /**
-     * {@code ()I} —— P0 持久化：把权威 store 的<b>脏区块</b>落盘
+     * {@code ()I} —— 先保存改动过的世界出生点，再把权威 store 的<b>脏区块</b>落盘
      * （worldsave 事务写回：只写脏区块、其余槽位逐字节保留、.tmp + fsync + rename
      * 原子替换；与停服清理链调用的是同一条路径）。
      *
      * <p>脏区块由方块写路径（放块/破块/红石交互/方块刻引擎）在写成功后登记，
      * 本调用<b>不在 tick 路径</b>逐块写盘。返回值：{@code >=0} = 本次写回的区块数
-     * （0 = 无脏区块 / 无 store / 未装载存档，均"无需写盘"）；负值 = {@code MC_WS_ERR_*}
+     * （0 表示未写区块，可能仅保存了出生点）；负值 = {@code MC_WS_ERR_*}
      * 落盘失败（{@code World.save()} 据此抛 {@code IllegalStateException}，绝不静默成功）。
      */
     public static native int worldSave();
@@ -233,6 +233,10 @@ public final class NativeBridge {
 
     public static native int worldDifficulty();
     public static native void worldSetDifficulty(int difficulty);
+
+    /** One coherent overworld spawn snapshot: block x/y/z, yaw, pitch. */
+    public static native double[] worldSpawn();
+    public static native boolean worldSetSpawn(int x, int y, int z, float yaw, float pitch);
 
     /**
      * {@code (ZZJJ)V} —— 设置天气（weather_known 置 1；thundering 隐含 raining；

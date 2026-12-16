@@ -40,14 +40,14 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（38 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（63 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
  *       且命令体<b>未被调用</b>；有权限 sender 正常进入；</li>
  *   <li>参数错误 3 类：未知模式（{@code Unknown gamemode}）、未知 action/value、
  *       目标玩家不存在（{@code Player not found}）、缺参数回 usage；</li>
- *   <li>未实现命令不再是 Unknown command：{@code /setworldspawn} 明确报告"无执行器 + 缺什么"；</li>
+ *   <li>验证 {@code /setworldspawn} 注册、权限及参数错误，未实现的 {@code /datapack} 仍明确报错；</li>
  *   <li>第三批真实执行器（纯 JVM 可验证部分）：setblock/fill 参数与"无世界"路径、
  *       gamerule 无世界路径、kick/ban/ban-ip/pardon/pardon-ip/banlist/whitelist 的
  *       数据源未绑定报错与参数错误、op/deop 用临时 ops.json 的真实写回/幂等/权限拒绝、
@@ -70,9 +70,9 @@ public final class CommandExecutionSelfTest {
      * （bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item）
      * + 第五批 2（playsound 真实 0x73 音效包 / ride 真实 0x69 乘客侧车）
      * + 第六批 2（stopsound 真实 0x75 停止音效包 / particle 真实 0x2E 粒子包）。
-     * 注意：setworldspawn 仍是 UnimplementedCommand（缺出生点写入数据源）。
+     * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 62;
+    private static final int EXPECTED_IMPLEMENTED = 63;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -146,11 +146,10 @@ public final class CommandExecutionSelfTest {
                         && !(((com.mcchajian.rt.command.builtin.BuiltinCommandAdapter)
                         map.getCommand("particle")).builtin() instanceof UnimplementedCommand),
                 String.valueOf(map.getCommand("particle")));
-        check("registry.setworldspawn placeholder points at missing data source",
-                map.getCommand("setworldspawn") instanceof com.mcchajian.rt.command.builtin
-                        .BuiltinCommandAdapter
-                        && ((com.mcchajian.rt.command.builtin.BuiltinCommandAdapter)
-                        map.getCommand("setworldspawn")).builtin() instanceof UnimplementedCommand,
+        check("registry.setworldspawn real executor and permission",
+                map.getCommand("setworldspawn") instanceof com.mcchajian.rt.command.builtin.BuiltinCommandAdapter adapter
+                        && adapter.builtin() instanceof com.mcchajian.rt.command.builtin.SetWorldSpawnCommand
+                        && "minecraft.command.setworldspawn".equals(adapter.getPermission()),
                 String.valueOf(map.getCommand("setworldspawn")));
 
         // ---------------- 2 别名/权限元数据 ----------------
@@ -227,14 +226,15 @@ public final class CommandExecutionSelfTest {
                 allowed.last() != null && allowed.last().contains("You must specify a player"),
                 String.valueOf(allowed.last()));
 
-        // ---------------- 7 已知但无执行器：明确报错（不是 Unknown command） ----------------
-        clear(allowed);
-        dispatch(allowed, "/setworldspawn");
-        check("gap.setworldspawn registered with explicit reason",
-                allowed.last() != null && allowed.last().contains("/setworldspawn")
-                        && allowed.last().contains("no executor")
-                        && allowed.last().contains("缺出生点写入数据源"),
-                String.valueOf(allowed.last()));
+        // ---------------- 7 世界出生点：权限、1.21.11 双角度语法、无世界时不伪造成功 ----------------
+        expectContains(denied, "setworldspawn.permission", "/setworldspawn 1 2 3", "do not have permission");
+        expectContains(allowed, "setworldspawn.incomplete pos", "/setworldspawn 1 2", "Usage: /setworldspawn");
+        expectContains(allowed, "setworldspawn.incomplete rotation", "/setworldspawn 1 2 3 90",
+                "Usage: /setworldspawn");
+        expectContains(allowed, "setworldspawn.no world", "/setworldspawn", "No world is available.");
+        expectContains(allowed, "setworldspawn.no world with rotation", "/setworldspawn 1 2 3 90 0",
+                "No world is available.");
+        expectContains(allowed, "gap.datapack registered with explicit reason", "/datapack", "no executor");
 
         // ---------------- 7a 第三批命令：已实现（真实执行器，不再是 Unimplemented） ----------------
         clear(allowed);

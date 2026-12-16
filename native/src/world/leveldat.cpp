@@ -395,6 +395,11 @@ bool mc::flat::can_complete(mc_nbt_tag* root, int cx, int cz, const Preset& pres
 extern "C" {
 
 int mc_leveldat_load(const char* path, mc_leveldat* out) {
+    return mc_leveldat_load_with_pitch(path, out, nullptr);
+}
+
+int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitch) {
+    if (pitch) *pitch = 0.0;
     if (path == nullptr || out == nullptr) {
         return fail(out, MC_LEVELDAT_ERR_ARG, "path/out 为空");
     }
@@ -464,16 +469,14 @@ int mc_leveldat_load(const char* path, mc_leveldat* out) {
     // ---- 出生点 ----
     out->has_spawn_pos = read_spawn(data, &out->spawn_x, &out->spawn_y, &out->spawn_z) ? 1 : 0;
     {
-        double angle = 0.0;
-        if (num_double(data, "SpawnAngle", &angle)) {
-            out->spawn_angle = angle;
+        mc_nbt_tag* sp = mc_nbt_find(data, "spawn");
+        const bool modern = sp && mc_nbt_type(sp) == MC_NBT_COMPOUND;
+        if (num_double(data, "SpawnAngle", &out->spawn_angle) ||
+            (modern && num_double(sp, "yaw", &out->spawn_angle))) {
             out->has_spawn_angle = 1;
-        } else {
-            mc_nbt_tag* sp = mc_nbt_find(data, "spawn");
-            if (sp != nullptr && mc_nbt_type(sp) == MC_NBT_COMPOUND &&
-                num_double(sp, "yaw", &out->spawn_angle)) {
-                out->has_spawn_angle = 1;
-            }
+        }
+        if (modern && pitch) {
+            (void)num_double(sp, "pitch", pitch);
         }
     }
 

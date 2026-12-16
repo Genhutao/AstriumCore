@@ -5,7 +5,7 @@ package com.mcchajian.rt.bukkit;
  *
  * <p>契约：{@code docs/contracts/handle-unify-v1.md}。
  * {@code getName()="world"}、{@code getUID()} 固定 UUID、
- * {@code getSpawnLocation()} 读 level.dat 的 SpawnX/Y/Z（无数据时回退契约默认 (0,64,0)）、
+ * {@code getSpawnLocation()} 读取原生实时出生点（无 JNI 时仅读取 level.dat 快照）、
  * {@code getMinHeight()=-64}、{@code getMaxHeight()=320}、{@code getSeaLevel()=63}；
  * {@code getBlockAt(...)} 返回 {@link McBlock}。
  *
@@ -1681,9 +1681,13 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException("not implemented: getSpawnLimit（缺刷怪配置源：server.properties 未解析，native 无刷怪限流子系统）");
     }
     @Override public org.bukkit.Location getSpawnLocation() {
-        // 真实数据源：level.dat 的 SpawnX/Y/Z（经典）或 spawn.pos（新式），朝向取
-        // SpawnAngle / spawn.yaw。McPlayer 构造器会调用本方法，因此数据不可用时
-        // 不抛异常，回退到 handle-unify-v1 契约既有默认 (0,64,0)（非新造值）。
+        try {
+            final double[] spawn = com.mcchajian.rt.NativeBridge.worldSpawn();
+            return new org.bukkit.Location(this, spawn[0], spawn[1], spawn[2],
+                    (float) spawn[3], (float) spawn[4]);
+        } catch (UnsatisfiedLinkError unbound) {
+            // Standalone JVM/older test hosts: read-only snapshot. Never emulate writes.
+        }
         final LevelDat.Snapshot s = LevelDat.snapshot();
         if (s == null || !s.spawnKnown) {
             return new org.bukkit.Location(this, 0.0d, 64.0d, 0.0d);
@@ -2200,8 +2204,8 @@ public final class McWorld implements org.bukkit.World {
             border.save();
         }
     }
-    // P0 持久化：World.save() 的真实实现 —— 调宿主 NativeBridge.worldSave()，
-    // 把权威 store 里**脏区块**（放块/破块/红石/方块刻引擎改过的区块）经
+    // World.save() 调宿主 NativeBridge.worldSave()：先保存改动过的出生点，
+    // 再把权威 store 里脏区块（放块/破块/红石/方块刻引擎改过的区块）经
     // worldsave 事务写回落到 .mca（只写脏区块、其余槽位逐字节保留、原子替换）。
     // 与停服清理链用的是同一条 native 路径，不是另一套"写盘"。
     // 失败（MC_WS_ERR_*）抛 IllegalStateException：绝不静默成功让调用者以为已保存。
@@ -2472,17 +2476,24 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException(
                 "not implemented: setSpawnLimit（缺刷怪配置源：server.properties 未解析，native 无刷怪限流/调度状态；静默成功会伪装「已生效」）");
     }
-    @Override public boolean setSpawnLocation(org.bukkit.Location p0) {
-        throw new UnsupportedOperationException(
-                "not implemented: setSpawnLocation（缺出生点写入通路：native 无 spawn 写接口；写 level.dat 不会改变运行时出生点（会伪装成功））");
+    @Override public boolean setSpawnLocation(org.bukkit.Location location) {
+        if (location == null || location.getWorld() != this) {
+            throw new IllegalArgumentException("Spawn location must belong to this world");
+        }
+        if (!Double.isFinite(location.getX()) || !Double.isFinite(location.getY())
+                || !Double.isFinite(location.getZ())) return false;
+        try {
+            return com.mcchajian.rt.NativeBridge.worldSetSpawn(location.getBlockX(),
+                    location.getBlockY(), location.getBlockZ(), location.getYaw(), location.getPitch());
+        } catch (UnsatisfiedLinkError unbound) {
+            throw new IllegalStateException("World spawn JNI is unavailable", unbound);
+        }
     }
-    @Override public boolean setSpawnLocation(int p0, int p1, int p2) {
-        throw new UnsupportedOperationException(
-                "not implemented: setSpawnLocation（缺出生点写入通路：native 无 spawn 写接口；写 level.dat 不会改变运行时出生点（会伪装成功））");
+    @Override public boolean setSpawnLocation(int x, int y, int z) {
+        return setSpawnLocation(x, y, z, 0.0f);
     }
-    @Override public boolean setSpawnLocation(int p0, int p1, int p2, float p3) {
-        throw new UnsupportedOperationException(
-                "not implemented: setSpawnLocation（缺出生点写入通路：native 无 spawn 写接口；写 level.dat 不会改变运行时出生点（会伪装成功））");
+    @Override public boolean setSpawnLocation(int x, int y, int z, float yaw) {
+        return setSpawnLocation(new org.bukkit.Location(this, x, y, z, yaw, 0.0f));
     }
     @Override public void setStorm(boolean p0) {
         throw new UnsupportedOperationException(

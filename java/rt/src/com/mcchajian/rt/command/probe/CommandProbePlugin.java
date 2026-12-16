@@ -217,13 +217,24 @@ public final class CommandProbePlugin extends JavaPlugin {
                 && allowed.last().equals("Player not found: Nobody"), String.valueOf(allowed.last()));
         info("arg.give error=" + allowed.last());
 
-        // ---------------- 11 已知但无执行器：明确报错（不是 Unknown command） ----------------
-        clear(allowed);
-        dispatch(allowed, "/setworldspawn");
-        check("gap.setworldspawn explicit no-executor reason", allowed.last() != null
-                && allowed.last().contains("/setworldspawn") && allowed.last().contains("no executor"),
-                String.valueOf(allowed.last()));
-        info("gap.setworldspawn message=" + allowed.last());
+        // ---------------- 11 Native world spawn: writes, Bukkit readback and rejection ----------------
+        final org.bukkit.Location previous = world.getSpawnLocation();
+        try {
+            clear(allowed);
+            dispatch(allowed, "/setworldspawn -7 -59 12 450 -120");
+            final org.bukkit.Location changed = world.getSpawnLocation();
+            check("setworldspawn native block and rotation", allowed.last() != null
+                    && allowed.last().contains("Set the world spawn point")
+                    && changed.getBlockX() == -7 && changed.getBlockY() == -59 && changed.getBlockZ() == 12
+                    && changed.getYaw() == 90 && changed.getPitch() == -90, String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/setworldspawn 30000000 64 0");
+            check("setworldspawn rejected without mutation",
+                    "That position is outside the allowed boundaries.".equals(allowed.last())
+                            && world.getSpawnLocation().equals(changed), String.valueOf(allowed.last()));
+        } finally {
+            check("setworldspawn restore", world.setSpawnLocation(previous), previous.toString());
+        }
 
         // ---------------- 12 性能（真实宿主；命令分发 + 执行 ns/op） ----------------
         benchmark(server);

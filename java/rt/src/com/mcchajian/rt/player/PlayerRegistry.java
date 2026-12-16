@@ -168,11 +168,18 @@ public final class PlayerRegistry {
 
     public static void onJoin(final int entityId, final String name, final byte[] uuid,
                               final double x, final double y, final double z, final int gameMode) {
+        onJoin(entityId, name, uuid, x, y, z, gameMode, 0, 0);
+    }
+
+    /** Keep the exact PLAY start rotation (world spawn or returning player), even before the first move. */
+    public static void onJoin(final int entityId, final String name, final byte[] uuid,
+                              final double x, final double y, final double z, final int gameMode,
+                              final float yaw, final float pitch) {
         if (entityId <= 0 || name == null || name.isEmpty()) {
             return;
         }
         final PendingJoin pending =
-                new PendingJoin(entityId, name, uuidFrom(uuid), x, y, z, gameMode);
+                new PendingJoin(entityId, name, uuidFrom(uuid), x, y, z, gameMode, yaw, pitch);
         synchronized (CREATE_LOCK) {
             if (!ready) {
                 PENDING.add(pending);   // 启动竞态窗口：就绪后统一创建
@@ -634,9 +641,12 @@ public final class PlayerRegistry {
         final double y;
         final double z;
         final int gameMode;
+        final float yaw;
+        final float pitch;
 
         PendingJoin(final int entityId, final String name, final UUID uuid,
-                    final double x, final double y, final double z, final int gameMode) {
+                    final double x, final double y, final double z, final int gameMode,
+                    final float yaw, final float pitch) {
             this.entityId = entityId;
             this.name = name;
             this.uuid = uuid;
@@ -644,6 +654,8 @@ public final class PlayerRegistry {
             this.y = y;
             this.z = z;
             this.gameMode = gameMode;
+            this.yaw = yaw;
+            this.pitch = pitch;
         }
     }
 
@@ -681,6 +693,7 @@ public final class PlayerRegistry {
             return;
         }
         player.initializeNetworkGameMode(pending.gameMode);
+        player.setRotation(pending.yaw, pending.pitch);
         BY_ENTITY_ID.put(Integer.valueOf(pending.entityId), player);
         BY_NAME.put(pending.name, player);
         if (player.getUniqueId() != null) {

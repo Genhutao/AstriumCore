@@ -1,4 +1,5 @@
 #include "container_slots.h"
+#include "../world/brewing_rules.h"
 
 #include <algorithm>
 
@@ -20,6 +21,7 @@ bool valid_top_count(const Snapshot& snapshot) noexcept {
                    snapshot.top_count % 9 == 0;
         case MenuKind::crafting: return snapshot.top_count == 10;
         case MenuKind::furnace: return snapshot.top_count == 3;
+        case MenuKind::brewing: return snapshot.top_count == BREWING_SLOT_COUNT;
         case MenuKind::hopper: return snapshot.top_count == 5;
         case MenuKind::dispenser: return snapshot.top_count == 9;
     }
@@ -135,6 +137,8 @@ bool Planner::may_take(SlotAddress address, const Stack& stack) const noexcept {
 
 bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept {
     if (crafting_result(address)) return false;
+    if (address.owner == Owner::top && snapshot_.menu == MenuKind::brewing && !rules_.may_place)
+        return false;  // Only the server adapter has the registered bottle/ingredient table.
     if (address.owner == Owner::top && snapshot_.menu == MenuKind::furnace) {
         if (address.index == 2) return false;
         if (address.index == 1 && !stack.fuel && !stack.empty_bucket) return false;
@@ -149,6 +153,7 @@ bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept 
 int Planner::limit(SlotAddress address, const Stack& stack) const noexcept {
     int cap = address.owner == Owner::player ? rules_.player_limit : rules_.top_limit;
     if ((address.owner == Owner::player && address.index >= 36 && address.index < 40) ||
+        (address.owner == Owner::top && snapshot_.menu == MenuKind::brewing && address.index < BREWING_BOTTLES) ||
         (address == top(1) && snapshot_.menu == MenuKind::furnace && stack.empty_bucket)) {
         cap = 1;
     }
@@ -303,6 +308,21 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
             else if (from.stack.smeltable) move_range(from, 0, 1, false);
             else if (from.stack.fuel) move_range(from, 1, 2, false);
             else between_player_rows();
+            return;
+        case MenuKind::brewing:
+            if (slot < main_begin) {
+                move_range(from, main_begin, end, true);
+            } else if (may_place(top(BREWING_SLOT_FUEL), from.stack)) {
+                const int count = from.stack.count;
+                move_range(from, BREWING_SLOT_FUEL, BREWING_SLOT_COUNT, false);
+                if (count == from.stack.count) move_range(from, BREWING_SLOT_INGREDIENT, BREWING_SLOT_FUEL, false);
+            } else if (may_place(top(BREWING_SLOT_INGREDIENT), from.stack)) {
+                move_range(from, BREWING_SLOT_INGREDIENT, BREWING_SLOT_FUEL, false);
+            } else if (may_place(top(0), from.stack) && from.stack.count == 1) {
+                move_range(from, 0, BREWING_BOTTLES, false);
+            } else {
+                between_player_rows();
+            }
             return;
         case MenuKind::hopper:
         case MenuKind::dispenser:
