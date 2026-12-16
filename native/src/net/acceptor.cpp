@@ -72,6 +72,7 @@
 #include "../world/furnace_rules.h"
 #include "../world/brewing_rules.h"
 #include "../world/crafting_rules.h"
+#include "../world/compost.h"
 #include "../world/stonecutting.h"
 #include "../world/furnace_data.h"
 #include "compress.h"   // P2-01：Set Compression / zlib 帧编码
@@ -1293,6 +1294,7 @@ struct ManagedPlacement {
     jlong held_preview;
     bool creative;
     std::optional<mc::containers::ChestAction> chest{};
+    bool compost = false;
 };
 
 std::mutex managed_placement_mutex;
@@ -1311,6 +1313,10 @@ jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
     }
     applying_managed_placement = nullptr;
     try {
+        if (request->compost) {
+            return mc::compost::insert(request->store, request->position, request->before,
+                request->after, request->generation) ? JNI_TRUE : JNI_FALSE;
+        }
         return mc::containers::apply_block(request->store, request->position, request->before,
                    request->after, request->generation, nullptr,
                    request->chest ? &*request->chest : nullptr) == mc::containers::Status::ok
@@ -13695,6 +13701,93 @@ bool enqueue_managed_placement(ManagedPlacement request) {
     return true;
 }
 
+// commitManagedPlacement 在同一把背包锁内复核槽、物品、数量和模式，执行一次
+// applyManagedPlacement(token)，仅在方块 CAS 成功后才消耗 1 份（创造模式除外）。
+bool commit_managed_item(const ManagedPlacement& request) {
+    if (!inventory_jni_ensure() || applying_managed_placement) return false;
+    InventoryJni& jni = inventory_jni();
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    bool committed = false;
+    if (env && jni.commit_managed_placement) {
+        applying_managed_placement = &request;
+        committed = env->CallStaticBooleanMethod(jni.cls, jni.commit_managed_placement,
+            static_cast<jint>(request.entity_id), request.held_preview,
+            request.creative ? JNI_TRUE : JNI_FALSE,
+            static_cast<jlong>(reinterpret_cast<std::intptr_t>(&request))) == JNI_TRUE;
+        applying_managed_placement = nullptr;
+        inventory_jni_note_exception(env, "commitManagedPlacement");
+    }
+    inventory_detach(jni, attached);
+    return committed;
+}
+
+void broadcast_compost_attempt(mc::containers::Position p, bool raised) {
+    // PLAY 774 ClientboundLevelEventPacket: COMPOSTER_FILL=1500, data 0/1 控制音效和粒子。
+    constexpr int kLevelEvent = 0x2D;
+    const auto packed = ((static_cast<std::uint64_t>(p.x) & 0x3FFFFFFULL) << 38) |
+                        ((static_cast<std::uint64_t>(p.z) & 0x3FFFFFFULL) << 12) |
+                         (static_cast<std::uint64_t>(p.y) & 0xFFFULL);
+    WriteBuffer payload, frame;
+    payload.append_i32(1500);
+    payload.append_i64(static_cast<std::int64_t>(packed));
+    payload.append_i32(raised ? 1 : 0);
+    payload.append_u8(0);
+    packet_append(frame, kLevelEvent, payload.data(), payload.size());
+    (void)broadcast_play_world_frame(frame);
+}
+
+bool handle_composter(PlayRuntime& runtime, mc_chunk_store* store, const PlayUseItemOn& use,
+                      std::uint32_t state, int mode) {
+    const int level = mc::compost::level(state);
+    if (level < 0) return false;
+    const mc::containers::Position pos{use.x, use.y, use.z};
+    const auto correct = [&] {
+        correct_managed_placement(runtime.slot, pos, play_store_read_block(store, pos.x, pos.y, pos.z),
+                                  use.sequence);
+        return true;
+    };
+    // 通用放置读取主手。副手请求不能落入该分支而意外扣掉主手方块。
+    if (use.hand != 0 || !runtime.slot || (mode != 0 && mode != 1)) return correct();
+    if (runtime.sneaking) return false;
+    if (level == 8) {
+        if (!mc::compost::extract(store, pos)) return correct();
+    } else {
+        const int held = inventory_held_slot();
+        if (held < 0 || held > 8) return correct();
+        const int item = inventory_network_item_id(held);
+        const auto probability = mc::compost::chance(item);
+        if (probability == 0.0F) return false; // PASS：非堆肥料仍可正常放置。
+        if (level == 7) {
+            mc::compost::observe_full(store, pos);
+            return correct();
+        }
+        const int count = inventory_item_count(held);
+        if (count <= 0 || count > kPlaceRemainingMask || place_store_fail_injected()) return correct();
+        // 非方块物品也能投料。这里仅组装预览，真正的权威校验在背包锁内完成。
+        const jlong preview = (static_cast<jlong>(item) << kPlaceItemIdShift) |
+                              (static_cast<jlong>(held) << kPlaceSlotShift) |
+                              (static_cast<jlong>(count) << kPlaceRemainingShift);
+        const bool raised = mc::compost::raises(level, probability);
+        ManagedPlacement request{store, pos, mc::containers::block_generation(store, pos),
+            state, state + (raised ? 1u : 0u), runtime.slot->entity_id, use.face, use.sequence,
+            preview, mode == 1};
+        request.compost = true;
+        if (!commit_managed_item(request)) {
+            (void)inventory_sync_slot_to_player(request.entity_id, held, "compost rejected");
+            return correct();
+        }
+        if (!request.creative) {
+            (void)inventory_sync_slot_to_player(request.entity_id, held, "compost");
+        }
+        broadcast_compost_attempt(pos, raised);
+    }
+    WriteBuffer ack;
+    append_play_block_changed_ack(ack, use.sequence);
+    (void)play_slot_send_frame(runtime.slot, ack);
+    return true;
+}
+
 bool handle_play_use_item_on(std::uint64_t conn_index,
                              const mc::net::PacketView& packet, PlayRuntime& runtime,
                              std::string& why) {
@@ -13765,6 +13858,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     {
         const std::uint32_t hit_state =
             mc::net::play_store_read_block(store, use.x, use.y, use.z);
+        if (handle_composter(runtime, store, use, hit_state, action_gamemode)) return true;
         // 手持箱子潜行侧击时让放置规则选择连接对象；空手仍可正常开箱。
         if (runtime.sneaking && mc::containers::chest_kind(mc::containers::kind_of_state(hit_state))) {
             secondary_held = static_cast<std::uint32_t>(inventory_held_item_block_state());
@@ -15575,20 +15669,8 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
             decide(context, x, y, z, static_cast<int>(request.before), static_cast<int>(request.after),
                    request.entity_id, inventory_place_item_id(request.held_preview), request.face,
                    inventory_place_remaining(request.held_preview)) &&
-            !slot->plugin_closed.load(std::memory_order_acquire) && inventory_jni_ensure()) {
-            InventoryJni& jni = inventory_jni();
-            bool attached = false;
-            JNIEnv* env = inventory_attach(jni, attached);
-            if (env && jni.commit_managed_placement) {
-                applying_managed_placement = &request;
-                committed = env->CallStaticBooleanMethod(jni.cls, jni.commit_managed_placement,
-                    static_cast<jint>(request.entity_id), request.held_preview,
-                    request.creative ? JNI_TRUE : JNI_FALSE,
-                    static_cast<jlong>(reinterpret_cast<std::intptr_t>(&request))) == JNI_TRUE;
-                applying_managed_placement = nullptr;
-                inventory_jni_note_exception(env, "commitManagedPlacement");
-            }
-            inventory_detach(jni, attached);
+            !slot->plugin_closed.load(std::memory_order_acquire)) {
+            committed = commit_managed_item(request);
         }
         if (committed) {
             publish_managed_block(request);

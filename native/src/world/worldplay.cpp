@@ -6,6 +6,8 @@
 
 #include "blockupdates.h"
 #include "blockupdates_internal.h"
+#include "compost.h"
+#include "blockentity.h"
 #include "play_state.h"  // 当前世界难度（火蔓延概率）
 #include <algorithm>
 #include <string_view>
@@ -1501,6 +1503,10 @@ uint32_t rule_random(void* ctx, int x, int y, int z, uint32_t cur, uint32_t caus
             const int nx = x + dx6[i], ny = y + dy6[i], nz = z + dz6[i];
             if (ny < kMinY || ny > kMaxY) continue;
             const uint32_t ns = get_state_at(nx, ny, nz);
+            // 其它世界写入（如 /setblock）也能放下满桶；重复邻居通知不延长熟成时间。
+            if (ns == cause_new && mc::compost::level(ns) == 7) {
+                mc::compost::observe_full(g.store, {nx, ny, nz});
+            }
             if (is_crop(ns) && !crop_supported(nx, ny, nz)) {
                 if (schedule_random_write(nx, ny, nz, 0u, ns, now)) ++g.stat_crop_pops;
             }
@@ -1530,6 +1536,7 @@ struct SampleCtx {
 };
 
 void sample_visitor(void* vctx, int cx, int cz) {
+    mc::compost::visit_chunk(g.store, cx, cz);
     SampleCtx* c = static_cast<SampleCtx*>(vctx);
     if (c->budget <= 0) return;
     const uint32_t mask = mc_store_chunk_section_mask(g.store, cx, cz);
@@ -1846,6 +1853,7 @@ int mc_worldplay_init(struct mc_chunk_store* store) {
     if (mc_world_updates_add_rule(&rule_random, store) < 0) return -1;
 
     reset_transient();
+    mc::compost::reset(store);
     g.ready = true;
     return 0;
 }
@@ -1853,6 +1861,7 @@ int mc_worldplay_init(struct mc_chunk_store* store) {
 void mc_worldplay_tick(uint64_t tick_index, struct mc_chunk_store* store) {
     if (!g.ready || store == nullptr || store != g.store) return;
     ++g.stat_ticks;
+    mc::compost::tick(store, tick_index);
     pending_prune(static_cast<int64_t>(tick_index));
 
     // 1) watch 热点表（仅 FAST/探针加速）：每个条目每 tick 做一次随机刻尝试。
@@ -1888,6 +1897,7 @@ void mc_worldplay_tick(uint64_t tick_index, struct mc_chunk_store* store) {
 }
 
 void mc_worldplay_shutdown(void) {
+    mc::compost::reset(nullptr);
     std::vector<FireOdds>().swap(fire_by_state);
     g.ready = false;
     g.store = nullptr;
