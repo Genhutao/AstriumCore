@@ -876,7 +876,7 @@ net/minecraft/world/level/block/Block#asBlock:()Lnet/minecraft/world/level/block
 # ============================================================================
 # TagKey.create(ResourceKey, Identifier) -> real TagKey shadow object holding the
 # registry key + location (fields comp_326/comp_327, the record components).
-net/minecraft/tags/TagKey#create:(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey;	java_native	stmts:net.minecraft.class_6862 t = new net.minecraft.class_6862(); t.setComp_326(arg0); t.setComp_327(arg1); return t;
+net/minecraft/tags/TagKey#create:(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/tags/TagKey;	java_native	stmts:net.minecraft.class_6862 t = new net.minecraft.class_6862(); t.comp_326 = arg0; t.comp_327 = arg1; t.setComp_326(arg0); t.setComp_327(arg1); return t;
 # SoundEvent.createVariableRangeEvent(Identifier) -> SoundEvent(location, empty range).
 net/minecraft/sounds/SoundEvent#createVariableRangeEvent:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/sounds/SoundEvent;	java_native	stmts:net.minecraft.class_3414 e = new net.minecraft.class_3414(); e.setComp_3319(arg0); return e;
 # DataComponentType.builder() -> real DataComponentType.Builder shadow object; the builder
@@ -1464,8 +1464,10 @@ net/minecraft/world/item/equipment/Equippable#builder:(Lnet/minecraft/world/enti
 # (name<->value mapping not built; managed proxies also handle byNameCodec in RealShadowRuntime).
 net/minecraft/core/Registry#byNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
 net/minecraft/core/Registry#holderByNameCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.STRING
-# LootItemConditionalFunction.commonFields(Instance) -> null placeholder (record codec fields not built).
-net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction#commonFields:(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;	java_native	expr:null
+# LootItemConditionalFunction.commonFields(Instance): real DFU 9.0.19 group(...) P1
+# (Codec.STRING.listOf().optionalFieldOf("conditions", List.of()).forGetter(getter));
+# artifacts' ReplaceWithLootTableFunction chains .and(...) on the returned P1 (was null -> NPE).
+net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction#commonFields:(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P1;	java_native	stmts:return arg0.group(com.mojang.serialization.Codec.STRING.listOf().optionalFieldOf("conditions", java.util.List.of()).forGetter(o -> ((net.minecraft.class_120) o).getField_1047()));
 
 # ============================================================================
 #  group: java_native: round5e equippable builder chain / extra codecs non-empty
@@ -1503,3 +1505,100 @@ net/minecraft/core/component/DataComponentMap#makeCodec:(Lcom/mojang/serializati
 # ============================================================================
 net/minecraft/world/item/component/Consumables#defaultFood:()Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	expr:new net.minecraft.class_10124.class_10125()
 net/minecraft/resources/RegistryFixedCodec#create:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/RegistryFixedCodec;	java_native	expr:new net.minecraft.class_6899()
+# RegistryFixedCodec is a record (ResourceKey registryKey): toString must not dispatch (String
+# return cannot cross the C++ ABI); cc-tweaked UpgradeManager logs/uses it.
+net/minecraft/resources/RegistryFixedCodec#toString:()Ljava/lang/String;	java_native	expr:"RegistryFixedCodec[" + this.getField_36484() + "]"
+
+# ============================================================================
+#  group: java_native: round6 Consumable$Builder chain (fish-of-thieves)
+# ============================================================================
+# Real builder methods store the argument in the builder field and return this; defaults
+# from the real no-arg ctor (consumeSeconds=1.6F etc.) are not replayed (documented).
+net/minecraft/world/item/component/Consumable$Builder#consumeSeconds:(F)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setConsumeSeconds(arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#animation:(Lnet/minecraft/world/item/ItemUseAnimation;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setAnimation(arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#sound:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setSound(arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#hasConsumeParticles:(Z)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:setHasConsumeParticles(arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#onConsume:(Lnet/minecraft/world/item/consume_effects/ConsumeEffect;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:if (this.getField_53778() == null) { this.setField_53778(new java.util.ArrayList()); } this.getField_53778().add(arg0); return this;
+net/minecraft/world/item/component/Consumable$Builder#soundAfterConsume:(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/item/component/Consumable$Builder;	java_native	stmts:return onConsume(new net.minecraft.class_10136(arg0));
+net/minecraft/world/item/component/Consumable$Builder#build:()Lnet/minecraft/world/item/component/Consumable;	java_native	stmts:java.util.List __list = this.getField_53778(); if (__list == null) { __list = new java.util.ArrayList(); } return new net.minecraft.class_10124(this.getField_53774(), this.getField_53775(), this.getField_53776(), this.getField_53777(), __list);
+
+# ============================================================================
+#  group: java_native: round6 StringRepresentable.keys (thermoo/frostiful)
+# ============================================================================
+net/minecraft/util/StringRepresentable#keys:([Lnet/minecraft/util/StringRepresentable;)Lcom/mojang/serialization/Keyable;	java_native	expr:new net.minecraft.ShadowStringRepresentableKeys(arg0)
+
+# ============================================================================
+#  group: java_native: round6 AttributeType / LerpFunction (thermoo/frostiful)
+# ============================================================================
+# AttributeType record accessors: generated accessors on records whose field type is a
+# foreign/interface type (LerpFunction, Codec, Map) cannot cross the C++ dispatch ABI;
+# read the shadow slots directly (same storage the ctor/accessor skeleton uses).
+net/minecraft/world/attribute/AttributeType#keyframeLerp:()Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:this.getComp_5211()
+net/minecraft/world/attribute/AttributeType#stateChangeLerp:()Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:this.getComp_5212()
+net/minecraft/world/attribute/AttributeType#spatialLerp:()Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:this.getComp_5131()
+net/minecraft/world/attribute/AttributeType#partialTickLerp:()Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:this.getComp_5132()
+net/minecraft/world/attribute/AttributeType#valueCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:this.getComp_5128()
+net/minecraft/world/attribute/AttributeType#modifierLibrary:()Ljava/util/Map;	java_native	expr:this.getComp_5129()
+net/minecraft/world/attribute/AttributeType#modifierCodec:()Lcom/mojang/serialization/Codec;	java_native	expr:this.getComp_5130()
+net/minecraft/world/attribute/AttributeType#hashCode:()I	java_native	stmts:return java.util.Objects.hash(this.getComp_5128(), this.getComp_5129(), this.getComp_5130(), this.getComp_5211(), this.getComp_5212(), this.getComp_5131(), this.getComp_5132());
+net/minecraft/world/attribute/AttributeType#equals:(Ljava/lang/Object;)Z	java_native	stmts:if (!(arg0 instanceof net.minecraft.class_12192)) { return false; } net.minecraft.class_12192 o = (net.minecraft.class_12192) arg0; return java.util.Objects.equals(this.getComp_5128(), o.getComp_5128()) && java.util.Objects.equals(this.getComp_5129(), o.getComp_5129()) && java.util.Objects.equals(this.getComp_5130(), o.getComp_5130()) && java.util.Objects.equals(this.getComp_5211(), o.getComp_5211()) && java.util.Objects.equals(this.getComp_5212(), o.getComp_5212()) && java.util.Objects.equals(this.getComp_5131(), o.getComp_5131()) && java.util.Objects.equals(this.getComp_5132(), o.getComp_5132());
+# SoundEvent compiled record accessors (Holder<SoundEvent>.value().location() chains in mods):
+# generated dispatch cannot return java.util.Optional / Identifier through the C++ ABI.
+net/minecraft/sounds/SoundEvent#fixedRange:()Ljava/util/Optional;	java_native	expr:this.getComp_3320()
+net/minecraft/sounds/SoundEvent#location:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.getComp_3319()
+# createFixedRangeEvent(id, range): real returns a SoundEvent carrying both location and
+# fixedRange Optional<Float>; a C++ ref dispatch would hand back an empty shell (location null).
+net/minecraft/sounds/SoundEvent#createFixedRangeEvent:(Lnet/minecraft/resources/Identifier;F)Lnet/minecraft/sounds/SoundEvent;	java_native	stmts:net.minecraft.class_3414 e = new net.minecraft.class_3414(); e.setComp_3319(arg0); e.setComp_3320(java.util.Optional.of(java.lang.Float.valueOf(arg1))); return e;
+# LerpFunction factories: generated static factories on the interface cannot be dispatched
+# (return type is the generated interface); return concrete ShadowLerpFunction shells with
+# real Step/Constant/Float/Degrees apply semantics (release only; color -> linear).
+net/minecraft/world/attribute/LerpFunction#ofConstant:()Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:net.minecraft.ShadowLerpFunction.constant()
+net/minecraft/world/attribute/LerpFunction#ofStep:(F)Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:net.minecraft.ShadowLerpFunction.step(arg0)
+net/minecraft/world/attribute/LerpFunction#ofFloat:()Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:net.minecraft.ShadowLerpFunction.ofFloat()
+net/minecraft/world/attribute/LerpFunction#ofDegrees:(F)Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:net.minecraft.ShadowLerpFunction.ofDegrees(arg0)
+net/minecraft/world/attribute/LerpFunction#ofColor:()Lnet/minecraft/world/attribute/LerpFunction;	java_native	expr:net.minecraft.ShadowLerpFunction.ofColor()
+# AttributeType factories: allocate the real generated record shell with the same field
+# layout as the real ctor (valueCodec, modifierLibrary, modifierCodec placeholder, lerps).
+# createModifierCodec(modifierLibrary) is not reproduced -> Codec.STRING placeholder.
+net/minecraft/world/attribute/AttributeType#ofNotInterpolated:(Lcom/mojang/serialization/Codec;)Lnet/minecraft/world/attribute/AttributeType;	java_native	expr:new net.minecraft.class_12192(arg0, java.util.Map.of(), com.mojang.serialization.Codec.STRING, net.minecraft.ShadowLerpFunction.constant(), net.minecraft.ShadowLerpFunction.constant(), net.minecraft.ShadowLerpFunction.step(1.0F), net.minecraft.ShadowLerpFunction.step(0.0F))
+net/minecraft/world/attribute/AttributeType#ofNotInterpolated:(Lcom/mojang/serialization/Codec;Ljava/util/Map;)Lnet/minecraft/world/attribute/AttributeType;	java_native	expr:new net.minecraft.class_12192(arg0, arg1, com.mojang.serialization.Codec.STRING, net.minecraft.ShadowLerpFunction.constant(), net.minecraft.ShadowLerpFunction.constant(), net.minecraft.ShadowLerpFunction.step(1.0F), net.minecraft.ShadowLerpFunction.step(0.0F))
+net/minecraft/world/attribute/AttributeType#ofInterpolated:(Lcom/mojang/serialization/Codec;Ljava/util/Map;Lnet/minecraft/world/attribute/LerpFunction;)Lnet/minecraft/world/attribute/AttributeType;	java_native	expr:new net.minecraft.class_12192(arg0, arg1, com.mojang.serialization.Codec.STRING, arg2, arg2, arg2, arg2)
+net/minecraft/world/attribute/AttributeType#ofInterpolated:(Lcom/mojang/serialization/Codec;Ljava/util/Map;Lnet/minecraft/world/attribute/LerpFunction;Lnet/minecraft/world/attribute/LerpFunction;)Lnet/minecraft/world/attribute/AttributeType;	java_native	expr:new net.minecraft.class_12192(arg0, arg1, com.mojang.serialization.Codec.STRING, arg2, arg2, arg2, arg3)
+
+# ============================================================================
+#  group: java_native: round6 CustomData.of (fish-of-thieves)
+# ============================================================================
+# Real CustomData.of(tag) = new CustomData(tag.copy()); the shell ctor stores the tag
+# reference (copy() not applied; read paths compare/get the stored tag).
+net/minecraft/world/item/component/CustomData#of:(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/item/component/CustomData;	java_native	expr:new net.minecraft.class_9279(arg0)
+
+# ============================================================================
+#  group: java_native: round6 ItemAttributeModifiers builder (artifacts)
+# ============================================================================
+# Real ItemAttributeModifiers is a record (List<Entry> modifiers) with a Builder that
+# accumulates entries. The builder stores entries in an ImmutableList.Builder field
+# (field_49331) which cannot be constructed/dispatch through the C++ ABI; keep a real
+# java.util.ArrayList in the shadow slot (ctor/list rules below) and build the record shell
+# with the same list (record accessors read comp_2393 plain field via setter/getter slot).
+net/minecraft/world/item/component/ItemAttributeModifiers#builder:()Lnet/minecraft/world/item/component/ItemAttributeModifiers$Builder;	java_native	expr:new net.minecraft.class_9285.class_9286()
+net/minecraft/world/item/component/ItemAttributeModifiers$Builder#build:()Lnet/minecraft/world/item/component/ItemAttributeModifiers;	java_native	stmts:java.util.List __list = this.getField_49331() == null ? new java.util.ArrayList() : (java.util.List) this.getField_49331().build(); net.minecraft.class_9285 __r = new net.minecraft.class_9285(__list); __r.setComp_2393(__list); return __r;
+net/minecraft/world/item/component/ItemAttributeModifiers$Builder#add:(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;)Lnet/minecraft/world/item/component/ItemAttributeModifiers$Builder;	java_native	stmts:if (this.getField_49331() == null) { this.setField_49331(com.google.common.collect.ImmutableList.builder()); } this.getField_49331().add(new net.minecraft.class_9285.class_9287(arg0, arg1, arg2)); return this;
+net/minecraft/world/item/component/ItemAttributeModifiers$Builder#add:(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;Lnet/minecraft/world/item/component/ItemAttributeModifiers$Display;)Lnet/minecraft/world/item/component/ItemAttributeModifiers$Builder;	java_native	stmts:if (this.getField_49331() == null) { this.setField_49331(com.google.common.collect.ImmutableList.builder()); } this.getField_49331().add(new net.minecraft.class_9285.class_9287(arg0, arg1, arg2, arg3)); return this;
+net/minecraft/world/item/component/ItemAttributeModifiers#modifiers:()Ljava/util/List;	java_native	expr:this.getComp_2393()
+net/minecraft/world/item/component/ItemAttributeModifiers#hashCode:()I	java_native	stmts:return java.util.Objects.hash(this.getComp_2393());
+net/minecraft/world/item/component/ItemAttributeModifiers#equals:(Ljava/lang/Object;)Z	java_native	stmts:if (!(arg0 instanceof net.minecraft.class_9285)) { return false; } return java.util.Objects.equals(this.getComp_2393(), ((net.minecraft.class_9285) arg0).getComp_2393());
+net/minecraft/world/item/component/ItemAttributeModifiers$Entry#attribute:()Lnet/minecraft/core/Holder;	java_native	expr:this.getComp_2395()
+net/minecraft/world/item/component/ItemAttributeModifiers$Entry#modifier:()Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;	java_native	expr:this.getComp_2396()
+net/minecraft/world/item/component/ItemAttributeModifiers$Entry#slot:()Lnet/minecraft/world/entity/EquipmentSlotGroup;	java_native	expr:this.getComp_2397()
+net/minecraft/world/item/component/ItemAttributeModifiers$Entry#display:()Lnet/minecraft/world/item/component/ItemAttributeModifiers$Display;	java_native	expr:this.getComp_4036()
+
+# ============================================================================
+#  group: java_native: round6 dispenser behavior registry
+# ============================================================================
+# DispenserBlock.registerBehavior(ItemLike, DispenseItemBehavior): put into DISPENSER_REGISTRY
+# (field_10919, seeded to a real Map). Vanilla keys by item.asItem(); we key by arg0 directly
+# (Item args match; Block ItemLike keys are an approximation, documented).
+net/minecraft/world/level/block/DispenserBlock#registerBehavior:(Lnet/minecraft/world/level/ItemLike;Lnet/minecraft/core/dispenser/DispenseItemBehavior;)V	java_native	stmts:if (field_10919 == null) { field_10919 = new java.util.IdentityHashMap(); } field_10919.put(arg0, arg1); return;
+# registerProjectileBehavior(ItemLike): vanilla registers a projectile dispense behavior; not
+# emulated (no-op) -- mods calling it only add projectile behavior.
+net/minecraft/world/level/block/DispenserBlock#registerProjectileBehavior:(Lnet/minecraft/world/level/ItemLike;)V	java_native	stmts:return;

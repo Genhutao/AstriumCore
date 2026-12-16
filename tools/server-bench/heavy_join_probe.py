@@ -73,6 +73,7 @@ TARGETS = {
         'items': ['graveyard:bone_dagger', 'graveyard:ghoul_spawn_egg'],
         'entities': ['graveyard:ghoul', 'graveyard:reaper'],
         'commands': ['chronicle reset', 'horde trigger'],
+        'command_expect': {'chronicle reset': 'registered_failure', 'horde trigger': 'registered'},
         'command_tokens': ['chronicle', 'horde'],
         'javadoc': 'blocks=167 items=40 entities=19; commands /chronicle ... /horde trigger',
     },
@@ -83,6 +84,7 @@ TARGETS = {
         'items': [],
         'entities': [],
         'commands': ['streams reflow cancel'],
+        'command_expect': {'streams reflow cancel': 'registered'},
         'command_tokens': ['streams'],
         'javadoc': 'blocks=1 (stream) items=0 entities=0; /streams reflow ... (root literal /streams)',
     },
@@ -93,6 +95,7 @@ TARGETS = {
         'items': ['prefab:item_basic_structure', 'prefab:item_bulldozer'],
         'entities': [],
         'commands': [],
+        'command_expect': {},
         'command_tokens': [],
         'javadoc': 'blocks=47 items=62 entities=0',
     },
@@ -103,6 +106,7 @@ TARGETS = {
         'items': ['friendsandfoes:crab_claw', 'friendsandfoes:copper_golem_spawn_egg'],
         'entities': ['friendsandfoes:copper_golem', 'friendsandfoes:penguin'],
         'commands': [],
+        'command_expect': {},
         'command_tokens': [],
         'javadoc': 'blocks=31 items=50 entities=14',
     },
@@ -113,6 +117,7 @@ TARGETS = {
         'items': ['decocraft:000_dpop_razz', 'decocraft:001_dpop_profmobius'],
         'entities': [],
         'commands': [],
+        'command_expect': {},
         'command_tokens': [],
         'javadoc': 'blocks=3502 items=3505 entities=0',
     },
@@ -123,6 +128,7 @@ TARGETS = {
         'items': [],
         'entities': [],
         'commands': ['roadweaver mapaccess info'],
+        'command_expect': {'roadweaver mapaccess info': 'registered_failure'},
         'command_tokens': ['roadweaver'],
         'javadoc': 'blocks=0 items=0 entities=0; command /roadweaver mapaccess ...',
     },
@@ -133,6 +139,7 @@ TARGETS = {
         'items': [],
         'entities': [],
         'commands': ['roguelike config reload'],
+        'command_expect': {'roguelike config reload': 'usable'},
         'command_tokens': ['roguelike'],
         'javadoc': 'blocks=0 items=0 entities=0; command /roguelike config reload|dungeon here',
     },
@@ -206,6 +213,83 @@ def classify_command(reply: str) -> str:
     if 'unknown block type' in low or 'unknown item' in low or 'unknown entity' in low:
         return 'unknown_registry_entry'
     return 'responded'
+
+
+# --- round2 tri-state helpers (Unknown / Java-only registered / truly usable) ---
+MOD_CMD_TOKENS = ['chronicle', 'horde', 'roguelike', 'roadweaver', 'streams']
+# Replies emitted by the ModContentBridge world-boundary layer (design in
+# docs/audits/2026-12-15-heavy-content-round2.md §4.3): a mod id that is in the
+# Java registry but cannot be placed/given/summoned in the vanilla-only world layer.
+JAVA_ONLY_MARKERS = (
+    'registered by mod in the java registry',
+    'in the java registry',
+    'cannot place', 'cannot give', 'cannot summon',
+)
+# Wording that marks a registered mod command as an explicit, honest failure
+# (missing ServerPlayer/Level/server instance, permission denial, ...), NOT a fake success.
+EXPLICIT_FAIL_MARKERS = (
+    'cannot ', 'can not', 'unable ', 'not available', 'unavailable', 'not possible',
+    'failed', 'failure', 'unsupported', 'not supported', 'requires ', 'required ',
+    'no server', 'server not', 'server instance', 'no world', 'world not', 'no level',
+    'level not', 'no player', 'player not', 'not running', 'not bound', 'not implemented',
+    'only be ', 'only available', 'only works', 'no such', 'missing ', 'not loaded',
+    'no instance', 'in-game only', 'player only',
+)
+
+
+def classify_content_entry(reply: str, kind: str) -> str:
+    """Tri-state for /setblock|/give|/summon on a mod id.
+
+    usable    = server actually accepted it (Changed the block / Gave / Summoned new)
+    java_only = mod id is registered in the Java registry, but the world layer
+                refuses it with an explicit boundary reply (cannot place/give/summon)
+    unknown   = vanilla "Unknown block/item/entity" (mod id not registered at all)
+    other     = anything else (recorded verbatim)
+    """
+    low = reply.lower()
+    if kind == 'block' and 'changed the block at' in low:
+        return 'usable'
+    if kind == 'item' and 'gave ' in low and 'unknown item' not in low:
+        return 'usable'
+    if kind == 'entity' and 'summoned new' in low:
+        return 'usable'
+    if ('unknown block type' in low or 'unknown item' in low
+            or 'unknown entity type' in low):
+        return 'unknown'
+    if any(mk in low for mk in JAVA_ONLY_MARKERS):
+        return 'java_only'
+    return 'other'
+
+
+def classify_mod_command(reply: str, expected: str = 'registered'):
+    """Classify a mod command reply into a tri-state.
+
+    usable              = command really executed (expected success text, e.g.
+                          "Configurations reloaded" for /roguelike config reload)
+    registered_failure  = command exists in the command table and ran, but
+                          explicitly failed (missing ServerPlayer/Level/server/
+                          permission, ...); honest failure, not a fake success
+    registered_other    = command exists but reply has no failure marker
+    unknown             = "Unknown command" (command not registered / not in tree)
+    """
+    cls = classify_command(reply)
+    low = reply.lower()
+    if cls in ('unknown_command', 'no_reply'):
+        return 'unknown', cls
+    # A reply that first prints a success line and then "Command failed: ..." is a
+    # partial failure, not a clean success (e.g. graveyard `/horde trigger` prints
+    # "Spawned a graveyard horde." then NPEs in class_3218.method_8409).  Treat the
+    # explicit failure as authoritative and record the partial-success text.
+    if 'command failed:' in low or 'command failed' in low:
+        return 'registered_failure', cls
+    for ok_text in ('configurations reloaded', 'spawned a graveyard horde'):
+        if ok_text in low:
+            return 'usable', cls
+    if cls in ('registered_syntax_or_arg_error', 'permission_denied', 'unknown_registry_entry'):
+        return 'registered_failure', cls
+    if any(mk in low for mk in EXPLICIT_FAIL_MARKERS):
+        return 'registered_failure', cls
+    return 'registered_other', cls
 
 
 # ---------------------------------------------------------------------------
@@ -739,6 +823,58 @@ def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0):
         ][:10],
         'add_entities': [a for a in (parse_add_entity(p[1]) for p in newpkts
                                      if p[0] == PID_PLAY_ADD_ENTITY) if a][:10],
+        'lines': [ln.strip() for part in reply.split(' | ') for ln in part.split('\n')
+                  if ln.strip()][:80],
+    }
+
+
+def run_mod_content(bot, arg: str = '', timeout: float = 5.0, settle: float = 0.5):
+    """Run /mod-content [kind] and collect all report lines (banner / kind groups /
+    entries / tags).  Never fabricates: if the command is absent the reply is the
+    vanilla Unknown command text and has_banner=False."""
+    cmd = '/mod-content' + ((' ' + arg) if arg else '')
+    start = len(bot.packets)
+    t0 = time.monotonic()
+    bot.command(cmd)
+    end = t0 + timeout
+    prev = ''
+    last = t0
+    joined = ''
+    while time.monotonic() < end:
+        joined = texts_since(bot, start)
+        if joined != prev:
+            prev = joined
+            last = time.monotonic()
+        elif joined and time.monotonic() - last >= settle:
+            break
+        time.sleep(0.04)
+    all_lines = [ln.strip() for part in joined.split(' | ') for ln in part.split('\n')
+                 if ln.strip()]
+    lines = all_lines[:120]
+    low = joined.lower()
+    sections = []
+    entries = []
+    for ln in all_lines:
+        # kinds can contain a slash (e.g. "worldgen/feature (8):")
+        m = re.match(r'^([a-z_/]+) \((\d+)\):$', ln)
+        if m:
+            sections.append({'kind': m.group(1), 'count': int(m.group(2))})
+        elif ' [' in ln and '] ' in ln:
+            entries.append(ln[:240])
+    return {
+        'cmd': cmd,
+        'reply': joined[:12000],
+        'reply_chars': len(joined),
+        'lines': lines,
+        'line_count': len(lines),
+        'has_banner': 'mod content registered in java registry' in low,
+        'unknown_command': 'unknown command' in low,
+        'sections': sections,
+        'entries_count': len(entries),
+        'entries_sample': entries[:12],
+        'tags_line': next((ln for ln in lines if ln.startswith('tags (')), None),
+        'elapsed_ms': round((time.monotonic() - t0) * 1000, 1),
+        'pids_after': [p[0] for p in bot.packets[start:]][:40],
     }
 
 
@@ -852,6 +988,7 @@ def run_slug(slug: str, args) -> dict:
     hp = HostProc(cmd, out, env, host_log, limit=not args.no_limit)
 
     result = {
+        'probe_version': 'round2',
         'slug': slug,
         'out_name': out_name,
         'modid': modid,
@@ -1068,8 +1205,7 @@ def run_slug(slug: str, args) -> dict:
         if tree is not None:
             for ctrl in ('gamemode', 'give', 'setblock', 'help', 'stop'):
                 tree_info['vanilla_controls'][ctrl] = ctrl.encode() in tree
-            for cmd in sorted(set(expected_cmd_tokens) |
-                              {'chronicle', 'horde', 'roguelike', 'roadweaver', 'streams'}):
+            for cmd in sorted(set(expected_cmd_tokens) | set(MOD_CMD_TOKENS)):
                 tree_info['mod_tokens'][cmd] = cmd.encode() in tree
             tree_info['expected_mod_token_visible'] = any(
                 tree_info['mod_tokens'].get(t, False) for t in expected_cmd_tokens)
@@ -1134,28 +1270,38 @@ def run_slug(slug: str, args) -> dict:
         control_texts = {k: v['reply'] for k, v in controls.items()}
         result['evidence']['controls'] = control_texts
 
-        # 4c. mod blocks: /setblock <modid>:<name>
+        # 4c. mod blocks: /setblock <modid>:<name>  (tri-state: usable / java_only / unknown)
         mod_blocks = []
         for i, bid in enumerate(tgt['blocks']):
             r = run_cmd(bot, '/setblock %d 100 11 %s' % (12 + i, bid))
             r['id'] = bid
-            r['changed'] = ('Changed the block at' in r['reply'])
+            r['usable'] = ('Changed the block at' in r['reply'])
             r['unknown'] = ('Unknown block type' in r['reply'])
+            r['state'] = classify_content_entry(r['reply'], 'block')
+            r['java_only'] = (r['state'] == 'java_only')
+            r['changed'] = r['usable']  # round1 alias
             r['block_update_at_pos'] = any(
                 bu[0] == 12 + i and bu[1] == 100 and bu[2] == 11
                 for bu in r['block_updates'])
-            r['classification'] = ('changed' if r['changed']
-                                   else ('unknown_block' if r['unknown'] else classify_command(r['reply'])))
+            r['classification'] = ('changed' if r['usable']
+                                   else ('unknown_block' if r['unknown']
+                                         else ('java_only_registered' if r['java_only']
+                                               else classify_command(r['reply']))))
             mod_blocks.append(r)
         # 4d. mod items: /give <bot> <modid>:<name>
         mod_items = []
         for iid in tgt['items']:
             r = run_cmd(bot, '/give %s %s' % (BOT_NAME, iid))
             r['id'] = iid
-            r['gave'] = ('Gave ' in r['reply'] and 'Unknown item' not in r['reply'])
+            r['usable'] = ('Gave ' in r['reply'] and 'Unknown item' not in r['reply'])
             r['unknown'] = ('Unknown item' in r['reply'])
-            r['classification'] = ('gave' if r['gave']
-                                   else ('unknown_item' if r['unknown'] else classify_command(r['reply'])))
+            r['state'] = classify_content_entry(r['reply'], 'item')
+            r['java_only'] = (r['state'] == 'java_only')
+            r['gave'] = r['usable']  # round1 alias
+            r['classification'] = ('gave' if r['usable']
+                                   else ('unknown_item' if r['unknown']
+                                         else ('java_only_registered' if r['java_only']
+                                               else classify_command(r['reply']))))
             mod_items.append(r)
         # 4e. mod entities: /summon <modid>:<name>
         # Success is judged ONLY from the server reply ("Summoned new ..."), never
@@ -1166,43 +1312,140 @@ def run_slug(slug: str, args) -> dict:
             st_ent = len(bot.packets)
             r = run_cmd(bot, '/summon %s 22 100 18' % ent)
             r['id'] = ent
-            r['summoned'] = ('Summoned new' in r['reply'])
+            r['usable'] = ('Summoned new' in r['reply'])
             r['unknown'] = ('Unknown entity type' in r['reply'])
+            r['state'] = classify_content_entry(r['reply'], 'entity')
+            r['java_only'] = (r['state'] == 'java_only')
+            r['summoned'] = r['usable']  # round1 alias
             r['network_id'] = None
             r['add_entity_matched'] = None
-            if r['summoned']:
+            if r['usable']:
                 mm = re.search(r'network entity id (\d+)', r['reply'])
                 r['network_id'] = int(mm.group(1)) if mm else None
                 r['add_entity_matched'] = wait_summon_add_entity(bot, st_ent,
                                                                  r['network_id'])
-            r['classification'] = ('summoned' if r['summoned']
-                                   else ('unknown_entity' if r['unknown'] else classify_command(r['reply'])))
+            r['classification'] = ('summoned' if r['usable']
+                                   else ('unknown_entity' if r['unknown']
+                                         else ('java_only_registered' if r['java_only']
+                                               else classify_command(r['reply']))))
             mod_entities.append(r)
-        # 4f. mod commands
+        # 4f. mod commands (real command bridge: tree/help + execute)
         mod_commands = []
+        cmd_expect = tgt.get('command_expect', {})
         for cmd in tgt['commands']:
-            r = run_cmd(bot, '/' + cmd)
-            r['classification'] = classify_command(r['reply'])
+            r = run_cmd(bot, '/' + cmd, timeout=5.0)
+            exp = cmd_expect.get(cmd, 'registered')
+            st, cls = classify_mod_command(r['reply'], exp)
+            r['classification'] = cls
+            r['state'] = st
+            r['expect'] = exp
+            r['explicit_failure'] = (st == 'registered_failure')
+            r['partial_success'] = bool(
+                ('spawned a graveyard horde' in r['reply'].lower()
+                 or 'configurations reloaded' in r['reply'].lower())
+                and r['explicit_failure'])
+            if exp == 'usable':
+                r['expect_met'] = (st == 'usable')
+            else:
+                r['expect_met'] = st not in ('unknown', 'no_reply')
             mod_commands.append(r)
+        # 4g. /mod-content (Java-registry report; only exists once ModContentBridge
+        # registers it -- absent => vanilla "Unknown command", never faked here)
+        mod_content = run_mod_content(bot, '')
+        mod_content['all_mod_namespace_hits'] = {
+            ns: mod_content['reply'].count(ns + ':') for ns in sorted(all_mod_ns)
+            if (ns + ':') in mod_content['reply']}
+        mod_content['section_hits'] = {
+            g: mod_content['reply'].count(g) for g in
+            ('minecraft:item', 'minecraft:block', 'minecraft:entity_type')}
+        if mod_content['has_banner'] and mod_content.get('sections'):
+            kind_filter = mod_content['sections'][0]['kind']
+            mod_content['kind_filter'] = run_mod_content(bot, kind_filter)
+        result['evidence']['mod_content'] = mod_content
 
         content = {
             'mod_blocks': mod_blocks,
             'mod_items': mod_items,
             'mod_entities': mod_entities,
             'mod_commands': mod_commands,
+            'mod_content': mod_content,
         }
         result['evidence']['content'] = content
 
-        visible_blocks = sum(1 for b in mod_blocks if b['changed'])
-        visible_items = sum(1 for it in mod_items if it['gave'])
-        visible_entities = sum(1 for e in mod_entities if e['summoned'])
-        visible_commands = sum(1 for c in mod_commands if c['classification'] not in
-                               ('unknown_command', 'no_reply'))
+        # ---- tri-state tallies (Unknown / Java-only / truly usable) ----
+        usable_blocks = sum(1 for b in mod_blocks if b['state'] == 'usable')
+        java_blocks = sum(1 for b in mod_blocks if b['state'] == 'java_only')
+        recognized_blocks = usable_blocks + java_blocks
+        usable_items = sum(1 for it in mod_items if it['state'] == 'usable')
+        java_items = sum(1 for it in mod_items if it['state'] == 'java_only')
+        recognized_items = usable_items + java_items
+        usable_entities = sum(1 for e in mod_entities if e['state'] == 'usable')
+        java_entities = sum(1 for e in mod_entities if e['state'] == 'java_only')
+        recognized_entities = usable_entities + java_entities
+        registered_commands = sum(1 for c in mod_commands
+                                  if c['state'] not in ('unknown', 'no_reply'))
+        usable_commands = sum(1 for c in mod_commands if c['state'] == 'usable')
+        explicit_fail_commands = sum(1 for c in mod_commands
+                                     if c['state'] == 'registered_failure')
+        expect_total = len(mod_commands)
+        expect_met = sum(1 for c in mod_commands if c['expect_met'])
+        expects_usable_cmd = any(e == 'usable' for e in cmd_expect.values())
+
+        # ---- /help evidence: command count + whether mod command names appear ----
+        help_reply = baseline['help']['reply']
+        m_help = re.search(r'Available commands \((\d+)\)', help_reply)
+        help_tokens = {t: (t in help_reply.lower()) for t in sorted(set(MOD_CMD_TOKENS))}
+        help_info = {
+            'available_count': int(m_help.group(1)) if m_help else None,
+            'mod_tokens': help_tokens,
+            'any_mod_token': any(help_tokens.values()),
+            'reply_head': help_reply[:400],
+        }
+        result['evidence']['help'] = help_info
+
         result['evidence']['content_summary'] = {
-            'blocks_total': len(mod_blocks), 'blocks_visible': visible_blocks,
-            'items_total': len(mod_items), 'items_visible': visible_items,
-            'entities_total': len(mod_entities), 'entities_visible': visible_entities,
-            'commands_total': len(mod_commands), 'commands_registered': visible_commands,
+            # round1 aliases (kept for continuity with the baseline document)
+            'blocks_total': len(mod_blocks), 'blocks_visible': usable_blocks,
+            'items_total': len(mod_items), 'items_visible': usable_items,
+            'entities_total': len(mod_entities), 'entities_visible': usable_entities,
+            'commands_total': len(mod_commands), 'commands_registered': registered_commands,
+            # round2 tri-state
+            'tri_state': {
+                'blocks': {'usable': usable_blocks, 'java_only': java_blocks,
+                           'unknown': len(mod_blocks) - recognized_blocks,
+                           'total': len(mod_blocks)},
+                'items': {'usable': usable_items, 'java_only': java_items,
+                          'unknown': len(mod_items) - recognized_items,
+                          'total': len(mod_items)},
+                'entities': {'usable': usable_entities, 'java_only': java_entities,
+                             'unknown': len(mod_entities) - recognized_entities,
+                             'total': len(mod_entities)},
+                'commands': {'usable': usable_commands, 'registered': registered_commands,
+                             'explicit_failure': explicit_fail_commands,
+                             'unknown': len(mod_commands) - registered_commands,
+                             'total': len(mod_commands)},
+            },
+            'commands_expectations': {
+                'total': expect_total, 'met': expect_met,
+                'expects_usable': expects_usable_cmd,
+                'per_command': [
+                    {'cmd': c['cmd'], 'expect': c['expect'], 'state': c['state'],
+                     'classification': c['classification'],
+                     'expect_met': c['expect_met'],
+                     'explicit_failure': c['explicit_failure'],
+                     'partial_success': c.get('partial_success', False),
+                     'reply': c['reply'][:240]}
+                    for c in mod_commands],
+            },
+            'mod_content': {
+                'has_banner': mod_content['has_banner'],
+                'unknown_command': mod_content['unknown_command'],
+                'sections': mod_content.get('sections', []),
+                'entries_count': mod_content.get('entries_count', 0),
+                'all_mod_namespace_hits': mod_content['all_mod_namespace_hits'],
+                'section_hits': mod_content['section_hits'],
+            },
+            'help': help_info,
             'applicable': {'blocks': bool(mod_blocks), 'items': bool(mod_items),
                            'entities': bool(mod_entities),
                            'commands': bool(mod_commands),
@@ -1211,19 +1454,49 @@ def run_slug(slug: str, args) -> dict:
             'update_tags_mod_namespaces': tags_mod_tokens,
             'command_tree_mod_tokens': tree_info['mod_tokens'],
         }
+        # ---- old baseline checks (kept; "usable" world-layer meaning) ----
         # N/A probes (mod registers no such content kind) pass instead of failing.
         check('content.mod_blocks_visible',
-              visible_blocks > 0 if mod_blocks else True,
-              '%d/%d' % (visible_blocks, len(mod_blocks)))
+              usable_blocks > 0 if mod_blocks else True,
+              '%d/%d (java_only=%d)' % (usable_blocks, len(mod_blocks), java_blocks))
         check('content.mod_items_visible',
-              visible_items > 0 if mod_items else True,
-              '%d/%d' % (visible_items, len(mod_items)))
+              usable_items > 0 if mod_items else True,
+              '%d/%d (java_only=%d)' % (usable_items, len(mod_items), java_items))
         check('content.mod_entities_visible',
-              visible_entities > 0 if mod_entities else True,
-              '%d/%d' % (visible_entities, len(mod_entities)))
+              usable_entities > 0 if mod_entities else True,
+              '%d/%d (java_only=%d)' % (usable_entities, len(mod_entities), java_entities))
         check('content.mod_commands_registered',
-              visible_commands > 0 if mod_commands else True,
-              '%d/%d' % (visible_commands, len(mod_commands)))
+              registered_commands > 0 if mod_commands else True,
+              '%d/%d (usable=%d explicit_failure=%d)' % (
+                  registered_commands, len(mod_commands), usable_commands,
+                  explicit_fail_commands))
+        # ---- round2 bridge checks (Java-only / real command bridge) ----
+        check('content.mod_content_command_works', mod_content['has_banner'],
+              'cmd=/mod-content unknown=%s sections=%s' % (
+                  mod_content['unknown_command'], mod_content.get('sections')))
+        check('content.mod_blocks_recognized',
+              recognized_blocks == len(mod_blocks) if mod_blocks else True,
+              'recognized=%d/%d (usable=%d java_only=%d unknown=%d)' % (
+                  recognized_blocks, len(mod_blocks), usable_blocks, java_blocks,
+                  len(mod_blocks) - recognized_blocks))
+        check('content.mod_items_recognized',
+              recognized_items == len(mod_items) if mod_items else True,
+              'recognized=%d/%d (usable=%d java_only=%d unknown=%d)' % (
+                  recognized_items, len(mod_items), usable_items, java_items,
+                  len(mod_items) - recognized_items))
+        check('content.mod_entities_recognized',
+              recognized_entities == len(mod_entities) if mod_entities else True,
+              'recognized=%d/%d (usable=%d java_only=%d unknown=%d)' % (
+                  recognized_entities, len(mod_entities), usable_entities,
+                  java_entities, len(mod_entities) - recognized_entities))
+        check('content.command_expectations_met',
+              expect_met == expect_total,
+              '%d/%d %s' % (expect_met, expect_total,
+                            [(c['cmd'], c['expect'], c['state']) for c in mod_commands
+                             if not c['expect_met']]))
+        check('content.mod_commands_usable',
+              usable_commands > 0 if expects_usable_cmd else True,
+              'usable=%d expected_usable=%s' % (usable_commands, expects_usable_cmd))
 
         # ---- 5. clean shutdown via /stop (OP), fall back to job kill ----
         stop_reply = None
@@ -1295,48 +1568,119 @@ def run_slug(slug: str, args) -> dict:
     check('host.g1_ok_or_mod_shutdown', log['has_g1_ok'] or log['has_mod_shutdown'],
           'g1_ok=%r mod_shutdown=%r' % (log['has_g1_ok'], log['has_mod_shutdown']))
 
-    # ---- 7. verdict ----
+    # ---- 7. verdict (round2: separate join/root, bridge, tri-state content, real gaps) ----
     join_ok = all(result['checks'].get(k, False) for k in (
         'client.reached_play', 'client.login_success',
         'client.config_registry_data_received', 'client.join_game_received',
         'client.sync_position_received', 'client.chunks_received',
         'config.registry_data_has_vanilla_entries'))
-    content_visible = any([
+    root_ok = log['root_initialized']
+
+    usable_any = any([
+        usable_blocks > 0 if mod_blocks else False,
+        usable_items > 0 if mod_items else False,
+        usable_entities > 0 if mod_entities else False,
+        usable_commands > 0,
         reg['mod_namespace_entry_count'] > 0,
         bool(reg['raw_mod_namespace_tokens']),
         bool(tags_mod_tokens),
-        tree_info['expected_mod_token_visible'],
-        visible_blocks > 0 if mod_blocks else False,
-        visible_items > 0 if mod_items else False,
-        visible_entities > 0 if mod_entities else False,
-        visible_commands > 0 if mod_commands else False,
     ])
-    root_ok = log['root_initialized']
+    recognized_any = any([
+        recognized_blocks > 0, recognized_items > 0, recognized_entities > 0,
+        registered_commands > 0, mod_content['has_banner'],
+        tree_info['expected_mod_token_visible'],
+    ])
+    content_state = ('usable' if usable_any
+                     else ('java_only' if recognized_any else 'none'))
+    content_visible = usable_any          # round1 meaning: truly usable in the world layer
+    content_java_only = (content_state == 'java_only')
+
+    # bridge checks: did the Java content/command bridge take effect on this root?
+    bridge_checks = {
+        'root_initialized': root_ok,
+        'command_tree_has_mod_tokens':
+            tree_info['expected_mod_token_visible'] if expected_cmd_tokens else True,
+        'all_mod_commands_registered':
+            (registered_commands == len(mod_commands)) if mod_commands else True,
+        'command_expectations_met': (expect_met == expect_total),
+        'mod_commands_usable_as_expected':
+            (usable_commands >= sum(1 for e in cmd_expect.values() if e == 'usable'))
+            if expects_usable_cmd else True,
+        'mod_content_command_works': mod_content['has_banner'],
+        'blocks_recognized':
+            (recognized_blocks == len(mod_blocks)) if mod_blocks else True,
+        'items_recognized':
+            (recognized_items == len(mod_items)) if mod_items else True,
+        'entities_recognized':
+            (recognized_entities == len(mod_entities)) if mod_entities else True,
+    }
+    bridge_expected = root_ok
+    bridge_ok = bool(bridge_expected and all(bridge_checks.values()))
+    bridge_status = ('root_failed' if not bridge_expected
+                     else ('ok' if bridge_ok else 'incomplete'))
+
     content_reason = []
     if not root_ok:
         content_reason.append('目标根未完成 init')
     if reg['mod_namespace_entry_count'] == 0 and not reg['raw_mod_namespace_tokens']:
-        content_reason.append('Config Registry Data(0x07) 无 mod 命名空间条目（仅 C++ 生成表）')
+        content_reason.append('Config Registry Data(0x07) 无 mod 命名空间条目（仅 C++ 生成表；需 native 扩展）')
+    if not tags_mod_tokens:
+        content_reason.append('Update Tags(0x0D) 无 mod 命名空间（仅原版 tags）')
     if expected_cmd_tokens and not tree_info['expected_mod_token_visible']:
-        content_reason.append('PLAY 命令树(0x10) 无目标 mod 命令名 %s' % expected_cmd_tokens)
-    if visible_blocks == 0 and mod_blocks:
-        content_reason.append('/setblock 拒绝 mod 方块 id（C++ 方块注册表无 mod 内容）')
-    if visible_items == 0 and mod_items:
-        content_reason.append('/give 拒绝 mod 物品 id（Material/ItemRegistryIds 无 mod 内容）')
-    if visible_entities == 0 and mod_entities:
-        content_reason.append('/summon 拒绝 mod 实体 id（EntityType/C++ 实体池无 mod 内容）')
-    if visible_commands == 0 and mod_commands:
-        content_reason.append('mod 命令未注册（Unknown command；CommandRegistrationCallback 未派发）')
+        content_reason.append('PLAY 命令树(0x10) 无目标 mod 命令名 %s（CommandRegistrationCallback 未派发/命令桥未生效）'
+                              % expected_cmd_tokens)
+    if not mod_content['has_banner']:
+        content_reason.append('/mod-content 不可用（无 "Mod content registered in Java registry" 首行；ModContentBridge 未生效）')
+    for c in mod_commands:
+        if not c['expect_met']:
+            content_reason.append('命令 /%s 期望=%s 实际=%s（%s）'
+                                  % (c['cmd'], c['expect'], c['state'], c['reply'][:100]))
+    if mod_blocks:
+        if recognized_blocks < len(mod_blocks):
+            content_reason.append('/setblock 对 mod 方块仍 Unknown（%d/%d 未识别为 Java 注册）'
+                                  % (len(mod_blocks) - recognized_blocks, len(mod_blocks)))
+        elif usable_blocks == 0:
+            content_reason.append('mod 方块 Java 已注册但世界层不可用（java_only: %d/%d；C++ 方块表 1166/29671 仅原版）'
+                                  % (java_blocks, len(mod_blocks)))
+    if mod_items:
+        if recognized_items < len(mod_items):
+            content_reason.append('/give 对 mod 物品仍 Unknown（%d/%d 未识别为 Java 注册）'
+                                  % (len(mod_items) - recognized_items, len(mod_items)))
+        elif usable_items == 0:
+            content_reason.append('mod 物品 Java 已注册但世界层不可用（java_only: %d/%d；Material/ItemRegistryIds 1505 仅原版）'
+                                  % (java_items, len(mod_items)))
+    if mod_entities:
+        if recognized_entities < len(mod_entities):
+            content_reason.append('/summon 对 mod 实体仍 Unknown（%d/%d 未识别为 Java 注册）'
+                                  % (len(mod_entities) - recognized_entities, len(mod_entities)))
+        elif usable_entities == 0:
+            content_reason.append('mod 实体 Java 已注册但世界层不可用（java_only: %d/%d；C++ mob 池 157 仅原版）'
+                                  % (java_entities, len(mod_entities)))
+
+    if not (join_ok and root_ok):
+        summary = 'JOIN_OR_ROOT_FAILED'
+    elif content_state == 'usable':
+        summary = 'JOIN_OK; root init; mod content TRULY USABLE (see content_summary)'
+    elif content_state == 'java_only':
+        summary = ('JOIN_OK; root init; mod content JAVA-ONLY (commands/registry; '
+                   'world layer not usable)')
+    else:
+        summary = 'JOIN_OK; root init; mod content NOT in runtime (real gaps)'
+    if root_ok and not bridge_ok:
+        summary += ' [bridge incomplete]'
     result['verdict'] = {
         'root_initialized': root_ok,
         'join_ok': join_ok,
+        'bridge_expected': bridge_expected,
+        'bridge_ok': bridge_ok,
+        'bridge_status': bridge_status,
+        'bridge_checks': bridge_checks,
+        'content_state': content_state,
         'content_visible_in_runtime': content_visible,
+        'content_java_only': content_java_only,
+        'content_in_java_registry': recognized_any,
         'content_not_visible_reasons': content_reason,
-        'summary': ('JOIN_OK; root init; mod content NOT in runtime (real gaps)'
-                    if join_ok and root_ok and not content_visible
-                    else ('JOIN_OK; root init; some mod content visible'
-                          if join_ok and root_ok and content_visible
-                          else 'JOIN_OR_ROOT_FAILED')),
+        'summary': summary,
         'failed_checks': result['failed_checks'],
     }
     result['duration_s'] = round(time.monotonic() - t_start, 1)
@@ -1350,7 +1694,8 @@ def run_slug(slug: str, args) -> dict:
                                      encoding='utf8')
     print('[heavy-join] %s -> %s | %s | failed_checks=%s | %.1fs'
           % (slug, result['verdict']['summary'],
-             'root_init=%s join=%s content=%s' % (root_ok, join_ok, content_visible),
+             'root_init=%s join=%s content_state=%s bridge_ok=%s' % (
+                 root_ok, join_ok, content_state, bridge_ok),
              result['failed_checks'], result['duration_s']), flush=True)
     return result
 

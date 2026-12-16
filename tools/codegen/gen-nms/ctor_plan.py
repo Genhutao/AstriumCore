@@ -411,8 +411,9 @@ def main():
                 continue
             if len(jtypes) == 0 or len(jtypes) > 8:
                 continue
-            if jtypes == ['int'] or jtypes == ['long']:
-                continue  # clash with generated protected shadow ctor
+            # Single-param (int)/(long) real ctors (e.g. ColorRGBA(int rgba), Weapon(int),
+            # BlockPos(long packed)) are kept: the shadow generator disambiguates its own
+            # allocation ctors to (int,boolean)/(long,boolean) for such classes.
             key = tuple(jtypes)
             if key in seen:
                 continue

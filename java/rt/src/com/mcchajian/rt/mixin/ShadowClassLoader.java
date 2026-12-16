@@ -414,6 +414,12 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     value = new java.util.ArrayList<Object>();
                 } else if ("set".equals(kind)) {
                     value = new java.util.HashSet<Object>();
+                } else if ("pos".equals(kind)) {
+                    // BlockPos.ZERO: origin position shell (real ctor (int,int,int) from ctor plan).
+                    final Class<?> posCls = Class.forName("net.minecraft.class_2338", true,
+                            defined.getClassLoader());
+                    value = posCls.getConstructor(int.class, int.class, int.class)
+                            .newInstance(0, 0, 0);
                 } else if ("resourcekey".equals(kind)) {
                     // value = "<registry path>|<NAMED field>" -> real ResourceKey(Identifier registry,
                     // Identifier location) with both plain fields and shadow slots set.
@@ -428,6 +434,28 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     final Object regId = idCtor.newInstance("minecraft", regPath);
                     final Object locId = idCtor.newInstance("minecraft",
                             keyName.toLowerCase(java.util.Locale.ROOT));
+                    final Object rk = rkCls.getConstructor(idCls, idCls).newInstance(regId, locId);
+                    try {
+                        rkCls.getMethod("setField_25137", idCls).invoke(rk, regId);
+                        rkCls.getMethod("setField_25138", idCls).invoke(rk, locId);
+                    } catch (NoSuchMethodException ignored) {
+                        // plain fields only (slot accessors optional)
+                    }
+                    value = rk;
+                } else if ("registrykey".equals(kind)) {
+                    // value = exact registry key id ("minecraft:item", "minecraft:worldgen/feature")
+                    // -> real ResourceKey(Identifier("minecraft","root"), Identifier(ns, path));
+                    // plain fields + shadow slots both populated (same as resourcekey kind).
+                    final int colon = named.indexOf(':');
+                    final String ns = colon > 0 ? named.substring(0, colon) : "minecraft";
+                    final String path = colon > 0 ? named.substring(colon + 1) : named;
+                    final ClassLoader cl = defined.getClassLoader();
+                    final Class<?> idCls = Class.forName("net.minecraft.class_2960", true, cl);
+                    final Class<?> rkCls = Class.forName("net.minecraft.class_5321", true, cl);
+                    final java.lang.reflect.Constructor<?> idCtor =
+                            idCls.getConstructor(String.class, String.class);
+                    final Object regId = idCtor.newInstance("minecraft", "root");
+                    final Object locId = idCtor.newInstance(ns, path);
                     final Object rk = rkCls.getConstructor(idCls, idCls).newInstance(regId, locId);
                     try {
                         rkCls.getMethod("setField_25137", idCls).invoke(rk, regId);
@@ -477,7 +505,30 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     final Object ref = refCls.getDeclaredConstructor().newInstance();
                     try {
                         final Class<?> valueCls = Class.forName(valueClass, true, cl);
-                        final Object bound = valueCls.getDeclaredConstructor().newInstance();
+                        final Object bound;
+                        if ("net.minecraft.class_3414".equals(valueClass)) {
+                            // SoundEvent.location() is a compiled record accessor in mods
+                            // (FOTSoundEvents: SoundEvents.X.value().location()); build the real
+                            // record shell with a placeholder Identifier("minecraft","sound") so
+                            // location() is non-null (exact sound id not seeded by static plan).
+                            final Class<?> idCls = Class.forName("net.minecraft.class_2960", true, cl);
+                            final Object id = idCls.getConstructor(String.class, String.class)
+                                    .newInstance("minecraft", "sound");
+                            bound = valueCls.getConstructor(idCls, java.util.Optional.class)
+                                    .newInstance(id, java.util.Optional.empty());
+                            // ctor plan writes plain fields only; generated accessors read the
+                            // ShadowMemory ref slots -> sync the slots so location()/fixedRange()
+                            // (compiled record accessors) observe the seeded values.
+                            try {
+                                valueCls.getMethod("setComp_3319", idCls).invoke(bound, id);
+                                valueCls.getMethod("setComp_3320", java.util.Optional.class)
+                                        .invoke(bound, java.util.Optional.empty());
+                            } catch (NoSuchMethodException ignored) {
+                                // plain fields only (slot accessors optional)
+                            }
+                        } else {
+                            bound = valueCls.getDeclaredConstructor().newInstance();
+                        }
                         final java.lang.reflect.Field vf = refCls.getDeclaredField("field_36453");
                         vf.setAccessible(true);
                         vf.set(ref, bound);

@@ -56,6 +56,30 @@ public final class RealShadowSemantics {
     private static final String RESOURCE_KEY = "net/minecraft/class_5321";
     private static final String IDENTIFIER_EXCEPTION = "net/minecraft/class_151";
 
+    // ---- 重型模组真实内容/注册/命令语义（round2，strict 真实语义） ----
+    private static final String ITEM = "net/minecraft/class_1792";
+    private static final String ITEM_PROPERTIES = "net/minecraft/class_1792$class_1793";
+    private static final String ITEM_STACK = "net/minecraft/class_1799";
+    private static final String BLOCK = "net/minecraft/class_2248";
+    private static final String BLOCK_ITEM = "net/minecraft/class_1747";
+    private static final String SOUND_EVENT = "net/minecraft/class_3414";
+    private static final String TAG_KEY = "net/minecraft/class_6862";
+    private static final String FEATURE_FLAG_SET = "net/minecraft/class_7699";
+    private static final String DATA_COMPONENT_TYPE = "net/minecraft/class_9331";
+    private static final String DATA_COMPONENT_SIMPLE = "net/minecraft/class_9331$class_9333";
+    private static final String HOLDER = "net/minecraft/class_6880";
+    private static final String HOLDER_DIRECT = "net/minecraft/class_6880$class_6881";
+    private static final String HOLDER_REF = "net/minecraft/class_6880$class_6883";
+    private static final String COMMANDS = "net/minecraft/class_2170";
+    private static final String ENTITY_ARGUMENT = "net/minecraft/class_2191";
+    private static final String DISPENSER_BLOCK = "net/minecraft/class_2315";
+    private static final String COMMAND_SOURCE = "net/minecraft/class_2168";
+    private static final String PERMISSION_PROVIDER_CHECK = "net/minecraft/class_12095";
+    private static final String PERMISSION_SET = "net/minecraft/class_12096";
+    private static final String PERMISSION_CHECK = "net/minecraft/class_12090";
+    private static final String PERMISSION_CHECK_ALWAYS = "net/minecraft/class_12090$class_12091";
+    private static final String PERMISSION_CHECK_LEVEL = "net/minecraft/class_12090$class_12092";
+
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
     private static final Set<String> TRACKED = new LinkedHashSet<String>();
@@ -69,6 +93,29 @@ public final class RealShadowSemantics {
         TARGETS.add(REGISTRIES);
         TARGETS.add(RESOURCE_KEY);
         TARGETS.add(IDENTIFIER_EXCEPTION);
+        // 重型模组真实内容/命令语义（strict）：
+        TARGETS.add(ITEM);
+        TARGETS.add(ITEM_PROPERTIES);
+        TARGETS.add(ITEM_STACK);
+        TARGETS.add(BLOCK);
+        TARGETS.add(BLOCK_ITEM);
+        TARGETS.add(SOUND_EVENT);
+        TARGETS.add(TAG_KEY);
+        TARGETS.add(FEATURE_FLAG_SET);
+        TARGETS.add(DATA_COMPONENT_TYPE);
+        TARGETS.add(DATA_COMPONENT_SIMPLE);
+        TARGETS.add(HOLDER);
+        TARGETS.add(HOLDER_DIRECT);
+        TARGETS.add(HOLDER_REF);
+        TARGETS.add(COMMANDS);
+        TARGETS.add(ENTITY_ARGUMENT);
+        TARGETS.add(DISPENSER_BLOCK);
+        TARGETS.add(COMMAND_SOURCE);
+        TARGETS.add(PERMISSION_PROVIDER_CHECK);
+        TARGETS.add(PERMISSION_SET);
+        TARGETS.add(PERMISSION_CHECK);
+        TARGETS.add(PERMISSION_CHECK_ALWAYS);
+        TARGETS.add(PERMISSION_CHECK_LEVEL);
         TRACKED.addAll(TARGETS);
     }
 
@@ -196,6 +243,52 @@ public final class RealShadowSemantics {
             changed = rewriteRegistries(cn);
         } else if (RESOURCE_KEY.equals(internalName)) {
             changed = rewriteResourceKey(cn);
+        } else if (ITEM.equals(internalName)) {
+            changed = rewriteItem(cn);
+        } else if (ITEM_PROPERTIES.equals(internalName)) {
+            changed = rewriteItemProperties(cn);
+        } else if (ITEM_STACK.equals(internalName)) {
+            changed = rewriteItemStack(cn);
+        } else if (BLOCK.equals(internalName)) {
+            changed = rewriteBlock(cn);
+        } else if (BLOCK_ITEM.equals(internalName)) {
+            changed = rewriteBlockItem(cn);
+        } else if (SOUND_EVENT.equals(internalName)) {
+            changed = rewriteSoundEvent(cn);
+        } else if (TAG_KEY.equals(internalName)) {
+            changed = rewriteTagKey(cn);
+        } else if (FEATURE_FLAG_SET.equals(internalName)) {
+            changed = rewriteFeatureFlagSet(cn);
+        } else if (DATA_COMPONENT_TYPE.equals(internalName)) {
+            changed = rewriteDataComponentType(cn);
+        } else if (DATA_COMPONENT_SIMPLE.equals(internalName)) {
+            changed = rewriteDataComponentSimple(cn);
+        } else if (HOLDER.equals(internalName)) {
+            changed = rewriteHolder(cn);
+        } else if (HOLDER_DIRECT.equals(internalName)) {
+            changed = rewriteHolderDirect(cn);
+        } else if (HOLDER_REF.equals(internalName)) {
+            changed = rewriteHolderReference(cn);
+        } else if (COMMANDS.equals(internalName)) {
+            changed = rewriteCommands(cn);
+        } else if (ENTITY_ARGUMENT.equals(internalName)) {
+            changed = rewriteEntityArgument(cn);
+        } else if (DISPENSER_BLOCK.equals(internalName)) {
+            changed = rewriteDispenserBlock(cn);
+        } else if (COMMAND_SOURCE.equals(internalName)) {
+            changed = rewriteCommandSource(cn);
+        } else if (PERMISSION_PROVIDER_CHECK.equals(internalName)) {
+            changed = rewritePermissionProviderCheck(cn);
+        } else if (PERMISSION_SET.equals(internalName)) {
+            changed = rewritePermissionSet(cn);
+        } else if (PERMISSION_CHECK.equals(internalName)) {
+            changed = rewritePermissionCheck(cn);
+        } else if (PERMISSION_CHECK_ALWAYS.equals(internalName)) {
+            changed = replaceConstantBoolean(cn, "method_75022",
+                    "(Lnet/minecraft/class_12096;)Z", true);
+        } else if (PERMISSION_CHECK_LEVEL.equals(internalName)) {
+            changed = toHelper(cn, "method_75022", "(Lnet/minecraft/class_12096;)Z",
+                    "permissionCheckCheck", "Z");
         } else {
             changed = 0;
         }
@@ -226,6 +319,9 @@ public final class RealShadowSemantics {
      * 构造器 {@code ()V}、{@code (String)V}、{@code (String, Throwable)V}。
      */
     private static byte[] throwableExceptionClass(final String internalName, final byte[] original) {
+        // Preserve non-private constructor descriptors (mods may `new X(message)` / `new X(component)`);
+        // body forwards to RuntimeException.  Instance fields/methods are not copied: catch handlers
+        // only need a Throwable subtype; missing accessors fail explicitly if called.
         final java.util.Set<String> ctors = new java.util.LinkedHashSet<String>();
         try {
             final ClassNode orig = new ClassNode();
@@ -324,6 +420,15 @@ public final class RealShadowSemantics {
         } else if ("I".equals(retKind)) {
             helperRet = "I";
             cast = null;
+        } else if ("J".equals(retKind)) {
+            helperRet = "J";
+            cast = null;
+        } else if ("F".equals(retKind)) {
+            helperRet = "F";
+            cast = null;
+        } else if ("D".equals(retKind)) {
+            helperRet = "D";
+            cast = null;
         } else if ("S".equals(retKind)) {
             helperRet = "Ljava/lang/String;";
             cast = null;
@@ -364,6 +469,12 @@ public final class RealShadowSemantics {
         final int retOp;
         if ("Z".equals(retKind) || "I".equals(retKind)) {
             retOp = Opcodes.IRETURN;
+        } else if ("J".equals(retKind)) {
+            retOp = Opcodes.LRETURN;
+        } else if ("F".equals(retKind)) {
+            retOp = Opcodes.FRETURN;
+        } else if ("D".equals(retKind)) {
+            retOp = Opcodes.DRETURN;
         } else {
             retOp = Opcodes.ARETURN;
         }
@@ -597,5 +708,436 @@ public final class RealShadowSemantics {
                 "java/util/Optional");
         n += toHelper(cn, "toString", "()Ljava/lang/String;", "resourceKeyToString", "S");
         return n;
+    }
+
+    // ================================================================== 真实内容/命令语义（round2）
+
+    /** 计算 helper 的 JVM 描述符：影子类型实参统一按 Object 传递（与 toHelper 相同规则）。 */
+    private static String helperDesc(final String desc, final boolean isStatic,
+                                     final String helperRet) {
+        final StringBuilder helperDesc = new StringBuilder("(");
+        if (!isStatic) {
+            helperDesc.append("Ljava/lang/Object;");
+        }
+        final int close = desc.indexOf(')');
+        helperDesc.append(desc.substring(1, close)
+                .replaceAll("Lnet/minecraft/[^;]+;", "Ljava/lang/Object;"));
+        helperDesc.append(')').append(helperRet);
+        return helperDesc.toString();
+    }
+
+    /** 返回 void 的静态 helper 改写（实例方法：receiver 作第一个 Object 实参）。 */
+    private static int toVoidHelper(final ClassNode cn, final String name, final String desc,
+                                    final String helper) {
+        final MethodNode m = find(cn, name, desc);
+        if (m == null) {
+            return 0;
+        }
+        final boolean isStatic = (m.access & Opcodes.ACC_STATIC) != 0;
+        final Type[] args = Type.getArgumentTypes(m.desc);
+        final InsnList list = new InsnList();
+        int slot = 0;
+        if (!isStatic) {
+            list.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            slot = 1;
+        }
+        for (Type t : args) {
+            list.add(new VarInsnNode(t.getOpcode(Opcodes.ILOAD), slot));
+            slot += t.getSize();
+        }
+        list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RT, helper,
+                helperDesc(m.desc, isStatic, "V"), false));
+        list.add(new InsnNode(Opcodes.RETURN));
+        install(m, list, slot);
+        return 1;
+    }
+
+    /** 常量布尔方法改写（AlwaysPass 等真实恒真/恒假语义）。 */
+    private static int replaceConstantBoolean(final ClassNode cn, final String name,
+                                              final String desc, final boolean value) {
+        final MethodNode m = find(cn, name, desc);
+        if (m == null) {
+            return 0;
+        }
+        final InsnList list = new InsnList();
+        list.add(new InsnNode(value ? Opcodes.ICONST_1 : Opcodes.ICONST_0));
+        list.add(new InsnNode(Opcodes.IRETURN));
+        install(m, list, 1);
+        return 1;
+    }
+
+    /** 从生成的无参构造器里提取影子对象字节数（this(160) 之类的常量）。 */
+    private static int shadowSize(final ClassNode cn) {
+        for (MethodNode m : cn.methods) {
+            if (!"<init>".equals(m.name) || !"()V".equals(m.desc)) {
+                continue;
+            }
+            for (org.objectweb.asm.tree.AbstractInsnNode insn = m.instructions.getFirst();
+                 insn != null; insn = insn.getNext()) {
+                if (insn instanceof org.objectweb.asm.tree.IntInsnNode) {
+                    return ((org.objectweb.asm.tree.IntInsnNode) insn).operand;
+                }
+                if (insn instanceof LdcInsnNode && ((LdcInsnNode) insn).cst instanceof Integer) {
+                    return ((Integer) ((LdcInsnNode) insn).cst).intValue();
+                }
+                if (insn instanceof InsnNode) {
+                    final int op = insn.getOpcode();
+                    if (op >= Opcodes.ICONST_0 && op <= Opcodes.ICONST_5) {
+                        return op - Opcodes.ICONST_0;
+                    }
+                }
+            }
+        }
+        return 64;
+    }
+
+    /**
+     * 构造器真实语义桥：把 {@code <init>(args)} 改写为
+     * {@code this(shadowSize); invokestatic RT.<helper>(this, args...); return}。
+     * 生成类自身的 {@code (int)} 构造器仍负责 ShadowBase 分配/引用槽登记。
+     */
+    private static int replaceCtor(final ClassNode cn, final String desc, final String helper,
+                                   final int helperArgs) {
+        final MethodNode m = find(cn, "<init>", desc);
+        if (m == null) {
+            return 0;
+        }
+        final Type[] args = Type.getArgumentTypes(desc);
+        if (args.length != helperArgs) {
+            return 0;
+        }
+        final InsnList list = new InsnList();
+        list.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        list.add(new org.objectweb.asm.tree.IntInsnNode(Opcodes.SIPUSH, shadowSize(cn)));
+        list.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, cn.name, "<init>", "(I)V", false));
+        list.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        int slot = 1;
+        for (Type t : args) {
+            list.add(new VarInsnNode(t.getOpcode(Opcodes.ILOAD), slot));
+            slot += t.getSize();
+        }
+        final StringBuilder helperDesc = new StringBuilder("(Ljava/lang/Object;");
+        helperDesc.append(helperDesc(desc, true, "V").substring(1));
+        list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RT, helper,
+                helperDesc.toString(), false));
+        list.add(new InsnNode(Opcodes.RETURN));
+        install(m, list, slot);
+        return 1;
+    }
+
+    private static int rewriteItem(final ClassNode cn) {
+        final String item = "L" + ITEM + ";";
+        final String stack = "L" + ITEM_STACK + ";";
+        int n = 0;
+        n += toHelper(cn, "method_8389", "()" + item, "itemAsItem", ITEM);
+        n += toHelper(cn, "method_7854", "()" + stack, "itemDefaultInstance", ITEM_STACK);
+        n += toHelper(cn, "method_40131", "()Lnet/minecraft/class_6880$class_6883;",
+                "itemBuiltInHolder", "net/minecraft/class_6880$class_6883");
+        n += toHelper(cn, "method_7876", "()Ljava/lang/String;", "itemDescriptionId", "S");
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "itemToString", "S");
+        n += toHelper(cn, "method_7882", "()I", "itemDefaultMaxStackSize", "I");
+        n += toHelper(cn, "method_7858", "()" + stack, "itemCraftingRemainder", ITEM_STACK);
+        n += toHelper(cn, "method_45322", "()Lnet/minecraft/class_7699;", "featureFlagEmptyOf",
+                "net/minecraft/class_7699");
+        return n;
+    }
+
+    private static int rewriteItemProperties(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_63689", "()Ljava/lang/String;", "itemPropertiesDescriptionId", "S");
+        n += toHelper(cn, "method_63691", "()Lnet/minecraft/class_2960;", "itemPropertiesModel",
+                IDENTIFIER);
+        return n;
+    }
+
+    private static int rewriteItemStack(final ClassNode cn) {
+        final String item = "L" + ITEM + ";";
+        final String stack = "L" + ITEM_STACK + ";";
+        int n = 0;
+        n += replaceCtor(cn, "(Lnet/minecraft/class_1935;)V", "itemStackInit", 1);
+        n += replaceCtor(cn, "(Lnet/minecraft/class_6880;)V", "itemStackInit", 1);
+        n += replaceCtor(cn, "(Ljava/lang/Void;)V", "itemStackInit", 1);
+        n += replaceCtor(cn, "(Lnet/minecraft/class_1935;I)V", "itemStackInit", 2);
+        n += replaceCtor(cn, "(Lnet/minecraft/class_6880;I)V", "itemStackInit", 2);
+        n += replaceCtor(cn, "(Lnet/minecraft/class_6880;ILnet/minecraft/class_9326;)V",
+                "itemStackInit", 3);
+        n += replaceCtor(cn, "(Lnet/minecraft/class_1935;ILnet/minecraft/class_9335;)V",
+                "itemStackInit", 3);
+        n += toHelper(cn, "method_7909", "()" + item, "itemStackGetItem", ITEM);
+        n += toHelper(cn, "method_7947", "()I", "itemStackGetCount", "I");
+        n += toVoidHelper(cn, "method_7939", "(I)V", "itemStackSetCount");
+        n += toHelper(cn, "method_7960", "()Z", "itemStackIsEmpty", "Z");
+        n += toVoidHelper(cn, "method_7933", "(I)V", "itemStackGrow");
+        n += toVoidHelper(cn, "method_7934", "(I)V", "itemStackShrink");
+        n += toHelper(cn, "method_7972", "()" + stack, "itemStackCopy", ITEM_STACK);
+        n += toHelper(cn, "method_46651", "(I)" + stack, "itemStackCopyWithCount", ITEM_STACK);
+        n += toHelper(cn, "method_51164", "()" + stack, "itemStackCopyAndClear", ITEM_STACK);
+        n += toHelper(cn, "method_41409", "()Lnet/minecraft/class_6880;", "itemStackItemHolder",
+                "net/minecraft/class_6880");
+        n += toHelper(cn, "method_31574", "(" + item + ")Z", "itemStackIsItem", "Z");
+        n += toHelper(cn, "method_41406", "(Lnet/minecraft/class_6880;)Z", "itemStackIsHolder", "Z");
+        n += toHelper(cn, "method_31573", "(Lnet/minecraft/class_6862;)Z", "itemStackIsTag", "Z");
+        n += toHelper(cn, "method_7914", "()I", "itemStackMaxStackSize", "I");
+        n += toHelper(cn, "method_7946", "()Z", "itemStackIsStackable", "Z");
+        n += toHelper(cn, "method_7964", "()Lnet/minecraft/class_2561;", "itemStackHoverName",
+                COMPONENT);
+        n += toHelper(cn, "method_7954", "()Lnet/minecraft/class_2561;", "itemStackHoverName",
+                COMPONENT);
+        n += toHelper(cn, "method_63693", "()Lnet/minecraft/class_2561;", "itemStackHoverName",
+                COMPONENT);
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "itemStackToString", "S");
+        n += toHelper(cn, "method_40133", "()Ljava/util/stream/Stream;", "itemStackTags",
+                "java/util/stream/Stream");
+        return n;
+    }
+
+    private static int rewriteBlock(final ClassNode cn) {
+        final String item = "L" + ITEM + ";";
+        int n = 0;
+        n += toHelper(cn, "method_8389", "()" + item, "blockAsItem", ITEM);
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "blockToString", "S");
+        return n;
+    }
+
+    private static int rewriteBlockItem(final ClassNode cn) {
+        int n = 0;
+        n += replaceCtor(cn, "(Lnet/minecraft/class_2248;Lnet/minecraft/class_1792$class_1793;)V",
+                "blockItemInit", 2);
+        return n;
+    }
+
+    private static int rewriteSoundEvent(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_47956",
+                "(Lnet/minecraft/class_2960;Ljava/util/Optional;)Lnet/minecraft/class_3414;",
+                "soundEventCreate", SOUND_EVENT);
+        n += toHelper(cn, "method_47909", "(Lnet/minecraft/class_2960;F)Lnet/minecraft/class_3414;",
+                "soundEventCreateFixed", SOUND_EVENT);
+        n += toHelper(cn, "comp_3319", "()Lnet/minecraft/class_2960;", "soundEventLocation",
+                IDENTIFIER);
+        n += toHelper(cn, "comp_3320", "()Ljava/util/Optional;", "soundEventFixedRange",
+                "java/util/Optional");
+        n += toHelper(cn, "method_43044", "(F)F", "soundEventGetRange", "F");
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "soundEventToString", "S");
+        return n;
+    }
+
+    private static int rewriteTagKey(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_40092",
+                "(Lnet/minecraft/class_5321;Lnet/minecraft/class_2960;)Lnet/minecraft/class_6862;",
+                "tagKeyCreate", TAG_KEY);
+        n += toHelper(cn, "comp_326", "()Lnet/minecraft/class_5321;", "tagKeyRegistry",
+                RESOURCE_KEY);
+        n += toHelper(cn, "comp_327", "()Lnet/minecraft/class_2960;", "tagKeyLocation", IDENTIFIER);
+        return n;
+    }
+
+    private static int rewriteFeatureFlagSet(final ClassNode cn) {
+        final String set = "L" + FEATURE_FLAG_SET + ";";
+        int n = 0;
+        n += toHelper(cn, "method_45403", "(Lnet/minecraft/class_7696;)Z",
+                "featureFlagSetContains", "Z");
+        n += toHelper(cn, "method_58398", "()Z", "featureFlagSetEmpty", "Z");
+        n += toHelper(cn, "method_45400", "(" + set + ")Z", "featureFlagSetSubset", "Z");
+        n += toHelper(cn, "method_59819", "(" + set + ")Z", "featureFlagSetIntersects", "Z");
+        n += toHelper(cn, "method_45404", "(" + set + ")" + set, "featureFlagSetJoin",
+                FEATURE_FLAG_SET);
+        n += toHelper(cn, "method_59820", "(" + set + ")" + set, "featureFlagSetSubtract",
+                FEATURE_FLAG_SET);
+        n += toHelper(cn, "equals", "(Ljava/lang/Object;)Z", "featureFlagSetEquals", "Z");
+        n += toHelper(cn, "hashCode", "()I", "featureFlagSetHash", "I");
+        n += toHelper(cn, "method_45402",
+                "(Lnet/minecraft/class_7700;Ljava/util/Collection;)" + set,
+                "featureFlagSetCreate", FEATURE_FLAG_SET);
+        n += toHelper(cn, "method_45401",
+                "(Lnet/minecraft/class_7700;JLjava/lang/Iterable;)J", "featureFlagComputeMask", "J");
+        return n;
+    }
+
+    private static int rewriteDataComponentType(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_75506", "()Z", "dataComponentIgnoreSwapAnimation", "Z");
+        n += toHelper(cn, "method_57877", "()Z", "dataComponentIsTransient", "Z");
+        return n;
+    }
+
+    private static int rewriteDataComponentSimple(final ClassNode cn) {
+        return toHelper(cn, "method_75506", "()Z", "dataComponentIgnoreSwapAnimation", "Z");
+    }
+
+    private static int rewriteHolder(final ClassNode cn) {
+        final String holder = "L" + HOLDER + ";";
+        int n = 0;
+        n += toHelper(cn, "method_40223", "(Ljava/lang/Object;)" + holder, "holderDirect", HOLDER);
+        n += toHelper(cn, "method_40224", "(Ljava/util/function/Predicate;)Z",
+                "holderIsPredicate", "Z");
+        n += toHelper(cn, "method_55838", "(" + holder + ")Z", "holderIs", "Z");
+        n += toHelper(cn, "method_40226", "(Lnet/minecraft/class_2960;)Z", "holderIs", "Z");
+        n += toHelper(cn, "method_40225", "(Lnet/minecraft/class_5321;)Z", "holderIsKey", "Z");
+        n += toHelper(cn, "method_40220", "(Lnet/minecraft/class_6862;)Z", "holderIsTag", "Z");
+        n += toHelper(cn, "comp_349", "()Ljava/lang/Object;", "holderValue", "O");
+        n += toHelper(cn, "method_40227", "()Z", "holderIsBound", "Z");
+        n += toHelper(cn, "method_40230", "()Ljava/util/Optional;", "holderUnwrapKey",
+                "java/util/Optional");
+        n += toHelper(cn, "method_40228", "()Ljava/util/stream/Stream;", "holderTags",
+                "java/util/stream/Stream");
+        n += toHelper(cn, "method_55840", "()Ljava/lang/String;", "holderRegisteredName", "S");
+        n += toHelper(cn, "method_40229", "()Lcom/mojang/datafixers/util/Either;", "holderUnwrap",
+                "com/mojang/datafixers/util/Either");
+        n += toHelper(cn, "method_40231", "()Lnet/minecraft/class_6880$class_6882;", "holderKind",
+                "net/minecraft/class_6880$class_6882");
+        return n;
+    }
+
+    private static int rewriteHolderDirect(final ClassNode cn) {
+        final String holder = "L" + HOLDER + ";";
+        int n = 0;
+        n += toHelper(cn, "comp_349", "()Ljava/lang/Object;", "holderValue", "O");
+        n += toHelper(cn, "method_40224", "(Ljava/util/function/Predicate;)Z",
+                "holderIsPredicate", "Z");
+        n += toHelper(cn, "method_55838", "(" + holder + ")Z", "holderIs", "Z");
+        n += toHelper(cn, "method_40226", "(Lnet/minecraft/class_2960;)Z", "holderIs", "Z");
+        n += toHelper(cn, "method_40225", "(Lnet/minecraft/class_5321;)Z", "holderIsKey", "Z");
+        n += toHelper(cn, "method_40220", "(Lnet/minecraft/class_6862;)Z", "holderIsTag", "Z");
+        n += toHelper(cn, "method_40227", "()Z", "holderIsBound", "Z");
+        n += toHelper(cn, "method_40228", "()Ljava/util/stream/Stream;", "holderTags",
+                "java/util/stream/Stream");
+        n += toHelper(cn, "method_40229", "()Lcom/mojang/datafixers/util/Either;", "holderUnwrap",
+                "com/mojang/datafixers/util/Either");
+        n += toHelper(cn, "method_40230", "()Ljava/util/Optional;", "holderUnwrapKey",
+                "java/util/Optional");
+        n += toHelper(cn, "method_40231", "()Lnet/minecraft/class_6880$class_6882;", "holderKind",
+                "net/minecraft/class_6880$class_6882");
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "holderToString", "S");
+        n += toHelper(cn, "hashCode", "()I", "holderHash", "I");
+        n += toHelper(cn, "equals", "(Ljava/lang/Object;)Z", "holderEquals", "Z");
+        return n;
+    }
+
+    private static int rewriteHolderReference(final ClassNode cn) {
+        final String holder = "L" + HOLDER + ";";
+        int n = 0;
+        n += toHelper(cn, "comp_349", "()Ljava/lang/Object;", "holderValue", "O");
+        n += toHelper(cn, "method_40224", "(Ljava/util/function/Predicate;)Z",
+                "holderIsPredicate", "Z");
+        n += toHelper(cn, "method_55838", "(" + holder + ")Z", "holderIs", "Z");
+        n += toHelper(cn, "method_40226", "(Lnet/minecraft/class_2960;)Z", "holderIs", "Z");
+        n += toHelper(cn, "method_40225", "(Lnet/minecraft/class_5321;)Z", "holderIsKey", "Z");
+        n += toHelper(cn, "method_40220", "(Lnet/minecraft/class_6862;)Z", "holderIsTag", "Z");
+        n += toHelper(cn, "method_40227", "()Z", "holderIsBound", "Z");
+        n += toHelper(cn, "method_40228", "()Ljava/util/stream/Stream;", "holderTags",
+                "java/util/stream/Stream");
+        n += toHelper(cn, "method_40229", "()Lcom/mojang/datafixers/util/Either;", "holderUnwrap",
+                "com/mojang/datafixers/util/Either");
+        n += toHelper(cn, "method_40230", "()Ljava/util/Optional;", "holderUnwrapKey",
+                "java/util/Optional");
+        n += toHelper(cn, "method_40231", "()Lnet/minecraft/class_6880$class_6882;", "holderKind",
+                "net/minecraft/class_6880$class_6882");
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "holderToString", "S");
+        n += toHelper(cn, "hashCode", "()I", "holderHash", "I");
+        n += toHelper(cn, "equals", "(Ljava/lang/Object;)Z", "holderEquals", "Z");
+        return n;
+    }
+
+    private static int rewriteCommands(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_9247", "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+                "commandsLiteral", "com/mojang/brigadier/builder/LiteralArgumentBuilder");
+        n += toHelper(cn, "method_9244",
+                "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+                "commandsArgument", "com/mojang/brigadier/builder/RequiredArgumentBuilder");
+        n += toHelper(cn, "method_71774",
+                "(Lnet/minecraft/class_12090;)Lnet/minecraft/class_12095;",
+                "commandsHasPermission", "net/minecraft/class_12095");
+        return n;
+    }
+
+    /** EntityArgument（class_2191）静态工厂（player/players/entity/entities）→ 真实类型壳。 */
+    private static int rewriteEntityArgument(final ClassNode cn) {
+        final String self = "L" + ENTITY_ARGUMENT + ";";
+        int n = 0;
+        for (MethodNode m : new ArrayList<MethodNode>(cn.methods)) {
+            if ((m.access & Opcodes.ACC_STATIC) != 0 && m.desc.startsWith("()" + self)) {
+                n += toHelper(cn, m.name, m.desc, "newArgumentShell", ENTITY_ARGUMENT);
+            }
+        }
+        return n;
+    }
+
+    /** DispenserBlock（class_2315）：registerBehavior/registerProjectileBehavior 由 curated java_native
+     *  直接写 field_10919（static seed 已播种真实 Map）；此处不再改写（旧改写调用 2 参 helper 与
+     *  Runtime 3 参签名不一致，且会覆盖 java_native 体导致 NoSuchMethodError）。 */
+    private static int rewriteDispenserBlock(final ClassNode cn) {
+        return 0;
+    }
+
+    private static int rewriteCommandSource(final ClassNode cn) {
+        int n = 0;
+        n += toVoidHelper(cn, "method_9226", "(Ljava/util/function/Supplier;Z)V",
+                "commandSourceSendSuccess");
+        n += toVoidHelper(cn, "method_9213", "(Lnet/minecraft/class_2561;)V",
+                "commandSourceSendFailure");
+        n += toVoidHelper(cn, "method_45068", "(Lnet/minecraft/class_2561;)V",
+                "commandSourceSendFailure");
+        n += toHelper(cn, "method_9222", "()Lnet/minecraft/class_243;", "commandSourcePosition",
+                "net/minecraft/class_243");
+        n += toHelper(cn, "method_44023", "()Lnet/minecraft/class_3222;", "commandSourcePlayer",
+                "net/minecraft/class_3222");
+        n += toHelper(cn, "method_9207", "()Lnet/minecraft/class_3222;",
+                "commandSourcePlayerOrThrow", "net/minecraft/class_3222");
+        n += toHelper(cn, "method_9228", "()Lnet/minecraft/class_1297;", "commandSourceEntity",
+                "net/minecraft/class_1297");
+        n += toHelper(cn, "method_9211", "()Lnet/minecraft/server/MinecraftServer;",
+                "commandSourceServer", "net/minecraft/server/MinecraftServer");
+        n += toHelper(cn, "method_75037", "()Lnet/minecraft/class_12096;",
+                "commandSourcePermissions", "net/minecraft/class_12096");
+        n += toHelper(cn, "method_43737", "()Z", "commandSourceIsPlayer", "Z");
+        n += toHelper(cn, "method_9214", "()Ljava/lang/String;", "commandSourceTextName", "S");
+        n += toHelper(cn, "method_9225", "()Lnet/minecraft/class_3218;", "commandSourceLevel",
+                "net/minecraft/class_3218");
+        return n;
+    }
+
+    /** PermissionProviderCheck（class_12095）：补 implements Predicate + test(Object) 桥。 */
+    private static int rewritePermissionProviderCheck(final ClassNode cn) {
+        int n = 0;
+        if (!cn.interfaces.contains("java/util/function/Predicate")) {
+            cn.interfaces.add("java/util/function/Predicate");
+            n++;
+        }
+        n += toHelper(cn, "method_75032", "(Lnet/minecraft/class_12097;)Z",
+                "permissionCheckTest", "Z");
+        final MethodNode test = find(cn, "test", "(Ljava/lang/Object;)Z");
+        if (test == null) {
+            final MethodNode m = new MethodNode(Opcodes.ACC_PUBLIC, "test",
+                    "(Ljava/lang/Object;)Z", null, null);
+            final InsnList list = new InsnList();
+            list.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            list.add(new VarInsnNode(Opcodes.ALOAD, 1));
+            list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RT, "permissionCheckTest",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Z", false));
+            list.add(new InsnNode(Opcodes.IRETURN));
+            m.instructions = list;
+            m.maxStack = 2;
+            m.maxLocals = 2;
+            cn.methods.add(m);
+            n++;
+        }
+        return n;
+    }
+
+    private static int rewritePermissionSet(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "hasPermission", "(Lnet/minecraft/class_12087;)Z",
+                "permissionSetHasPermission", "Z");
+        n += toHelper(cn, "method_75034", "(Lnet/minecraft/class_12096;)Lnet/minecraft/class_12096;",
+                "permissionSetUnion", "net/minecraft/class_12096");
+        return n;
+    }
+
+    private static int rewritePermissionCheck(final ClassNode cn) {
+        return toHelper(cn, "method_75022", "(Lnet/minecraft/class_12096;)Z",
+                "permissionCheckCheck", "Z");
     }
 }

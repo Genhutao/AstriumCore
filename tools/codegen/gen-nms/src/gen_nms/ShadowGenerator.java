@@ -1863,6 +1863,19 @@ public final class ShadowGenerator {
         }
     }
 
+    /** True when the ctor plan contains a real single-param (int)/(long) constructor. */
+    private static boolean planHasSingleParamCtor(List<CtorSpec> planCtors, String jtype) {
+        if (planCtors == null) {
+            return false;
+        }
+        for (CtorSpec spec : planCtors) {
+            if (spec.paramTypes.length == 1 && jtype.equals(spec.paramTypes[0])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** constructor plan keyed by emitted intermediary slash class name (nested uses '$'). */
     private static Map<String, List<CtorSpec>> CTOR_PLAN = Collections.emptyMap();
 
@@ -3163,26 +3176,49 @@ public final class ShadowGenerator {
         if (!isInterface && !enumShell) {
             ClassLayout cl = layout.instance.get(c.canonicalName);
             int instanceBytes = cl == null ? 8 : cl.instanceBytes;
+            List<CtorSpec> planCtors = CTOR_PLAN.get(c.name(ns));
+            // Classes with a real single-param (int)/(long) ctor (ColorRGBA(int rgba),
+            // Weapon(int), BlockPos(long packed), ...) would collide with the shadow
+            // allocation ctors (int shadowBytes)/(long existingPtr): disambiguate those to
+            // (int shadowBytes, boolean alloc)/(long existingPtr, boolean wrap) so the REAL
+            // ctor keeps its public signature and is callable by mods.
+            final boolean hasIntReal = planHasSingleParamCtor(planCtors, "int");
+            final boolean hasLongReal = planHasSingleParamCtor(planCtors, "long");
+            boolean parentIntReal = false;
+            boolean parentLongReal = false;
+            if (c.superName != null && !"java/lang/Object".equals(c.superName)) {
+                ClassMapping sup = set.byPrimaryName(c.superName);
+                if (sup != null && generated.contains(sup.canonicalName)) {
+                    List<CtorSpec> parentPlan = CTOR_PLAN.get(sup.name(ns));
+                    parentIntReal = planHasSingleParamCtor(parentPlan, "int");
+                    parentLongReal = planHasSingleParamCtor(parentPlan, "long");
+                }
+            }
             sb.append(pad).append("    public ").append(simple).append("() {\n");
-            sb.append(pad).append("        this(").append(instanceBytes).append(");\n");
+            sb.append(pad).append("        super(").append(instanceBytes)
+                    .append(parentIntReal ? ", true" : "").append(");\n");
             sb.append(pad).append("    }\n\n");
-            sb.append(pad).append("    protected ").append(simple).append("(int shadowBytes) {\n");
-            sb.append(pad).append("        super(shadowBytes);\n");
+            sb.append(pad).append("    protected ").append(simple).append("(int shadowBytes");
+            sb.append(hasIntReal ? ", boolean shadowAlloc" : "").append(") {\n");
+            sb.append(pad).append("        super(shadowBytes")
+                    .append(parentIntReal ? ", true" : "").append(");\n");
             sb.append(pad).append("    }\n\n");
             sb.append(pad).append("    /** Wrap an existing C++ shadow object (ownership transfers to this instance). */\n");
-            sb.append(pad).append("    protected ").append(simple).append("(long existingPtr) {\n");
-            sb.append(pad).append("        super(existingPtr);\n");
+            sb.append(pad).append("    protected ").append(simple).append("(long existingPtr");
+            sb.append(hasLongReal ? ", boolean shadowWrap" : "").append(") {\n");
+            sb.append(pad).append("        super(existingPtr")
+                    .append(parentLongReal ? ", true" : "").append(");\n");
             sb.append(pad).append("    }\n\n");
             sb.append(pad).append("    /** Wrap a C++ shadow object carried by a native dispatch (0 -> null). */\n");
             sb.append(pad).append("    public static ").append(selfSourceName).append(" shadowOf(long ptr) {\n");
-            sb.append(pad).append("        return ptr == 0L ? null : new ").append(selfSourceName).append("(ptr);\n");
+            sb.append(pad).append("        return ptr == 0L ? null : new ").append(selfSourceName)
+                    .append(hasLongReal ? "(ptr, true);\n" : "(ptr);\n");
             sb.append(pad).append("    }\n\n");
             // ---- real parameterized constructors (from server-jar bytecode plan) ----
             // Body = same allocation as the default ctor + direct parameter->field stores
             // observed in the real constructor bytecode (or inherited same-type field when
             // the real body only chains super(...)).  Derived/computed fields are NOT
             // reproduced; limitations are documented in docs/audits/2026-12-15-heavy-init-round2.md.
-            List<CtorSpec> planCtors = CTOR_PLAN.get(c.name(ns));
             if (planCtors != null) {
                 for (CtorSpec spec : planCtors) {
                     sb.append(pad).append("    public ").append(simple).append("(");
@@ -3193,7 +3229,8 @@ public final class ShadowGenerator {
                         sb.append(spec.paramTypes[ci]).append(" arg").append(ci);
                     }
                     sb.append(") {\n");
-                    sb.append(pad).append("        super(").append(instanceBytes).append(");\n");
+                    sb.append(pad).append("        super(").append(instanceBytes)
+                            .append(parentIntReal ? ", true" : "").append(");\n");
                     for (String assign : spec.assigns) {
                         if (assign.isEmpty()) {
                             continue;
@@ -5345,7 +5382,8 @@ public final class ShadowGenerator {
     /** DFU Codec interface implemented directly by shadow classes with external codec supertypes. */
     private static String extraCodecInterfaces(String canonicalName) {
         if ("net/minecraft/util/StringRepresentable$StringRepresentableCodec".equals(canonicalName)
-                || "net/minecraft/resources/RegistryFileCodec".equals(canonicalName)) {
+                || "net/minecraft/resources/RegistryFileCodec".equals(canonicalName)
+                || "net/minecraft/resources/RegistryFixedCodec".equals(canonicalName)) {
             return "com.mojang.serialization.Codec";
         }
         return null;
@@ -5391,6 +5429,13 @@ public final class ShadowGenerator {
             return java.util.Arrays.asList(
                     "public com.mojang.serialization.DataResult parse(com.mojang.serialization.DynamicOps ops, Object input) { return com.mojang.serialization.DataResult.error(() -> \"shadow: RegistryFileCodec.parse not implemented\"); }",
                     "public com.mojang.serialization.DataResult encode(Object input, com.mojang.serialization.DynamicOps ops, Object prefix) { return com.mojang.serialization.DataResult.error(() -> \"shadow: RegistryFileCodec.encode not implemented\"); }");
+        }
+        if ("net/minecraft/resources/RegistryFixedCodec".equals(canonicalName)) {
+            // Real RegistryFixedCodec implements DFU Codec<Holder<E>>; cc-tweaked chains
+            // `RegistryFixedCodec.create(...).xmap(...)` (Codec default methods). The generated
+            // decode(DynamicOps,Object) already matches Decoder; add the erased encode bridge.
+            return java.util.Arrays.asList(
+                    "public com.mojang.serialization.DataResult encode(Object input, com.mojang.serialization.DynamicOps ops, Object prefix) { return com.mojang.serialization.DataResult.error(() -> \"shadow: RegistryFixedCodec.encode not implemented\"); }");
         }
         if ("net/minecraft/util/StringRepresentable$StringRepresentableCodec".equals(canonicalName)) {
             // Real StringRepresentableCodec extends DFU MapCodec (which implements Codec), so mods call

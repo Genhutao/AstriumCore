@@ -57,7 +57,25 @@ TARGETS = {
     # BuiltInRegistries.WRITABLE_REGISTRY (Fabric builtin registry accessor + mods register into it):
     # field type WritableRegistry (interface, official Ljz;) -> seeded with a real MappedRegistry shell.
     "net/minecraft/core/registries/BuiltInRegistries": ("shell", "Ljz;"),
+    # BlockPos.ZERO (biomeswevegone BWGSandSet / worldgen helpers read it): origin pos shell.
+    "net/minecraft/core/BlockPos": ("pos", None),
+    # DispenserBlock.DISPENSER_REGISTRY (fish-of-thieves reads it and calls registerBehavior):
+    # seed a real mutable Map (IdentityHashMap/HashMap) so Map.get/put never NPE.
+    "net/minecraft/world/level/block/DispenserBlock": ("map", "Ljava/util/Map;"),
 }
+
+# Registries.* (class_7924): static ResourceKey<Registry<T>> constants.  Real values are
+# ResourceKey("minecraft:root", "minecraft:<registry id>"); mapping extracted from the 1.21.11
+# decompiled Registries.java into registries_fields.tsv (<NAMED field>\t<id path>).
+REGISTRIES_FIELDS = {}
+_reg_tsv = pathlib.Path(__file__).with_name("registries_fields.tsv")
+if _reg_tsv.is_file():
+    for _line in _reg_tsv.read_text(encoding="utf-8").splitlines():
+        if not _line or _line.startswith("#"):
+            continue
+        _parts = _line.split("\t")
+        if len(_parts) >= 2:
+            REGISTRIES_FIELDS[_parts[0]] = _parts[1]
 
 # Classes whose static constants are instances of a concrete shadow class (field type):
 # Items.* (Item), EntityType.* (EntityType), ParticleTypes.* (ParticleType).  The plan emits
@@ -131,6 +149,9 @@ def main() -> int:
                 kind = "tagkey"
                 want_desc = None
                 tag_registry = TAG_REGISTRIES[p[3].split("/")[-1]]
+            if p[3] == "net/minecraft/core/registries/Registries":
+                kind = "registrykey"
+                want_desc = None
         elif len(p) >= 6 and p[0] == "" and p[1] == "f" and cur_inter is not None and kind is not None:
             desc, inter_field, named = p[2], p[4], p[5]
             # only real constant fields (skip record components / obfuscated leftovers)
@@ -156,6 +177,19 @@ def main() -> int:
                 if official_resourcekey is None or desc != "L" + official_resourcekey + ";":
                     continue
                 rows.append((cur_inter, inter_field, "resourcekey", rk_registry + "|" + named))
+                continue
+            if kind == "registrykey":
+                if official_resourcekey is None or desc != "L" + official_resourcekey + ";":
+                    continue
+                rid = REGISTRIES_FIELDS.get(named)
+                if rid is None:
+                    continue
+                rows.append((cur_inter, inter_field, "registrykey", "minecraft:" + rid))
+                continue
+            if kind == "pos":
+                if named != "ZERO":
+                    continue
+                rows.append((cur_inter, inter_field, "pos", "0,0,0"))
                 continue
             rows.append((cur_inter, inter_field, kind, named))
     with open(out_path, "w", encoding="utf-8", newline="\n") as fh:

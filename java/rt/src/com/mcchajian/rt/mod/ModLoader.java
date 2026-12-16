@@ -132,6 +132,8 @@ public final class ModLoader {
     private static boolean accessWidenersLoaded;
     /** 模组共享 classloader（主命名空间）：入口点执行期间作为线程上下文 classloader。 */
     private static ModClassLoader sharedPrimaryLoader;
+    /** sharedPrimaryLoader 所属命名空间（供 ModContentBridge 选择真实 Fabric API 所在 loader）。 */
+    private static ShadowNamespace.Kind primarySharedKind;
     private static final Map<Path, Boolean> JAR_MIXIN_CACHE = new LinkedHashMap<Path, Boolean>();
     private static final Map<Path, List<AnnotationScanner.ModClass>> MOD_CLASS_CACHE =
             new LinkedHashMap<Path, List<AnnotationScanner.ModClass>>();
@@ -444,13 +446,17 @@ public final class ModLoader {
         // 入口点执行期把线程上下文 classloader 切到模组共享 loader：真实模组/库用
         // ServiceLoader.load(...)（TCCL）读取自己 jar 的 META-INF/services（geckolib 实测）。
         if (!shared.isEmpty()) {
+            ShadowNamespace.Kind primaryKind = ShadowNamespace.Kind.INTERMEDIARY;
             sharedPrimaryLoader = shared.get(ShadowNamespace.Kind.INTERMEDIARY);
             if (sharedPrimaryLoader == null) {
+                primaryKind = ShadowNamespace.Kind.NAMED;
                 sharedPrimaryLoader = shared.get(ShadowNamespace.Kind.NAMED);
             }
             if (sharedPrimaryLoader == null) {
-                sharedPrimaryLoader = shared.values().iterator().next();
+                primaryKind = shared.keySet().iterator().next();
+                sharedPrimaryLoader = shared.get(primaryKind);
             }
+            primarySharedKind = primaryKind;
         }
         propagateFailures();
         return loaded;
@@ -475,6 +481,14 @@ public final class ModLoader {
         final ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
         if (sharedPrimaryLoader != null) {
             Thread.currentThread().setContextClassLoader(sharedPrimaryLoader);
+        }
+        // 重型模组入口点前的块级静态真实表补种（DispenserBlock.DISPENSER_REGISTRY 等；幂等）。
+        if (!ORDER.isEmpty()) {
+            try {
+                ModContentBridge.preInitSeeds();
+            } catch (Throwable t) {
+                System.out.println(PREFIX + "ERROR pre-init seeds failed: " + describe(t));
+            }
         }
         // ---- 阶段 A：构造（Forge 家族只构造；Fabric 入口点在这里执行，保持原有顺序/输出）----
         for (String id : ORDER) {
@@ -550,8 +564,38 @@ public final class ModLoader {
         FabricEventHooks.refresh();
         printFabricHooks();
         printCompatStubSummary();
+        // 重型模组真实命令桥：派发真实 Fabric CommandRegistrationCallback.EVENT，把 Brigadier
+        // 命令树注册进进程命令表（协议 0x10 命令树 / CommandBridge 执行同一张表），并注册
+        // /mod-content。只有真的加载了 Fabric 模组才执行（默认零开销）。
+        if (!ORDER.isEmpty()) {
+            try {
+                ModContentBridge.onModsInitialized();
+            } catch (Throwable t) {
+                System.out.println(PREFIX + "ERROR command-bridge failed: " + describe(t));
+            }
+        }
         Thread.currentThread().setContextClassLoader(previousTccl);
         return initialized;
+    }
+
+    /** 重型模组内容/命令桥用：当前命名空间的共享模组 class loader（只读视图）。 */
+    static java.util.Map<ShadowNamespace.Kind, ModClassLoader> sharedLoaders() {
+        final java.util.Map<ShadowNamespace.Kind, ModClassLoader> out =
+                new java.util.LinkedHashMap<ShadowNamespace.Kind, ModClassLoader>();
+        if (sharedPrimaryLoader != null) {
+            // 主 loader 的命名空间按已加载模组推断；同时提供全部已建 loader（若存在映射）。
+            final ShadowNamespace.Kind primary = primarySharedKind;
+            if (primary != null) {
+                out.put(primary, sharedPrimaryLoader);
+            }
+        }
+        for (java.util.Map.Entry<String, LoadedMod> e : LOADED.entrySet()) {
+            final ShadowNamespace.Kind kind = namespaceOf(e.getKey());
+            if (kind != null && e.getValue() != null && e.getValue().classLoader instanceof ModClassLoader) {
+                out.putIfAbsent(kind, e.getValue().classLoader);
+            }
+        }
+        return out;
     }
 
     /**
@@ -1662,6 +1706,7 @@ public final class ModLoader {
         FabricLoaderBridge.reset();
         NS_BY_MOD.clear();
         sharedPrimaryLoader = null;
+        primarySharedKind = null;
         com.mcchajian.rt.mixin.CompatStubs.reset();
         com.mcchajian.rt.mixin.InitSafeConstructors.reset();
         com.mcchajian.rt.mixin.RealShadowRuntime.resetInitSafeStats();

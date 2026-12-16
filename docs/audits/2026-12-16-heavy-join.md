@@ -14,6 +14,14 @@ SyncPosition → 49 区块；原版 `/setblock`+0x08、`/give`、`/summon`+0x01�
 "Unknown …" 拒绝，4 个注册命令的 mod 全部 `Unknown command`，`0x07` 注册表数据、`0x0D` Update Tags、
 `0x10` 命令树中均无任何 mod 命名空间/条目。**不具备"可玩"条件**，真实缺口见 §5。
 
+> **round2 增补（task-197，2026-12-16 续）**：heavy-content 的 `ModContentBridge` + 真实
+> `CommandRegistrationCallback` 派发 + Java 内容/命令语义桥已合入（未 commit，工作树在 HEAD `9d27576` 之上）。
+> §0–§8 是 **round1（无桥）** 的基线与真实缺口记录；**round2 的复跑结果、三态回执、`/mod-content`、
+> 命令闭环、与 round1 的对比、streams/prefab/decocraft/friends 的如实解释与下一轮清单见 §9**。
+> 一句话：round1 = "能进服、模组内容 0 可见"；round2 = "**命令/Java 注册表可见并可执行（`/roguelike config reload`
+> → `Configurations reloaded`；`/mod-content` 列出真实注册条目；`/setblock|give|summon` 区分 Unknown 与
+> Java-only）**，但**世界层仍仅原版**（无 mod 方块/物品/实体可放置/给予/生成；`0x07/0x0D` 无 mod 命名空间）"。
+
 ## 0. 结论速览（最终快照）
 
 进服口径 = 离线登录成功 → CONFIGURATION（core known pack：23 个动态注册表 371 条 ID-only +
@@ -432,7 +440,7 @@ lifecycle-fired=0`（`lifecycle-fired=0` 表示没有生命周期监听器被实
   ID-only 解析；原始字节扫描 mod 令牌仍为 0）、`0x0D` 仅 minecraft、`0x10` 无 mod 令牌，内容同样
   Unknown。证据：`build/heavy-join/prefab-knownpacks-none/`。
 
-### 6.1 后续合入 heavy-content WIP 后的预期断言（供下一轮验证，当前均未观测到）
+### 6.1 后续合入 heavy-content WIP 后的预期断言（round1 时点；round2 实际结果见 §9.5）
 
 heavy-content 给出的合入后期望（`build/tmp/heavy-content-wip/HANDOVER-glue.md`；本轮**未合入**，
 当前构建全部 Unknown，不能据此断言通过）：
@@ -505,3 +513,332 @@ python -B tools/server-bench/heavy_join_probe.py --slug roguelikedungeons
    生成器接入与验证脚本；当前进服证据不覆盖。
 6. **0x07/0x0D 扩展**：若要让真实客户端看到 mod 动态注册表/tag，需要把 Java 动态注册表与 tag
    合并进 `config_state` 的生成数据或动态汇总路径；`0x0D` 目前仅原版 14 个注册表/602 tags。
+
+---
+
+# 9. round2（task-197）：内容/命令桥合入后的进服验证
+
+> 本节是 **round2** 的最终记录（`tools/server-bench/heavy_join_probe.py` 的 `probe_version=round2` 断言）。
+> §0–§8 的 round1 结论保留为"无桥基线"；本节所有"实际"均来自 `build/heavy-join/round2/bridge-final/`
+> （7 根同一快照）的 `result.json` / `host.log` / `wire.json`，并与 heavy-content 的并行证据
+> `build/heavy-join/r3f-*`、`r3final-graveyard` 及 `docs/audits/2026-12-15-heavy-content-round3.md` 交叉一致。
+
+## 9.1 快照与构建
+
+| 快照 | shadow tree | java/rt classes | 内容 | 用途 |
+| --- | --- | --- | --- | --- |
+| `round2/pre-merge` | 2026-12-16 02:45:38（round5q 树，`throwables=23`） | 2026-12-16 02:48:00（HEAD `9d27576`，**无桥**） | HEAVY-ROUND5 提交态；`ModContentBridge` 尚未落盘 | round2 断言基线：证明探针在"无桥"时全部按预期 fail |
+| **`round2/bridge-final`** | **2026-12-16 03:43:19**（round6 树：`throwables=23`、枚举桥 320；`build/heavy-init/round6` 线） | **2026-12-16 13:03:19**（HEAD `9d27576` + 未提交：heavy-content 桥 + worldsim round6 + 并行任务改动） | **含 `ModContentBridge`/真实 `CommandRegistrationCallback` 派发/Java 内容语义** | **本节 7 根最终一致快照**（tree/classes 同一份，7 根运行于 13:03:3x–13:04:3x） |
+| heavy-content 并行快照 | 03:14:28 / 03:23:14 | 03:19:01 / 03:23:37 / 03:24:21 | 桥合入过程中的中间构建（`r3f-*`、`r3final-graveyard`） | 交叉验证：逐根结论与 `bridge-final` 一致（见 §9.7） |
+
+- **探针版本**：`probe_version=round2`（`heavy_join_probe.py` 增加 tri-state、`/mod-content`、命令期望、`bridge_ok/bridge_checks`；
+  旧基线 checks 全部保留）。round2 期间还修正一处分类口径：回复同时含成功文本与 `Command failed:` 时优先判
+  `registered_failure` 并记 `partial_success=true`（见 §9.5 的 `/horde trigger`）。
+- **host**：`build/lite-host/heavy-r5/final/mcchajian_host.exe`（mtime 2026-12-16 01:44:01；分发 38,065 项，
+  指纹 `0x55807477F5213032`，layout `0x6BECA8462D450A65`）。1 GiB/4 核 Job Object；`--store-area 4`；
+  世界 `J:/MC-chajian/fixtures/world-20261209` 只读复制；`ops.json` 玩家 `HeavyProbe` level 4；`--known-packs core`。
+- **桥落盘文件（heavy-content，未 commit）**：`java/rt/src/com/mcchajian/rt/mixin/RealShadowRuntime.java`（+2024）、
+  `RealShadowSemantics.java`（+531）、`java/rt/src/com/mcchajian/rt/mod/ModLoader.java`（+39，`initializeAll` 末尾调桥）、
+  新建 `java/rt/src/com/mcchajian/rt/mod/ModContentBridge.java`；文档 `2026-12-15-heavy-content-round3.md`。
+- **快照噪声**：`bridge-final` 运行时共享工作树仍有其他任务未提交改动（`ParticleRegistryIds`/`StopsoundCommand`、
+  `container_slots`、`worldplay`、gen-nms round6 等）；`bridge-final` 的 snapshot mtime 已逐根写入 `result.json`，
+  且 classes 在 13:05 后仍被并行重建（不影响已归档的 13:03:19 快照）。未提交 `java/**`、`tools/codegen/**` 不是本任务产物。
+- **快照后变动**：本快照运行于 **13:03:33–13:04:37**（HEAD 当时为 `9d27576`）；13:05–13:08 期间其他任务继续重建
+  classes/tree（13:05:43/13:06:14/13:07:13/13:07:51），并新增提交 `6fdbcbe`（fluids-round2，与本快照无关）；
+  `round2/bridge-final/` 保留 13:03:19 快照的 `result.json`/`host.log`/`wire.json`（元数据见
+  `round2/snapshot-bridge-final.json` 的 `snapshot_at_run`）。13:05 后的强制重试日志在 `round2/late-rerun-logs/`，**未用于结论**。
+- 归档：`build/heavy-join/round2/{pre-merge,bridge-final}/<slug>/`、`round2/{snapshot-pre-merge,snapshot-bridge-final}.json`、
+  `round2/batch-*.log`、`round2/README.md`；`build/heavy-join/<slug>/` 为 `bridge-final` 的同一份结果。
+
+## 9.2 round2 探针断言（保留旧基线 + 三态）
+
+在 round1 全部断言（进服链路、根 init、host 退出/崩溃、旧 `content.mod_*_visible`、`0x07/0x0D/0x10`）之上新增：
+
+| 维度 | 状态 | 判据（全部来自真实回执，不伪造） |
+| --- | --- | --- |
+| `/setblock <mod:block>` | `usable` / `java_only` / `unknown` / `other` | `Changed the block at`（+坐标匹配的 `0x08`）= usable；`registered by mod in the Java registry` / `cannot place` = java_only；`Unknown block type` = unknown |
+| `/give <mod:item>` | 同上 | `Gave …` = usable；`registered by mod …` / `cannot give` = java_only；`Unknown item` = unknown |
+| `/summon <mod:entity>` | 同上 | `Summoned new`（+匹配 `0x01`）= usable；`registered by mod …` / `cannot summon` = java_only；`Unknown entity type` = unknown |
+| mod 命令 | `usable` / `registered_failure` / `registered_other` / `unknown` | `Unknown command` = unknown；回执含 `Command failed:` = `registered_failure`（同时含成功文本则 `partial_success=true`）；`Configurations reloaded` / `Spawned a graveyard horde.`（无失败）= usable；其余非 Unknown 为 `registered_other` |
+| 命令期望 | 每命令 `expect`：`usable` / `registered` / `registered_failure` | `usable` 要求真成功；`registered` 要求非 Unknown；`registered_failure` 要求非 Unknown 且记录是否真出现明确失败 |
+| `/mod-content [kind]` | `has_banner` / `sections` / `entries` / `unknown_command` | 首行 `Mod content registered in Java registry (real Registry.register data):`；分组 `<kind> (<N>):`（kind 可含 `/`，如 `worldgen/feature`）；条目 `    <id> [<registryId>] java-registry-only: …`；尾部 `tags (TagKey.create): N …`；`/mod-content block` 验证 kind 过滤 |
+| `/help` | `available_count` / `mod_tokens` | 命令计数（round1=83）与 mod 命令名是否出现 |
+| `0x10` 命令树 | `mod_tokens` | 目标命令根 literal 是否出现在 `declare_commands` 字节中（`chronicle/horde`、`streams`、`roadweaver`、`roguelike`） |
+| 桥判定 | `bridge_expected` / `bridge_status` / `bridge_ok` / `bridge_checks` | `root_ok` 时要求：命令树令牌、全部目标命令非 Unknown、命令期望满足、`/mod-content` banner、各类探测 `recognized`（java_only 或 usable）全通过 → `bridge_ok=true`；根失败 → `root_failed` |
+| 内容状态 | `content_state` ∈ `usable` / `java_only` / `none` | 有任一"真可用"（usable 命令/方块/物品/实体或 0x07/0x0D mod 条目）= `usable`；否则只要有任一 Java-only 识别（含命令注册/`/mod-content`/java_only 回执）= `java_only`；否则 `none`。`content_visible_in_runtime` 仍严格表示"真可用"；`content_java_only` 单独记录 |
+| 旧基线 | 全部保留 | `content.mod_*_visible` = 真可用数（round2 里仍为 0，是诚实世界层缺口）；`content.registry_data_has_mod_namespace_entries`、`content.update_tags_has_mod_namespace` 仍为 false（native 未改） |
+
+**命令期望表**（`TARGETS[*].command_expect`）：`chronicle reset`=`registered_failure`；`horde trigger`=`registered`；
+`streams reflow cancel`=`registered`；`roadweaver mapaccess info`=`registered_failure`（允许明确失败或真实响应，只要非 Unknown）；
+`roguelike config reload`=`usable`。
+
+**pre-merge 基线复核**（`round2/pre-merge`，tree 02:45:38 / classes 02:48:00，无桥）：6/7 根 init+进服；`friends` 根 FAILED；
+`content_state=none`、`bridge_status=incomplete`、`failed_checks` 含 `command_tree_has_mod_commands`、`mod_*_registered`、
+`mod_content_command_works`、`mod_*_recognized`、`command_expectations_met` 等；`/help=83`；`/mod-content`→`Unknown command`；
+确认 round2 断言在无桥时全部正确 fail（不会假阳性）。
+
+## 9.3 7 根逐根 verdict（`round2/bridge-final`，同快照）
+
+| 根 | 根 init | 进服 | 桥状态 | `content_state` | 世界层真可用 | 关键实测证据 | 非 native 失败项（`failed_checks` 除去 0x07/0x0D） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `the-graveyard-fabric` | ✅ `init id=graveyard` | ✅ | **ok** | **`java_only`** | `false` | 0x10 `chronicle/horde=True`；`/help=86`（含 chronicle,horde,mod-content）；`/chronicle reset`→`Command failed: UnsupportedOperationException: … ServerPlayer#level() …`（registered_failure）；`/horde trigger`→`Spawned a graveyard horde.` + `Command failed: NullPointerException: … class_3218.method_8409() …`（**partial_success=true → registered_failure**）；6/6 探测 java_only；`/mod-content` 554 条 | `mod_blocks/items/entities_visible` |
+| `streams-reflowing` | ✅ `init id=streamsreflowing` | ✅ | incomplete（`blocks_recognized=false`） | `java_only` | `false` | 0x10 `streams=True`；`/help=85`；`/streams reflow cancel`→`No reflow is running.`（registered_other，真实 handler）；`streamsreflowing:stream`→`Unknown block type`；`/mod-content` **8 条全部 `worldgen/feature`**（无 block 组） | `mod_blocks_visible`、`mod_blocks_recognized` |
+| `prefab` | ✅ `init id=prefab` | ✅ | incomplete（`items_recognized=false`） | `java_only` | `false` | `/help=84`（仅 +mod-content，无 mod 命令）；`prefab:block_boundary`/`block_compressed_stone`/`item_bulldozer` → java-only；`prefab:item_basic_structure`→`Unknown item`；`/mod-content` 150 条（block 45、item 102、sound_event 1、block_entity_type 1、creative_mode_tab 1） | `mod_blocks_visible`、`mod_items_visible`、`mod_items_recognized` |
+| `friends-and-foes` | ❌ `FAILED id=friendsandfoes` | ✅ | `root_failed` | `java_only` | `false` | 根 FAILED：`Unsupported registry: fabric-object-builder-api-v1:tracked_data_handler`（同 round1）；但 init 失败前已部分 `Registry.register`：`/mod-content` 39 条（activity 9、block 23、trigger_type 3、worldgen/structure_processor 4），`buttercup`/`copper_button`→java-only；items/entities→Unknown；`/help=84`；command-bridge 只注册 `mod-content` | `mod_blocks_visible`、`mod_items_visible`、`mod_entities_visible`、`mod_items_recognized`、`mod_entities_recognized`、`mod.root_initialized`、`mod.root_not_failed` |
+| `decocraft` | ✅ `init id=decocraft` | ✅ | incomplete（`blocks/items_recognized=false`） | `java_only` | `false` | `/help=84`；`/mod-content` 39 条（block_entity_type 6、creative_mode_tab 21、entity_type 1、item 2、menu 3、particle_type 5、sound_event 1；**无 block 组**）；目标 `decocraft:000_dpop_razz`/`001_dpop_profmobius` 的 block/item 均 `Unknown` | `mod_blocks_visible`、`mod_items_visible`、`mod_blocks_recognized`、`mod_items_recognized` |
+| `roadweaver` | ✅ `init id=roadweaver` | ✅ | **ok** | `java_only` | `false` | 0x10 `roadweaver=True`；`/help=85`；`/roadweaver mapaccess info`→`command.roadweaver.mapaccess.info.mode \| command.roadweaver.mapaccess.info.allowed.none`（真实 handler 执行、翻译键未加载 → registered_other；期望 registered_failure 的"非 Unknown"条件满足）；`/mod-content` 6 条（worldgen/feature 2、structure_piece 1、structure_type 3） | 仅 `content.registry_data_has_mod_namespace_entries`、`content.update_tags_has_mod_namespace`（native） |
+| `roguelikedungeons` | ✅ `init id=roguelike` | ✅ | **ok** | **`usable`** | **`true`** | 0x10 `roguelike=True`；`/help=85`；**`/roguelike config reload` → `Configurations reloaded`**（真实 `ConfigSettings.read()` + sendSuccess，usable）；`/mod-content` 1 条（game_rule 1） | 仅 native：`0x07`/`0x0D` |
+
+**汇总**：根 init **6/7**；进服 **7/7**；桥 **ok 3**（graveyard、roadweaver、roguelike）/ **incomplete 3**（streams、prefab、decocraft）/
+**root_failed 1**（friends）；`content_state`：**usable 1**（roguelikedungeons）/ **java_only 5** / none 0；
+**世界层 mod 方块/物品/实体真可用数 = 0**（`content_visible_in_runtime` 仅 roguelike 为 true，来自命令闭环）。
+所有 7 根 `host.exit_code=0`、无崩溃标记、`[mod] shutdown` + `[host] plugin-requested shutdown complete`；
+峰值 201–253 MiB；单根总耗时 7.5–11.2 s（host→summary 2.4–4.4 s，进 PLAY 2.4–5.0 s）。
+
+## 9.4 命令闭环与 `/mod-content` 证据
+
+### 9.4.1 桥的 host 证据行（每根 `host.log` 可检索）
+
+```
+[mod] command-bridge seeded policies levels=5 permissions=5
+[mod] command-bridge status=fired callback=real-fabric levels-seeded=5 permissions-seeded=5 commands=N labels=...
+[mod] content total=... <kind>=<count> ...
+```
+
+| 根 | command-bridge `commands=` / `labels=` | `[mod] content` |
+| --- | --- | --- |
+| the-graveyard-fabric | 3 / `horde,chronicle,mod-content` | total=554 `block=167 block_entity_type=7 creative_mode_tab=2 data_component_type=1 entity_type=19 item=219 loot_condition_type=1 menu=1 particle_type=5 recipe_serializer=1 recipe_type=1 sound_event=87 trigger_type=20 worldgen/structure_processor=5 worldgen/structure_type=18` |
+| streams-reflowing | 2 / `streams,mod-content` | total=8 `worldgen/feature=8` |
+| prefab | 1 / `mod-content` | total=150 `block=45 block_entity_type=1 creative_mode_tab=1 item=102 sound_event=1` |
+| friends-and-foes | 1 / `mod-content` | total=39 `activity=9 block=23 trigger_type=3 worldgen/structure_processor=4` |
+| decocraft | 1 / `mod-content` | total=39 `block_entity_type=6 creative_mode_tab=21 entity_type=1 item=2 menu=3 particle_type=5 sound_event=1` |
+| roadweaver | 2 / `roadweaver,mod-content` | total=6 `worldgen/feature=2 worldgen/structure_piece=1 worldgen/structure_type=3` |
+| roguelikedungeons | 2 / `roguelike,mod-content` | total=1 `game_rule=1` |
+
+`callback=real-fabric` 表示 `ModContentBridge` 派发的是真实 Fabric `CommandRegistrationCallback.EVENT`
+（`ArrayBackedEvent` invoker → 真实 Brigadier dispatcher）；`levels-seeded=5 permissions-seeded=5` 是命令 `requires`
+权限播种（`Commands.LEVEL_*`/`Permissions.COMMANDS_*` 非 null 后命令根才会进树）。6 根 init 的 `command-bridge`
+均为 `status=fired`；`friends` 也 fired（但只有 `mod-content`，因为根 init 失败没有注册 mod 命令）。
+
+### 9.4.2 `/mod-content [kind]`（真实 Java 注册表清单）
+
+- 首行：`Mod content registered in Java registry (real Registry.register data):`
+- 分组：`  <kind> (<N>):`（kind 可以是 `worldgen/feature` 这类带 `/` 的）；每条：`    <ns:path> [<registryId>] java-registry-only: <world boundary>`；
+  尾部 `  tags (TagKey.create): <n> (tag membership/loading is not implemented)`；每 kind 最多显示 24 条 + `... N more`。
+- 各根实测（`/mod-content` 全量；显示条数受 24/kind 上限；完整计数见 §9.4.1 的 `[mod] content` 行）：
+
+| 根 | banner | 显示分组（条数） | 例子 |
+| --- | --- | --- | --- |
+| graveyard | ✅ | block(167)、block_entity_type(7)、creative_mode_tab(2)、data_component_type(1)、entity_type(19)、item(219)、sound_event(87)、trigger_type(20)、…（完整 kind 见 `[mod] content`） | `graveyard:tg_rooted_dirt [minecraft:block] java-registry-only: C++ block registry (1166 vanilla blocks) not dynamically extended; world placement not available`；`graveyard:altar`、`graveyard:bone_dagger`、`graveyard:ghoul` 均在列 |
+| streams-reflowing | ✅ | `worldgen/feature (8)` | `streamsreflowing:river_carver [minecraft:worldgen/feature] java-registry-only: no C++ world/client table for this registry`；**无 block 组** |
+| prefab | ✅ | block(45)、block_entity_type(1)、creative_mode_tab(1)、item(102)、sound_event(1) | `prefab:block_compressed_stone [minecraft:block] …`；`prefab:item_*` 102 条 |
+| friends-and-foes | ✅ | activity(9)、block(23)、trigger_type(3) | `friendsandfoes:barnacle_hide [minecraft:activity] …`；blocks 23 条（根 init 失败前已注册） |
+| decocraft | ✅ | block_entity_type(6)、creative_mode_tab(21)、entity_type(1)、item(2)、menu(3)、particle_type(5)、sound_event(1) | `decocraft:decocraft [minecraft:block_entity_type] …`；**无 block 组、item 仅 2 条（非目标 id）** |
+| roadweaver | ✅ | `worldgen/feature (2)`、`worldgen/structure_piece (1)`、`worldgen/structure_type (3)` | `roadweaver:road_feature [minecraft:worldgen/feature] …` |
+| roguelikedungeons | ✅ | `game_rule (1)` | `roguelike:roguelike_dungeons_generate [minecraft:game_rule] …` |
+
+- `kind` 过滤：`/mod-content block`（graveyard）→ 仅 `block (167)` 组 + 24 条示例 + `... 143 more` + tags 行；banner 同样出现。
+- 对照组（bogus/原版）不变：`/setblock 11 100 11 bogus_control:block`→`Unknown block type 'bogus_control:block'`；
+  `/give HeavyProbe bogus_control:item`→`Unknown item: bogus_control:item`；`/summon bogus_control:entity`→`Unknown entity type: bogus_control:entity`；
+  `/setblock 10 100 10 stone`→`Changed the block at 10, 100, 10`+`0x08`；`/give HeavyProbe stone 1`→`Gave 1 stone to HeavyProbe`；
+  `/summon zombie 20 100 16`→`Summoned new zombie … (network entity id N)`+`0x01`。
+
+### 9.4.3 三态回执（`/setblock` / `/give` / `/summon`）
+
+- **Java-only 回执（命中 Java 注册表，世界层拒绝）**：`The <setblock|give|summon> target '<id>' is registered by mod in
+  the Java registry (<registryId>, kind=<kind>), but the world layer is vanilla-only (C++ static tables are not dynamically
+  extended); cannot place/give/summon it. java-registry-only: .` —— 探针按 `registered by mod in the Java registry` +
+  `cannot …` 判 `java_only`；**不产生** `0x08`/`0x01`。
+  - graveyard：`graveyard:altar`/`acacia_coffin`、`bone_dagger`/`ghoul_spawn_egg`、`ghoul`/`reaper` → 6/6 `java_only`；
+  - prefab：`block_boundary`/`block_compressed_stone`、`item_bulldozer` → `java_only`；
+  - friends-and-foes：`buttercup`/`copper_button` → `java_only`（items/entities 未注册）。
+- **Unknown 回执（不在 Java 注册表 / 未注册）**：`Unknown block type` / `Unknown item` / `Unknown entity type`：
+  - `streamsreflowing:stream`（streams）；`prefab:item_basic_structure`（prefab）；`decocraft:000_dpop_razz`/`001_dpop_profmobius` 的 block 与 item（decocraft）；
+  - `friendsandfoes:crab_claw`/`copper_golem_spawn_egg`、`friendsandfoes:copper_golem`/`penguin`（friends）。
+- **usable 回执**：本轮**没有任何 mod 方块/物品/实体**达到 usable（0x08/0x01 为 0）；唯一 usable 是命令闭环
+  （roguelike `/roguelike config reload`）。这与"世界层仅原版"一致，不宣称可玩。
+
+### 9.4.4 命令表 / `0x10` / `/help`
+
+| 根 | 0x10 字节 | 目标令牌（`expected_mod_token_visible`） | `/help` 计数 | `/help` 中出现的 mod 命令 |
+| --- | --- | --- | --- | --- |
+| graveyard | 2733 | `chronicle=True, horde=True` | 86 | chronicle, horde（+mod-content） |
+| streams-reflowing | 2710 | `streams=True` | 85 | streams |
+| prefab | 2687 | —（无 mod 命令） | 84 | —（仅 +mod-content） |
+| friends-and-foes | 2687 | — | 84 | —（仅 +mod-content） |
+| decocraft | 2687 | — | 84 | — |
+| roadweaver | 2713 | `roadweaver=True` | 85 | roadweaver |
+| roguelikedungeons | 2712 | `roguelike=True` | 85 | roguelike |
+
+round1 基线 `/help=83`、0x10=2660B、无 mod 令牌；round2 = 83 + 已注册 mod 命令 + `mod-content`（graveyard 83+2+1=86；
+streams/roadweaver/roguelike 83+1+1=85；prefab/friends/decocraft 83+1=84）。`0x10` 与 `/help` 同源（`SimpleCommandMap`），
+说明命令既进树又可执行；`ModContentBridge` 在首名玩家进服前完成注册。
+
+### 9.4.5 `0x07` / `0x0D`（native 未改，仍为原版）
+
+7 根全部：`Registry Data(0x07)` = 23 个动态注册表 / 371 条，`namespaces={'minecraft':371}`、non_minecraft=0、
+mod 条目=0；`Update Tags(0x0D)` = 29,649 字节、`minecraft` 令牌 613、mod 令牌 0。与 round1 完全一致——
+这是**预期的真实缺口**（`native/src/net/config_state.cpp` 仍从 C++ 生成表编码，Java 注册表无注入点；需 native 扩展）。
+
+## 9.5 期望 vs 实际（逐项）
+
+| 期望（heavy-content round3 / round1 §6.1） | bridge-final 实际 | 结论 |
+| --- | --- | --- |
+| 真实 `CommandRegistrationCallback` 派发 | 6 根 init 的 `[mod] command-bridge status=fired callback=real-fabric …`（friends 也 fired，仅 mod-content） | ✅ |
+| `roguelikedungeons`：`/roguelike config reload` → `Configurations reloaded`；0x10 `roguelike=True` | 回执 `Configurations reloaded`；令牌 `roguelike=True`；`/help` 含 roguelike | ✅ **usable**（本轮唯一真可用闭环） |
+| `graveyard`：0x10 出现 `chronicle`/`horde`；`/chronicle reset` 明确失败、不伪造 | 令牌 `chronicle/horde=True`；`/chronicle reset`→`Command failed: UnsupportedOperationException: … ServerPlayer#level() …` | ✅ 已注册 + 明确失败（`registered_failure`） |
+| `graveyard`：`/horde trigger` | 先 `Spawned a graveyard horde.` 再 `Command failed: NullPointerException: … class_3218.method_8409() …` | ⚠️ **部分成功 + 失败**：`registered_failure` + `partial_success=true`；不判 clean usable（探针已修正 round3 前口径） |
+| `roadweaver`：树出现 `roadweaver`；执行需 server，预期明确失败 | 令牌 `roadweaver=True`；`/roadweaver mapaccess info`→`command.roadweaver.mapaccess.info.mode \| …allowed.none`（真实 handler 执行到 `sendSuccess(translatable)`；翻译表未加载 → 原始键；无失败标记） | ✅ 命令已注册并执行；探针归 `registered_other`（非 Unknown；`expect_met=True`） |
+| `streams`：树出现 `streams`；`/streams reflow cancel` | 令牌 `streams=True`；回执 `No reflow is running.`（真实 handler 正常返回） | ✅ 命令已注册并执行（`registered_other`） |
+| `/mod-content [kind]` → banner + 真实条目 | 7/7 根 banner + 分组/条目 + tags 行；graveyard 554、prefab 150、friends 39、decocraft 39、streams 8、roadweaver 6、roguelike 1；`/mod-content block` 过滤生效 | ✅ |
+| `/setblock <modblock>` / `/give <moditem>` / `/summon <modentity>` → Java-only 回执（`registered by mod in the Java registry` + `cannot place/give/summon`） | graveyard 6/6、prefab blocks 2/2 + `item_bulldozer`、friends blocks 2/2 命中 java-only；`0x08`/`0x01` 均无 | ✅（世界层不可用，诚实边界） |
+| `streamsreflowing:stream` Java-only | `Unknown block type`（Java 注册表无 `block` 条目） | ❌ 目标方块未注册（见 §9.7.1） |
+| `prefab:item_basic_structure` Java-only | `Unknown item`（150 条里无该 id；`item_bulldozer` 命中） | ❌ 目标 id 不在 Java 注册表（§9.7.2） |
+| `decocraft` block/item Java-only | 39 条里无 block 组、item 仅 2 条非目标 id；目标 block/item 均 `Unknown` | ❌ 目标 id 未注册（§9.7.3） |
+| `friends-and-foes` 根 init + 命令/内容 | 根仍 FAILED（`tracked_data_handler`）；但 blocks 23 条已注册（`buttercup`/`copper_button` java-only），`/mod-content` 39 条；items/entities 未注册 | ⚠️ 根阻断未解；部分内容 Java 可见（§9.7.4） |
+| 模组方块/物品/实体"真正可用" | 0 个；`0x07/0x0D` 无 mod 命名空间 | ❌ 真实缺口（native/协议/客户端；下一轮） |
+| 旧基线不回归 | 进服 7/7、原版 `/setblock`+0x08、`/give`、`/summon`+0x01、`/stop` exit 0、无崩溃 | ✅ |
+
+## 9.6 与 round1 基线对比
+
+| 维度 | round1 final（tree 02:42:08 / classes 02:40:16，**无桥**） | round2 bridge-final（tree 03:43:19 / classes 13:03:19，**有桥**） |
+| --- | --- | --- |
+| 根 init | 6/7（friends FAILED） | 6/7（friends FAILED，同因） |
+| 进服 | 7/7 | 7/7 |
+| mod 命令注册 | 0/5，全部 `Unknown command`；`0x10` 无 mod 令牌；`/help=83` | **5/5 全部注册**（graveyard 2、streams 1、roadweaver 1、roguelike 1）并进 `0x10` + `/help`；`/help=84–86` |
+| mod 命令执行 | 无 | 1 usable（`Configurations reloaded`）；2 明确失败（`/chronicle reset` UOE；`/horde trigger` 部分成功+NPE）；2 handler 正常返回（`/streams reflow cancel`、`/roadweaver mapaccess info`） |
+| `/mod-content` | `Unknown command` | 7/7 可用；真实 Java 注册表清单（554/150/39/39/8/6/1 条） |
+| `/setblock|/give|/summon` mod id | 全部 `Unknown …` | **三态**：java_only（graveyard 6/6、prefab 3/4、friends blocks 2/2）/ `Unknown`（streams block、prefab item_basic_structure、decocraft 目标 block/item、friends items/entities）/ usable 仍 0 |
+| `content_state` | 7 根 `none` | usable 1（roguelike）、java_only 5、none 0；`bridge_ok` 3 ok / 3 incomplete / 1 root_failed |
+| `0x07` Registry Data | 23/371 仅 minecraft | 同（23/371，0 mod 条目）——native 未改，预期缺口 |
+| `0x0D` Update Tags | 29,649 B / 613 minecraft / 0 mod | 同 |
+| 世界层 mod 方块/物品/实体 | 不可用 | **仍不可用**（无 `0x08`/`0x01`/物品入库；`content.mod_*_visible` 仍 false） |
+| 进服/host | 7/7 exit 0；峰值 197–247 MiB | 7/7 exit 0；峰值 201–253 MiB；无回归 |
+
+## 9.7 如实解释：streams / prefab / decocraft 的 `bridge incomplete` 与 friends 根失败
+
+> 这三个根的 `bridge_ok=false` 都**不是**命令桥派发失败（`command-bridge status=fired`、`/mod-content` banner 均成立），
+> 而是探针的"真实目标 id"在 Java 注册表里**不存在**（或注册路径未执行），因此 `*_recognized` 检查失败。探针保留
+> 两种事实：`bridge_ok=false`（目标内容未全部识别）与 `content_state=java_only`（桥/注册表本身已生效）。
+
+### 9.7.1 `streams-reflowing`：`streamsreflowing:stream` 不在 Java 注册表（无 block 组）
+
+- `host.log`：`[mod] command-bridge status=fired … commands=2 labels=streams,mod-content`；`[mod] content total=8 worldgen/feature=8`。
+- `/mod-content`：banner + `worldgen/feature (8):`（`streamsreflowing:river_carver`、`stream_vegetation`、`snow_cleanup` … 8 条）；
+  **没有 `block` 组**。`/setblock 12 100 11 streamsreflowing:stream` → `Unknown block type 'streamsreflowing:stream'`。
+- 解释：该方块由 streams 在运行期某路径（heavy-content round3 §4.1：`streamsreflowing:…SourceGivenToAuthorizedOnly_005` 的
+  `Registry.register(BuiltInRegistries.BLOCK, …)`）动态注册；在本快照的 `onInitialize` 阶段只登记了 8 条 `worldgen/feature`，
+  未执行到 block 注册，因此 Java 表无 `streamsreflowing:stream` → 按"未注册"处理正确（`blocks_recognized=false` → bridge incomplete）。
+- 桥本身有效：命令树 `streams=True`、`/help` 含 `streams`、`/streams reflow cancel` → `No reflow is running.`、`/mod-content` 可用。
+
+### 9.7.2 `prefab`：`prefab:item_basic_structure` 不在 150 条登记里（目标 id 不一致）
+
+- `/mod-content`：`block (45)`、`block_entity_type (1)`、`creative_mode_tab (1)`、`item (102)`、`sound_event (1)`（total=150）。
+- 目标探测：`prefab:block_boundary`、`prefab:block_compressed_stone`、`prefab:item_bulldozer` → java-only（命中）；
+  `prefab:item_basic_structure` → `Unknown item`（102 条 item 里无此 id）。`bridge_ok=false` 仅因 `items_recognized` 1/2。
+- 解释：目标 id 来自 jar 的 `item.prefab.item_basic_structure` 语言键；其真实注册名在本运行时注册路径下不同/未注册
+  （`item_bulldozer` 证明了桥与 item 注册本身工作）。属"目标 id 选取 vs 实际注册表"差异，不是桥故障；下一轮可把探测 id
+  换成 `/mod-content item` 实际列出的 id，或修 prefab 的该 item 注册路径。
+
+### 9.7.3 `decocraft`：目标 block/item id 未注册（`ModuleBlocks` 动态注册未执行/失败）
+
+- `/mod-content`：`block_entity_type (6)`、`creative_mode_tab (21)`、`entity_type (1)`、`item (2)`、`menu (3)`、`particle_type (5)`、
+  `sound_event (1)`（total=39）；**无 `block` 组**，`item` 仅 2 条且不是目标 id。
+- 目标探测：`decocraft:000_dpop_razz`、`decocraft:001_dpop_profmobius` 的 block 与 item 全部 `Unknown`。
+- 解释：decocraft 的 3,502 个装饰方块由 `ModuleBlocks` 动态注册；在本快照的 init 路径中未执行/未成功（`[mod] content` 里
+  block=0），因此目标 id 不在 Java 表 → 按"未注册"处理；`/mod-content` 与 `command-bridge` 正常（只注册了 `mod-content`），
+  `content_state=java_only` 来自 banner/39 条注册内容；`bridge_ok=false` 因 `blocks_recognized`、`items_recognized` 均失败。
+
+### 9.7.4 `friends-and-foes`：根仍 FAILED，但失败前已部分注册 39 条（blocks 23）
+
+- 根失败链（与 round1 相同，未回归/未修复）：`fabric-registry-sync-v0` 的 `VarInt#getByteSize` UOE →
+  `fabric-object-builder-api-v1` 依赖失败 → `FabricTrackedDataRegistry.register` 时
+  `IllegalArgumentException: Unsupported registry: fabric-object-builder-api-v1:tracked_data_handler`；`failed=8`。
+- 但 `onInitialize` 在抛异常前已完成部分 `Registry.register`：`/mod-content` 39 条（activity 9、block 23、trigger_type 3、
+  worldgen/structure_processor 4）；`buttercup`/`copper_button` → java-only；items/entities 未注册 → Unknown；
+  command-bridge 仍 fired（`commands=1 labels=mod-content`）；`/help=84`。`bridge_status=root_failed`、`content_state=java_only`。
+- 结论：friends 的根阻断（`VarInt#getByteSize`/`tracked_data_handler`）仍是未解项；进服与 `/mod-content`/部分方块识别可用是
+  "失败前已落表"的诚实结果，不当作 friends 可玩。
+
+### 9.7.5 其它如实记录
+
+- `content.mod_*_visible` 在 round2 仍全部 false（graveyard/prefab/friends 的 java-only 只让 `recognized` 通过）——这是
+  "世界层仅原版"的诚实反映，不是探针把 java-only 当成功。
+- `/roadweaver mapaccess info` 回执为翻译键原文（`command.roadweaver.mapaccess.info.*`），非失败；翻译表未加载是
+  `Component.translatable` 的资源层缺口，不是命令桥故障。
+- `/horde trigger` 部分成功 + NPE：`Spawned a graveyard horde.` 先发出（`sendSuccess` 真实），随后
+  `Command failed: NullPointerException: Cannot invoke "net.minecraft.class_3218.method_8409()" because … class_2168.method_9225() is null`
+  （无真实 `ServerLevel`）——如实暴露，不判 usable。
+- 7 个 `fabric-*` 模块 FAILED（registry-sync-v0、object-builder-api-v1、data-attachment-api-v1、recipe-api-v1、
+  data-generation-api-v1、screen-handler-api-v1、convention-tags-v1）与 `fabric-api surface=42 … lifecycle-fired=0` 同 round1 不变；
+  `roadweaver` 内嵌 architectury 缺 `class_1132` 仍 FAILED（根仍 init）。
+- shutdown 的良性 `[mod] ERROR 清理嵌套 jar 缓存失败`（Windows 锁）同 round1；exit 0、无崩溃标记。
+
+## 9.8 诚实边界（round2 可宣称 / 不可宣称）
+
+**可以宣称（实测）**
+- 真实 Fabric `CommandRegistrationCallback` 已派发；已 init 根的模组命令进入进程命令表、`0x10` 命令树与 `/help`，并可经协议
+  `/` 命令执行：`/roguelike config reload` 真实返回 `Configurations reloaded`；`/streams reflow cancel` → `No reflow is running.`；
+  `/roadweaver mapaccess info` 真实进入 handler（翻译键未加载）；`/chronicle reset`、`/horde trigger` 真实进入 handler 后明确失败/部分失败。
+- 模组 `Registry.register` 结果在 Java 注册表真实登记，`/mod-content [kind]` 可列出（graveyard 554、prefab 150、friends 39、
+  decocraft 39、streams 8、roadweaver 6、roguelike 1；显示上限 24/kind）。
+- `/setblock`/`/give`/`/summon` 能区分三态：未注册（`Unknown …`）/ Java 已注册但世界层不可用（`registered by mod in the Java registry … cannot place/give/summon`）/ 真可用（本轮 0 个 mod 方块/物品/实体）。
+
+**不可宣称**
+- 模组方块/物品/实体**可放置/给予/生成**：C++ 表（blocks 1166/29671、items 1505、mob types 157）与 0x07/0x0D 仍是原版；
+  客户端也无模组内容定义；`content_visible_in_runtime` 仅 roguelike 因命令闭环为 true，不是世界层可用。
+- `friends-and-foes` 可 init/可玩（根仍 FAILED）；`streamsreflowing:stream`、`decocraft` 方块/物品、`prefab:item_basic_structure` 已注册（它们仍 Unknown）。
+- `/chronicle`、`/horde`、`/roadweaver` server 相关命令的完整业务（缺 `ServerPlayer`/`ServerLevel`/`MinecraftServer`；翻译表未加载）。
+- 模组 worldgen/结构/地牢/生物 AI/客户端渲染（C++ 世界仍原版生成）；模组动态注册表/标签进 `0x07/0x0D`（native 未改）。
+
+## 9.9 复现与证据索引（round2）
+
+```bash
+# 最终一致快照（tree 03:43:19 / classes 13:03:19）：需 host heavy-r5 + shadow tree + rt 含桥
+python -B tools/server-bench/heavy_join_probe.py --all
+# 单根（--out-name 用于并行/单独归档；不要与 --all 同用，否则 7 根写入同一目录）
+python -B tools/server-bench/heavy_join_probe.py --slug roguelikedungeons --out-name r3f-roguelikedungeons
+python -B tools/server-bench/heavy_join_probe.py --slug the-graveyard-fabric --out-name r3f-the-graveyard-fabric
+# 快照一致性批量脚本（等待 tree/classes 连续 8s 不变；归档到 build/heavy-join/round2/<label>/）
+python -u -B build/tmp/hj_batch.py bridge-final          # 可加 HJ_FORCE=1 强制重跑
+python -u -B build/tmp/hj_batch.py pre-merge             # 无桥基线（需先把 rt/tree 回到无桥快照）
+```
+
+| 路径 | 内容 |
+| --- | --- |
+| `build/heavy-join/round2/bridge-final/<slug>/{result.json,host.log,wire.json}` | **round2 最终一致快照** 7 根完整证据（`probe_version=round2`；`host.snapshot`={host 01:44:01, tree 03:43:19, classes 13:03:19}）。**原始 console stdout 未归档**：13:05 后的强制重试覆盖了 `<slug>-probe.log` 并追新构建（被停止）；逐项 PASS/FAIL 与回执在 `result.json` 的 `checks`/`evidence`，汇总行在 `batch-bridge-final.log`；重试日志在 `round2/late-rerun-logs/`（**未用于任何结论**） |
+| `build/heavy-join/round2/pre-merge/` + `pre-merge.json` | round2 无桥基线（tree 02:45:38 / classes 02:48:00），用于证明断言不假阳性 |
+| `build/heavy-join/round2/{snapshot-pre-merge,snapshot-bridge-final,bridge-final,pre-merge}.json`、`round2/README.md` | 快照元数据（host/tree/classes mtime、HEAD/status/diffstat、probe sha256、归档说明） |
+| `build/heavy-join/round2/late-rerun-logs/`、`_smoke-graveyard/` | 13:05–13:08 追新重试日志（未用于结论）；13:01:11 构建的 smoke 运行（桥可用性预检） |
+| `build/heavy-join/round2/batch-{pre-merge,bridge-final}.log` | 批量运行/重试/归档日志 |
+| `build/heavy-join/<slug>/` | 与 `bridge-final` 同一份（canonical 输出路径） |
+| `build/heavy-join/r3f-*`、`r3final-graveyard`、`r3c-graveyard` | heavy-content 并行验证的中间快照（tree 03:14/03:23，classes 03:19/03:24）；结论与 `bridge-final` 一致（graveyard/roadweaver/roguelike bridge ok；streams/prefab/decocraft java_only+incomplete；rguelike `Configurations reloaded`） |
+| `docs/audits/2026-12-15-heavy-content-round3.md` | 桥实现与并行证据（`[mod] command-bridge`/`/mod-content`/三态回执设计/已知现象） |
+| `tools/server-bench/heavy_join_probe.py` | round2 断言实现（`probe_version=round2`；旧基线检查保留） |
+
+## 9.10 结论与下一轮清单
+
+**结论**：round2 验证了 heavy-content 的内容/命令桥在真实进服链路中**确实生效**：
+- 命令：真实 Fabric `CommandRegistrationCallback` → 命令表/`0x10`/`/help` → 协议命令可执行；`roguelikedungeons`
+  达成唯一完整闭环（`/roguelike config reload` → `Configurations reloaded`）；graveyard/roadweaver/streams 命令注册成功，
+  进入 handler 后按真实能力明确失败或部分执行（不伪造）。
+- 内容：Java 注册表可列举（`/mod-content`，7/7 根；554/150/39/39/8/6/1 条）；`/setblock|give|summon` 三态回执区分
+  Unknown 与 Java-only；本轮 **0 个 mod 方块/物品/实体真可用**。
+- `bridge_ok`：3 ok（graveyard、roadweaver、roguelike）/ 3 incomplete（streams、prefab、decocraft——目标 id 未进 Java 注册表，
+  非桥派发失败）/ 1 root_failed（friends，`tracked_data_handler` 未解）。**世界层/协议层仍仅原版**（`0x07/0x0D` 无 mod 命名空间），
+  这是下一轮 native 决策项，不是本轮桥能覆盖的范围。
+
+**下一轮清单（按收益）**
+1. **世界层最小真实扩展（需 lead/native 决策）**：C++ 动态 block state 分配/item/entity 表；`0x07`/`0x0D` 注入 mod 动态注册表/tag
+   （客户端资源匹配另议）。在此之前保持三态回执为诚实终态，不宣称可玩。
+2. **streams `streamsreflowing:stream`**：定位其动态 `Registry.register(BuiltInRegistries.BLOCK, …)` 路径为何未在 init 执行（本快照
+   仅 8 条 worldgen/feature）；或把探针目标换成 `/mod-content` 实际列出的 id 并记录 block 组为 0 的根因。
+3. **decocraft `ModuleBlocks`**：为何 init 后 Java 表无 block（0 条）/item 仅 2；prefab `item_basic_structure` 的真实注册名。
+4. **friends-and-foes**：`fabric-registry-sync-v0` `VarInt#getByteSize` → `fabric-object-builder-api-v1` `tracked_data_handler`
+   （根 init 恢复后才能谈 items/entities 与 mod 命令）；同时注意"失败前已注册 39 条"的清理/确定性。
+5. **命令/世界对象**：为 `/chronicle`、`/horde`、`/roadweaver` 等需要 `ServerPlayer`/`ServerLevel`/`MinecraftServer` 的 handler
+   提供真实世界壳（或明确记录不支持）；加载翻译表使 `Component.translatable` 回执可读。
+6. **桥健壮性**（heavy-content round3 §4）：`SimpleCommandMap` 重建（`/reload`）后重新包装；`/mod-content` 上限/分页；
+   事件桥（`ServerWorldEvents`/`UseBlockCallback` 等）与模组事件；`/help`/Tab 补全对 mod 命令的 UI 呈现。
+7. **回归**：把 round2 的 `bridge_ok`/三态断言纳入后续轮次门禁；继续保留 round1 的 `0x07/0x0D`/世界层可见性检查，避免把
+   "Java-only"误报为"可玩"。

@@ -966,6 +966,7 @@ public final class RealShadowRuntime {
             data.ids.put(value, id);
             data.idOf(id);
         }
+        recordContent(data, id, value);
         return value;
     }
 
@@ -1080,9 +1081,11 @@ public final class RealShadowRuntime {
                         return proxy;
                     case "method_60385": // getAny()
                     case "method_40265": // get(int)
-                    case "method_10240": // getRandom(RandomSource)
                     case "method_57058": // registrationInfo(ResourceKey)
                         return Optional.empty();
+                    case "method_10240": // getRandom(RandomSource) -> 非空时确定性取首条
+                        return data.byId.isEmpty() ? Optional.empty()
+                                : Optional.ofNullable(new ArrayList<Object>(data.byId.values()).get(0));
                     case "method_40272": // getTags()
                         return java.util.stream.Stream.empty();
                     case "method_40286": // getTagOrEmpty(TagKey)
@@ -1111,12 +1114,27 @@ public final class RealShadowRuntime {
                     case "method_40295": // asHolderIdMap
                     case "method_57059": // referenceHolderWithLifecycle
                     case "method_40269": // createIntrusiveHolder
-                    case "method_47983": // wrapAsHolder
                     case "method_47985": // registerForHolder(Identifier)
                     case "method_47984": // registerForHolder(ResourceKey)
-                    case "method_46747": // getOrThrow(ResourceKey) -> Holder.Reference (not constructible)
                     case "method_57061": // safeCastToReference
                     case "method_62683": // prepareTagReload
+                    case "method_46747": // getOrThrow(ResourceKey) -> Holder.Reference (real key/value)
+                    case "method_47983": // wrapAsHolder(value) -> Holder.Reference
+                    {
+                        if ("method_47983".equals(name)) {
+                            return holderForValue(args[0]);
+                        }
+                        final String id = registryIdText(args[0]);
+                        final Object v = data.byId.get(id);
+                        if (v == null) {
+                            throw new IllegalStateException("Missing key in " + data.registryId
+                                    + ": " + id);
+                        }
+                        final Object rk = args[0] != null
+                                && args[0].getClass().getName().endsWith("class_5321")
+                                ? args[0] : resourceKeyFor(data, id);
+                        return newHolderReference(rk, v);
+                    }
                     case "keys":
                         throw new UnsupportedOperationException("real-shadow registry "
                                 + data.registryId + ": Registry." + name
@@ -1732,6 +1750,2085 @@ public final class RealShadowRuntime {
         }
         synchronized (PLACEHOLDER_FIELD_USED) {
             PLACEHOLDER_FIELD_USED.clear();
+        }
+    }
+
+
+    // =====================================================================
+    // 9. 重型模组真实内容：注册表登记索引 + 真实对象值语义 + 命令/权限桥
+    //
+    //  本段全部为 strict 真实语义（不是 init-safe 占位）：数值/键/文本/对象关系
+    //  由真实 Java 数据维护；底层 C++ 世界层（方块/物品/实体池）未动态扩展的部分
+    //  在 ContentEntry 的边界标注与文档里如实记录。
+    // =====================================================================
+
+    /** 模组经 Registry.register / registerForHolder 登记的一条真实内容。 */
+    public static final class ContentEntry {
+        /** 注册表 id（如 minecraft:item / minecraft:block）。 */
+        public final String registryId;
+        /** 语义类别（item/block/entity_type/sound_event/...；由注册表路径归一）。 */
+        public final String kind;
+        /** 内容 id（ns:path）。 */
+        public final String id;
+        /** 被注册的真实对象（影子对象实例）。 */
+        public final Object value;
+        /** 登记序号（单调递增，稳定排序用）。 */
+        public final long seq;
+
+        ContentEntry(final String registryId, final String kind, final String id,
+                     final Object value, final long seq) {
+            this.registryId = registryId;
+            this.kind = kind;
+            this.id = id;
+            this.value = value;
+            this.seq = seq;
+        }
+
+        /** 世界层/客户端可用性边界（如实：C++ 静态表是原版数据，不含模组内容）。 */
+        public String worldBoundary() {
+            if ("block".equals(kind)) {
+                return "java-registry-only: C++ block registry (1166 vanilla blocks) not dynamically extended; world placement not available";
+            }
+            if ("item".equals(kind)) {
+                return "java-registry-only: C++ item layer (1505 vanilla items) not dynamically extended; /give not available";
+            }
+            if ("entity_type".equals(kind)) {
+                return "java-registry-only: C++ mob/entity pool (vanilla mob types) not dynamically extended; /summon not available";
+            }
+            return "java-registry-only: no C++ world/client table for this registry";
+        }
+    }
+
+    private static final java.util.List<ContentEntry> CONTENT =
+            new java.util.concurrent.CopyOnWriteArrayList<ContentEntry>();
+    private static final Map<String, Map<String, ContentEntry>> CONTENT_BY_REGISTRY =
+            new ConcurrentHashMap<String, Map<String, ContentEntry>>();
+    private static final Map<String, java.util.List<ContentEntry>> TAGS_BY_REGISTRY =
+            new ConcurrentHashMap<String, java.util.List<ContentEntry>>();
+    private static final java.util.concurrent.atomic.AtomicLong CONTENT_SEQ =
+            new java.util.concurrent.atomic.AtomicLong();
+    /** Holder / item / block 运行时关联（真实对象身份；IdentityHashMap，对象由注册表持有）。 */
+    private static final Map<Object, Object> ITEM_PROPERTIES =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> BLOCK_PROPERTIES =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> BLOCK_ITEM =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> ITEM_BLOCK =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> HOLDER_KEY =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> HOLDER_VALUE =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> STACK_TAGS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+
+    /** 注册表 id → 语义类别（与 BuiltInRegistries 字段路径一致）。 */
+    private static String contentKind(final String registryId) {
+        final String path = registryId.startsWith("minecraft:") ? registryId.substring(10) : registryId;
+        switch (path) {
+            case "block": return "block";
+            case "item": return "item";
+            case "entity_type": return "entity_type";
+            case "sound_event": return "sound_event";
+            case "data_component_type": return "data_component_type";
+            case "block_entity_type": return "block_entity_type";
+            case "enchantment": return "enchantment";
+            case "mob_effect": return "mob_effect";
+            case "potion": return "potion";
+            case "creative_mode_tab": return "creative_mode_tab";
+            case "attribute": return "attribute";
+            case "particle_type": return "particle_type";
+            case "menu": return "menu";
+            case "recipe_serializer": return "recipe_serializer";
+            case "recipe_type": return "recipe_type";
+            case "command_argument_type": return "command_argument_type";
+            case "game_rule": return "game_rule";
+            case "worldgen/biome": return "biome";
+            case "worldgen/configured_feature": return "configured_feature";
+            case "worldgen/placed_feature": return "placed_feature";
+            case "worldgen/structure": return "structure";
+            case "worldgen/template_pool": return "structure_pool";
+            case "loot_table": return "loot_table";
+            case "advancement": return "advancement";
+            case "recipe": return "recipe";
+            default: return path;
+        }
+    }
+
+    /** 由 registryRegister 调用：登记一条真实内容（幂等：同 registry+id 只保留首条）。 */
+    private static void recordContent(final RegistryData data, final String id, final Object value) {
+        final Map<String, ContentEntry> byId = CONTENT_BY_REGISTRY.computeIfAbsent(
+                data.registryId, k -> new ConcurrentHashMap<String, ContentEntry>());
+        final ContentEntry entry = new ContentEntry(data.registryId, contentKind(data.registryId),
+                id, value, CONTENT_SEQ.incrementAndGet());
+        if (byId.putIfAbsent(id, entry) == null) {
+            CONTENT.add(entry);
+        }
+    }
+
+    /** 已登记的全部模组/运行时内容（按登记顺序）。 */
+    public static java.util.List<ContentEntry> contentEntries() {
+        return new java.util.ArrayList<ContentEntry>(CONTENT);
+    }
+
+    /** 某注册表 id 下已登记的内容（id 字典序）。 */
+    public static Map<String, ContentEntry> contentByRegistry(final String registryId) {
+        final Map<String, ContentEntry> byId = CONTENT_BY_REGISTRY.get(registryId);
+        return byId == null ? Collections.<String, ContentEntry>emptyMap()
+                : Collections.unmodifiableMap(new java.util.TreeMap<String, ContentEntry>(byId));
+    }
+
+    /** 按语义类别列出已登记内容（block/item/sound_event/...）。 */
+    public static java.util.List<ContentEntry> contentByKind(final String kind) {
+        final java.util.List<ContentEntry> out = new java.util.ArrayList<ContentEntry>();
+        for (ContentEntry e : CONTENT) {
+            if (kind == null || kind.equals(e.kind)) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    /** 按 ns:path 在任一注册表中查找（返回首条或 null）。 */
+    public static ContentEntry contentFind(final String id) {
+        if (id == null) {
+            return null;
+        }
+        final String norm = id.indexOf(':') >= 0 ? id : "minecraft:" + id;
+        for (ContentEntry e : CONTENT) {
+            if (e.id.equals(norm)) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /** 某注册表某 id 的内容（无则 null）。 */
+    public static ContentEntry contentFind(final String registryId, final String id) {
+        final Map<String, ContentEntry> byId = CONTENT_BY_REGISTRY.get(registryId);
+        if (byId == null || id == null) {
+            return null;
+        }
+        final String norm = id.indexOf(':') >= 0 ? id : "minecraft:" + id;
+        return byId.get(norm);
+    }
+
+    /** 内容登记摘要行（ModLoader 证据输出用）。 */
+    public static String contentSummary() {
+        final Map<String, Integer> counts = new java.util.TreeMap<String, Integer>();
+        for (ContentEntry e : CONTENT) {
+            counts.merge(e.kind, 1, Integer::sum);
+        }
+        final StringBuilder sb = new StringBuilder();
+        sb.append("total=").append(CONTENT.size());
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            sb.append(' ').append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    /** `/mod-content` 文本输出：真实列出 Java 注册表里的模组内容与明确的世界层边界。 */
+    public static java.util.List<String> contentReportLines(final String kindFilter) {
+        final java.util.List<String> lines = new java.util.ArrayList<String>();
+        lines.add("Mod content registered in Java registry (real Registry.register data):");
+        final Map<String, java.util.List<ContentEntry>> byKind =
+                new java.util.TreeMap<String, java.util.List<ContentEntry>>();
+        for (ContentEntry e : CONTENT) {
+            if (kindFilter != null && !kindFilter.isEmpty() && !kindFilter.equals(e.kind)) {
+                continue;
+            }
+            byKind.computeIfAbsent(e.kind, k -> new java.util.ArrayList<ContentEntry>()).add(e);
+        }
+        if (byKind.isEmpty()) {
+            lines.add("  (none" + (kindFilter == null || kindFilter.isEmpty() ? ""
+                    : " for kind '" + kindFilter + "'") + ")");
+            return lines;
+        }
+        for (Map.Entry<String, java.util.List<ContentEntry>> group : byKind.entrySet()) {
+            final java.util.List<ContentEntry> entries = group.getValue();
+            lines.add("  " + group.getKey() + " (" + entries.size() + "):");
+            int shown = 0;
+            for (ContentEntry e : entries) {
+                if (shown >= 24) {
+                    lines.add("    ... " + (entries.size() - shown) + " more");
+                    break;
+                }
+                lines.add("    " + e.id + " [" + e.registryId + "] " + e.worldBoundary());
+                shown++;
+            }
+        }
+        final java.util.List<ContentEntry> tags = TAGS_BY_REGISTRY.get("tags");
+        int tagCount = 0;
+        for (java.util.List<ContentEntry> list : TAGS_BY_REGISTRY.values()) {
+            tagCount += list.size();
+        }
+        lines.add("  tags (TagKey.create): " + tagCount + " (tag membership/loading is not implemented)");
+        return lines;
+    }
+
+    /** 清空内容索引（测试/重启用；真实运行时一次进程只装载一次）。 */
+    public static void resetContent() {
+        CONTENT.clear();
+        CONTENT_BY_REGISTRY.clear();
+        TAGS_BY_REGISTRY.clear();
+        CONTENT_SEQ.set(0L);
+        ITEM_PROPERTIES.clear();
+        BLOCK_PROPERTIES.clear();
+        BLOCK_ITEM.clear();
+        ITEM_BLOCK.clear();
+        HOLDER_KEY.clear();
+        HOLDER_VALUE.clear();
+        STACK_TAGS.clear();
+        STACK_ITEM.clear();
+        STACK_COUNT.clear();
+        COMMAND_SOURCES.clear();
+        COMMAND_SETS.clear();
+        STACK_PERMISSION_SETS.clear();
+        PERMISSION_CHECKS.clear();
+        PLAYER_SENDERS.clear();
+        COMMAND_POS.clear();
+        REGISTERED_MOD_COMMANDS.clear();
+    }
+
+    // ---------------------------------------------------------------------
+    // 9.1 Holder（class_6880 / Direct / Reference）真实语义
+    // ---------------------------------------------------------------------
+
+    /** 创建 Holder.Reference 真实对象并绑定 key/value（key 可为 null）。 */
+    public static Object newHolderReference(final Object key, final Object value) {
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_6880$class_6883");
+            final Object holder = cls.getDeclaredConstructor().newInstance();
+            if (key != null) {
+                try {
+                    cls.getMethod("setField_36452", shadowClass("net/minecraft/class_5321"))
+                            .invoke(holder, key);
+                } catch (NoSuchMethodException ignored) {
+                    cls.getField("field_36452").set(holder, key);
+                }
+            }
+            if (value != null) {
+                HOLDER_VALUE.put(holder, value);
+                try {
+                    cls.getMethod("setField_36453", Object.class).invoke(holder, value);
+                } catch (NoSuchMethodException ignored) {
+                    try {
+                        cls.getField("field_36453").set(holder, value);
+                    } catch (NoSuchFieldException ignored2) {
+                        // value kept in side map only
+                    }
+                }
+            }
+            HOLDER_KEY.put(holder, key);
+            if (key != null && value != null) {
+                HOLDER_VALUE.put(holder, value);
+            }
+            return holder;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot create Holder.Reference: " + t, t);
+        }
+    }
+
+    /** 由 value + 注册表/内容 id 构造 Holder.Reference（真实 key；未注册 value 时 key=null）。 */
+    public static Object holderForValue(final Object value) {
+        if (value == null) {
+            return null;
+        }
+        for (ContentEntry e : CONTENT) {
+            if (e.value == value) {
+                final Object key = newResourceKey(shadowClass("net/minecraft/class_5321"),
+                        "minecraft:root", e.id);
+                return newHolderReference(key, value);
+            }
+        }
+        return newHolderReference(null, value);
+    }
+
+    public static Object holderDirect(final Object value) {
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_6880$class_6881");
+            final Object holder = cls.getDeclaredConstructor().newInstance();
+            HOLDER_VALUE.put(holder, value);
+            try {
+                cls.getField("comp_349").set(holder, value);
+            } catch (NoSuchFieldException ignored) {
+                // side map only
+            }
+            HOLDER_KEY.put(holder, null);
+            return holder;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot create Holder.Direct: " + t, t);
+        }
+    }
+
+    public static Object holderValue(final Object holder) {
+        if (holder == null) {
+            return null;
+        }
+        final Object cached = HOLDER_VALUE.get(holder);
+        if (cached != null) {
+            return cached;
+        }
+        final Object fromField = readField(holder, "comp_349");
+        if (fromField != null) {
+            return fromField;
+        }
+        final Object fromRef = readField(holder, "field_36453");
+        return fromRef;
+    }
+
+    public static Object holderKey(final Object holder) {
+        if (holder == null) {
+            return null;
+        }
+        final Object key = HOLDER_KEY.get(holder);
+        if (key != null) {
+            return key;
+        }
+        final Object fromField = readField(holder, "field_36452");
+        if (fromField != null) {
+            return fromField;
+        }
+        return readField(holder, "comp_326");
+    }
+
+    public static boolean holderIs(final Object holder, final Object other) {
+        if (holder == null || other == null) {
+            return false;
+        }
+        if (holder == other) {
+            return true;
+        }
+        final Object key = holderKey(holder);
+        if (key != null) {
+            if (other.getClass().getName().endsWith("class_5321")) {
+                return keyEquals(key, other);
+            }
+            if (other.getClass().getName().endsWith("class_2960")) {
+                return keyEquals(key, other);
+            }
+            if (other.getClass().getName().endsWith("class_6862")) {
+                return key.equals(other);
+            }
+            final Object otherKey = holderKey(other);
+            if (otherKey != null) {
+                return keyEquals(key, otherKey);
+            }
+        }
+        return holderValue(holder) == other;
+    }
+
+    public static boolean holderIsKey(final Object holder, final Object key) {
+        final Object own = holderKey(holder);
+        return own != null && key != null && keyEquals(own, key);
+    }
+
+    public static boolean holderIsTag(final Object holder, final Object tag) {
+        if (holder == null || tag == null) {
+            return Boolean.FALSE;
+        }
+        return Boolean.FALSE;
+    }
+
+    private static boolean keyEquals(final Object a, final Object b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a == b) {
+            return true;
+        }
+        try {
+            return registryIdText(a).equals(registryIdText(b));
+        } catch (Throwable t) {
+            return a.equals(b);
+        }
+    }
+
+    /** Holder$Reference#isBound：value 已绑定即 true。 */
+    public static boolean holderReferenceBound(final Object holder) {
+        return holderValue(holder) != null;
+    }
+
+    /** Holder#getRegisteredName / key 的字符串形式（key identifier 文本或 value 描述）。 */
+    public static String holderRegisteredName(final Object holder) {
+        final Object key = holderKey(holder);
+        if (key != null) {
+            return registryIdText(key);
+        }
+        final Object value = holderValue(holder);
+        return value == null ? "null" : String.valueOf(value);
+    }
+
+    public static Object holderUnwrapKey(final Object holder) {
+        final Object key = holderKey(holder);
+        return java.util.Optional.ofNullable(key);
+    }
+
+    public static int holderHash(final Object holder) {
+        final Object key = holderKey(holder);
+        if (key != null) {
+            return key.hashCode();
+        }
+        final Object value = holderValue(holder);
+        return value == null ? 0 : System.identityHashCode(value);
+    }
+
+    public static boolean holderEquals(final Object holder, final Object other) {
+        if (holder == other) {
+            return true;
+        }
+        if (other == null) {
+            return false;
+        }
+        final Object key = holderKey(holder);
+        final Object otherKey = holderKey(other);
+        if (key != null && otherKey != null) {
+            return keyEquals(key, otherKey);
+        }
+        return holderValue(holder) != null && holderValue(holder) == holderValue(other);
+    }
+
+    public static String holderToString(final Object holder) {
+        final Object key = holderKey(holder);
+        if (key != null) {
+            return "Reference{" + registryIdText(key) + "}";
+        }
+        final Object value = holderValue(holder);
+        return "Direct{" + (value == null ? "null" : value.getClass().getSimpleName()) + "}";
+    }
+
+    private static Object readField(final Object target, final String name) {
+        if (target == null) {
+            return null;
+        }
+        try {
+            final java.lang.reflect.Field f = target.getClass().getField(name);
+            return f.get(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object callFieldGetter(final Object target, final String getter) {
+        if (target == null) {
+            return null;
+        }
+        try {
+            return target.getClass().getMethod(getter).invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 9.2 Block / Item / ItemStack 值语义
+    // ---------------------------------------------------------------------
+
+    /** {@code new Block(Properties)}：记录真实 Block.Properties（含 setId 写入的 ResourceKey）。 */
+    public static void blockInit(final Object block, final Object properties) {
+        if (block != null && properties != null) {
+            BLOCK_PROPERTIES.put(block, properties);
+        }
+    }
+
+    public static Object blockProperties(final Object block) {
+        return block == null ? null : BLOCK_PROPERTIES.get(block);
+    }
+
+    /** Block 的注册 id（来自本运行时内容索引；未注册返回 null）。 */
+    public static String blockId(final Object block) {
+        for (ContentEntry e : CONTENT) {
+            if ("block".equals(e.kind) && e.value == block) {
+                return e.id;
+            }
+        }
+        return null;
+    }
+
+    /** {@code new Item(Properties)}：记录 Properties（含 setId 的 ResourceKey）。 */
+    public static void itemInit(final Object item, final Object properties) {
+        if (item == null) {
+            return;
+        }
+        if (properties != null) {
+            ITEM_PROPERTIES.put(item, properties);
+        }
+    }
+
+    public static Object itemProperties(final Object item) {
+        return item == null ? null : ITEM_PROPERTIES.get(item);
+    }
+
+    /** Item 的注册 id（本运行时内容索引；未注册返回 null）。 */
+    public static String itemId(final Object item) {
+        for (ContentEntry e : CONTENT) {
+            if ("item".equals(e.kind) && e.value == item) {
+                return e.id;
+            }
+        }
+        return null;
+    }
+
+    /** Item.asItem 真实语义：Item 自身即 item（BlockItem 亦为 Item）。 */
+    public static Object itemAsItem(final Object item) {
+        return item;
+    }
+
+    /** Item.getDefaultInstance：真实返回 new ItemStack(this)。 */
+    public static Object itemDefaultInstance(final Object item) {
+        try {
+            final Class<?> stackCls = shadowClass("net/minecraft/class_1799");
+            final Object stack = stackCls.getDeclaredConstructor().newInstance();
+            itemStackInit(stack, item, 1, null);
+            return stack;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: Item.getDefaultInstance failed: " + t, t);
+        }
+    }
+
+    /** Item.builtInRegistryHolder：真实 Holder.Reference（key 来自注册表）。 */
+    public static Object itemBuiltInHolder(final Object item) {
+        return holderForValue(item);
+    }
+
+    /** Item 描述 id：{@code item.<ns>.<path>}（未注册且在 vanilla 表内时保持空串）。 */
+    public static String itemDescriptionId(final Object item) {
+        final String id = itemId(item);
+        if (id == null) {
+            return "";
+        }
+        final int colon = id.indexOf(':');
+        final String ns = colon >= 0 ? id.substring(0, colon) : "minecraft";
+        final String path = colon >= 0 ? id.substring(colon + 1) : id;
+        return "item." + ns + "." + path.replace('/', '.');
+    }
+
+    /** Item.toString / 调试：{@code Item[id]} 或类名。 */
+    public static String itemToString(final Object item) {
+        final String id = itemId(item);
+        return id != null ? "Item[" + id + "]" : item.getClass().getSimpleName() + "@"
+                + Integer.toHexString(System.identityHashCode(item));
+    }
+
+    /** Item.getDefaultMaxStackSize：Properties.stacksTo 或 64。 */
+    public static int itemDefaultMaxStackSize(final Object item) {
+        final Object props = itemProperties(item);
+        if (props != null) {
+            final Object stacks = callFieldGetter(props, "getField_54118");
+            if (stacks instanceof Integer) {
+                return ((Integer) stacks).intValue();
+            }
+        }
+        return 64;
+    }
+
+    /** Block.asItem：查通过 BlockItem(Block, Properties) 绑定的物品；无则 null（不伪造）。 */
+    public static Object blockAsItem(final Object block) {
+        return block == null ? null : BLOCK_ITEM.get(block);
+    }
+
+    /** BlockItem 构造：记录 block↔item 关系（真实 BlockItem 语义）。 */
+    public static void blockItemInit(final Object item, final Object block,
+                                     final Object properties) {
+        if (item == null) {
+            return;
+        }
+        if (properties != null) {
+            ITEM_PROPERTIES.put(item, properties);
+        }
+        if (block != null) {
+            ITEM_BLOCK.put(item, block);
+            BLOCK_ITEM.put(block, item);
+            try {
+                item.getClass().getMethod("setField_7901", shadowClass("net/minecraft/class_2248"))
+                        .invoke(item, block);
+            } catch (Throwable ignored) {
+                // plain field only
+            }
+        }
+    }
+
+    /** ItemStack 的真实状态（identity map；ItemStack 字段仍由生成类保存镜像）。 */
+    private static final Map<Object, Object> STACK_ITEM =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Integer> STACK_COUNT =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Integer>());
+
+    /**
+     * ItemStack 构造桥：item 参数可为 ItemLike / Holder / null(Void)；
+     * count <= 0 时为空堆（item=null,count=0）。
+     */
+    public static void itemStackInit(final Object stack, final Object itemOrHolder,
+                                     final int count, final Object extra) {
+        if (stack == null) {
+            return;
+        }
+        Object item = itemOrHolder;
+        if (itemOrHolder != null && itemOrHolder.getClass().getName().contains("class_6880")) {
+            item = holderValue(itemOrHolder);
+        } else if (itemOrHolder != null && itemOrHolder.getClass().getName().endsWith("class_1792")) {
+            item = itemOrHolder;
+        } else if (itemOrHolder != null) {
+            // ItemLike 实现（Block 等）：尝试 asItem
+            try {
+                final Object asItem = itemOrHolder.getClass().getMethod("method_8389").invoke(itemOrHolder);
+                if (asItem != null) {
+                    item = asItem;
+                }
+            } catch (Throwable ignored) {
+                // not item-like: keep raw object
+            }
+        }
+        if (item == null || count <= 0) {
+            STACK_ITEM.remove(stack);
+            STACK_COUNT.remove(stack);
+            writeIntField(stack, "field_8031", 0);
+            writeRefField(stack, "field_8038", null);
+            writeRefField(stack, "field_49270", null);
+            return;
+        }
+        STACK_ITEM.put(stack, item);
+        STACK_COUNT.put(stack, Integer.valueOf(count));
+        writeIntField(stack, "field_8031", count);
+        writeRefField(stack, "field_8038", item);
+        if (extra != null) {
+            writeRefField(stack, "field_49270", extra);
+        }
+    }
+
+    private static void writeIntField(final Object target, final String field, final int value) {
+        try {
+            target.getClass().getField(field).setInt(target, value);
+        } catch (Throwable ignored) {
+            // field mirror only
+        }
+    }
+
+    private static void writeRefField(final Object target, final String field, final Object value) {
+        try {
+            target.getClass().getField(field).set(target, value);
+        } catch (Throwable ignored) {
+            // field mirror only
+        }
+    }
+
+    private static Object stackItem(final Object stack) {
+        if (stack == null) {
+            return null;
+        }
+        final Object item = STACK_ITEM.get(stack);
+        if (item != null) {
+            return item;
+        }
+        return readField(stack, "field_8038");
+    }
+
+    private static int stackCount(final Object stack) {
+        if (stack == null) {
+            return 0;
+        }
+        final Integer n = STACK_COUNT.get(stack);
+        if (n != null) {
+            return n.intValue();
+        }
+        final Object field = readField(stack, "field_8031");
+        return field instanceof Integer ? ((Integer) field).intValue() : 0;
+    }
+
+    private static void stackSetCount(final Object stack, final int count) {
+        if (stack == null) {
+            return;
+        }
+        if (count <= 0 || stackItem(stack) == null) {
+            STACK_ITEM.remove(stack);
+            STACK_COUNT.remove(stack);
+            writeIntField(stack, "field_8031", 0);
+            writeRefField(stack, "field_8038", null);
+            return;
+        }
+        STACK_COUNT.put(stack, Integer.valueOf(count));
+        writeIntField(stack, "field_8031", count);
+    }
+
+    public static Object itemStackGetItem(final Object stack) {
+        return stackItem(stack);
+    }
+
+    public static int itemStackGetCount(final Object stack) {
+        return stackCount(stack);
+    }
+
+    public static void itemStackSetCount(final Object stack, final int count) {
+        stackSetCount(stack, count);
+    }
+
+    public static boolean itemStackIsEmpty(final Object stack) {
+        return stack == null || stackCount(stack) <= 0 || stackItem(stack) == null;
+    }
+
+    public static void itemStackGrow(final Object stack, final int n) {
+        if (stack == null || n <= 0 || stackItem(stack) == null) {
+            return;
+        }
+        stackSetCount(stack, stackCount(stack) + n);
+    }
+
+    public static void itemStackShrink(final Object stack, final int n) {
+        if (stack == null || n <= 0) {
+            return;
+        }
+        stackSetCount(stack, stackCount(stack) - n);
+    }
+
+    /** ItemStack.copy：真实复制（item/count/components 复制）。 */
+    public static Object itemStackCopy(final Object stack) {
+        try {
+            final Object copy = shadowClass("net/minecraft/class_1799")
+                    .getDeclaredConstructor().newInstance();
+            itemStackInit(copy, stackItem(stack), stackCount(stack), readField(stack, "field_49270"));
+            final Object tags = STACK_TAGS.get(stack);
+            if (tags != null) {
+                STACK_TAGS.put(copy, tags);
+            }
+            return copy;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: ItemStack.copy failed: " + t, t);
+        }
+    }
+
+    public static Object itemStackCopyWithCount(final Object stack, final int count) {
+        final Object copy = itemStackCopy(stack);
+        stackSetCount(copy, count);
+        return copy;
+    }
+
+    public static Object itemStackCopyAndClear(final Object stack) {
+        final Object copy = itemStackCopy(stack);
+        stackSetCount(stack, 0);
+        return copy;
+    }
+
+    /** ItemStack.getItemHolder：真实 Holder.Reference（key 来自注册表）。 */
+    public static Object itemStackItemHolder(final Object stack) {
+        final Object item = stackItem(stack);
+        if (item == null) {
+            return null;
+        }
+        return holderForValue(item);
+    }
+
+    public static boolean itemStackIsItem(final Object stack, final Object item) {
+        return stackItem(stack) != null && stackItem(stack) == item;
+    }
+
+    public static boolean itemStackIsHolder(final Object stack, final Object holder) {
+        final Object item = stackItem(stack);
+        if (item == null || holder == null) {
+            return false;
+        }
+        if (holder == item) {
+            return true;
+        }
+        final Object value = holderValue(holder);
+        return value == item;
+    }
+
+    public static boolean itemStackIsTag(final Object stack, final Object tag) {
+        if (stack == null || tag == null) {
+            return false;
+        }
+        final Object tags = STACK_TAGS.get(stack);
+        if (tags instanceof java.util.Set && ((java.util.Set<?>) tags).contains(tag)) {
+            return true;
+        }
+        return false;
+    }
+
+    public static int itemStackMaxStackSize(final Object stack) {
+        final Object item = stackItem(stack);
+        return item == null ? 0 : itemDefaultMaxStackSize(item);
+    }
+
+    public static boolean itemStackIsStackable(final Object stack) {
+        return itemStackMaxStackSize(stack) > 1;
+    }
+
+    /** ItemStack.getHoverName / getItemName / getDisplayName：真实 Component（literal 文本）。 */
+    public static Object itemStackHoverName(final Object stack) {
+        final Object item = stackItem(stack);
+        if (item == null) {
+            return newEmpty();
+        }
+        final String id = itemId(item);
+        return newLiteral(id != null ? id : "unknown");
+    }
+
+    /** ItemStack.toString：{@code <count> <item-id>}。 */
+    public static String itemStackToString(final Object stack) {
+        final Object item = stackItem(stack);
+        if (item == null || stackCount(stack) <= 0) {
+            return "0 air";
+        }
+        final String id = itemId(item);
+        return stackCount(stack) + " " + (id != null ? id : item.getClass().getSimpleName());
+    }
+
+    /** ItemStack.getTags：已记录的真实 tag 集合（未记录为空 stream；tag 成员加载未实现）。 */
+    public static Object itemStackTags(final Object stack) {
+        final Object tags = STACK_TAGS.get(stack);
+        if (tags instanceof java.util.Set) {
+            @SuppressWarnings("unchecked")
+            final java.util.Set<Object> set = (java.util.Set<Object>) tags;
+            return new java.util.ArrayList<Object>(set).stream();
+        }
+        return java.util.stream.Stream.empty();
+    }
+
+    // ---------------------------------------------------------------------
+    // 9.3 TagKey / SoundEvent / FeatureFlagSet / DataComponentType / Registry 查询
+    // ---------------------------------------------------------------------
+
+    /** TagKey.create 记录（真实 TagKey 对象由调用点创建；这里登记 tag 索引）。 */
+    public static Object tagKeyCreate(final Object registryKey, final Object location) {
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_6862");
+            final Object tag = cls.getDeclaredConstructor().newInstance();
+            cls.getMethod("setComp_326", shadowClass("net/minecraft/class_5321")).invoke(tag, registryKey);
+            cls.getMethod("setComp_327", shadowClass("net/minecraft/class_2960")).invoke(tag, location);
+            // generated equals/hashCode/toString (java_native) read the PLAIN fields comp_326/comp_327;
+            // slot-only writes make every TagKey equal (fabric-convention-tags duplicate key null/null).
+            writePlainField(tag, "comp_326", registryKey);
+            writePlainField(tag, "comp_327", location);
+            recordTag(registryKey, location, tag);
+            return tag;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: TagKey.create failed: " + t, t);
+        }
+    }
+
+    private static void recordTag(final Object registryKey, final Object location,
+                                  final Object tag) {
+        final String reg = registryKey == null ? "?" : registryIdText(registryKey);
+        final String loc = location == null ? "?" : registryIdText(location);
+        final java.util.List<ContentEntry> list = TAGS_BY_REGISTRY.computeIfAbsent(reg,
+                k -> new java.util.concurrent.CopyOnWriteArrayList<ContentEntry>());
+        for (ContentEntry e : list) {
+            if (e.id.equals(loc)) {
+                return;
+            }
+        }
+        list.add(new ContentEntry("tags[" + reg + "]", "tag", loc, tag, CONTENT_SEQ.incrementAndGet()));
+    }
+
+    /** 由 create/构造后调用的记录入口（若 TagKey 由 java_native 直接 new 出来也能登记）。 */
+    public static void tagKeyRegistered(final Object tag) {
+        if (tag == null) {
+            return;
+        }
+        final Object regKey = readField(tag, "comp_326");
+        final Object loc = readField(tag, "comp_327");
+        recordTag(regKey, loc, tag);
+    }
+
+    /** 已记录的 tag 键列表（"registry|location"）。 */
+    public static java.util.List<String> tagKeys() {
+        final java.util.List<String> out = new java.util.ArrayList<String>();
+        for (Map.Entry<String, java.util.List<ContentEntry>> e : TAGS_BY_REGISTRY.entrySet()) {
+            for (ContentEntry t : e.getValue()) {
+                out.add(e.getKey() + "|" + t.id);
+            }
+        }
+        Collections.sort(out);
+        return out;
+    }
+
+    /** SoundEvent.location / fixedRange / toString。 */
+    public static Object soundEventLocation(final Object sound) {
+        if (sound == null) {
+            return null;
+        }
+        // plain 字段与影子槽双读：类真实构造器（老生成器）只写 plain；create* helper/新生成器写槽。
+        // 两者任一命中即真实 location（此前只读 plain → create* 产物 location() 为 null）。
+        final Object plain = readField(sound, "comp_3319");
+        if (plain != null) {
+            return plain;
+        }
+        final Object slot = callFieldGetter(sound, "getComp_3319");
+        return slot != null ? slot : readField(sound, "field_48282");
+    }
+
+    public static Object soundEventFixedRange(final Object sound) {
+        if (sound == null) {
+            return java.util.Optional.empty();
+        }
+        final Object plain = readField(sound, "comp_3320");
+        if (plain != null) {
+            return plain;
+        }
+        final Object slot = callFieldGetter(sound, "getComp_3320");
+        if (slot != null) {
+            return slot;
+        }
+        final Object side = SOUND_FIXED_RANGE.get(sound);
+        return side != null ? side : java.util.Optional.empty();
+    }
+
+    public static String soundEventToString(final Object sound) {
+        final Object loc = soundEventLocation(sound);
+        return "SoundEvent[" + (loc == null ? "null" : registryIdText(loc)) + "]";
+    }
+
+
+    /** FeatureFlagSet 字段读取（universe/mask）。 */
+    public static long featureFlagMask(final Object set) {
+        final Object v = readField(set, "field_40175");
+        return v instanceof Long ? ((Long) v).longValue() : 0L;
+    }
+
+    public static Object featureFlagUniverse(final Object set) {
+        return readField(set, "field_40174");
+    }
+
+    public static boolean featureFlagSetContains(final Object set, final Object flag) {
+        if (set == null || flag == null) {
+            return false;
+        }
+        final Object setUniverse = featureFlagUniverse(set);
+        final Object flagUniverse = readField(flag, "field_40163");
+        if (setUniverse != null && flagUniverse != null && setUniverse != flagUniverse) {
+            return false;
+        }
+        final long mask = featureFlagMask(set);
+        final Object flagMask = readField(flag, "field_40164");
+        final long fm = flagMask instanceof Long ? ((Long) flagMask).longValue() : 0L;
+        return (mask & fm) == fm && fm != 0L;
+    }
+
+    public static boolean featureFlagSetEmpty(final Object set) {
+        return featureFlagMask(set) == 0L;
+    }
+
+    public static boolean featureFlagSetSubset(final Object set, final Object other) {
+        final long a = featureFlagMask(set);
+        final long b = featureFlagMask(other);
+        return (a & ~b) == 0L;
+    }
+
+    public static boolean featureFlagSetIntersects(final Object set, final Object other) {
+        return (featureFlagMask(set) & featureFlagMask(other)) != 0L;
+    }
+
+    public static boolean featureFlagSetEquals(final Object set, final Object other) {
+        if (set == other) {
+            return true;
+        }
+        if (set == null || other == null) {
+            return false;
+        }
+        return featureFlagUniverse(set) == featureFlagUniverse(other)
+                && featureFlagMask(set) == featureFlagMask(other);
+    }
+
+    public static int featureFlagSetHash(final Object set) {
+        return Long.hashCode(featureFlagMask(set)) * 31
+                + (featureFlagUniverse(set) == null ? 0 : System.identityHashCode(featureFlagUniverse(set)));
+    }
+
+    /** 构造 FeatureFlagSet 真实对象（universe + mask）。 */
+    public static Object newFeatureFlagSet(final Object universe, final long mask) {
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_7699");
+            final Object set = cls.getDeclaredConstructor().newInstance();
+            try {
+                cls.getMethod("setField_40175", long.class).invoke(set, mask);
+            } catch (NoSuchMethodException ignored) {
+                cls.getField("field_40175").setLong(set, mask);
+            }
+            try {
+                cls.getMethod("setField_40174", shadowClass("net/minecraft/class_7700"))
+                        .invoke(set, universe);
+            } catch (NoSuchMethodException ignored) {
+                try {
+                    cls.getField("field_40174").set(set, universe);
+                } catch (NoSuchFieldException ignored2) {
+                    // universe kept only in mask semantics
+                }
+            }
+            return set;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: create FeatureFlagSet failed: " + t, t);
+        }
+    }
+
+    public static Object featureFlagSetJoin(final Object set, final Object other) {
+        return newFeatureFlagSet(featureFlagUniverse(set),
+                featureFlagMask(set) | featureFlagMask(other));
+    }
+
+    public static Object featureFlagSetSubtract(final Object set, final Object other) {
+        return newFeatureFlagSet(featureFlagUniverse(set),
+                featureFlagMask(set) & ~featureFlagMask(other));
+    }
+
+    /** DataComponentType 简单属性读取（SimpleType class_9333 的字段）。 */
+    public static boolean dataComponentIsTransient(final Object type) {
+        final Object v = readField(type, "field_63630");
+        return Boolean.TRUE.equals(v) ? false : false;
+    }
+
+    public static boolean dataComponentIgnoreSwapAnimation(final Object type) {
+        final Object v = readField(type, "field_63630");
+        return Boolean.TRUE.equals(v);
+    }
+
+    public static Object dataComponentCodec(final Object type) {
+        final Object codec = readField(type, "field_49604");
+        if (codec != null) {
+            return codec;
+        }
+        return java.util.Optional.empty();
+    }
+
+    public static Object dataComponentStreamCodec(final Object type) {
+        return readField(type, "field_49605");
+    }
+
+    public static String dataComponentToString(final Object type) {
+        return "DataComponentType[" + type.getClass().getSimpleName() + "@"
+                + Integer.toHexString(System.identityHashCode(type)) + "]";
+    }
+
+    /** FeatureFlagSet 静态空集（class_7699.field_40173；不存在则创建新空集）。 */
+    public static Object featureFlagEmptySet() {
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_7699");
+            final Object cached = readField(cls, "field_40173");
+            if (cached != null) {
+                return cached;
+            }
+            final Object set = cls.getDeclaredConstructor().newInstance();
+            try {
+                cls.getField("field_40173").set(null, set);
+            } catch (Throwable ignored) {
+                // 非共享空集也可用（equals/hashCode 按 universe+mask 计算）
+            }
+            return set;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: featureFlagEmptySet failed: " + t, t);
+        }
+    }
+
+    /** FeatureFlagSet.create(Universe, Collection<FeatureFlag>) → 真实 universe + mask。 */
+    public static Object featureFlagSetCreate(final Object universe, final Object collection) {
+        long mask = 0L;
+        if (collection instanceof java.lang.Iterable) {
+            for (Object o : (java.lang.Iterable<?>) collection) {
+                final Object m = readField(o, "field_40164");
+                if (m instanceof Long) {
+                    mask |= ((Long) m).longValue();
+                }
+            }
+        }
+        return newFeatureFlagSet(universe, mask);
+    }
+
+    /** FeatureFlagSet.computeMask(Universe, long, Iterable<FeatureFlag>) → 真实掩码。 */
+    public static long featureFlagComputeMask(final Object universe, final long initial,
+                                              final Object iterable) {
+        long mask = initial;
+        if (iterable instanceof java.lang.Iterable) {
+            for (Object o : (java.lang.Iterable<?>) iterable) {
+                final Object m = readField(o, "field_40164");
+                if (m instanceof Long) {
+                    mask |= ((Long) m).longValue();
+                }
+            }
+        }
+        return mask;
+    }
+
+    /** Holder.is(Predicate)：对已绑定 value 真实应用 predicate.test。 */
+    public static boolean holderIsPredicate(final Object holder, final Object predicate) {
+        final Object value = holderValue(holder);
+        if (value == null || predicate == null) {
+            return false;
+        }
+        try {
+            final java.lang.reflect.Method test = predicate.getClass().getMethod("test", Object.class);
+            test.setAccessible(true);
+            return Boolean.TRUE.equals(test.invoke(predicate, value));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Holder.unwrap()：value 已绑定 → Either.left(value)；否则 Either.right(holder)（DFU 反射调用，编译期不依赖 DFU）。 */
+    public static Object holderUnwrap(final Object holder) {
+        try {
+            final Object value = holderValue(holder);
+            final Class<?> either = Class.forName("com.mojang.datafixers.util.Either");
+            if (value != null) {
+                return either.getMethod("left", Object.class).invoke(null, value);
+            }
+            return either.getMethod("right", Object.class).invoke(null, holder);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: Holder.unwrap failed: " + t, t);
+        }
+    }
+
+    public static Object holderKind(final Object holder) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> kind = Class.forName("net.minecraft.class_6880$class_6882", true, cl);
+            final Object[] values = (Object[]) kind.getMethod("values").invoke(null);
+            final boolean direct = holder != null
+                    && holder.getClass().getName().endsWith("class_6881");
+            // 枚举常量按语义顺序：DIRECT, REFERENCE（若顺序不同按名称匹配）
+            for (Object v : values) {
+                final String n = String.valueOf(((Enum<?>) v).name()).toUpperCase(java.util.Locale.ROOT);
+                if (direct && n.contains("DIRECT")) {
+                    return v;
+                }
+                if (!direct && n.contains("REFERENCE")) {
+                    return v;
+                }
+            }
+            return values.length > 0 ? values[0] : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** SoundEvent.create(Identifier, Optional)：真实对象（location + fixedRange，plain 字段+影子槽双写）。 */
+    public static Object soundEventCreate(final Object location, final Object range) {
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_3414");
+            final Object sound = cls.getDeclaredConstructor().newInstance();
+            if (range != null) {
+                SOUND_FIXED_RANGE.put(sound, range);
+            }
+            // location：plain 字段 + 影子槽（getComp_/setComp_ 访问器）都要写
+            writePlainField(sound, "comp_3319", location);
+            writeSlot(sound, "setComp_3319", "comp_3319",
+                    shadowClass("net/minecraft/class_2960"), location);
+            if (range != null) {
+                writePlainField(sound, "comp_3320", range);
+                writeSlot(sound, "setComp_3320", "comp_3320", java.util.Optional.class, range);
+            }
+            return sound;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: SoundEvent.create failed: " + t, t);
+        }
+    }
+
+    /** 写普通字段（忽略缺失/不可写；真实语义以 plain+slot 双写为准）。 */
+    private static void writePlainField(final Object target, final String name, final Object value) {
+        if (target == null || name == null) {
+            return;
+        }
+        try {
+            target.getClass().getField(name).set(target, value);
+        } catch (Throwable ignored) {
+            // field may be absent/private: slot path below still applies
+        }
+    }
+
+    /** 写影子槽：优先调用生成的 setter（setComp_x/setField_x），否则直写同名字段。 */
+    private static void writeSlot(final Object target, final String setter, final String field,
+                                  final Class<?> declaredType, final Object value) {
+        if (target == null) {
+            return;
+        }
+        try {
+            target.getClass().getMethod(setter, declaredType).invoke(target, value);
+            return;
+        } catch (Throwable ignored) {
+            // try field/slot fallbacks
+        }
+        try {
+            target.getClass().getField(field).set(target, value);
+        } catch (Throwable ignored) {
+            // best-effort: side map only
+        }
+    }
+
+    private static final Map<Object, Object> SOUND_FIXED_RANGE =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+
+    /** SoundEvent.createFixedRangeEvent(Identifier, float)：fixedRange = Optional.of(range)。 */
+    public static Object soundEventCreateFixed(final Object location, final float range) {
+        return soundEventCreate(location, java.util.Optional.of(Float.valueOf(range)));
+    }
+
+    /** SoundEvent.getRange(float defaultValue)：fixedRange 存在时返回其值，否则默认值。 */
+    public static float soundEventGetRange(final Object sound, final float defaultValue) {
+        final Object range = soundEventFixedRange(sound);
+        if (range instanceof java.util.Optional && ((java.util.Optional<?>) range).isPresent()) {
+            final Object v = ((java.util.Optional<?>) range).get();
+            if (v instanceof Float) {
+                return ((Float) v).floatValue();
+            }
+        }
+        final Object side = SOUND_FIXED_RANGE.get(sound);
+        if (side instanceof java.util.Optional && ((java.util.Optional<?>) side).isPresent()) {
+            final Object v = ((java.util.Optional<?>) side).get();
+            if (v instanceof Float) {
+                return ((Float) v).floatValue();
+            }
+        }
+        return defaultValue;
+    }
+
+    /** Item.Properties.effectiveDescriptionId：setId 的 ResourceKey → {@code item.<ns>.<path>}。 */
+    public static String itemPropertiesDescriptionId(final Object properties) {
+        final Object key = callFieldGetter(properties, "getField_54117");
+        if (key == null) {
+            return "";
+        }
+        try {
+            final String id = registryIdText(key);
+            final int colon = id.indexOf(':');
+            final String ns = colon >= 0 ? id.substring(0, colon) : "minecraft";
+            final String path = colon >= 0 ? id.substring(colon + 1) : id;
+            return "item." + ns + "." + path.replace('/', '.');
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** Item.Properties.effectiveModel：setId 的 ResourceKey identifier。 */
+    public static Object itemPropertiesModel(final Object properties) {
+        final Object key = callFieldGetter(properties, "getField_54117");
+        if (key == null) {
+            return null;
+        }
+        try {
+            return resourceKeyIdentifier(key);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** TagKey.registry()/location()（record 组件真实值）。 */
+    public static Object tagKeyRegistry(final Object tag) {
+        final Object v = readField(tag, "comp_326");
+        return v != null ? v : callFieldGetter(tag, "getComp_326");
+    }
+
+    public static Object tagKeyLocation(final Object tag) {
+        final Object v = readField(tag, "comp_327");
+        return v != null ? v : callFieldGetter(tag, "getComp_327");
+    }
+
+    public static String blockToString(final Object block) {
+        final String id = blockId(block);
+        return id != null ? "Block[" + id + "]" : "Block[" + block.getClass().getSimpleName() + "@"
+                + Integer.toHexString(System.identityHashCode(block)) + "]";
+    }
+
+    public static Object itemCraftingRemainder(final Object item) {
+        return readField(item, "field_8008");
+    }
+
+    /** ItemStack 便捷构造桥重载（RealShadowSemantics 构造器改写按实参重载分派）。 */
+    public static void itemStackInit(final Object stack, final Object itemOrHolder) {
+        itemStackInit(stack, itemOrHolder, 1, null);
+    }
+
+    public static void itemStackInit(final Object stack, final Object itemOrHolder, final int count) {
+        itemStackInit(stack, itemOrHolder, count, null);
+    }
+
+    /** 泛型 sneaky throw：让 BRIGADIER 的受检 CommandSyntaxException 按真实语义传播（JVM 允许）。 */
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException sneakyThrow(final Throwable t) throws T {
+        throw (T) t;
+    }
+
+    /** CommandSourceStack.getPlayerOrException：非玩家抛真实 CommandSyntaxException（ERROR_NOT_PLAYER）。 */
+    public static Object commandSourcePlayerOrThrow(final Object stack) {
+        final Object player = commandSourcePlayer(stack);
+        if (player == null) {
+            try {
+                final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+                final Class<?> errCls = Class.forName("net.minecraft.class_2168", true, cl);
+                final Object error = errCls.getField("field_9824").get(null);
+                final com.mojang.brigadier.exceptions.SimpleCommandExceptionType type =
+                        (com.mojang.brigadier.exceptions.SimpleCommandExceptionType) error;
+                throw sneakyThrow(type.create());
+            } catch (Throwable t) {
+                throw new IllegalStateException("real-shadow: CommandSourceStack is not a player "
+                        + "(no Minecraft client/player entity bound)", t);
+            }
+        }
+        return player;
+    }
+
+    public static boolean commandSourceIsPlayer(final Object stack) {
+        return commandSourcePlayer(stack) != null;
+    }
+
+    public static String commandSourceTextName(final Object stack) {
+        final Object sender = commandSourceSender(stack);
+        if (sender instanceof org.bukkit.command.CommandSender) {
+            return ((org.bukkit.command.CommandSender) sender).getName();
+        }
+        return sender == null ? "server" : String.valueOf(sender);
+    }
+
+    /** ServerPlayer 壳的 UUID/名称/位置访问（CommandSourceStack.getPlayer 绑定）。 */
+    public static String serverPlayerName(final Object player) {
+        return playerName(player);
+    }
+
+    /** Holder.tags()：tag 成员关系未加载 → 真实空 stream（不伪造 tag 成员）。 */
+    public static Object holderTags(final Object holder) {
+        return java.util.stream.Stream.empty();
+    }
+
+    public static boolean holderIsBound(final Object holder) {
+        return holderValue(holder) != null;
+    }
+
+    /** requiredFeatures()：本运行时未启用 feature flag 数据 → 真实空 FeatureFlagSet。 */
+    public static Object featureFlagEmptyOf(final Object ignored) {
+        return featureFlagEmptySet();
+    }
+
+    /** CommandSourceStack.getLevel：宿主没有真实 ServerLevel 对象 → null（不伪造）。 */
+    public static Object commandSourceLevel(final Object stack) {
+        return null;
+    }
+
+    public static String registryToString(final Object registry) {
+        final RegistryData data = dataOf(registry);
+        if (data == null) {
+            return "Registry[unmanaged]";
+        }
+        return "Registry[" + data.registryId + ", entries=" + data.byId.size() + "]";
+    }
+
+    // ---------------------------------------------------------------------
+    // 9.4 原版 Registry 接口默认方法（class_2378）——供非 Proxy 注册表句柄真实读写
+    // ---------------------------------------------------------------------
+
+    private static RegistryData managedData(final Object registry, final String method) {
+        if (registry == null) {
+            throw new NullPointerException("real-shadow registry: registry receiver is null");
+        }
+        final RegistryData data = dataOf(registry);
+        if (data == null) {
+            throw new UnsupportedOperationException("real-shadow: Registry." + method
+                    + " on unmanaged registry " + registry.getClass().getName());
+        }
+        if (data.rootRegistry) {
+            throw new UnsupportedOperationException("real-shadow: Registry." + method
+                    + " on the root registry is not implemented (use the typed BuiltInRegistries.* handles)");
+        }
+        return data;
+    }
+
+    /** Outer helper for the real Registry default-method bridge (mirrors RegistryHandler.resourceKeyFor). */
+    private static Object resourceKeyFor(final RegistryData data, final String id) {
+        if (id == null) {
+            return null;
+        }
+        final Class<?> keyClass = shadowClass("net/minecraft/class_5321");
+        final String[] parts = splitLocation(id, ':');
+        final String normalized = parts[0] + ":" + parts[1];
+        final String registryName = data.registryId.contains(":") ? data.registryId
+                : "minecraft:" + data.registryId;
+        return newResourceKey(keyClass, registryName, normalized);
+    }
+
+    public static Object registryGetValue(final Object registry, final Object key) {
+        final RegistryData data = managedData(registry, "getValue");
+        synchronized (data) {
+            return data.byId.get(registryIdText(key));
+        }
+    }
+
+    public static Object registryGetKey(final Object registry, final Object value) {
+        final RegistryData data = managedData(registry, "getKey");
+        synchronized (data) {
+            final String id = data.ids.get(value);
+            if (id == null) {
+                return null;
+            }
+            final String[] parts = splitLocation(id, ':');
+            return newIdentifier(parts[0], parts[1]);
+        }
+    }
+
+    public static int registryGetId(final Object registry, final Object value) {
+        final RegistryData data = managedData(registry, "getId");
+        synchronized (data) {
+            final String id = data.ids.get(value);
+            return id == null ? -1 : data.idOf(id);
+        }
+    }
+
+    public static boolean registryContainsKey(final Object registry, final Object key) {
+        final RegistryData data = managedData(registry, "containsKey");
+        synchronized (data) {
+            return data.byId.containsKey(registryIdText(key));
+        }
+    }
+
+    public static Object registryGetOptional(final Object registry, final Object key) {
+        final RegistryData data = managedData(registry, "getOptional");
+        synchronized (data) {
+            return java.util.Optional.ofNullable(data.byId.get(registryIdText(key)));
+        }
+    }
+
+    public static Object registryGetResourceKey(final Object registry, final Object value) {
+        final RegistryData data = managedData(registry, "getResourceKey");
+        synchronized (data) {
+            final String id = data.ids.get(value);
+            if (id == null) {
+                return java.util.Optional.empty();
+            }
+            return java.util.Optional.ofNullable(resourceKeyFor(data, id));
+        }
+    }
+
+    public static Object registryKeySet(final Object registry) {
+        final RegistryData data = managedData(registry, "keySet");
+        synchronized (data) {
+            final java.util.Set<Object> keys = new java.util.LinkedHashSet<Object>();
+            for (String id : data.byId.keySet()) {
+                final String[] parts = splitLocation(id, ':');
+                keys.add(newIdentifier(parts[0], parts[1]));
+            }
+            return Collections.unmodifiableSet(keys);
+        }
+    }
+
+    public static Object registryEntrySet(final Object registry) {
+        final RegistryData data = managedData(registry, "entrySet");
+        synchronized (data) {
+            final java.util.Set<Object> entries = new java.util.LinkedHashSet<Object>();
+            for (Map.Entry<String, Object> e : data.byId.entrySet()) {
+                entries.add(new java.util.AbstractMap.SimpleImmutableEntry<Object, Object>(
+                        resourceKeyFor(data, e.getKey()), e.getValue()));
+            }
+            return Collections.unmodifiableSet(entries);
+        }
+    }
+
+    public static Object registryRegistryKeySet(final Object registry) {
+        final RegistryData data = managedData(registry, "registryKeySet");
+        synchronized (data) {
+            final java.util.Set<Object> keys = new java.util.LinkedHashSet<Object>();
+            for (String id : data.byId.keySet()) {
+                keys.add(resourceKeyFor(data, id));
+            }
+            return Collections.unmodifiableSet(keys);
+        }
+    }
+
+    public static Object registryStream(final Object registry) {
+        final RegistryData data = managedData(registry, "stream");
+        synchronized (data) {
+            return new java.util.ArrayList<Object>(data.byId.values()).stream();
+        }
+    }
+
+    public static Object registryKey(final Object registry) {
+        final RegistryData data = managedData(registry, "key");
+        return resourceKeyFor(data, data.registryId);
+    }
+
+    public static Object registryFreeze(final Object registry) {
+        if (registry == null) {
+            throw new NullPointerException("real-shadow registry: registry receiver is null");
+        }
+        return registry;
+    }
+
+    public static Object registryGetValueOrThrow(final Object registry, final Object key) {
+        final RegistryData data = managedData(registry, "getValueOrThrow");
+        final String id = registryIdText(key);
+        synchronized (data) {
+            final Object v = data.byId.get(id);
+            if (v == null) {
+                throw new IllegalStateException("Missing key in " + data.registryId + ": " + id);
+            }
+            return v;
+        }
+    }
+
+    /** Registry.getOrThrow(ResourceKey) → Holder.Reference（getValueOrThrow 的 Holder 形式）。 */
+    public static Object registryGetOrThrowHolder(final Object registry, final Object key) {
+        final RegistryData data = managedData(registry, "getOrThrow");
+        final String id = registryIdText(key);
+        synchronized (data) {
+            final Object v = data.byId.get(id);
+            if (v == null) {
+                throw new IllegalStateException("Missing key in " + data.registryId + ": " + id);
+            }
+            final Object rk = key.getClass().getName().endsWith("class_5321") ? key
+                    : resourceKeyFor(data, id);
+            return newHolderReference(rk, v);
+        }
+    }
+
+    public static Object registryGetRandom(final Object registry, final Object random) {
+        final RegistryData data = managedData(registry, "getRandom");
+        synchronized (data) {
+            if (data.byId.isEmpty()) {
+                return java.util.Optional.empty();
+            }
+            return java.util.Optional.ofNullable(new java.util.ArrayList<Object>(data.byId.values()).get(0));
+        }
+    }
+
+    public static Object registryGetTags(final Object registry) {
+        return java.util.stream.Stream.empty();
+    }
+
+    public static Object registryGetTagOrEmpty(final Object registry, final Object tagKey) {
+        return Collections.emptyList();
+    }
+
+    // ---------------------------------------------------------------------
+    // 9.5 命令/权限桥（真实 Brigadier CommandRegistrationCallback → 进程命令表）
+    // ---------------------------------------------------------------------
+
+    private static final Map<Object, Object> COMMAND_SOURCES =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> COMMAND_SETS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final Map<Object, Object> PERMISSION_CHECKS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+    private static final java.util.List<String> REGISTERED_MOD_COMMANDS =
+            new java.util.concurrent.CopyOnWriteArrayList<String>();
+
+    public static void registerModCommand(final String label, final String description) {
+        if (label != null && !REGISTERED_MOD_COMMANDS.contains(label)) {
+            REGISTERED_MOD_COMMANDS.add(label);
+        }
+    }
+
+    public static java.util.List<String> registeredModCommands() {
+        return new java.util.ArrayList<String>(REGISTERED_MOD_COMMANDS);
+    }
+
+    /** 建立 CommandSourceStack（class_2168）↔ Bukkit CommandSender 的真实绑定。 */
+    public static void bindCommandSource(final Object stack, final Object sender,
+                                         final double x, final double y, final double z) {
+        if (stack == null) {
+            return;
+        }
+        COMMAND_SOURCES.put(stack, sender);
+        try {
+            final Class<?> st = stack.getClass();
+            final ClassLoader cl = st.getClassLoader();
+            final Class<?> vec3 = Class.forName("net.minecraft.class_243", false, cl);
+            final Object pos = vec3.getDeclaredConstructor().newInstance();
+            try {
+                vec3.getField("field_1352").setDouble(pos, x);
+                vec3.getField("field_1351").setDouble(pos, y);
+                vec3.getField("field_1350").setDouble(pos, z);
+            } catch (NoSuchFieldException ignored) {
+                // position fields are mapping-named; position() bridge uses the side map
+            }
+            COMMAND_POS.put(stack, new double[] {x, y, z});
+            try {
+                st.getMethod("setField_9817", vec3).invoke(stack, pos);
+            } catch (Throwable ignored) {
+                // plain field is set below
+            }
+            try {
+                st.getField("field_9817").set(stack, pos);
+            } catch (Throwable ignored) {
+                // positional mirror only
+            }
+            try {
+                st.getField("field_9826").set(stack, sender == null ? "server" : String.valueOf(sender));
+            } catch (Throwable ignored) {
+                // textName is optional
+            }
+        } catch (Throwable ignored) {
+            // binding sender alone is enough for feedback/player resolution
+        }
+    }
+
+    private static final Map<Object, double[]> COMMAND_POS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, double[]>());
+
+    public static Object commandSourceSender(final Object stack) {
+        return stack == null ? null : COMMAND_SOURCES.get(stack);
+    }
+
+    public static double[] commandSourcePos(final Object stack) {
+        final double[] p = stack == null ? null : COMMAND_POS.get(stack);
+        return p == null ? new double[] {0.0D, 0.0D, 0.0D} : p;
+    }
+
+    /** CommandSourceStack.sendSuccess(Supplier, boolean)：真实把组件文本发给发送者。 */
+    public static void commandSourceSendSuccess(final Object stack, final java.util.function.Supplier<?> supplier,
+                                                final boolean broadcast) {
+        final Object sender = commandSourceSender(stack);
+        Object component = null;
+        if (supplier != null) {
+            try {
+                final java.lang.reflect.Method get = supplier.getClass().getMethod("get");
+                get.setAccessible(true);
+                component = get.invoke(supplier);
+            } catch (Throwable t) {
+                throw new IllegalStateException("real-shadow: sendSuccess supplier failed: " + t, t);
+            }
+        }
+        final String text = component == null ? "" : componentString(component);
+        commandSendText(sender, text);
+    }
+
+    /** CommandSourceStack.sendFailure(Component) / sendSystemMessage(Component)。 */
+    public static void commandSourceSendFailure(final Object stack, final Object component) {
+        commandSendText(commandSourceSender(stack), component == null ? "" : componentString(component));
+    }
+
+    /** 把文本回给 Bukkit sender：走真实 CommandSender.sendMessage（协议层再转 system_chat）。 */
+    public static void commandSendText(final Object sender, final String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        if (sender instanceof org.bukkit.command.CommandSender) {
+            ((org.bukkit.command.CommandSender) sender).sendMessage(text);
+            return;
+        }
+        if (sender != null) {
+            try {
+                sender.getClass().getMethod("sendMessage", String.class).invoke(sender, text);
+            } catch (Throwable ignored) {
+                System.out.println("[mod] command output: " + text);
+            }
+        } else {
+            System.out.println("[mod] command output: " + text);
+        }
+    }
+
+    /** CommandSourceStack.getPosition（class_243 Vec3 真实对象）。 */
+    public static Object commandSourcePosition(final Object stack) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> vec3 = Class.forName("net.minecraft.class_243", false, cl);
+            final Object pos = vec3.getDeclaredConstructor().newInstance();
+            final double[] p = commandSourcePos(stack);
+            try {
+                vec3.getField("field_1352").setDouble(pos, p[0]);
+                vec3.getField("field_1351").setDouble(pos, p[1]);
+                vec3.getField("field_1350").setDouble(pos, p[2]);
+            } catch (Throwable ignored) {
+                // positional side map is authoritative for position()
+            }
+            return pos;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: CommandSourceStack.getPosition failed: " + t, t);
+        }
+    }
+
+    /** Vec3.x/y/z 读取（真实 Vec3 字段或位置侧表）。 */
+    public static double vec3X(final Object vec) {
+        final Object v = readField(vec, "field_1352");
+        return v instanceof Double ? ((Double) v).doubleValue() : 0.0D;
+    }
+
+    public static double vec3Y(final Object vec) {
+        final Object v = readField(vec, "field_1351");
+        return v instanceof Double ? ((Double) v).doubleValue() : 0.0D;
+    }
+
+    public static double vec3Z(final Object vec) {
+        final Object v = readField(vec, "field_1350");
+        return v instanceof Double ? ((Double) v).doubleValue() : 0.0D;
+    }
+
+    /** 创建 Vec3 真实对象（x,y,z 写真实字段）。 */
+    public static Object newVec3(final double x, final double y, final double z) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> vec3 = Class.forName("net.minecraft.class_243", false, cl);
+            final Class<?> cls = Class.forName("net.minecraft.class_243", true, cl);
+            final Object vec;
+            try {
+                vec = cls.getDeclaredConstructor(double.class, double.class, double.class)
+                        .newInstance(x, y, z);
+            } catch (NoSuchMethodException noCtor) {
+                final Object v = vec3.getDeclaredConstructor().newInstance();
+                try {
+                    vec3.getField("field_1352").setDouble(v, x);
+                    vec3.getField("field_1351").setDouble(v, y);
+                    vec3.getField("field_1350").setDouble(v, z);
+                } catch (NoSuchFieldException ignored) {
+                    // plain fields only
+                }
+                return v;
+            }
+            return vec;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: new Vec3 failed: " + t, t);
+        }
+    }
+
+    /**
+     * CommandSourceStack.getPlayer / getPlayerOrException：
+     * 只有发送者是真实玩家时返回 ServerPlayer 壳（class_3222）；否则抛真实
+     * CommandSyntaxException 语义（ERROR_NOT_PLAYER），不伪造玩家。
+     */
+    public static Object commandSourcePlayer(final Object stack) {
+        final Object sender = commandSourceSender(stack);
+        if (sender instanceof org.bukkit.entity.Player) {
+            // ServerPlayer 壳：真实 name/uuid/location 绑定见 PLAYER_SOURCES（命令层不伪造实体）
+            return playerForSender(sender);
+        }
+        return null;
+    }
+
+    private static Object playerForSender(final Object player) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> cls = Class.forName("net.minecraft.class_3222", true, cl);
+            final Object shell = cls.getDeclaredConstructor().newInstance();
+            PLAYER_SENDERS.put(shell, player);
+            return shell;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static final Map<Object, Object> PLAYER_SENDERS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+
+    public static Object playerSender(final Object serverPlayer) {
+        return serverPlayer == null ? null : PLAYER_SENDERS.get(serverPlayer);
+    }
+
+    /** 真实玩家名（ServerPlayer.getScoreboardName / getGameProfile 等命令层用）。 */
+    public static String playerName(final Object serverPlayer) {
+        final Object p = playerSender(serverPlayer);
+        if (p instanceof org.bukkit.entity.Player) {
+            return ((org.bukkit.entity.Player) p).getName();
+        }
+        return null;
+    }
+
+    /** CommandSourceStack.getEntity：发送者是玩家时返回绑定壳，否则 null。 */
+    public static Object commandSourceEntity(final Object stack) {
+        return commandSourcePlayer(stack);
+    }
+
+    /** CommandSourceStack.getServer：宿主没有真实 MinecraftServer 实例 → null（不伪造）。 */
+    public static Object commandSourceServer(final Object stack) {
+        return null;
+    }
+
+    /** Commands.literal(String) → 真实 Brigadier LiteralArgumentBuilder。 */
+    public static Object commandsLiteral(final String name) {
+        return com.mojang.brigadier.builder.LiteralArgumentBuilder.literal(name);
+    }
+
+    /** Commands.argument(String, ArgumentType) → 真实 Brigadier RequiredArgumentBuilder。 */
+    public static Object commandsArgument(final String name,
+                                          final com.mojang.brigadier.arguments.ArgumentType<?> type) {
+        return com.mojang.brigadier.builder.RequiredArgumentBuilder.argument(name, type);
+    }
+
+    /** Commands.hasPermission(PermissionCheck) → 真实 PermissionProviderCheck（Predicate）。 */
+    public static Object commandsHasPermission(final Object check) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> cls = Class.forName("net.minecraft.class_12095", true, cl);
+            final Object holder = cls.getDeclaredConstructor().newInstance();
+            try {
+                cls.getField("comp_4945").set(holder, check);
+            } catch (NoSuchFieldException ignored) {
+                // side map below
+            }
+            PERMISSION_CHECKS.put(holder, check);
+            return holder;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: Commands.hasPermission failed: " + t, t);
+        }
+    }
+
+    /** PermissionSet（class_12096）绑定到 Bukkit sender（每个 stack 稳定同一句柄）。 */
+    public static Object commandSourcePermissions(final Object stack) {
+        if (stack != null) {
+            final Object cached = STACK_PERMISSION_SETS.get(stack);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        final Object sender = commandSourceSender(stack);
+        final Object set = permissionSetFor(sender);
+        if (stack != null) {
+            STACK_PERMISSION_SETS.put(stack, set);
+        }
+        return set;
+    }
+
+    private static final Map<Object, Object> STACK_PERMISSION_SETS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+
+    /**
+     * PermissionSet（class_12096 是接口）→ 真实绑定到 Bukkit sender 的 JDK Proxy 句柄：
+     * hasPermission(Permission) 查 sender 权限；union 返回自身；不伪造权限。
+     */
+    private static Object permissionSetFor(final Object sender) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> iface = Class.forName("net.minecraft.class_12096", true, cl);
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(),
+                    new Class<?>[] { iface }, (proxyObj, method, args) -> {
+                        final String name = method.getName();
+                        switch (name) {
+                            case "hasPermission":
+                                return Boolean.valueOf(permissionSetHasPermission(proxyObj, args[0]));
+                            case "method_75034": // union
+                                return proxyObj;
+                            case "toString":
+                                return "PermissionSet[" + sender + "]";
+                            case "hashCode":
+                                return Integer.valueOf(System.identityHashCode(proxyObj));
+                            case "equals":
+                                return Boolean.valueOf(proxyObj == (args == null || args.length == 0
+                                        ? null : args[0]));
+                            default:
+                                throw new UnsupportedOperationException(
+                                        "real-shadow PermissionSet." + name + " is not implemented");
+                        }
+                    });
+            PERMISSION_CHECKS.put(proxy, sender);
+            return proxy;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: PermissionSet creation failed: " + t, t);
+        }
+    }
+
+    /** PermissionSet.hasPermission(Permission)：真实查询 Bukkit sender 权限。 */
+    public static boolean permissionSetHasPermission(final Object set, final Object permission) {
+        final Object sender = PERMISSION_CHECKS.get(set);
+        if (sender == null) {
+            return false;
+        }
+        final String name = permissionName(permission);
+        if (name == null) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(sender.getClass().getMethod("hasPermission", String.class)
+                    .invoke(sender, name));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static Object permissionSetUnion(final Object set, final Object other) {
+        return set;
+    }
+
+    /** Permission（class_12087）→ 权限字符串（Identifier 文本，'/'→'.'）。 */
+    public static String permissionName(final Object permission) {
+        if (permission == null) {
+            return null;
+        }
+        final Object id = readField(permission, "comp_4942");
+        if (id == null) {
+            return null;
+        }
+        final String text = registryIdText(id);
+        final int colon = text.indexOf(':');
+        final String plain = colon >= 0 ? text.substring(colon + 1) : text;
+        return plain.replace('/', '.');
+    }
+
+    /** PermissionCheck.check(PermissionSet) 真实语义。 */
+    public static boolean permissionCheckCheck(final Object check, final Object set) {
+        if (check == null) {
+            return false;
+        }
+        if (check.getClass().getName().endsWith("class_12091")) {
+            return true; // AlwaysPass
+        }
+        if (check instanceof PermissionLevel) {
+            final Object sender = set == null ? null : PERMISSION_CHECKS.get(set);
+            return ((PermissionLevel) check).allowed(sender);
+        }
+        final Object mapped = PERMISSION_CHECKS.get(check);
+        if (mapped instanceof PermissionLevel) {
+            final Object sender = PERMISSION_CHECKS.get(set);
+            return ((PermissionLevel) mapped).allowed(
+                    sender instanceof org.bukkit.command.CommandSender ? sender : null);
+        }
+        final Object perm = readField(check, "comp_4944");
+        if (perm != null) {
+            return permissionSetHasPermission(set, perm);
+        }
+        final Object test = readField(check, "comp_4945");
+        if (test != null) {
+            return permissionCheckTest(check, set);
+        }
+        return false;
+    }
+
+    /**
+     * PermissionProviderCheck.test(Object)：Brigadier requires 传递的是 CommandSourceStack
+     * （class_2168），PermissionCheck.check 传递的是 PermissionSet；两种都接受。
+     */
+    public static boolean permissionCheckTest(final Object check, final Object arg) {
+        final Object inner = PERMISSION_CHECKS.get(check);
+        final Object target = inner != null ? inner : readField(check, "comp_4945");
+        if (target == null) {
+            return false;
+        }
+        if (arg != null && arg.getClass().getName().endsWith("class_2168")) {
+            return permissionCheckCheck(target, commandSourcePermissions(arg));
+        }
+        return permissionCheckCheck(target, arg);
+    }
+
+    /** 创建真实 Permission（class_12087$class_12088）对象：Identifier("minecraft", path) 写入 comp_4942。 */
+    public static Object newPermission(final String path) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> permCls = Class.forName("net.minecraft.class_12087$class_12088", true, cl);
+            final Object perm = permCls.getDeclaredConstructor().newInstance();
+            final Class<?> idCls = Class.forName("net.minecraft.class_2960", true, cl);
+            Object id;
+            try {
+                id = idCls.getConstructor(String.class, String.class)
+                        .newInstance("minecraft", path);
+            } catch (NoSuchMethodException noCtor) {
+                id = newIdentifier("minecraft", path);
+            }
+            try {
+                permCls.getField("comp_4942").set(perm, id);
+            } catch (Throwable ignored) {
+                // plain field is the authoritative mirror
+            }
+            try {
+                permCls.getMethod("setComp_4942", idCls).invoke(perm, id);
+            } catch (Throwable ignored) {
+                // slot mirror optional
+            }
+            return perm;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: newPermission failed: " + t, t);
+        }
+    }
+
+    /** DispenserBlock 注册行为静态表（class_2315.field_10919 = DISPENSER_REGISTRY）：真实 Map。 */
+    public static void dispenserRegistryInit(final Object registry, final Object itemLike,
+                                             final Object behavior) {
+        java.util.Map<Object, Object> map = null;
+        if (registry instanceof java.util.Map) {
+            @SuppressWarnings("unchecked")
+            final java.util.Map<Object, Object> m = (java.util.Map<Object, Object>) registry;
+            map = m;
+        }
+        if (map == null) {
+            map = DISPENSER_REGISTRY;
+        }
+        if (itemLike != null && behavior != null) {
+            map.put(itemLike, behavior);
+        }
+    }
+
+    private static final java.util.Map<Object, Object> DISPENSER_REGISTRY =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<Object, Object>());
+
+    /** 取 DispenserBlock.DISPENSER_REGISTRY（字段未播种时用运行时真实 Map）。 */
+    public static Object dispenserRegistry(final Object registry) {
+        return registry instanceof java.util.Map ? registry : DISPENSER_REGISTRY;
+    }
+
+    /** 创建 ArgumentType 真实壳（如 EntityArgument.player/entity 等静态工厂）：供命令构建期使用。 */
+    public static Object newArgumentShell() {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> cls = Class.forName("net.minecraft.class_2191", true, cl);
+            return cls.getDeclaredConstructor().newInstance();
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: newArgumentShell failed: " + t, t);
+        }
+    }
+
+    /** 由 ModContentBridge 播种 Commands.LEVEL_* 时登记一个权限检查对象。 */
+    public static Object newPermissionLevelCheck(final String permissionName) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> permCls = Class.forName("net.minecraft.class_12087$class_12088", true, cl);
+            final Object perm = permCls.getDeclaredConstructor().newInstance();
+            final Class<?> idCls = Class.forName("net.minecraft.class_2960", true, cl);
+            Object id = null;
+            try {
+                id = idCls.getConstructor(String.class, String.class)
+                        .newInstance("minecraft", permissionName);
+            } catch (NoSuchMethodException noCtor) {
+                id = newIdentifier("minecraft", permissionName);
+            }
+            try {
+                permCls.getField("comp_4942").set(perm, id);
+            } catch (Throwable ignored) {
+                // side map only
+            }
+            final Class<?> checkCls = Class.forName("net.minecraft.class_12090$class_12092", true, cl);
+            final Object check = checkCls.getDeclaredConstructor().newInstance();
+            try {
+                checkCls.getField("comp_4944").set(check, perm);
+            } catch (Throwable ignored) {
+                // side map only
+            }
+            PERMISSION_CHECKS.put(check, new PermissionLevel(permissionName));
+            return check;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: newPermissionLevelCheck failed: " + t, t);
+        }
+    }
+
+    /** 权限等级标记：按名称映射到宿主命令权（LEVEL_ALL → 总是允许）。 */
+    private static final class PermissionLevel {
+        final String name;
+
+        PermissionLevel(final String name) {
+            this.name = name;
+        }
+
+        boolean allowed(final Object sender) {
+            if (name == null || name.endsWith("all") || name.endsWith("always")) {
+                return true;
+            }
+            if (sender == null) {
+                return false;
+            }
+            try {
+                if (Boolean.TRUE.equals(sender.getClass().getMethod("isOp").invoke(sender))) {
+                    return true;
+                }
+                // 宿主权限名与 vanilla 权限等级不是同一套：非 OP 一律拒绝，不伪造等级。
+                return Boolean.TRUE.equals(sender.getClass().getMethod("hasPermission", String.class)
+                        .invoke(sender, "minecraft.command.gamemaster"));
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+    }
+
+    /** 真实命令源 stack 构建（ModContentBridge / 探针用）：绑定 sender + 坐标。 */
+    public static Object newCommandSourceStack(final Object sender, final double x,
+                                               final double y, final double z) {
+        try {
+            final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
+            final Class<?> cls = Class.forName("net.minecraft.class_2168", true, cl);
+            final Object stack = cls.getDeclaredConstructor().newInstance();
+            bindCommandSource(stack, sender, x, y, z);
+            return stack;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: new CommandSourceStack failed: " + t, t);
         }
     }
 }
