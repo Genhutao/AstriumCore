@@ -68,8 +68,28 @@ def receive(bot, start, packet, window=None):
 
 def check_recipes(bot, expected):
     r = receive(bot, 0, 0x83)
-    properties, count = r.varint(), r.varint()
-    assert (properties, count) == (0, len(expected)), (properties, count)
+    # RecipePropertySet uses an ordinary item list; only stonecutting uses a direct HolderSet.
+    properties = r.varint()
+    assert properties == 3, properties
+    actual = {}
+    for _ in range(properties):
+        size = r.varint()
+        assert 0 < size <= 64
+        key = r.body[r.off:r.off + size].decode('utf8')
+        r.off += size
+        assert key not in actual, key
+        n = r.varint()
+        assert 0 < n <= 12, (key, n)
+        actual[key] = [r.varint() for _ in range(n)]
+        assert len(set(actual[key])) == n, (key, actual[key])
+    kinds = ('axe boots chestplate helmet hoe horse_armor leggings nautilus_armor pickaxe shovel spear sword').split()
+    assert {key: set(values) for key, values in actual.items()} == {
+        'minecraft:smithing_template': {registry_id('netherite_upgrade_smithing_template')},
+        'minecraft:smithing_base': {registry_id('diamond_' + kind) for kind in kinds},
+        'minecraft:smithing_addition': {registry_id('netherite_ingot')},
+    }, actual
+    count = r.varint()
+    assert count == len(expected), count
     for i, row in enumerate(expected):
         direct, source, display = r.varint(), r.varint(), r.varint()
         output, amount = r.stack()

@@ -35,6 +35,7 @@
 #include "acceptor.h"      // P1-13：play_send_encoded_packet / play_slots_count
 #include "../bridge/threadpool.h" // 整域并行重建（仅在 tick 线程等待）
 #include "../world/stonecutting.h"
+#include "../world/smithing.h"
 #include "../world/worldsave.h"  // P0：方块变更 -> 脏区块登记（停服/World.save() 落盘）
 
 // ---------------------------------------------------------------------------
@@ -4579,7 +4580,17 @@ void append_play_open_window(WriteBuffer& out, std::int32_t window_id,
 void append_play_update_recipes(WriteBuffer& out) {
     const auto recipes = mc::stonecutting::recipes();
     WriteBuffer payload;
-    payload.append_varint(0);  // RecipePropertySet map：本宿主尚未发布其它菜单的属性集。
+    // RecipePropertySet 是普通物品列表，数量不加一；其后切石 Ingredient 才使用直接 HolderSet。
+    const auto append_property = [&payload](const char* key, int slot) {
+        const auto items = mc::smithing::ingredients(slot);
+        payload.append_string(key);
+        payload.append_varint(static_cast<std::int32_t>(items.size()));
+        for (const int item : items) payload.append_varint(item);
+    };
+    payload.append_varint(3);
+    append_property("minecraft:smithing_template", mc::smithing::kTemplate);
+    append_property("minecraft:smithing_base", mc::smithing::kBase);
+    append_property("minecraft:smithing_addition", mc::smithing::kAddition);
     payload.append_varint(static_cast<std::int32_t>(recipes.size()));
     for (const auto& recipe : recipes) {
         // 1.21.11 Ingredient = 直接 HolderSet（数量 + 1），SelectableRecipe 只传结果显示。
@@ -5163,6 +5174,8 @@ void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id) no
     if (play_slots_count() == 0) {
         return; // 无 PLAY 连接：连入队都不做（下次进服走整区块包）
     }
+    // 锻造台没有方块实体版本号，必须在合并/丢弃广播前记录曾被替换的窗口。
+    mc::smithing::observe_block_update(x, y, z, state_id);
     BlockUpdateRing& ring = block_update_ring();
     std::lock_guard<std::mutex> guard(ring.mutex);
     if (ring.count >= kBlockUpdatePendingMax) {

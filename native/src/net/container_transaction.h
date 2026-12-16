@@ -23,7 +23,7 @@ inline constexpr std::int32_t kCustomPickup = 0x400;
 inline constexpr std::int32_t kBindingCurse = 0x800;
 inline constexpr std::int32_t kUnreliableSlot = 0x1000;
 // The Java stack has an explicit patch, even if its effective components equal a prototype.
-// A click involving this row may change Java addresses only.
+// Java-only unless a verified lossless writer is installed for that menu.
 inline constexpr std::int32_t kHasRawPatch = 0x2000;
 
 inline constexpr std::int32_t kKeep = -1;
@@ -46,6 +46,8 @@ struct Options {
     bool (*is_fuel)(const void*, const container_slots::Stack&) noexcept = nullptr;
     bool allow_potion_payloads = false;  // Only when the caller can commit the validated potion payload.
     bool (*brewing_slot)(int slot, int item_id) noexcept = nullptr;
+    // 锻造台在 Java 背包锁内对单件装备做原始组件往返校验，不允许以原型替代。
+    bool smithing_payloads = false;
 };
 
 struct PreparedClick {
