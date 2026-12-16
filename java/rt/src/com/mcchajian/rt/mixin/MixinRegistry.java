@@ -115,6 +115,19 @@ public final class MixinRegistry implements Closeable {
             }
             throw e;
         }
+        if (TrackedDataWeaver.MIXIN.equals(mixinFqn)) {
+            if (!TrackedDataWeaver.supports(bytes)) {
+                notes.add("skipped " + mixinFqn + " (" + config.sourceEntry()
+                        + "): unrecognized tracked data mixin; cannot verify HEAD/TAIL handlers");
+                return;
+            }
+            MixinInfo info = new MixinInfo(mixinFqn, config.sourceEntry(), List.of(TrackedDataWeaver.TARGET),
+                    List.of(), List.of(), List.of());
+            applications.computeIfAbsent(TrackedDataWeaver.TARGET, key -> new ArrayList<>())
+                    .add(new MixinApplication(mixinFqn, TrackedDataWeaver.TARGET, info, bytes));
+            mixins.add(info);
+            return;
+        }
         if (FireBlockWeaver.MIXIN.equals(mixinFqn)) {
             if (!FireBlockWeaver.supports(bytes)) {
                 notes.add("skipped " + mixinFqn + " (" + config.sourceEntry()
@@ -355,6 +368,10 @@ public final class MixinRegistry implements Closeable {
             MixinApplication application = list.get(i);
             if (i > 0) {
                 sb.append(", ");
+            }
+            if (TrackedDataWeaver.MIXIN.equals(application.mixinFqn())) {
+                sb.append(application.mixinFqn()).append("(inline register HEAD, clinit TAIL)");
+                continue;
             }
             if (FireBlockWeaver.MIXIN.equals(application.mixinFqn())) {
                 sb.append(application.mixinFqn()).append("(inline FireBlockHooks, ctor, burn, spread)");

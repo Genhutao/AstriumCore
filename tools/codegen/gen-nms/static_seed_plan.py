@@ -50,9 +50,7 @@ TARGETS = {
     "net/minecraft/world/item/JukeboxSongs": ("holder_jukeboxsong", None),
     # Fabric command argument registry map (ArgumentTypeInfos.BY_CLASS)
     "net/minecraft/commands/synchronization/ArgumentTypeInfos": ("map", "Ljava/util/Map;"),
-    # EntityDataSerializers static serializers + CrudeIncrementalIntIdentityHashBiMap (Fabric
-    # tracked-data registry accessor reads them); DefaultAttributes SUPPLIERS map.
-    "net/minecraft/network/syncher/EntityDataSerializers": ("shell", None),
+    # EntityDataSerializers now populates its own ordered table in <clinit> (tracked_plan.py).
     "net/minecraft/world/entity/ai/attributes/DefaultAttributes": ("map", "Ljava/util/Map;"),
     # BuiltInRegistries.WRITABLE_REGISTRY (Fabric builtin registry accessor + mods register into it):
     # field type WritableRegistry (interface, official Ljz;) -> seeded with a real MappedRegistry shell.

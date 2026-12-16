@@ -680,8 +680,119 @@ public final class ShadowValuesProbe {
         }
     }
 
+    private static void identityMaps() {
+        var map = class_3513.method_37913(1);
+        var sparse = new String("equal");
+        var equal = new String("equal");
+        map.method_15230(sparse, 128);
+        require(map.method_10204() == 1 && map.method_10206(equal) == -1 && map.method_10206(sparse) == 128
+                && map.method_10200(127) == null && map.method_10200(128) == sparse, "sparse identity");
+        require(map.method_15225(equal) == 0 && map.method_39974(0) == equal && map.method_56158(sparse) == 128,
+                "first hole");
+        var ordered = new java.util.ArrayList<Object>();
+        ordered.add(equal);
+        for (int i = 1; i <= 512; ++i) {
+            Object item = i == 128 ? sparse : new String("equal");
+            if (i != 128) require(map.method_15225(item) == i, "contiguous ID after growth " + i);
+            ordered.add(item);
+        }
+        var copy = map.method_39940();
+        map.method_15229();
+        require(map.method_10204() == 0 && !map.iterator().hasNext() && !map.method_34904(equal)
+                && !map.method_34903(128) && map.method_10200(-1) == null && map.method_10200(100000) == null,
+                "clear both directions");
+        rejects(IllegalArgumentException.class, () -> map.method_56158(sparse));
+        rejects(IllegalArgumentException.class, () -> map.method_39974(0));
+        require(map.method_15225(sparse) == 0 && map.getField_15648() == 1 && map.getField_15649() == 1,
+                "reuse and slot sync");
+        var it = copy.iterator();
+        for (int i = 0; i < ordered.size(); ++i) {
+            Object item = ordered.get(i);
+            require(it.next() == item && copy.method_10200(i) == item && copy.method_10206(item) == i,
+                    "copy order/identity " + i);
+        }
+        require(!it.hasNext() && copy.method_10204() == 513 && copy.getField_15647() != map.getField_15647(),
+                "independent indexes");
+    }
+
+    private static void trackedWire(ByteBuf b, int id, Object value, String hex) {
+        var codec = class_2943.method_12721(id).codec();
+        codec.encode(b.clear(), value);
+        require(io.netty.buffer.ByteBufUtil.hexDump(b).equals(hex), "wire bytes " + id + ": " + io.netty.buffer.ByteBufUtil.hexDump(b));
+        Object restored = codec.decode(b);
+        require(value.equals(restored) && !b.isReadable(), "wire restore " + id);
+    }
+
+    private static void trackedData() {
+        int[] fields = {13319,13327,39965,13320,13326,13317,13325,13322,13323,13316,13324,13315,13321,
+            55584,13312,42236,13314,49774,17207,17910,18238,38826,56413,49713,57073,38827,55583,
+            56523,64257,38825,39017,42543,47707,61080,61079,42237,42235,63001,64258};
+        require(class_2943.field_13328.method_10204() == fields.length && class_2943.method_12721(-1) == null
+                && class_2943.method_12721(fields.length) == null, "vanilla serializer count");
+        try {
+            for (int id = 0; id < fields.length; ++id) {
+                var serializer = class_2943.method_12721(id);
+                require(serializer != null && class_2943.method_12719(serializer) == id && serializer.codec() != null
+                        && class_2943.class.getField("field_" + fields[id]).get(null) == serializer
+                        && class_2943.class.getMethod("getField_" + fields[id]).invoke(null) == serializer, "registration " + id);
+            }
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+        var stack = new class_1799(new class_1792(), 4);
+        var copy = (class_1799)class_2943.field_13322.method_12714(stack);
+        copy.method_7939(1);
+        require(stack.method_7947() == 4 && copy.method_7947() == 1 && stack.method_7909() == copy.method_7909(), "metadata item copy");
+        var key = class_1642.field_7425;
+        require(class_1297.field_5990.comp_2327() == 0 && class_1297.field_6032.comp_2327() == 1
+                && class_1297.field_18064.comp_2327() == 6 && class_1297.field_27858.comp_2327() == 7
+                && class_1309.field_6257.comp_2327() == 8 && class_1309.field_6247.comp_2327() == 9
+                && class_1309.field_18073.comp_2327() == 14 && class_1308.field_6193.comp_2327() == 15
+                && class_1642.field_7434.comp_2327() == 16 && class_1642.field_7427.comp_2327() == 17
+                && key.comp_2327() == 18, "villager inheritance");
+        require(key.getComp_2327() == key.comp_2327() && key.getComp_2328() == key.comp_2328()
+                && key.equals(class_2943.field_13327.method_12717(18)) && key.hashCode() == 18
+                && key.toString().equals("<entity data: 18>"), "accessor id equality");
+        class Parent {} class A extends Parent {} class B extends Parent {}
+        class Limit {}
+        var ints = class_2943.field_13327;
+        require(class_2945.method_12791(Parent.class, ints).comp_2327() == 0
+                && class_2945.method_12791(A.class, ints).comp_2327() == 1
+                && class_2945.method_12791(A.class, ints).comp_2327() == 2
+                && class_2945.method_12791(B.class, ints).comp_2327() == 1, "siblings do not share counters");
+        for (int i = 0; i <= 254; ++i) require(class_2945.method_12791(Limit.class, ints).comp_2327() == i, "tracked id " + i);
+        rejects(IllegalArgumentException.class, () -> class_2945.method_12791(Limit.class, ints));
+        ByteBuf b = Unpooled.directBuffer();
+        try {
+            trackedWire(b, 0, (byte)-2, "fe"); trackedWire(b, 1, -1, "ffffffff0f");
+            trackedWire(b, 2, Long.MIN_VALUE, "80808080808080808001"); trackedWire(b, 3, 1.25F, "3fa00000");
+            trackedWire(b, 4, "火a", "04e781ab61"); trackedWire(b, 8, true, "01");
+            trackedWire(b, 9, new class_2379(450, -405, Float.NaN), "42b40000c234000000000000");
+            trackedWire(b, 10, new class_2338(-1, -64, -1), "ffffffffffffffc0");
+            trackedWire(b, 11, Optional.empty(), "00");
+            trackedWire(b, 11, Optional.of(new class_2338(1, 2, 3)), "010000004000003002");
+            trackedWire(b, 12, class_2350.values()[4], "04");
+            trackedWire(b, 19, java.util.OptionalInt.empty(), "00"); trackedWire(b, 19, java.util.OptionalInt.of(127), "8001");
+            trackedWire(b, 20, class_4050.values()[17], "11");
+            trackedWire(b, 35, new org.joml.Vector3f(1,2,3), "3f8000004000000040400000");
+            trackedWire(b, 36, new org.joml.Quaternionf(), "0000000000000000000000003f800000");
+            trackedWire(b, 38, class_1306.values()[1], "01");
+            require(class_2943.field_13321.codec().decode(b.clear().writeByte(8)) == class_2350.values()[2]
+                    && class_2943.field_18238.codec().decode(b.clear().writeByte(77)) == class_4050.values()[0], "enum fallback");
+            rejects(io.netty.handler.codec.EncoderException.class, () -> class_2943.field_13326.codec().encode(b.clear(), "x".repeat(32768)));
+            rejects(io.netty.handler.codec.DecoderException.class, () -> class_2943.field_13326.codec().decode(b.clear().writeByte(9)));
+            rejects(UnsupportedOperationException.class, () -> class_2943.field_13322.codec().encode(b.clear(), stack));
+            require(b.writerIndex() == 0, "no fabricated payload");
+            var plus = ints.codec().method_56432(x -> 1 + (int)x, x -> (int)x - 1);
+            plus.encode(b.clear(), 301);
+            require(io.netty.buffer.ByteBufUtil.hexDump(b).equals("ac02") && plus.decode(b).equals(301), "mapped codec");
+            var constant = class_9139.method_56431("alpha");
+            rejects(IllegalStateException.class, () -> constant.encode(b.clear(), "beta"));
+            require(constant.decode(b).equals("alpha") && constant.method_56430() == constant && !b.isReadable(), "unit codec");
+        } finally { b.release(); }
+    }
+
     public static void check() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
         uuid(); vanillaValues(); interactions(); vibrations(); stacks(); trades(); farming(); dispenser();
+        identityMaps(); trackedData();
         network(); properties(); records(); placement(); loot(); blockTypes(); registration();
         System.out.println("[shadow-values] PASS checks=" + checked);
     }

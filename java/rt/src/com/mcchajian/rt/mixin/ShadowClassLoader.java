@@ -55,6 +55,23 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     private volatile Boolean realIntermediaryTree;
     private volatile Map<String, Class<?>> fireTypes = Map.of();
     private volatile RegistryEventBridge registryHooks;
+    private volatile ClassLoader trackedMods;
+    private Class<?> trackedLoaderApi;
+
+    public boolean needsTrackedHooks() {
+        return realIntermediaryTree() && source.has("net/minecraft/ShadowTrackedData")
+                && registry.applicationsFor(TrackedDataWeaver.TARGET).stream()
+                .anyMatch(app -> TrackedDataWeaver.MIXIN.equals(app.mixinFqn()));
+    }
+
+    public void bindTrackedHooks(ClassLoader mods) throws ClassNotFoundException {
+        if (!needsTrackedHooks() || trackedMods != null || findLoadedClass("net.minecraft.class_2943") != null) {
+            throw new MixinException("unexpected or late tracked data binding");
+        }
+        // 只能记住加载器。此刻 @Accessor 尚未应用，提前定义 Impl 会永久保留原版断言桩。
+        trackedLoaderApi = Class.forName("net.fabricmc.loader.api.FabricLoader", false, mods);
+        trackedMods = mods;
+    }
 
     public boolean needsRegistryHooks() {
         return realIntermediaryTree() && registry.applicationsFor("net/minecraft/class_2370").stream()
@@ -163,6 +180,15 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         String internalName = name.replace('.', '/');
         if (!source.has(internalName)) {
             Class<?> fabric = fireTypes.get(name);
+            ClassLoader mods = trackedMods;
+            if (mods != null && "net.fabricmc.loader.api.FabricLoader".equals(name)) {
+                fabric = trackedLoaderApi;
+            } else if (mods != null && TrackedDataWeaver.IMPL.equals(name)) {
+                fabric = Class.forName(name, false, mods);
+                if (fabric.getClassLoader() != mods) {
+                    throw new MixinException("expected real Fabric tracked data registry");
+                }
+            }
             // Only the two types in the woven descriptors are visible from the parent.
             RegistryEventBridge hooks = registryHooks;
             if (hooks != null) {
@@ -246,6 +272,12 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             bytes = FireBlockWeaver.retainStateOwner(bytes);
         }
         List<MixinApplication> applications = registry.applicationsFor(internalName);
+        if (TrackedDataWeaver.TARGET.equals(internalName) && trackedMods == null
+                && applications.stream().anyMatch(app -> TrackedDataWeaver.MIXIN.equals(app.mixinFqn()))) {
+            // 老树在 defineClass 之后才注入空表，不能把它当作原版快照交给 Fabric。
+            transformationLog.add("skipped " + TrackedDataWeaver.MIXIN + ": missing ordered bootstrap or module");
+            applications = applications.stream().filter(app -> !TrackedDataWeaver.MIXIN.equals(app.mixinFqn())).toList();
+        }
         if (!applications.isEmpty()) {
             if (!inProgress.add(internalName)) {
                 throw new ClassNotFoundException("recursive shadow transformation of " + name

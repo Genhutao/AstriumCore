@@ -3247,7 +3247,12 @@ public final class ShadowGenerator {
             sb.append(pad).append("    public ").append(simple).append("() {\n");
             sb.append(pad).append("        super(").append(instanceBytes)
                     .append(parentIntReal ? ", true" : "").append(");\n");
-            if ("net/minecraft/class_176$class_177".equals(targetName)
+            if ("net/minecraft/class_3513".equals(targetName)) {
+                sb.append(pad).append("        ShadowIds.init(this, 16);\n");
+            } else if ("net/minecraft/class_9227".equals(targetName)) {
+                sb.append(pad).append("        setField_49053(this.field_49053 = new it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<>());\n");
+                sb.append(pad).append("        this.field_49053.defaultReturnValue(-1);\n");
+            } else if ("net/minecraft/class_176$class_177".equals(targetName)
                     && "net/minecraft/util/context/ContextKeySet$Builder".equals(c.canonicalName)) {
                 sb.append(pad).append("        setField_1218(this.field_1218 = com.google.common.collect.Sets.newIdentityHashSet());\n");
                 sb.append(pad).append("        setField_1217(this.field_1217 = com.google.common.collect.Sets.newIdentityHashSet());\n");
@@ -3335,6 +3340,16 @@ public final class ShadowGenerator {
                     // These constructors derive fields and validate values, not just store arguments.
                     switch (targetName) {
                         case "net/minecraft/class_3965" -> sb.append(pad).append("        setField_1329(this.field_1329 = arg1);\n");
+                        case "net/minecraft/class_3513" -> {
+                            if (spec.paramTypes.length == 1) sb.append(pad).append("        ShadowIds.init(this, arg0);\n");
+                        }
+                        case "net/minecraft/class_2379" -> {
+                            for (int i = 0; i < 3; ++i) {
+                                String name = Integer.toString(3776 + i);
+                                sb.append(pad).append("        setComp_").append(name).append("(this.comp_").append(name)
+                                        .append(" = Float.isFinite(arg").append(i).append(") ? arg").append(i).append(" % 360.0F : 0.0F);\n");
+                            }
+                        }
                         case "net/minecraft/class_2965" -> {
                             sb.append(pad).append("        if (!(arg0 instanceof class_9463 item)) throw new IllegalArgumentException(\"Expected ProjectileItem\");\n");
                             sb.append(pad).append("        setField_50243(this.field_50243 = item);\n");
@@ -3556,6 +3571,12 @@ public final class ShadowGenerator {
                 }
             }
             final String codecInit = switch (targetName + "." + fname) {
+                case "net/minecraft/class_2359.field_34829", "net/minecraft/class_3513.field_29828",
+                     "net/minecraft/class_9227.field_49052" -> "-1";
+                case "net/minecraft/class_3513.field_29829" -> "0.8F";
+                case "net/minecraft/class_2945.field_33378" -> "254";
+                case "net/minecraft/class_2943.field_48265", "net/minecraft/class_2943.field_48266" -> null;
+                case "net/minecraft/class_2379.field_48452" -> "net.minecraft.class_2943.field_13316.codec()";
                 case "net/minecraft/class_5242.field_24318" -> "new com.mojang.brigadier.exceptions.SimpleCommandExceptionType(new com.mojang.brigadier.LiteralMessage(\"argument.uuid.invalid\"))";
                 case "net/minecraft/class_5242.field_24319" -> "java.util.Arrays.asList(\"dd12be42-52a9-4a91-a8a1-11c01849e498\")";
                 case "net/minecraft/class_5242.field_24320" -> "java.util.regex.Pattern.compile(\"^([-A-Fa-f0-9]+)\")";
@@ -3680,6 +3701,22 @@ public final class ShadowGenerator {
             if (!isInterface && !enumShell) {
                 emitFieldAccessors(set, c, f, ns, sb, pad + "    ", type, fname, stats, classAccessorPlan,
                         layout);
+            }
+        }
+
+        // Class initialization orders superclasses before their subclasses. Define only the
+        // accessors declared by this class; never eagerly seed every class on server startup.
+        if (emitHierarchy && "net/minecraft/class_2943".equals(targetName)) {
+            sb.append(pad).append("    static { ShadowTrackedData.serializers(); }\n");
+        } else if (emitHierarchy && "net/minecraft/class_2945".equals(targetName)) {
+            sb.append(pad).append("    static { setField_49021(field_49021 = new class_9227()); }\n");
+        } else if (emitHierarchy && targetName.startsWith("net/minecraft/class_") && !isInterface) {
+            for (FieldMapping f : c.fields) {
+                if (f.isStatic && "net.minecraft.class_2940".equals(set.fieldTypeText(f, ns))) {
+                    sb.append(pad).append("    static { ShadowTrackedData.bind_")
+                            .append(targetName.substring("net/minecraft/".length())).append("(); }\n");
+                    break;
+                }
             }
         }
 
@@ -4099,6 +4136,8 @@ public final class ShadowGenerator {
             implementsList.add("java.lang.Comparable<net.minecraft.class_2960>");
         } else if (emitHierarchy && (("net/minecraft/class_2378".equals(c.name(ns))
                 && "net/minecraft/core/Registry".equals(c.canonicalName))
+                || ("net/minecraft/class_3513".equals(c.name(ns))
+                && "net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap".equals(c.canonicalName))
                 || ("net/minecraft/class_9323".equals(c.name(ns))
                 && "net/minecraft/core/component/DataComponentMap".equals(c.canonicalName))
                 || ("net/minecraft/class_6885".equals(c.name(ns))
@@ -5747,6 +5786,7 @@ public final class ShadowGenerator {
         } else if ("net/minecraft/core/Vec3i".equals(cn) && field.startsWith("field_1117")) {
             setter = "setField_" + field.substring(6);
         } else if ("net/minecraft/world/item/SmithingTemplateItem".equals(cn)
+                || "net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap".equals(cn)
                 || "net/minecraft/util/context/ContextKey".equals(cn)
                 || "net/minecraft/core/MappedRegistry".equals(cn)
                 || "net/minecraft/core/HolderSet$Named".equals(cn)
@@ -5763,6 +5803,7 @@ public final class ShadowGenerator {
                 || "net/minecraft/world/level/storage/loot/functions/SequenceFunction".equals(cn)) {
             setter = field.startsWith("field_") ? "setField_" + field.substring(6) : null;
         } else if ("net/minecraft/core/dispenser/BlockSource".equals(cn)
+                || "net/minecraft/network/syncher/EntityDataAccessor".equals(cn)
                 || "net/minecraft/world/item/ProjectileItem$DispenseConfig".equals(cn)
                 || "net/minecraft/world/level/gameevent/GameEvent$Context".equals(cn)
                 || "net/minecraft/world/item/equipment/ArmorMaterial".equals(cn)

@@ -102,6 +102,10 @@ public final class MixinTransformer {
                         + " but the transformed class is " + classNode.name
                         + " (config target and shadow tree disagree; refusing to skip silently)");
             }
+            if (TrackedDataWeaver.MIXIN.equals(application.mixinFqn())) {
+                TrackedDataWeaver.apply(classNode, application.inlineSource);
+                continue;
+            }
             if (FireBlockWeaver.MIXIN.equals(application.mixinFqn())) {
                 FireBlockWeaver.apply(classNode);
                 continue;

@@ -1014,15 +1014,12 @@ net/minecraft/sounds/SoundEvent#equals:(Ljava/lang/Object;)Z	java_native	stmts:i
 # ============================================================================
 #  group: java_native: StreamCodec factories (real StreamCodec shadow object)
 # ============================================================================
-# Packet codecs in mods/fabric build codec chains via StreamCodec.of/ofMember/unit/
-# composite(...)/map/dispatch/recursive/apply/cast.  The shadow layer has no wire
-# codec implementation, so these return a real concrete StreamCodec shadow object
-# (class_10185._1 implements class_9139); arguments are NOT inspected and payload
-# encode/decode is NOT emulated.  This only lets registration/initializers build
-# codec objects (documented limitation).
+# of, ofMember, unit, cast, map and the single-field composite now delegate to
+# the supplied codecs. Remaining class_10185._1 entries are registration-only;
+# they do not provide wire payloads.
 net/minecraft/network/codec/StreamCodec#apply:(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
-net/minecraft/network/codec/StreamCodec#cast:()Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
-net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
+net/minecraft/network/codec/StreamCodec#cast:()Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:this
+net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:net.minecraft.ShadowEntityDataSerializer.mapped(arg0, arg2, arg1)
 net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Ljava/util/function/BiFunction;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
 net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lcom/mojang/datafixers/util/Function3;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
 net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lcom/mojang/datafixers/util/Function4;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
@@ -1035,12 +1032,12 @@ net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/
 net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lcom/mojang/datafixers/util/Function11;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
 net/minecraft/network/codec/StreamCodec#composite:(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;Lcom/mojang/datafixers/util/Function12;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
 net/minecraft/network/codec/StreamCodec#dispatch:(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
-net/minecraft/network/codec/StreamCodec#map:(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
+net/minecraft/network/codec/StreamCodec#map:(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:net.minecraft.ShadowEntityDataSerializer.mapped(this, arg0, arg1)
 net/minecraft/network/codec/StreamCodec#mapStream:(Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
-net/minecraft/network/codec/StreamCodec#of:(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
-net/minecraft/network/codec/StreamCodec#ofMember:(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
+net/minecraft/network/codec/StreamCodec#of:(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:net.minecraft.ShadowEntityDataSerializer.of(arg0, arg1)
+net/minecraft/network/codec/StreamCodec#ofMember:(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:net.minecraft.ShadowEntityDataSerializer.ofMember(arg0, arg1)
 net/minecraft/network/codec/StreamCodec#recursive:(Ljava/util/function/UnaryOperator;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
-net/minecraft/network/codec/StreamCodec#unit:(Ljava/lang/Object;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:new net.minecraft.class_10185._1()
+net/minecraft/network/codec/StreamCodec#unit:(Ljava/lang/Object;)Lnet/minecraft/network/codec/StreamCodec;	java_native	expr:net.minecraft.ShadowEntityDataSerializer.unit(arg0)
 # ============================================================================
 #  group: java_native: round3 packet/codec/tab/dimension/activity initializers
 # ============================================================================
@@ -1414,8 +1411,8 @@ net/minecraft/nbt/CompoundTag#contains:(Ljava/lang/String;)Z	java_native	stmts:r
 net/minecraft/nbt/CompoundTag#size:()I	java_native	stmts:return this.field_11515 == null ? 0 : this.field_11515.size();
 net/minecraft/nbt/CompoundTag#isEmpty:()Z	java_native	stmts:return this.field_11515 == null || this.field_11515.isEmpty();
 net/minecraft/nbt/CompoundTag#toString:()Ljava/lang/String;	java_native	stmts:return "CompoundTag" + (this.field_11515 == null ? "{}" : this.field_11515.toString());
-# SynchedEntityData.defineId(Class, serializer) -> real EntityDataAccessor shell bound to serializer.
-net/minecraft/network/syncher/SynchedEntityData#defineId:(Ljava/lang/Class;Lnet/minecraft/network/syncher/EntityDataSerializer;)Lnet/minecraft/network/syncher/EntityDataAccessor;	java_native	stmts:return new net.minecraft.class_2940(0, arg1);
+# Tracked data ID allocation follows the class hierarchy. 255 is the packet terminator.
+net/minecraft/network/syncher/SynchedEntityData#defineId:(Ljava/lang/Class;Lnet/minecraft/network/syncher/EntityDataSerializer;)Lnet/minecraft/network/syncher/EntityDataAccessor;	java_native	stmts:int id = net.minecraft.class_2945.field_49021.method_56941(arg0); if (id > 254) throw new IllegalArgumentException("Data value id is too big with " + id + "! (Max is 254)"); return arg1.method_12717(id);
 # PackType.getDirectory -> stable "data" placeholder (real per-pack-type directory strings not derived).
 net/minecraft/server/packs/PackType#getDirectory:()Ljava/lang/String;	java_native	expr:"data"
 # IntProvider.codec(min, max) -> Codec.INT placeholder (real IntProvider codec not built).
@@ -1494,13 +1491,11 @@ net/minecraft/world/level/block/state/properties/BlockSetType#register:(Lnet/min
 net/minecraft/core/Holder$Reference#key:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:this.field_36452
 
 # ============================================================================
-#  group: java_native: round4u crude identity map / entity data serializer shells
+#  group: java_native: identity map / entity data serializers
 # ============================================================================
-# CrudeIncrementalIntIdentityHashBiMap iterator/size/isEmpty -> empty views (Fabric tracked-data
-# registry iterates EntityDataSerializers.SERIALIZERS during init; entries not stored).
-net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#iterator:()Ljava/util/Iterator;	java_native	expr:java.util.Collections.emptyIterator()
-net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#size:()I	java_native	expr:0
-net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#isEmpty:()Z	java_native	expr:true
+# Fabric iterates the populated table by numeric ID before and after synchronized registry updates.
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#iterator:()Ljava/util/Iterator;	java_native	expr:com.google.common.collect.Iterators.filter(com.google.common.collect.Iterators.forArray(this.field_15647), com.google.common.base.Predicates.notNull())
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#size:()I	java_native	expr:this.field_15648
 
 # ============================================================================
 #  group: java_native: round4v writable registry register / time range
@@ -2123,3 +2118,48 @@ net/minecraft/world/level/block/ComposterBlock#getAnalogOutputSignal:(Lnet/minec
 net/minecraft/world/item/trading/ItemCost#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_9306 other && this.comp_2425 == other.comp_2425 && java.util.Objects.equals(this.comp_2424, other.comp_2424) && java.util.Objects.equals(this.comp_2426, other.comp_2426) && java.util.Objects.equals(this.comp_2427, other.comp_2427))
 net/minecraft/world/item/trading/ItemCost#hashCode:()I	java_native	expr:31 * (31 * (31 * java.util.Objects.hashCode(this.comp_2424) + this.comp_2425) + java.util.Objects.hashCode(this.comp_2426)) + java.util.Objects.hashCode(this.comp_2427)
 net/minecraft/world/item/trading/ItemCost#toString:()Ljava/lang/String;	java_native	expr:"ItemCost[item=" + this.comp_2424 + ", count=" + this.comp_2425 + ", components=" + this.comp_2426 + ", itemStack=" + this.comp_2427 + "]"
+
+# Ordered tracked entity data (1.21.11) and identity-indexed maps.
+net/minecraft/core/Vec3i#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_2382 v && this.method_10263() == v.method_10263() && this.method_10264() == v.method_10264() && this.method_10260() == v.method_10260())
+net/minecraft/core/Vec3i#hashCode:()I	java_native	expr:(this.method_10264() + this.method_10260() * 31) * 31 + this.method_10263()
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#clear:()V	java_native	stmts:net.minecraft.ShadowIds.clear(this);
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#byId:(I)Ljava/lang/Object;	java_native	expr:arg0 >= 0 && arg0 < this.field_15647.length ? this.field_15647[arg0] : null
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#getId:(Ljava/lang/Object;)I	java_native	expr:this.method_15222(this.method_15232(arg0, this.method_15228(arg0)))
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#addMapping:(Ljava/lang/Object;I)V	java_native	stmts:net.minecraft.ShadowIds.put(this, arg0, arg1);
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#copy:()Lnet/minecraft/util/CrudeIncrementalIntIdentityHashBiMap;	java_native	expr:new net.minecraft.class_3513(this.field_15651.clone(), this.field_15646.clone(), this.field_15647.clone(), this.field_15649, this.field_15648)
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#contains:(Ljava/lang/Object;)Z	java_native	expr:this.method_10206(arg0) != -1
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#indexOf:(Ljava/lang/Object;I)I	java_native	expr:net.minecraft.ShadowIds.indexOf(this.field_15651, arg0, arg1)
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#nextId:()I	java_native	expr:net.minecraft.ShadowIds.next(this)
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#create:(I)Lnet/minecraft/util/CrudeIncrementalIntIdentityHashBiMap;	java_native	expr:new net.minecraft.class_3513((int)(arg0 / 0.8F))
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#contains:(I)Z	java_native	expr:this.method_10200(arg0) != null
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#add:(Ljava/lang/Object;)I	java_native	stmts:int id = this.method_15226(); this.method_15230(arg0, id); return id;
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#getValue:(I)I	java_native	expr:arg0 == -1 ? -1 : this.field_15646[arg0]
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#hash:(Ljava/lang/Object;)I	java_native	expr:net.minecraft.ShadowIds.hash(arg0, this.field_15651.length)
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#grow:(I)V	java_native	stmts:net.minecraft.ShadowIds.grow(this, arg0);
+net/minecraft/util/CrudeIncrementalIntIdentityHashBiMap#findEmpty:(I)I	java_native	expr:net.minecraft.ShadowIds.empty(this.field_15651, arg0)
+net/minecraft/core/IdMap#byIdOrThrow:(I)Ljava/lang/Object;	java_native	stmts:Object value = this.method_10200(arg0); if (value == null) throw new IllegalArgumentException("No value with id " + arg0); return value;
+net/minecraft/core/IdMap#getIdOrThrow:(Ljava/lang/Object;)I	java_native	stmts:int id = this.method_10206(arg0); if (id == -1) throw new IllegalArgumentException("Unknown value: " + arg0); return id;
+net/minecraft/network/syncher/EntityDataSerializers#getSerializedId:(Lnet/minecraft/network/syncher/EntityDataSerializer;)I	java_native	expr:net.minecraft.class_2943.field_13328.method_10206(arg0)
+net/minecraft/network/syncher/EntityDataSerializers#registerSerializer:(Lnet/minecraft/network/syncher/EntityDataSerializer;)V	java_native	stmts:net.minecraft.class_2943.field_13328.method_15225(arg0);
+net/minecraft/network/syncher/EntityDataSerializers#getSerializer:(I)Lnet/minecraft/network/syncher/EntityDataSerializer;	java_native	expr:(net.minecraft.class_2941)net.minecraft.class_2943.field_13328.method_10200(arg0)
+net/minecraft/network/syncher/EntityDataSerializer#createAccessor:(I)Lnet/minecraft/network/syncher/EntityDataAccessor;	java_native	expr:new net.minecraft.class_2940(arg0, this)
+net/minecraft/network/syncher/EntityDataSerializer$ForValueType#copy:(Ljava/lang/Object;)Ljava/lang/Object;	java_native	expr:arg0
+net/minecraft/network/syncher/EntityDataAccessor#id:()I	java_native	expr:this.comp_2327
+net/minecraft/network/syncher/EntityDataAccessor#serializer:()Lnet/minecraft/network/syncher/EntityDataSerializer;	java_native	expr:this.comp_2328
+net/minecraft/network/syncher/EntityDataAccessor#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 != null && arg0.getClass() == this.getClass() && ((net.minecraft.class_2940)arg0).comp_2327 == this.comp_2327
+net/minecraft/network/syncher/EntityDataAccessor#hashCode:()I	java_native	expr:this.comp_2327
+net/minecraft/network/syncher/EntityDataAccessor#toString:()Ljava/lang/String;	java_native	expr:"<entity data: " + this.comp_2327 + ">"
+net/minecraft/util/ClassTreeIdRegistry#getLastIdFor:(Ljava/lang/Class;)I	java_native	expr:net.minecraft.ShadowIds.last(this, arg0)
+net/minecraft/util/ClassTreeIdRegistry#getCount:(Ljava/lang/Class;)I	java_native	expr:this.method_56939(arg0) + 1
+net/minecraft/util/ClassTreeIdRegistry#define:(Ljava/lang/Class;)I	java_native	expr:net.minecraft.ShadowIds.define(this, arg0)
+net/minecraft/core/Rotations#x:()F	java_native	expr:this.comp_3776
+net/minecraft/core/Rotations#y:()F	java_native	expr:this.comp_3777
+net/minecraft/core/Rotations#z:()F	java_native	expr:this.comp_3778
+net/minecraft/core/Rotations#equals:(Ljava/lang/Object;)Z	java_native	expr:arg0 instanceof net.minecraft.class_2379 r && Float.compare(this.comp_3776,r.comp_3776)==0 && Float.compare(this.comp_3777,r.comp_3777)==0 && Float.compare(this.comp_3778,r.comp_3778)==0
+net/minecraft/core/Rotations#hashCode:()I	java_native	expr:(Float.hashCode(this.comp_3776) * 31 + Float.hashCode(this.comp_3777)) * 31 + Float.hashCode(this.comp_3778)
+net/minecraft/core/Rotations#toString:()Ljava/lang/String;	java_native	expr:"Rotations[x=" + this.comp_3776 + ", y=" + this.comp_3777 + ", z=" + this.comp_3778 + "]"
+
+net/minecraft/network/VarLong#hasContinuationBit:(B)Z	java_native	expr:(arg0 & 128) != 0
+net/minecraft/network/VarLong#getByteSize:(J)I	java_native	stmts:int size = 1; while ((arg0 & ~127L) != 0) { ++size; arg0 >>>= 7; } return size;
+net/minecraft/network/VarLong#read:(Lio/netty/buffer/ByteBuf;)J	java_native	stmts:long value = 0L; for (int i = 0; ; ++i) { int b = arg0.readUnsignedByte(); if (i == 10) throw new RuntimeException("VarLong too big"); value |= (long)(b & 127) << (i * 7); if (b < 128) return value; }
+net/minecraft/network/VarLong#write:(Lio/netty/buffer/ByteBuf;J)Lio/netty/buffer/ByteBuf;	java_native	stmts:while ((arg1 & ~127L) != 0) { arg0.writeByte(((int)arg1 & 127) | 128); arg1 >>>= 7; } return arg0.writeByte((int)arg1);

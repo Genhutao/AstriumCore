@@ -1000,6 +1000,16 @@ public final class ModLoader {
                 }
             }
         }
+        if (binderInter != null && binderInter.shadowLoader().needsTrackedHooks()) {
+            propagateFailures();
+            if (!FAILURES.containsKey("fabric-object-builder-api-v1")) {
+                try {
+                    binderInter.shadowLoader().bindTrackedHooks(sharedLoader(shared, inter));
+                } catch (IOException | ClassNotFoundException e) {
+                    throw new ModException("Fabric tracked data binding failed: " + e, e);
+                }
+            }
+        }
         if (binderInter != null && binderInter.shadowLoader().needsFireHooks()) {
             propagateFailures();
             try {

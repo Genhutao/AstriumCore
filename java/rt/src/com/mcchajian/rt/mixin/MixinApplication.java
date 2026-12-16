@@ -13,7 +13,14 @@ public final class MixinApplication {
     private final String targetInternalName;
     private final MixinInfo info;
 
+    final byte[] inlineSource;
+
     MixinApplication(String mixinFqn, String targetInternalName, MixinInfo info) {
+        this(mixinFqn, targetInternalName, info, null);
+    }
+
+    MixinApplication(String mixinFqn, String targetInternalName, MixinInfo info, byte[] inlineSource) {
+        this.inlineSource = inlineSource;
         this.mixinFqn = mixinFqn;
         this.targetInternalName = targetInternalName;
         this.info = info;

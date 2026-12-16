@@ -19,6 +19,8 @@ PROBE = r'''
 package registrycheck;
 import net.minecraft.*;
 import net.fabricmc.fabric.api.event.Event;
+import net.fabricmc.fabric.api.object.builder.v1.entity.FabricTrackedDataRegistry;
+import net.fabricmc.fabric.impl.object.builder.FabricTrackedDataRegistryImpl;
 import net.fabricmc.fabric.api.event.registry.*;
 import net.fabricmc.fabric.api.screenhandler.v1.ExtendedScreenHandlerType;
 import net.fabricmc.fabric.impl.registry.sync.ListenableRegistry;
@@ -54,7 +56,56 @@ public class Probe {
         require(holder == r.method_40265(raw).orElseThrow() && ((class_6880)holder).comp_349() == value,
                 "holder for " + key);
     }
+    static void tracked() throws Exception {
+        var table = class_2943.field_13328;
+        require(table.method_10204() == 39 && table == class_2943.getField_13328()
+                && FabricTrackedDataRegistryImpl.hasStoredVanillaHandlers(), "no automatic vanilla snapshot");
+        var vanilla = new ArrayList<class_2941>();
+        table.iterator().forEachRemaining(v -> vanilla.add((class_2941)v));
+        require(vanilla.size() == 39 && vanilla.get(8) == class_2943.field_13323
+                && vanilla.get(14) == class_2943.field_13312 && vanilla.get(38) == class_2943.field_64258,
+                "misordered vanilla handlers");
+        var register = FabricTrackedDataRegistry.class.getMethod("register", class_2960.class, class_2941.class);
+        var get = FabricTrackedDataRegistry.class.getMethod("get", class_2960.class);
+        var getId = FabricTrackedDataRegistry.class.getMethod("getId", class_2941.class);
+        var external = class_2941.method_56031(new IntCodec());
+        var late = class_2941.method_56031(new IntCodec());
+        class_2943.method_12720(external);
+        require(class_2943.method_12719(external) == 39 && class_2943.method_12719(late) == -1, "raw registration");
+        for (var handler : List.of(vanilla.get(8), external)) {
+            try {
+                register.invoke(null, id("duplicate"), handler);
+                throw new AssertionError("accepted an existing handler");
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                require(e.getCause() instanceof IllegalArgumentException && e.getCause().getMessage().contains("previously added"),
+                        "wrong handler failure: " + e.getCause());
+            }
+        }
+        var codec = new IntCodec();
+        var first = class_2941.method_56031(codec);
+        var second = class_2941.method_56031(codec);
+        register.invoke(null, id("one"), first);
+        require(class_2943.method_12721(39) == first && class_2943.method_12719(external) == 40, "first reorder");
+        class_2943.method_12720(late);
+        register.invoke(null, id("two"), second);
+        require(get.invoke(null, id("one")) == first && get.invoke(null, id("two")) == second
+                && id("one").equals(getId.invoke(null, first)) && id("two").equals(getId.invoke(null, second))
+                && getId.invoke(null, late) == null && get.invoke(null, id("duplicate")) == null, "Fabric lookup");
+        var expected = new ArrayList<>(vanilla);
+        expected.addAll(List.of(first, second, external, late));
+        require(table.method_10204() == 43 && table == class_2943.field_13328, "table identity or size");
+        for (int i = 0; i < expected.size(); ++i) {
+            require(class_2943.method_12721(i) == expected.get(i) && class_2943.method_12719(expected.get(i)) == i,
+                    "bad remap at " + i);
+        }
+        var stream = class_2943.method_12721(40).codec();
+        ByteBuffer buf = ByteBuffer.allocate(4);
+        stream.encode(buf, -20000123);
+        require(stream == codec && stream.decode(buf.flip()).equals(-20000123) && !buf.hasRemaining(), "codec after remap");
+        System.out.println("[tracked-check] PASS vanilla=39 fabric=2 external=2 duplicate=refused codec=roundtrip");
+    }
     public static void check() throws Exception {
+        tracked();
         class_2378 menus = class_7923.field_41187;
         ClassLoader mods = Probe.class.getClassLoader(), shadows = class_2378.class.getClassLoader();
         Event<RegistryEntryAddedCallback<Object>> added = additions(menus);
@@ -175,7 +226,7 @@ def main():
     shutil.copy2(jar, mods)
     compile_only = []
     with zipfile.ZipFile(jar) as z:
-        for module in ('fabric-api-base', 'fabric-registry-sync-v0', 'fabric-screen-handler-api-v1'):
+        for module in ('fabric-api-base', 'fabric-registry-sync-v0', 'fabric-screen-handler-api-v1', 'fabric-object-builder-api-v1'):
             entry, = [n for n in z.namelist() if n.startswith('META-INF/jars/' + module + '-')]
             target = wd / Path(entry).name
             target.write_bytes(z.read(entry))
@@ -197,7 +248,7 @@ def main():
         for cls in (wd / 'registrycheck').glob('*.class'):
             z.write(cls, f'registrycheck/{cls.name}')
         z.writestr('fabric.mod.json', json.dumps({'schemaVersion': 1, 'id': 'registry-check', 'version': '1.0.0',
-                   'depends': {'fabric-screen-handler-api-v1': '*', 'fabric-registry-sync-v0': '*'},
+                   'depends': {'fabric-screen-handler-api-v1': '*', 'fabric-registry-sync-v0': '*', 'fabric-object-builder-api-v1': '*'},
                    'entrypoints': {'main': ['registrycheck.Probe::check']}}))
     env = {k: v for k, v in os.environ.items() if k.upper() in ('SYSTEMROOT', 'PATH', 'JAVA_HOME', 'WINDIR',
            'COMSPEC', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE')}
@@ -212,13 +263,17 @@ def main():
                                             memory=1024, cores=4) as host:
         host.wait(timeout=120)
     text = log.read_text(encoding='utf8', errors='replace')
-    expected = {'fabric-registry-sync-v0', 'fabric-screen-handler-api-v1', 'registry-check'}
+    expected = {'fabric-registry-sync-v0', 'fabric-screen-handler-api-v1', 'fabric-object-builder-api-v1', 'registry-check'}
     initialized = set(re.findall(r'^\[mod\] init id=(\S+)', text, re.M))
     if (host.returncode or 'G1-OK' not in text or '[mod] compat-stub' in text or '[registry-check] PASS' not in text
             or '[mod] FAILED' in text or not expected <= initialized
+            or 'EntityDataSerializersMixin(inline register HEAD, clinit TAIL)' not in text
+            or '[tracked-check] PASS vanilla=39 fabric=2 external=2' not in text
             or not re.search(r'^\[mod\] summary .* failed=0 jar-errors=0 ', text, re.M)):
         raise SystemExit(f'registry listener probe failed, see {log}')
-    print(next(line for line in text.splitlines() if line.startswith('[registry-check] PASS')), flush=True)
+    for line in text.splitlines():
+        if line.startswith(('[registry-check] PASS', '[tracked-check] PASS')):
+            print(line, flush=True)
 
 
 if __name__ == '__main__':
