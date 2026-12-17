@@ -12395,8 +12395,8 @@ bool smithing_view(const SmithingWindow& table, StoredWindow& view) {
         slots[kResult].id = output;
         slots[kResult].count = 1;
         slots[kResult].payload = slots[kBase].payload;
-    } else if (slots[kTemplate].count == 1 && slots[kBase].count == 1 &&
-               slots[kAddition].count == 1) {
+    } else if (slots[kTemplate].count >= 1 && slots[kBase].count == 1 &&
+               slots[kAddition].count >= 1) {
         // 盔甲纹饰：产物是同一件盔甲加上 trim 组件，所以预览 = 底材补丁 + 组件写入。
         // 组件编码只在 Java 侧（ContainerStackCodec 的无损往返），这里通过
         // InventoryBridge.smithingTrimPayload 拿到替换补丁；拒绝则不留预览。
