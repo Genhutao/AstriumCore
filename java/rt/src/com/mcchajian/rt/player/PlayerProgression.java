@@ -24,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Session-owned recipe book and advancements for connections that have entered PLAY. */
-final class PlayerProgression {
+public final class PlayerProgression {
     private static final int ADVANCEMENTS_PACKET = 0x80;
     private static final int SELECT_ADVANCEMENT_TAB_PACKET = 0x53;
     private static final int READY_PER_TICK = 16;
@@ -136,6 +136,18 @@ final class PlayerProgression {
         if (session != null) {
             session.markSeen(displayId);
         }
+    }
+
+    /** /recipe give：向该玩家解锁配方显示；返回新增显示数（0=无新增；-1=发送失败；-2=会话未就绪）。 */
+    public static int recipeGive(int entityId, List<String> ids) {
+        Session session = SESSIONS.get(entityId);
+        return session == null ? -2 : session.recipeGive(ids);
+    }
+
+    /** /recipe take：从该玩家配方书移除配方显示；返回移除显示数（0=无移除；-1=发送失败；-2=会话未就绪）。 */
+    public static int recipeTake(int entityId, List<String> ids) {
+        Session session = SESSIONS.get(entityId);
+        return session == null ? -2 : session.recipeTake(ids);
     }
 
     static byte[] savedRecipeBook(int entityId) {
@@ -429,6 +441,20 @@ final class PlayerProgression {
             if (!sealed && bookSent) {
                 book.markSeen(displayId);
             }
+        }
+
+        synchronized int recipeGive(List<String> ids) {
+            if (sealed || !bookSent) {
+                return -2;
+            }
+            return book.learn(ids, bytes -> send(RecipeBook.ADD_PACKET_ID, bytes));
+        }
+
+        synchronized int recipeTake(List<String> ids) {
+            if (sealed || !bookSent) {
+                return -2;
+            }
+            return book.forget(ids, bytes -> send(RecipeBook.REMOVE_PACKET_ID, bytes));
         }
 
         private void seal() {

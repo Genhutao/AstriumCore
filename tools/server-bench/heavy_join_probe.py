@@ -1210,6 +1210,7 @@ def run_slug(slug: str, args) -> dict:
 
     fill_state = {}
     data_state = {}
+    recipe_state = {}
     result = {
         'probe_version': 'round2',
         'slug': slug,
@@ -2499,6 +2500,110 @@ def run_slug(slug: str, args) -> dict:
         result['evidence']['server_data'] = da
         check('server.data_command', all(da['checks'].values()), da)
 
+        # 4b-quindecies. /recipe: real Paper-captured recipe displays (0x48 add / 0x49 remove);
+        # vanilla reply texts/counts; '*' = all 1470 recipes; unlocked book persists in
+        # playerdata and is replayed on restart (checked in 5b).
+        rc = {'attempted': True}
+
+        def parse_0x48(payload):
+            cnt, off = fp.read_vi(payload, 0)
+            first = fp.read_vi(payload, off)[0] if cnt >= 1 else None
+            return {'count': cnt, 'first_display': first, 'replace': payload[-1],
+                    'flags': payload[-2] if cnt == 1 else None, 'bytes': len(payload)}
+
+        def parse_0x49(payload):
+            cnt, off = fp.read_vi(payload, 0)
+            vals = []
+            while off < len(payload):
+                v, off = fp.read_vi(payload, off)
+                vals.append(v)
+            return {'count': cnt, 'ids': vals}
+
+        st_m = len(bot.packets)
+        r_melon = run_cmd(bot, '/recipe give HeavyProbe minecraft:melon',
+                          'Unlocked 1 recipe(s) for HeavyProbe', timeout=6.0)
+        time.sleep(0.5)
+        fr_melon = [p[1] for p in bot.packets[st_m:] if p[0] == 0x48]
+        mel = parse_0x48(fr_melon[-1]) if fr_melon else None
+        r_dup = run_cmd(bot, '/recipe give HeavyProbe minecraft:melon')
+        r_special = run_cmd(bot, '/recipe give HeavyProbe minecraft:armor_dye')
+        st_t = len(bot.packets)
+        r_take = run_cmd(bot, '/recipe take HeavyProbe minecraft:melon',
+                         'Took 1 recipe(s) from HeavyProbe', timeout=6.0)
+        time.sleep(0.5)
+        fr_take = [p[1] for p in bot.packets[st_t:] if p[0] == 0x49]
+        take_m = parse_0x49(fr_take[-1]) if fr_take else None
+        r_take2 = run_cmd(bot, '/recipe take HeavyProbe minecraft:melon')
+        r_unknown = run_cmd(bot, '/recipe give HeavyProbe minecraft:nope')
+        r_takeall0 = run_cmd(bot, '/recipe take HeavyProbe *', timeout=8.0)
+        time.sleep(0.4)
+        st_g = len(bot.packets)
+        r_giveall = run_cmd(bot, '/recipe give HeavyProbe *',
+                            'Unlocked 1470 recipe(s) for HeavyProbe', timeout=10.0)
+        time.sleep(1.2)
+        fr_giveall = [p[1] for p in bot.packets[st_g:] if p[0] == 0x48]
+        giveall = parse_0x48(fr_giveall[-1]) if fr_giveall else None
+        st_ta = len(bot.packets)
+        r_takeall = run_cmd(bot, '/recipe take HeavyProbe *',
+                            'Took 1470 recipe(s) from HeavyProbe', timeout=10.0)
+        time.sleep(1.2)
+        fr_takeall = [p[1] for p in bot.packets[st_ta:] if p[0] == 0x49]
+        takeall = parse_0x49(fr_takeall[-1]) if fr_takeall else None
+        r_takeall2 = run_cmd(bot, '/recipe take HeavyProbe *')
+        st_g2 = len(bot.packets)
+        r_giveall2 = run_cmd(bot, '/recipe give HeavyProbe *',
+                             'Unlocked 1470 recipe(s) for HeavyProbe', timeout=10.0)
+        time.sleep(1.2)
+        fr_giveall2 = [p[1] for p in bot.packets[st_g2:] if p[0] == 0x48]
+        giveall2 = parse_0x48(fr_giveall2[-1]) if fr_giveall2 else None
+        expect_ids = sorted(set(range(1459)) - {770})
+        rc.update({
+            'melon_reply': r_melon['reply'][:160], 'melon_0x48': mel,
+            'dup_reply': r_dup['reply'][:160], 'special_reply': r_special['reply'][:160],
+            'take_reply': r_take['reply'][:160], 'take_0x49': take_m,
+            'take2_reply': r_take2['reply'][:160],
+            'unknown_reply': r_unknown['reply'][:160],
+            'takeall0_reply': r_takeall0['reply'][:160],
+            'giveall_reply': r_giveall['reply'][:160], 'giveall_0x48': giveall,
+            'takeall_reply': r_takeall['reply'][:160],
+            'takeall_0x49_count': takeall['count'] if takeall else None,
+            'takeall_0x49_first': takeall['ids'][:6] if takeall else None,
+            'takeall_0x49_last': takeall['ids'][-4:] if takeall else None,
+            'takeall_ids_match': bool(takeall and sorted(takeall['ids']) == expect_ids),
+            'takeall2_reply': r_takeall2['reply'][:160],
+            'giveall2_reply': r_giveall2['reply'][:160], 'giveall2_0x48': giveall2,
+        })
+        rc['checks'] = {
+            'usage_or_ok': True,
+            'melon_reply': 'Unlocked 1 recipe(s) for HeavyProbe' in r_melon['reply'],
+            'melon_0x48_count1_id771_flags3': bool(
+                mel and mel['count'] == 1 and mel['first_display'] == 771
+                and mel['replace'] == 0 and mel['flags'] == 3),
+            'duplicate_failed': 'No new recipes were learned' in r_dup['reply'],
+            'special_failed': 'No new recipes were learned' in r_special['reply'],
+            'take_reply': 'Took 1 recipe(s) from HeavyProbe' in r_take['reply'],
+            'take_0x49_id771': bool(
+                take_m and take_m['count'] == 1 and take_m['ids'] == [771]),
+            'take_again_failed': 'No recipes could be forgotten' in r_take2['reply'],
+            'unknown_recipe': 'Unknown recipe: minecraft:nope' in r_unknown['reply'],
+            'giveall_reply': 'Unlocked 1470 recipe(s) for HeavyProbe' in r_giveall['reply'],
+            'giveall_0x48_1458_entries': bool(
+                giveall and giveall['count'] == 1458 and giveall['replace'] == 0
+                and giveall['bytes'] > 86000),
+            'takeall_reply': 'Took 1470 recipe(s) from HeavyProbe' in r_takeall['reply'],
+            'takeall_0x49_1458_ids_no_770': bool(
+                takeall and takeall['count'] == 1458
+                and sorted(takeall['ids']) == expect_ids),
+            'takeall_again_failed': 'No recipes could be forgotten' in r_takeall2['reply'],
+            'giveall2_reply': 'Unlocked 1470 recipe(s) for HeavyProbe' in r_giveall2['reply'],
+            'giveall2_0x48_1458_entries': bool(
+                giveall2 and giveall2['count'] == 1458 and giveall2['replace'] == 0
+                and giveall2['bytes'] > 86000),
+        }
+        recipe_state.update({'expect_initial_entries': 1458})
+        result['evidence']['server_recipe'] = rc
+        check('server.recipe_command', all(rc['checks'].values()), rc)
+
         # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
         # survival right-click (Use Item On) places the runtime block & consumes 1 item ->
         # survival START/STOP destroy -> item drop/pickup restores the count in the wire sync.
@@ -3172,6 +3277,33 @@ def run_slug(slug: str, args) -> dict:
                             'a_reply': r_da_r1['reply'][:160],
                             'c_reply': r_da_r2['reply'][:160],
                         }
+                    # /recipe persistence: initial 0x48 replays the persisted book (1458 entries).
+                    if recipe_state.get('expect_initial_entries'):
+                        init48 = [p[1] for p in bot3.packets if p[0] == 0x48]
+                        init_counts = [fp.read_vi(b, 0)[0] for b in init48]
+                        init_replace = [b[-1] for b in init48]
+                        r_rr = run_cmd(bot3, '/recipe take HeavyProbe minecraft:melon',
+                                       'Took 1 recipe(s) from HeavyProbe', timeout=6.0)
+                        time.sleep(0.5)
+                        rr_49 = [p[1] for p in bot3.packets if p[0] == 0x49]
+                        rr_ids = None
+                        if rr_49:
+                            c, off = fp.read_vi(rr_49[-1], 0)
+                            vals = []
+                            while off < len(rr_49[-1]):
+                                v, off = fp.read_vi(rr_49[-1], off)
+                                vals.append(v)
+                            rr_ids = vals
+                        restart['recipe'] = {
+                            'initial_0x48_counts': init_counts,
+                            'initial_0x48_replace': init_replace,
+                            'initial_entries_total': sum(init_counts),
+                            'initial_count_ok': sum(init_counts) == 1458,
+                            'take_reply': r_rr['reply'][:160],
+                            'take_ok': 'Took 1 recipe(s) from HeavyProbe' in r_rr['reply'],
+                            'take_0x49_ids': rr_ids,
+                            'take_id_ok': rr_ids == [771],
+                        }
                     if fill_state.get('desert_id') is not None:
                         r00 = decode_chunk_biomes(bot3.packets, 0, 0)
                         r10 = decode_chunk_biomes(bot3.packets, 1, 0)
@@ -3230,10 +3362,17 @@ def run_slug(slug: str, args) -> dict:
             check('server.data_persist',
                   bool(rd and rd.get('a_ok') and rd.get('c_ok') and rd.get('file_exists')),
                   rd if rd else {'error': 'restart joined but no storage check'})
+            rr = restart.get('recipe')
+            check('server.recipe_persist',
+                  bool(rr and rr.get('initial_count_ok') and rr.get('take_ok')
+                       and rr.get('take_id_ok')),
+                  rr if rr else {'error': 'restart joined but no recipe check'})
         else:
             check('server.fillbiome_persist', True,
                   {'note': 'restart not attempted for this target'})
             check('server.data_persist', True,
+                  {'note': 'restart not attempted for this target'})
+            check('server.recipe_persist', True,
                   {'note': 'restart not attempted for this target'})
     except Exception as exc:  # noqa: BLE001
         result['error'] = repr(exc)

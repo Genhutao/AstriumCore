@@ -11,10 +11,19 @@ import java.util.Set;
 import java.util.function.Predicate;
 import org.bukkit.NamespacedKey;
 
-/** Per-player recipe discovery and vanilla 1.21.11 recipeBook state. */
+/**
+ * Per-player recipe discovery and vanilla 1.21.11 recipeBook state, backed by the real
+ * Paper-captured display set ({@link RecipeBookDisplays}).
+ *
+ * <p>{@code known} holds vanilla recipe ids; {@code highlight} holds ids whose display was
+ * added with the highlight flag (cleared when the client acknowledges via
+ * {@code markSeen}). Persisted in playerdata {@code recipeBook} compound ({@code recipes},
+ * {@code toBeDisplayed}, 8 settings bytes, preserved unknown fields).
+ */
 public final class RecipeBook {
     public static final String PLAYERDATA_KEY = "recipeBook";
     public static final int ADD_PACKET_ID = 0x48;
+    public static final int REMOVE_PACKET_ID = 0x49;
     public static final int SETTINGS_PACKET_ID = 0x4a;
 
     private static final String KNOWN_KEY = "recipes";
@@ -34,38 +43,114 @@ public final class RecipeBook {
     private boolean dirty;
 
     /**
-     * Resolve and send newly discovered recipes before committing the award locally. A false
-     * result leaves the book untouched so the advancement can retry. An already-known recipe
-     * is an acknowledged no-op. The sender receives the 0x48 payload, with no ID or framing.
+     * Advancement reward path: resolve and send newly discovered recipes before committing.
+     * Entries use highlight-only flags (no toast notification), matching the prior
+     * first-tick advancement reward behaviour. A false result leaves the book untouched so
+     * the advancement can retry; an already-known or display-less recipe is a no-op.
      */
     public synchronized boolean discover(final Collection<String> ids, final Predicate<byte[]> sendAdd) {
         Objects.requireNonNull(sendAdd, "sendAdd");
-        final Set<String> discovered = new LinkedHashSet<>();
-        final List<RecipeBookWire.Entry> entries = new ArrayList<>();
+        final Set<String> added = new LinkedHashSet<>();
+        final List<byte[]> raws = new ArrayList<>();
         for (final String id : ids) {
             final String key = canonicalId(id);
             if (key == null) {
                 return false;
             }
-            if (known.contains(key) || !discovered.add(key)) {
+            if (known.contains(key) || added.contains(key)) {
                 continue;
             }
-            final RecipeBookWire.Display display = RecipeBookWire.resolve(key);
-            if (display == null) {
-                return false;
+            final RecipeBookDisplays.Entry entry = RecipeBookDisplays.entry(key);
+            if (entry == null) {
+                return false; // unknown recipe id: preserve retry/fail semantics
             }
-            entries.add(new RecipeBookWire.Entry(display, true));
+            final byte[] raw = RecipeBookDisplays.rawEntry(key,
+                    RecipeBookDisplays.FLAG_HIGHLIGHT);
+            if (raw == null) {
+                continue; // custom/special recipe: no display to unlock
+            }
+            added.add(key);
+            raws.add(raw);
         }
-        if (entries.isEmpty()) {
+        if (raws.isEmpty()) {
             return true;
         }
-        if (!sendAdd.test(RecipeBookWire.add(entries, false))) {
+        if (!sendAdd.test(RecipeBookWire.addRaw(raws, false))) {
             return false;
         }
-        known.addAll(discovered);
-        highlight.addAll(discovered);
+        known.addAll(added);
+        highlight.addAll(added);
         dirty = true;
         return true;
+    }
+
+    /**
+     * {@code /recipe give}: unlock the given recipes' displays. Returns the number of
+     * display entries added (0 = nothing new; -1 = send failed, book unchanged). Entries
+     * replay Paper's captured flags (notification + highlight).
+     */
+    public synchronized int learn(final Collection<String> ids, final Predicate<byte[]> sendAdd) {
+        Objects.requireNonNull(sendAdd, "sendAdd");
+        final List<String> added = new ArrayList<>();
+        final List<byte[]> raws = new ArrayList<>();
+        for (final String id : ids) {
+            final String key = canonicalId(id);
+            if (key == null || known.contains(key) || added.contains(key)) {
+                continue;
+            }
+            if (!RecipeBookDisplays.isKnownRecipe(key)) {
+                continue;
+            }
+            final byte[] raw = RecipeBookDisplays.rawEntry(key, -1);
+            if (raw == null) {
+                continue; // special recipe: no display
+            }
+            added.add(key);
+            raws.add(raw);
+        }
+        if (raws.isEmpty()) {
+            return 0;
+        }
+        if (!sendAdd.test(RecipeBookWire.addRaw(raws, false))) {
+            return -1;
+        }
+        known.addAll(added);
+        highlight.addAll(added);
+        dirty = true;
+        return raws.size();
+    }
+
+    /**
+     * {@code /recipe take}: forget the given recipes' displays. Returns the number of
+     * display entries removed (0 = nothing forgotten; -1 = send failed, book unchanged).
+     */
+    public synchronized int forget(final Collection<String> ids, final Predicate<byte[]> sendRemove) {
+        Objects.requireNonNull(sendRemove, "sendRemove");
+        final List<String> removed = new ArrayList<>();
+        final List<Integer> displayIds = new ArrayList<>();
+        for (final String id : ids) {
+            final String key = canonicalId(id);
+            if (key == null || !known.contains(key) || removed.contains(key)) {
+                continue;
+            }
+            removed.add(key);
+            final RecipeBookDisplays.Entry entry = RecipeBookDisplays.entry(key);
+            if (entry != null && entry.raw != null) {
+                displayIds.add(Integer.valueOf(entry.displayId));
+            }
+        }
+        if (removed.isEmpty()) {
+            return 0;
+        }
+        if (!displayIds.isEmpty() && !sendRemove.test(RecipeBookWire.remove(displayIds))) {
+            return -1;
+        }
+        for (final String key : removed) {
+            known.remove(key);
+            highlight.remove(key);
+        }
+        dirty = true;
+        return displayIds.size();
     }
 
     /** 0x4a payload, sent before the initial or reconnect 0x48 replacement. */
@@ -73,22 +158,29 @@ public final class RecipeBook {
         return settings.clone();
     }
 
-    /** 0x48 replacement payload, including an empty replacement for a fresh book. */
+    /**
+     * 0x48 replacement payload listing the current book (oldest first). Highlighted entries
+     * carry flags=highlight (2); others flags=0 (notifications suppressed on join/reconnect).
+     */
     public synchronized byte[] initialPacket() {
-        final List<RecipeBookWire.Entry> entries = new ArrayList<>();
+        final List<byte[]> raws = new ArrayList<>();
         for (final String id : known) {
-            final RecipeBookWire.Display display = RecipeBookWire.resolve(id);
-            if (display != null) {
-                entries.add(new RecipeBookWire.Entry(display, highlight.contains(id)));
+            final int flags = highlight.contains(id) ? RecipeBookDisplays.FLAG_HIGHLIGHT : 0;
+            final byte[] raw = RecipeBookDisplays.rawEntry(id, flags);
+            if (raw != null) {
+                raws.add(raw);
             }
         }
-        return RecipeBookWire.add(entries, true);
+        return RecipeBookWire.addRaw(raws, true);
     }
 
-    /** Remove highlighting for the supported display if its seen notification belongs to this book. */
+    /** Remove highlighting for a display when the client acknowledges it (seen packet). */
     public synchronized boolean markSeen(final int displayId) {
-        final boolean changed = displayId == RecipeBookWire.CRAFTING_TABLE_DISPLAY_ID
-                && highlight.remove(RecipeBookWire.CRAFTING_TABLE);
+        final String id = RecipeBookDisplays.recipeForDisplay(displayId);
+        if (id == null) {
+            return false;
+        }
+        final boolean changed = highlight.remove(id);
         dirty |= changed;
         return changed;
     }
@@ -159,6 +251,16 @@ public final class RecipeBook {
         }
         final byte[] root = Nbt.toBytes(save());
         return Arrays.copyOfRange(root, 1, root.length);
+    }
+
+    /** 当前已知配方 id 快照（诊断/自测用）。 */
+    public synchronized java.util.Set<String> knownIds() {
+        return new LinkedHashSet<String>(known);
+    }
+
+    /** 当前高亮配方 id 快照（诊断/自测用）。 */
+    public synchronized java.util.Set<String> highlightIds() {
+        return new LinkedHashSet<String>(highlight);
     }
 
     private static String canonicalId(final String id) {

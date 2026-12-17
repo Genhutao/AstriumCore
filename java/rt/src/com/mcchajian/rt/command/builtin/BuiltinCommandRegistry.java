@@ -116,6 +116,8 @@ public final class BuiltinCommandRegistry {
             new FillBiomeCommand(),
             // ---- 第十八批：NBT 数据（/data：命令存储全量 + 玩家实体 NBT 只读子集）----
             new DataCommand(),
+            // ---- 第十九批：配方书（/recipe：Paper 抓包 display 元数据，1470 配方 / 1458 显示）----
+            new RecipeCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -233,8 +235,6 @@ public final class BuiltinCommandRegistry {
         switch (name) {
             case "place":
                 return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
-            case "recipe":
-                return "缺完整玩家配方发现写路径（第四轮复核）：RecipeRegistry 已挂载（宿主实测 1470 条配方），但 RecipeBookWire 只对 minecraft:crafting_table 有已验证的 0x48 显示元数据（display id 284），其他配方无法真实下发；RecipeBook 无 undiscover 且无已验证的 Recipe Book Remove(0x49) 包编码；PlayerProgression 的 Session/book 为私有且需 bookSent 状态。只做单一配方或只改内存会造成客户端不同步，故不伪造 give/take";
             default:
                 return "该命令依赖的实体/物品/世界/记分板子系统未实现（不伪造执行结果）";
         }

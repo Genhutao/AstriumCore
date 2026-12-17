@@ -2,6 +2,8 @@ package com.mcchajian.rt.command;
 
 import com.mcchajian.rt.bukkit.AttributeInstanceImpl;
 import com.mcchajian.rt.command.builtin.FillBiomeCommand;
+import com.mcchajian.rt.recipe.RecipeBook;
+import com.mcchajian.rt.recipe.RecipeBookDisplays;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,7 +45,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（81 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（82 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -84,10 +86,11 @@ public final class CommandExecutionSelfTest {
      * + 15 空闲踢出（/setidletimeout native 空闲计时 + Disconnect 0x20）
      * + 16 调试/发布（/debug 真实 tick 分析器；/publish 专用服已托管端口语义）
      * + 17 群系填充（/fillbiome 量化 cell 覆盖 + 区块重发 + biomes.dat 持久化）
-     * + 18 NBT 数据（/data：命令存储全量 + 玩家实体 NBT 只读子集）。
+     * + 18 NBT 数据（/data：命令存储全量 + 玩家实体 NBT 只读子集）
+     * + 19 配方书（/recipe：Paper 抓包 display 元数据，1470 配方 / 1458 显示）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 81;
+    private static final int EXPECTED_IMPLEMENTED = 82;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -249,7 +252,7 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "setworldspawn.no world", "/setworldspawn", "No world is available.");
         expectContains(allowed, "setworldspawn.no world with rotation", "/setworldspawn 1 2 3 90 0",
                 "No world is available.");
-        expectContains(allowed, "gap.recipe registered with explicit reason", "/recipe", "no executor");
+        expectContains(allowed, "gap.place registered with explicit reason", "/place", "no executor");
 
         // ---------------- 7a 第三批命令：已实现（真实执行器，不再是 Unimplemented） ----------------
         clear(allowed);
@@ -1958,6 +1961,124 @@ public final class CommandExecutionSelfTest {
             }
         }
 
+        // ---------------- 13k 配方书：/recipe（Paper 抓包 display 元数据 + RecipeBook 状态机） ----------------
+        check("recipe.capture 1470 recipes / 1458 displays / 12 specials",
+                RecipeBookDisplays.recipeCount() == 1470
+                        && RecipeBookDisplays.displayCount() == 1458
+                        && RecipeBookDisplays.allIds().size() == 1470
+                        && RecipeBookDisplays.isKnownRecipe("minecraft:armor_dye")
+                        && !RecipeBookDisplays.isKnownRecipe("minecraft:nope")
+                        && RecipeBookDisplays.entry("minecraft:armor_dye").raw == null
+                        && RecipeBookDisplays.entry("minecraft:melon").raw != null,
+                "recipes=" + RecipeBookDisplays.recipeCount() + " displays="
+                        + RecipeBookDisplays.displayCount());
+        check("recipe.capture display ids (crafting_table=284, map=769, melon=771,"
+                        + " yellow_terracotta=1458; 770 unused)",
+                RecipeBookDisplays.entry("minecraft:crafting_table").displayId == 284
+                        && RecipeBookDisplays.entry("minecraft:map").displayId == 769
+                        && RecipeBookDisplays.entry("minecraft:melon").displayId == 771
+                        && RecipeBookDisplays.entry("minecraft:yellow_terracotta").displayId == 1458
+                        && "minecraft:melon".equals(RecipeBookDisplays.recipeForDisplay(771))
+                        && RecipeBookDisplays.recipeForDisplay(770) == null,
+                "ids");
+        final RecipeBook book = new RecipeBook();
+        final java.util.List<byte[]> rbSent = new ArrayList<byte[]>();
+        check("recipe.book initial empty payload is {count=0, replace=1}",
+                java.util.Arrays.equals(book.initialPacket(), new byte[] {0, 1}),
+                java.util.Arrays.toString(book.initialPacket()));
+        final int learnMelon = book.learn(List.of("minecraft:melon"), b -> rbSent.add(b));
+        final byte[] melonPayload = rbSent.get(rbSent.size() - 1);
+        final int[] melonVals = selftestVarInts(melonPayload);
+        check("recipe.learn melon -> 1 display (0x48 count=1, display 771, replace=0, flags=3)",
+                learnMelon == 1 && rbSent.size() == 1 && melonVals[0] == 1
+                        && melonVals[1] == 771
+                        && melonPayload[melonPayload.length - 1] == 0
+                        && melonPayload[melonPayload.length - 2] == 3
+                        && book.knownIds().contains("minecraft:melon")
+                        && book.highlightIds().contains("minecraft:melon"),
+                "learn=" + learnMelon + " vals=" + java.util.Arrays.toString(
+                        java.util.Arrays.copyOf(melonVals, 2)));
+        final int sentAfterMelon = rbSent.size();
+        check("recipe.learn duplicate melon -> 0, no packet",
+                book.learn(List.of("minecraft:melon"), b -> rbSent.add(b)) == 0
+                        && rbSent.size() == sentAfterMelon,
+                "sent=" + rbSent.size());
+        check("recipe.learn special armor_dye -> 0, no packet",
+                book.learn(List.of("minecraft:armor_dye"), b -> rbSent.add(b)) == 0
+                        && rbSent.size() == sentAfterMelon,
+                "sent=" + rbSent.size());
+        final int forgetMelon = book.forget(List.of("minecraft:melon"), b -> rbSent.add(b));
+        final int[] forgotVals = selftestVarInts(rbSent.get(rbSent.size() - 1));
+        check("recipe.forget melon -> 1 (0x49 count=1, display id 771)",
+                forgetMelon == 1 && java.util.Arrays.equals(forgotVals, new int[] {1, 771})
+                        && !book.knownIds().contains("minecraft:melon"),
+                java.util.Arrays.toString(forgotVals));
+        check("recipe.forget duplicate -> 0, no packet",
+                book.forget(List.of("minecraft:melon"), b -> rbSent.add(b)) == 0,
+                "sent=" + rbSent.size());
+        check("recipe.discover crafting_table -> highlight-only (known+highlight)",
+                book.discover(List.of("minecraft:crafting_table"), b -> rbSent.add(b))
+                        && book.knownIds().contains("minecraft:crafting_table")
+                        && book.highlightIds().contains("minecraft:crafting_table"),
+                "known=" + book.knownIds().size());
+        final byte[] initAfter = book.initialPacket();
+        final byte[] rawCt = RecipeBookDisplays.rawEntry("minecraft:crafting_table", 2);
+        check("recipe.initialPacket replays captured crafting_table entry (replace=1, flags=2)",
+                rawCt != null && initAfter.length == 1 + rawCt.length + 1
+                        && initAfter[0] == 1
+                        && initAfter[initAfter.length - 1] == 1
+                        && java.util.Arrays.equals(
+                                java.util.Arrays.copyOfRange(initAfter, 1, initAfter.length - 1),
+                                rawCt),
+                "len=" + initAfter.length + " raw=" + (rawCt == null ? -1 : rawCt.length));
+        check("recipe.markSeen clears highlight for display 284",
+                book.markSeen(284) && !book.highlightIds().contains("minecraft:crafting_table"),
+                "highlight=" + book.highlightIds());
+        final int addAll = book.learn(RecipeBookDisplays.allIds(), b -> rbSent.add(b));
+        final byte[] addAllPayload = rbSent.get(rbSent.size() - 1);
+        final int[] addAllVals = selftestVarInts(addAllPayload);
+        check("recipe.learn * after crafting_table -> 1457 entries in one 0x48",
+                addAll == 1457 && addAllVals[0] == 1457 && addAllVals[1] == 0
+                        && addAllPayload[addAllPayload.length - 1] == 0
+                        && addAllPayload.length > 86000,
+                "addAll=" + addAll + " count=" + addAllVals[0] + " len=" + addAllPayload.length);
+        final int remAll = book.forget(RecipeBookDisplays.allIds(), b -> rbSent.add(b));
+        final byte[] remAllPayload = rbSent.get(rbSent.size() - 1);
+        final int[] remAllVals = selftestVarInts(remAllPayload);
+        boolean idsOk = remAll == 1458 && remAllVals.length == 1459 && remAllVals[0] == 1458;
+        if (idsOk) {
+            for (int i = 1; i < remAllVals.length; i++) {
+                final int expect = i - 1 < 770 ? i - 1 : i; // ids 0..1458 缺 770
+                if (remAllVals[i] != expect) {
+                    idsOk = false;
+                    break;
+                }
+            }
+        }
+        check("recipe.forget * -> 1458 display ids (0..1458 minus 770) in one 0x49",
+                idsOk && book.knownIds().isEmpty(), "remAll=" + remAll);
+        check("recipe.known + save/load round-trip",
+                book.learn(List.of("minecraft:melon"), b -> rbSent.add(b)) == 1
+                        && book.savePayload() != null,
+                "known=" + book.knownIds());
+        final RecipeBook book2 = new RecipeBook();
+        book2.loadPayload(book.savePayload());
+        check("recipe.loadPayload restores known melon",
+                book2.knownIds().contains("minecraft:melon")
+                        && book2.initialPacket().length > 90,
+                "known=" + book2.knownIds());
+        clear(allowed);
+        dispatch(allowed, "/recipe");
+        check("recipe.usage", allowed.last() != null
+                        && allowed.last().contains("Usage: /recipe"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "recipe.unknown action explicit",
+                "/recipe bogus @s minecraft:melon", "Unknown recipe action: bogus");
+        expectContains(allowed, "recipe.player not found explicit",
+                "/recipe give Nobody minecraft:melon", "Player not found: Nobody");
+        expectContains(allowed, "recipe.@e selector explicit",
+                "/recipe give @e minecraft:melon", "Unsupported player selector @e");
+
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);
         final boolean said = CommandRegistry.dispatch(allowed, "/say selftest-broadcast");
@@ -2279,6 +2400,30 @@ public final class CommandExecutionSelfTest {
     }
 
     /** 基准用哑命令：真实 {@link Command} 子类，执行/补全都为空操作。 */
+    /** 逐字节读 VarInt 序列（/recipe 测试用；/recipe payload 前若干 VarInt 为 count/display id）。 */
+    private static int[] selftestVarInts(final byte[] payload) {
+        final java.util.List<Integer> values = new ArrayList<Integer>();
+        int pos = 0;
+        while (pos < payload.length) {
+            int v = 0;
+            int shift = 0;
+            while (pos < payload.length) {
+                final int c = payload[pos++] & 0xFF;
+                v |= (c & 0x7F) << shift;
+                if ((c & 0x80) == 0) {
+                    break;
+                }
+                shift += 7;
+            }
+            values.add(Integer.valueOf(v));
+        }
+        final int[] out = new int[values.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = values.get(i).intValue();
+        }
+        return out;
+    }
+
     private static final class NoopCommand extends Command {
         NoopCommand(final String name) {
             super(name);
