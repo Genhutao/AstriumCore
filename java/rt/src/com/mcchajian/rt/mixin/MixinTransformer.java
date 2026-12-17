@@ -390,6 +390,7 @@ public final class MixinTransformer {
 
         // Every referenced member must be declared @Unique; anything else belongs to the target.
         java.util.List<FieldNode> fieldNodes = new java.util.ArrayList<>();
+        java.util.List<FieldNode> initialiseOnly = new java.util.ArrayList<>();
         for (String fieldSig : fields) {
             if (!uniqueFields.contains(fieldSig)) {
                 continue;  // a field the target already has; retargeting makes it resolve
@@ -415,9 +416,10 @@ public final class MixinTransformer {
                 }
             }
             if (present) {
-                // The field exists on the target already, but the mixin constructor may still be
-                // the only place that initialises it. Record it so the initialiser is merged.
-                fieldNodes.add(source);
+                // The field exists on the target already, so it must NOT be added again; the
+                // mixin constructor may still be the only place that initialises it, so it is
+                // recorded for the initialiser merge only.
+                initialiseOnly.add(source);
                 continue;
             }
             requireResolvableFieldType(source.desc, resolver, source.name);
@@ -453,8 +455,10 @@ public final class MixinTransformer {
             retargetOwnClassReferences(method.instructions, mixin.name, classNode.name);
             classNode.methods.add(method);
         }
-        if (!fieldNodes.isEmpty()) {
-            mergeConstructorInitialisers(mixin, classNode, fieldNodes);
+        java.util.List<FieldNode> toInitialise = new java.util.ArrayList<>(fieldNodes);
+        toInitialise.addAll(initialiseOnly);
+        if (!toInitialise.isEmpty()) {
+            mergeConstructorInitialisers(mixin, classNode, toInitialise);
         }
     }
 
@@ -463,8 +467,8 @@ public final class MixinTransformer {
      *
      * <p>Java instance initialisers run in the constructor, so a mixin that initialises a
      * contributed field there has that code merged into the target constructor by real Mixin.
-     * Without it the field stays null even though it exists. Only stores into the contributed
-     * fields are taken, and the mixin's own super() call is never copied.</p>
+     * Without it the field stays null even though it exists. Only the run of instructions that
+     * stores into a contributed field is taken; the mixin's own super() call never is.</p>
      */
     private static void mergeConstructorInitialisers(ClassNode mixin, ClassNode target,
                                                      java.util.List<FieldNode> contributed) {
@@ -472,87 +476,84 @@ public final class MixinTransformer {
         for (FieldNode field : contributed) {
             names.add(field.name);
         }
-        // Take the mixin's <init> instructions that store a contributed field.
-        org.objectweb.asm.tree.InsnList initialisers = new org.objectweb.asm.tree.InsnList();
+        org.objectweb.asm.tree.InsnList initialisers = null;
         for (MethodNode method : mixin.methods) {
             if (!"<init>".equals(method.name)) {
                 continue;
             }
-            boolean afterSuper = false;
-            for (org.objectweb.asm.tree.AbstractInsnNode insn : method.instructions) {
-                if (!afterSuper) {
-                    if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
-                            && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL
-                            && "<init>".equals(call.name)) {
-                        afterSuper = true;
-                    }
-                    continue;
-                }
-                if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field
-                        && field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD
-                        && names.contains(field.name)) {
-                    // Copy the store and the value-producing expression that precedes it: walk
-                    // back to the start of this basic expression by re-scanning from the last
-                    // statement boundary. A simple, sufficient rule here: take the whole tail
-                    // from the first contributed store to the RETURN.
-                    break;
-                }
-            }
-            // Simpler and safe for the observed shape: copy the post-super tail wholesale when it
-            // ends in RETURN and only touches contributed fields or locals it creates itself.
-            if (afterSuper) {
-                org.objectweb.asm.tree.InsnList tail = new org.objectweb.asm.tree.InsnList();
-                boolean started = false;
-                for (org.objectweb.asm.tree.AbstractInsnNode insn : method.instructions) {
-                    if (!started) {
-                        if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
-                                && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL
-                                && "<init>".equals(call.name)) {
-                            started = true;
-                        }
-                        continue;
-                    }
-                    if (insn.getOpcode() == org.objectweb.asm.Opcodes.RETURN) {
-                        break;
-                    }
-                    tail.add(insn);
-                }
-                if (tail.size() > 0 && touchesOnlyContributed(tail, names)) {
-                    initialisers.add(tail);
-                }
-            }
+            initialisers = collectInitialisers(method, names, mixin.name);
             break;
         }
-        if (initialisers.size() == 0) {
+        if (initialisers == null || initialisers.size() == 0) {
             return;
         }
         for (MethodNode constructor : target.methods) {
             if (!"<init>".equals(constructor.name)) {
                 continue;
             }
+            // Collect the RETURN nodes first: inserting while iterating the same list is unsafe.
+            java.util.List<org.objectweb.asm.tree.AbstractInsnNode> returns =
+                    new java.util.ArrayList<>();
             for (org.objectweb.asm.tree.AbstractInsnNode insn : constructor.instructions) {
                 if (insn.getOpcode() == org.objectweb.asm.Opcodes.RETURN) {
-                    constructor.instructions.insertBefore(insn,
-                            cloneInstructions(initialisers, target.name));
+                    returns.add(insn);
                 }
+            }
+            for (org.objectweb.asm.tree.AbstractInsnNode ret : returns) {
+                constructor.instructions.insertBefore(ret,
+                        cloneInstructions(initialisers, target.name));
             }
         }
     }
 
-    /** True when the instructions only store into contributed fields. */
-    private static boolean touchesOnlyContributed(org.objectweb.asm.tree.InsnList insns,
-                                                  java.util.Set<String> names) {
-        for (org.objectweb.asm.tree.AbstractInsnNode insn : insns) {
-            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field) {
-                if (field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD && !names.contains(field.name)) {
-                    return false;
+    /**
+     * The constructor instructions that initialise contributed fields, as fresh nodes.
+     *
+     * <p>Scans the mixin constructor after its super() call and keeps the instructions that
+     * build and store a contributed field. Returns an empty list when there is nothing to carry,
+     * so the caller can distinguish "no initialiser" from "could not read it".</p>
+     */
+    private static org.objectweb.asm.tree.InsnList collectInitialisers(
+            MethodNode constructor, java.util.Set<String> names, String mixinName) {
+        org.objectweb.asm.tree.InsnList result = new org.objectweb.asm.tree.InsnList();
+        boolean afterSuper = false;
+        // Instructions accumulated for the statement currently being copied.
+        java.util.List<org.objectweb.asm.tree.AbstractInsnNode> pending =
+                new java.util.ArrayList<>();
+        for (org.objectweb.asm.tree.AbstractInsnNode insn : constructor.instructions) {
+            if (!afterSuper) {
+                if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL
+                        && "<init>".equals(call.name)) {
+                    afterSuper = true;
                 }
-                if (field.getOpcode() == org.objectweb.asm.Opcodes.GETFIELD && !names.contains(field.name)) {
-                    return false;
+                continue;
+            }
+            if (insn.getOpcode() == org.objectweb.asm.Opcodes.RETURN) {
+                break;
+            }
+            if (insn instanceof org.objectweb.asm.tree.LabelNode
+                    || insn instanceof org.objectweb.asm.tree.LineNumberNode
+                    || insn instanceof org.objectweb.asm.tree.FrameNode) {
+                continue;
+            }
+            pending.add(insn);
+            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field
+                    && field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD) {
+                if (names.contains(field.name) && field.owner.equals(mixinName)) {
+                    // A complete statement storing a contributed field: keep it.
+                    for (org.objectweb.asm.tree.AbstractInsnNode statement : pending) {
+                        result.add(statement.clone(new java.util.IdentityHashMap<>()));
+                    }
                 }
+                pending.clear();
+            } else if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+                    && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL
+                    && !"<init>".equals(call.name)) {
+                pending.clear();
             }
         }
-        return true;
+        return result;
     }
 
     /** Deep-copies instructions so the same initialiser can be inserted into several constructors. */
