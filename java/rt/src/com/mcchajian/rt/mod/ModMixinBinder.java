@@ -156,6 +156,16 @@ final class ModMixinBinder implements Closeable {
      * 的 mod 标记失败并继续）。
      */
     void registerJar(final Path jar, final List<ModMetadata> mods) {
+        registerJar(jar, mods, java.util.Collections.<Path>emptyList());
+    }
+
+    /**
+     * Same as {@link #registerJar(Path, List)}, plus the other mod jars to put on the mixin
+     * scanning classpath. A mixin may implement an interface from a dependency mod; without the
+     * sibling jars the mixin class cannot be loaded at scan time and is skipped with a
+     * {@code NoClassDefFoundError}.
+     */
+    void registerJar(final Path jar, final List<ModMetadata> mods, final List<Path> siblingJars) {
         // 元数据显式声明的配置优先（真实 mod 的配置文件名不一定是 *.mixins.json，例如
         // prefab.mixins.fabric.json；同一 jar 里未声明的遗留/客户端配置不应在服务端注册）。
         final Set<String> declared = new LinkedHashSet<String>();
@@ -179,7 +189,7 @@ final class ModMixinBinder implements Closeable {
                     previous == null ? owner : previous + "," + owner);
         }
         try {
-            registry.registerJar(jar, MixinSide.SERVER, declared);
+            registry.registerJar(jar, MixinSide.SERVER, declared, siblingJars);
         } catch (MixinException e) {
             throw new ModException("mixin 注册失败: " + e.getMessage(), e);
         }

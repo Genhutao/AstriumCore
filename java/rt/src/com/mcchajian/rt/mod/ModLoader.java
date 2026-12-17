@@ -964,6 +964,13 @@ public final class ModLoader {
         // Access Widener 必须在加载任何影子类之前挂到 binder 上（mixin 目标加载在
         // finishRegistration；模组类加载更晚）。named 树已在上一步打开时也能拿到 binder。
         loadAccessWideners();
+        // Mixin classes may reference other mods' types (e.g. an interface mixin implementing a
+        // dependency's interface), and real Mixin loads every mod in one class loader. Hand the
+        // full jar list to the mixin scanner so each mixin class can be loaded for scanning.
+        final List<Path> mixinScanJars = new ArrayList<Path>();
+        for (ModDiscoverer.JarUnit unit : jarLoadOrder()) {
+            mixinScanJars.add(unit.path);
+        }
         for (ModDiscoverer.JarUnit jar : jarLoadOrder()) {
             if (!jarHasMixins(jar.path)) {
                 continue;
@@ -977,7 +984,7 @@ public final class ModLoader {
                 continue;
             }
             try {
-                binder.registerJar(jar.path, active);
+                binder.registerJar(jar.path, active, mixinScanJars);
             } catch (Throwable t) {
                 for (ModMetadata mod : active) {
                     failMod(mod.id, "mixin 注册失败: " + describe(t));

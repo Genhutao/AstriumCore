@@ -75,6 +75,22 @@ public final class MixinRegistry implements Closeable {
      * （真实模组可用任意配置文件名，且 jar 内可能有未声明的遗留/客户端配置）。
      */
     public void registerJar(Path jar, MixinSide side, java.util.Collection<String> declaredConfigs) {
+        registerJar(jar, side, declaredConfigs, java.util.Collections.<Path>emptyList());
+    }
+
+    /**
+     * Registers mixins of a jar with the other mod jars on the scanning classpath.
+     *
+     * <p>Real Mixin loads every mod in one class loader, so a mixin class may implement an
+     * interface or reference a type from a dependency mod (e.g. bigglobe's
+     * {@code BigGlobeConfig_ImplementConfigData} implements Cloth Config's
+     * {@code me.shedaniel.autoconfig.ConfigData}). Scanning a jar in isolation made that mixin
+     * fail with {@code NoClassDefFoundError: me/shedaniel/autoconfig/ConfigData} and get skipped,
+     * so the interface edge was never applied. {@code siblingJars} supplies the other mod jars;
+     * the jar's own URL stays first so its own classes always win.</p>
+     */
+    public void registerJar(Path jar, MixinSide side, java.util.Collection<String> declaredConfigs,
+                            List<Path> siblingJars) {
         List<MixinConfig> configs = MixinConfigParser.parseJar(jar, declaredConfigs);
         if (configs.isEmpty()) {
             notes.add(jar.getFileName() + ": no mixin config found (plain mod)");
@@ -82,7 +98,16 @@ public final class MixinRegistry implements Closeable {
         }
         // 父链：Sponge 注解/CallbackInfo 最小面 -> 宿主 classloader；mixin class 的手写
         // handler 参数类型（org.spongepowered...CallbackInfo）由此可解析。
-        URLClassLoader loader = new URLClassLoader(new URL[] {toUrl(jar)}, SPONGE_API);
+        final java.util.LinkedHashSet<URL> urls = new java.util.LinkedHashSet<URL>();
+        urls.add(toUrl(jar));
+        if (siblingJars != null) {
+            for (final Path sibling : siblingJars) {
+                if (sibling != null && !sibling.equals(jar)) {
+                    urls.add(toUrl(sibling));
+                }
+            }
+        }
+        URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), SPONGE_API);
         classLoaders.add(loader);
         for (MixinConfig config : configs) {
             List<String> classNames = config.mixinFqns(side);
