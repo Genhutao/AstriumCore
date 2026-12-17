@@ -38,6 +38,7 @@ int           mc_reg_runtime_registry_add(const char* registry_id, const char* e
 std::uint32_t mc_reg_runtime_registry_total(void);
 }
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
+#include "tick_control.h"          // /tick：冻结/单步/冲刺/目标速率
 #include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
 #include "../net/acceptor.h"
@@ -2020,6 +2021,33 @@ int JNICALL mc_jni_regRegisterRuntimeMobType(JNIEnv* env, jclass, jstring name, 
     MC_JNI_GUARD_END(env, "mc_jni_regRegisterRuntimeMobType", -1)
 }
 
+// /tick 控制（native/src/host/tick_control.*）：查询 + 写状态；真实节拍由宿主 hold tick 循环执行。
+jint JNICALL mc_jni_worldTickFrozen(JNIEnv*, jclass) {
+    return mcchajian::host::tickctl::frozen() ? 1 : 0;
+}
+jint JNICALL mc_jni_worldTickRate(JNIEnv*, jclass) {
+    return mcchajian::host::tickctl::rate();
+}
+jint JNICALL mc_jni_worldTickSprintRemaining(JNIEnv*, jclass) {
+    return mcchajian::host::tickctl::sprint_remaining();
+}
+jint JNICALL mc_jni_worldTickPendingSteps(JNIEnv*, jclass) {
+    return mcchajian::host::tickctl::pending_steps();
+}
+void JNICALL mc_jni_worldTickFreeze(JNIEnv*, jclass, jint frozen) {
+    mcchajian::host::tickctl::set_frozen(frozen != 0);
+}
+jint JNICALL mc_jni_worldTickSetRate(JNIEnv*, jclass, jint rate) {
+    mcchajian::host::tickctl::set_rate(static_cast<int>(rate));
+    return mcchajian::host::tickctl::rate();
+}
+void JNICALL mc_jni_worldTickSprint(JNIEnv*, jclass, jint ticks) {
+    mcchajian::host::tickctl::sprint(static_cast<int>(ticks));
+}
+void JNICALL mc_jni_worldTickStep(JNIEnv*, jclass, jint ticks) {
+    mcchajian::host::tickctl::step(static_cast<int>(ticks));
+}
+
 #if defined(_MSC_VER)
 #pragma optimize("", off) // 恢复宿主 Debug 目标的默认 /Od（后续代码保持原行为）
 #endif
@@ -2743,6 +2771,15 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldSummon"), const_cast<char*>("(Ljava/lang/String;DDD)I"), to_jni_fn(&mc_jni_worldSummon)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
+        // /tick 世界 tick 控制
+        {const_cast<char*>("worldTickFrozen"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldTickFrozen)},
+        {const_cast<char*>("worldTickRate"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldTickRate)},
+        {const_cast<char*>("worldTickSprintRemaining"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldTickSprintRemaining)},
+        {const_cast<char*>("worldTickPendingSteps"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldTickPendingSteps)},
+        {const_cast<char*>("worldTickFreeze"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldTickFreeze)},
+        {const_cast<char*>("worldTickSetRate"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_worldTickSetRate)},
+        {const_cast<char*>("worldTickSprint"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldTickSprint)},
+        {const_cast<char*>("worldTickStep"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldTickStep)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

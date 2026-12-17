@@ -368,6 +368,34 @@ public final class NativeBridge {
     public static native int regRegisterRuntimeMobType(String entityTypeId, float width,
                                                        float height, float maxHealth, int hostile);
 
+    // ==================================================================
+    //  /tick：世界 tick 冻结 / 单步 / 冲刺 / 目标速率（native/src/host/tick_control.*）
+    // ==================================================================
+
+    /** 1 = 世界 tick 已冻结；0 = 正常推进。 */
+    public static native int worldTickFrozen();
+
+    /** 目标 tick 速率（1..10000，默认 20）。 */
+    public static native int worldTickRate();
+
+    /** 冲刺还剩多少 tick（0 = 未冲刺）。 */
+    public static native int worldTickSprintRemaining();
+
+    /** 冻结期间还欠多少单步 tick（0 = 无）。 */
+    public static native int worldTickPendingSteps();
+
+    /** 设置冻结（1）或解冻（0）；解冻同时清空单步欠账与冲刺。 */
+    public static native void worldTickFreeze(int frozen);
+
+    /** 设置目标速率（夹取 1..10000）；返回实际生效值。 */
+    public static native int worldTickSetRate(int rate);
+
+    /** 安排连续 {@code ticks} 个不等待节拍的世界 tick（冻结时无效，由命令层先校验）。 */
+    public static native void worldTickSprint(int ticks);
+
+    /** 冻结期间追加 {@code ticks} 个单步世界 tick。 */
+    public static native void worldTickStep(int ticks);
+
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 

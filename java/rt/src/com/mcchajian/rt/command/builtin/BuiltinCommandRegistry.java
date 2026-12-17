@@ -95,6 +95,8 @@ public final class BuiltinCommandRegistry {
             new FunctionCommand(),
             new ReturnCommand(),
             new ScheduleCommand(),
+            // ---- 第九批：世界 tick 控制（真实执行器：native tick_control 冻结/单步/冲刺/速率）----
+            new TickCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -228,8 +230,6 @@ public final class BuiltinCommandRegistry {
                 return "缺旁观镜头跟随数据源（第四轮复核）：本运行时没有 Set Camera 实体镜头包/旁观状态机；仅切 spectator 模式+传送到目标不能让客户端镜头跟随目标移动，不等于 vanilla /spectate，故不伪造";
             case "setidletimeout":
                 return "空闲踢出未实现（无 idle 计时与玩家会话空闲跟踪；native 连接层只做 keepalive 存活，不暴露 idle 超时配置）";
-            case "tick":
-                return "缺 tick 冻结/步进控制接口（第四轮复核）：McServer.getServerTickManager 未实现；NativeBridge 只暴露 readTicks/unsafeTicks 读数，无 setTickRate/freeze/step 的 JNI 写接口；不伪造 tick 控制";
             case "transfer":
                 return "缺跨服转移通道（第四轮复核）：McPlayer.transfer 明确 UOE，native/Java 均无 Transfer 包编码与重连下发路径，不伪造转服";
             case "debug":

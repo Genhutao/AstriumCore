@@ -465,6 +465,11 @@ public final class CommandFunctions {
 
     /** 每个宿主 tick（{@code Bootstrap.onTick}）调用：load/tick 标签 + 到期 /schedule 函数。 */
     public static synchronized void onTick(final long tick) {
+        // 冻结（/tick freeze）期间宿主仍会调用 JVM tick 以服务命令，但 tick 号不变：
+        // 此时不重复执行 #minecraft:tick 标签与 /schedule 到期检查（只在真实世界 tick 推进时运行）。
+        if (tagsInitialized && tick == lastTick) {
+            return;
+        }
         lastTick = tick;
         ensureTags();
         lastScheduledRuns = 0;

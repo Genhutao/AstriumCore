@@ -1574,6 +1574,75 @@ def run_slug(slug: str, args) -> dict:
               bool(fn['tags']['load_observed'] and fn['tags']['tick_observed']),
               fn['tags'])
 
+        # 4b-quater. /tick control: freeze pauses the world tick, step advances exactly N,
+        # unfreeze resumes, rate changes target period, sprint rushes ticks.
+        def tick_query():
+            return run_cmd(bot, '/tick query', timeout=5.0)
+
+        def tick_number(reply):
+            m = re.search(r'current tick (\d+)', reply)
+            return int(m.group(1)) if m else None
+
+        tk = {}
+        q0 = tick_query()
+        tk['query_initial'] = q0['reply'][:360]
+        t0 = tick_number(q0['reply'])
+        r_freeze = run_cmd(bot, '/tick freeze', 'Froze the game', timeout=5.0)
+        time.sleep(0.25)
+        q1 = tick_query()
+        t1 = tick_number(q1['reply'])
+        time.sleep(0.7)
+        q2 = tick_query()
+        t2 = tick_number(q2['reply'])
+        r_step = run_cmd(bot, '/tick step 3', 'Stepping 3 tick', timeout=5.0)
+        time.sleep(0.5)
+        q3 = tick_query()
+        t3 = tick_number(q3['reply'])
+        tk['query_frozen'] = q2['reply'][:360]
+        tk['query_stepped'] = q3['reply'][:360]
+        r_unfreeze = run_cmd(bot, '/tick unfreeze', 'Unfroze the game', timeout=5.0)
+        time.sleep(0.45)
+        q4 = tick_query()
+        t4 = tick_number(q4['reply'])
+        r_rate40 = run_cmd(bot, '/tick rate 40', 'Set target tick rate to 40', timeout=5.0)
+        time.sleep(0.35)
+        q5 = tick_query()
+        t5 = tick_number(q5['reply'])
+        r_rate20 = run_cmd(bot, '/tick rate 20', 'Set target tick rate to 20', timeout=5.0)
+        r_sprint = run_cmd(bot, '/tick sprint 10t', 'Sprinting for 10 tick', timeout=5.0)
+        time.sleep(0.55)
+        q6 = tick_query()
+        t6 = tick_number(q6['reply'])
+        tk.update({
+            'ticks': [t0, t1, t2, t3, t4, t5, t6],
+            'freeze': r_freeze['reply'][:200],
+            'step': r_step['reply'][:200],
+            'unfreeze': r_unfreeze['reply'][:200],
+            'rate40': r_rate40['reply'][:200],
+            'rate20': r_rate20['reply'][:200],
+            'sprint': r_sprint['reply'][:200],
+            'query_after': q6['reply'][:360],
+        })
+        result['evidence']['server_tick'] = tk
+        frozen_ok = bool(t1 is not None and t2 is not None and t2 == t1
+                         and t0 is not None and t1 >= t0
+                         and 'Froze the game' in r_freeze['reply'])
+        step_ok = bool(t3 is not None and t1 is not None and t3 == t1 + 3
+                       and 'Stepping 3 tick' in r_step['reply'])
+        unfreeze_ok = bool(t4 is not None and t3 is not None and t4 > t3
+                           and 'Unfroze the game' in r_unfreeze['reply'])
+        rate_ok = ('Set target tick rate to 40' in r_rate40['reply']
+                   and 'Set target tick rate to 20' in r_rate20['reply']
+                   and t5 is not None and t4 is not None and t5 > t4 + 4)
+        sprint_ok = bool(t6 is not None and t5 is not None and t6 >= t5 + 8
+                         and 'Sprinting for 10 tick' in r_sprint['reply'])
+        check('server.tick_control',
+              frozen_ok and step_ok and unfreeze_ok and rate_ok and sprint_ok,
+              {'frozen': frozen_ok, 'step': step_ok, 'unfreeze': unfreeze_ok,
+               'rate': rate_ok, 'sprint': sprint_ok, 'ticks': tk['ticks'],
+               'replies': {k: tk[k] for k in
+                           ('freeze', 'step', 'unfreeze', 'rate40', 'rate20', 'sprint')}})
+
         # 4c. mod blocks: /setblock <modid>:<name>  (tri-state: usable / java_only / unknown)
         mod_blocks = []
         for i, bid in enumerate(tgt['blocks']):

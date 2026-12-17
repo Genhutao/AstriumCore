@@ -49,6 +49,7 @@
 #include "legacy340_session.h"
 #include "modern778_preview.h"
 #include "jvm_host.h"
+#include "tick_control.h"   // /tick：冻结/单步/冲刺/目标速率（hold tick 循环）
 #include "lite.h"
 #include "threadpool.h"
 #include "worldload.h"
@@ -2825,6 +2826,41 @@ int main(int argc, char** argv) {
         using HoldClock = std::chrono::steady_clock;
         while (HoldClock::now() < deadline && !mcchajian::host::shutdown_requested()) {
             const auto tick_start = (profile_hold || samples) ? HoldClock::now() : HoldClock::time_point{};
+            // /tick：冻结期间（且无待执行单步）跳过全部世界/游戏 tick，只服务 JVM tick
+            // （网络命令经 Bootstrap.onTick -> CommandBridge.processPending 执行）与命令队列。
+            if (!mcchajian::host::tickctl::should_run_world_tick()) {
+                std::string frozen_error;
+                if (!jvm.tick(hold_index, frozen_error)) {
+                    jvm.describe_and_clear_exception();
+                    std::fprintf(stderr, "[host] frozen tick failed: %s\n", frozen_error.c_str());
+                    break;
+                }
+                for (;;) {
+                    mc_command commands[128];
+                    const std::size_t count = mc_bridge_drain_commands(bridge, commands, 128);
+                    for (std::size_t k = 0; k < count; ++k) {
+                        if (commands[k].op == MC_CMD_LOG) {
+                            std::printf("[host] cmd op=%llu tick=%llu seq=%llu\n",
+                                        static_cast<unsigned long long>(commands[k].op),
+                                        static_cast<unsigned long long>(commands[k].a),
+                                        static_cast<unsigned long long>(commands[k].seq));
+                        }
+                    }
+                    commands_drained += count;
+                    if (count < 128) {
+                        break;
+                    }
+                }
+                const auto frozen_period = std::chrono::microseconds(
+                    1000000 / mcchajian::host::tickctl::rate());
+                hold_next = HoldClock::now() + frozen_period;
+                std::this_thread::sleep_until(hold_next);
+                if (g_tick_guard.degraded) {
+                    break;
+                }
+                continue;
+            }
+            const bool sprint_tick = mcchajian::host::tickctl::sprinting();
             const auto sampled_tick = hold_index;
             const bool timed = phases && sample_count < sample_capacity;
             try {
@@ -2910,19 +2946,28 @@ int main(int argc, char** argv) {
             } catch (...) {
                 tick_guard_record("hold", hold_index, "non-standard C++ exception");
             }
-            // 20 TPS = 50 ms/格（--fast 也保持，hold 是"真实服务端行为"窗口）。
-            hold_next += tick_period;
-            if (samples && sample_count < sample_capacity) {
-                using Ns = std::chrono::nanoseconds;
-                const auto tick_end = HoldClock::now();
-                samples[sample_count++] = {
-                    sampled_tick,
-                    std::chrono::duration_cast<Ns>(tick_start - hold_start).count(),
-                    std::chrono::duration_cast<Ns>(hold_next - hold_start).count(),
-                    std::chrono::duration_cast<Ns>(tick_end - tick_start).count(),
-                };
+            // 本次真实世界 tick 完成：消耗 /tick step 单步与 /tick sprint 计数。
+            mcchajian::host::tickctl::note_world_tick_done();
+            // 节拍：默认 20 TPS = 50ms；/tick rate 改周期（1e6/rate 微秒）；
+            // /tick sprint 的 tick 不等待节拍，结束后从当前时刻重新对齐（不积压欠账）。
+            const auto period = std::chrono::microseconds(
+                1000000 / mcchajian::host::tickctl::rate());
+            if (sprint_tick) {
+                hold_next = HoldClock::now() + period;
+            } else {
+                hold_next += period;
+                if (samples && sample_count < sample_capacity) {
+                    using Ns = std::chrono::nanoseconds;
+                    const auto tick_end = HoldClock::now();
+                    samples[sample_count++] = {
+                        sampled_tick,
+                        std::chrono::duration_cast<Ns>(tick_start - hold_start).count(),
+                        std::chrono::duration_cast<Ns>(hold_next - hold_start).count(),
+                        std::chrono::duration_cast<Ns>(tick_end - tick_start).count(),
+                    };
+                }
+                std::this_thread::sleep_until(hold_next);
             }
-            std::this_thread::sleep_until(hold_next);
             if (g_tick_guard.degraded) {
                 break;  // 连续异常超阈值：停机（下方统一清理路径照常执行）
             }

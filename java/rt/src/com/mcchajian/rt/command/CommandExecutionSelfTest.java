@@ -40,7 +40,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（70 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（71 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -71,10 +71,11 @@ public final class CommandExecutionSelfTest {
      * + 第五批 2（playsound 真实 0x73 音效包 / ride 真实 0x69 乘客侧车）
      * + 第六批 2（stopsound 真实 0x75 停止音效包 / particle 真实 0x2E 粒子包）
      * + 第七批 3（/jfr 真实 JFR 录制 / /perf 性能会话 / /timings tick 墙钟统计）
-     * + 第八批 3（/function 数据包函数执行 / /return 返回值 / /schedule 定时函数）。
+     * + 第八批 3（/function 数据包函数执行 / /return 返回值 / /schedule 定时函数）
+     * + 第九批 1（/tick 世界 tick 冻结/单步/冲刺/速率/查询）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 70;
+    private static final int EXPECTED_IMPLEMENTED = 71;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -1362,6 +1363,33 @@ public final class CommandExecutionSelfTest {
                 // 同上。
             }
         }
+
+        // ---------------- 13d 世界 tick 控制：/tick（独立 JVM 无 native 时诚实报不可用） ----------------
+        clear(allowed);
+        dispatch(allowed, "/tick");
+        check("tick.usage", allowed.last() != null && allowed.last().contains("Usage: /tick"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "tick.unknown action explicit", "/tick bogus",
+                "Unknown tick action: bogus");
+        expectContains(allowed, "tick.invalid rate explicit", "/tick rate abc",
+                "Invalid tick rate: abc");
+        expectContains(allowed, "tick.invalid rate range explicit", "/tick rate 0",
+                "Invalid tick rate: 0");
+        expectContains(allowed, "tick.invalid step count explicit", "/tick step 0",
+                "Invalid step count: 0");
+        expectContains(allowed, "tick.invalid sprint time explicit", "/tick sprint soon",
+                "Invalid sprint time: soon");
+        clear(allowed);
+        dispatch(allowed, "/tick query");
+        check("tick.query unbound native explicit (not fake state)",
+                allowed.last() != null && allowed.last().contains("Tick control is unavailable")
+                        && allowed.last().contains("not bound"),
+                String.valueOf(allowed.last()));
+        clear(allowed);
+        dispatch(allowed, "/tick freeze");
+        check("tick.freeze unbound native explicit (not fake freeze)",
+                allowed.last() != null && allowed.last().contains("Tick control is unavailable"),
+                String.valueOf(allowed.last()));
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);
