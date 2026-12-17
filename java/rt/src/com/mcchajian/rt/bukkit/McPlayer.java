@@ -110,6 +110,10 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private static final int PACKET_TRANSFER = 0x7F;
     /** ClientboundSetCamera：payload = VarInt(camera entity id)。 */
     private static final int PACKET_SET_CAMERA = 0x5B;
+    /** ClientboundSetHealth：f32 health + VarInt food + f32 saturation。 */
+    private static final int PACKET_SET_HEALTH = 0x66;
+    /** ClientboundUpdateAttributes：VarInt entityId + VarInt count + entries。 */
+    private static final int PACKET_UPDATE_ATTRIBUTES = 0x81;
     /** 经验同步证据日志预算（首次 64 条；无连接的合成路径完全不打印）。 */
     private static final java.util.concurrent.atomic.AtomicLong XP_SYNC_LOG_BUDGET =
             new java.util.concurrent.atomic.AtomicLong(0L);
@@ -344,6 +348,9 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private int remainingAir = 300;
     /** 最大生命（vanilla 默认 20）。 */
     private double maxHealth = 20.0d;
+    /** 玩家属性实例（懒创建；/attribute、AttributeInstance API 与 UpdateAttributes 0x81 的真实状态）。 */
+    private final java.util.Map<org.bukkit.attribute.Attribute, AttributeInstanceImpl> attributeInstances =
+            new java.util.HashMap<org.bukkit.attribute.Attribute, AttributeInstanceImpl>();
     /** 生命缩放值。 */
     private double healthScale = 20.0d;
     /** 是否启用生命缩放。 */
@@ -4497,12 +4504,127 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.attribute.AttributeInstance getAttribute(org.bukkit.attribute.Attribute p0) {
-        throw new UnsupportedOperationException("not implemented: getAttribute（缺属性系统：native/Java 均无 AttributeInstance 实现）");
+        if (p0 == null || !AttributeInstanceImpl.isSupported(p0)) {
+            return null;
+        }
+        AttributeInstanceImpl inst = attributeInstances.get(p0);
+        if (inst == null) {
+            inst = new AttributeInstanceImpl(this, p0);
+            attributeInstances.put(p0, inst);
+        }
+        return inst;
     }
 
     @Override
     public void registerAttribute(org.bukkit.attribute.Attribute p0) {
-        throw new UnsupportedOperationException("not implemented: registerAttribute（缺属性系统：native/Java 均无 AttributeInstance 实现）");
+        if (p0 == null || !AttributeInstanceImpl.isSupported(p0)
+                || attributeInstances.containsKey(p0)) {
+            return;
+        }
+        attributeInstances.put(p0, new AttributeInstanceImpl(this, p0));
+    }
+
+    /** 属性实例变更回调（base/modifier 变化）：驱动 max_health 真实效果并下发 0x81。 */
+    void onAttributeChanged(final AttributeInstanceImpl instance) {
+        if (instance == null) {
+            return;
+        }
+        if (instance.getAttribute() == org.bukkit.attribute.Attribute.MAX_HEALTH) {
+            applyMaxHealthValue(instance.getValue());
+        }
+        sendAttributeUpdate(instance);
+    }
+
+    /**
+     * max_health 真实效果：更新 Java 侧上限（heal/getMaxHealth 用）；若当前血量超过新上限，
+     * 钳制到新上限并经 {@code Set Health(0x66)} 同步给客户端。
+     */
+    private void applyMaxHealthValue(final double value) {
+        this.maxHealth = Math.max(1.0d, value);
+        try {
+            final double current = getHealth();
+            if (current > this.maxHealth) {
+                setHealth(this.maxHealth);
+                sendHealthSync();
+            }
+        } catch (final RuntimeException ignored) {
+            // 合成玩家 / 实体池不可用：只更新 Java 侧上限（无客户端可同步）。
+        }
+    }
+
+    /** 发送 Set Health(0x66)：f32 health + VarInt food + f32 saturation（数据源 = 真实血量/饥饿）。 */
+    private void sendHealthSync() {
+        if (this.networkEntityId <= 0) {
+            return;
+        }
+        final double health;
+        try {
+            health = getHealth();
+        } catch (final RuntimeException unavailable) {
+            return;
+        }
+        final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(12);
+        writeF32(out, (float) health);
+        writeVarInt(out, Math.max(0, Math.min(20, getFoodLevel())));
+        writeF32(out, getSaturation());
+        try {
+            com.mcchajian.rt.chat.MessageBridge.sendTo(this.networkEntityId, PACKET_SET_HEALTH,
+                    out.toByteArray());
+        } catch (final UnsatisfiedLinkError ignored) {
+            // 无网络通道：属性状态仍真实生效，只是没有客户端可同步。
+        }
+    }
+
+    /**
+     * 发送 UpdateAttributes(0x81) 单属性更新（仅发给本玩家连接）：
+     * {@code VarInt entityId + VarInt count(1) + VarInt attrId + f64 base + VarInt modCount +
+     * modifiers × {String key + f64 amount + u8 operation}}。
+     */
+    private void sendAttributeUpdate(final AttributeInstanceImpl instance) {
+        if (this.networkEntityId <= 0 || instance == null) {
+            return;
+        }
+        final int attrId = AttributeInstanceImpl.networkId(instance.getAttribute());
+        if (attrId < 0) {
+            return;
+        }
+        final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(64);
+        writeVarInt(out, this.networkEntityId);
+        writeVarInt(out, 1);
+        writeVarInt(out, attrId);
+        writeF64(out, instance.getBaseValue());
+        final java.util.List<org.bukkit.attribute.AttributeModifier> mods =
+                instance.modifierList();
+        writeVarInt(out, mods.size());
+        for (final org.bukkit.attribute.AttributeModifier mod : mods) {
+            final byte[] key = AttributeInstanceImpl.modifierKeyString(mod)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            writeVarInt(out, key.length);
+            out.write(key, 0, key.length);
+            writeF64(out, mod.getAmount());
+            out.write(mod.getOperation().ordinal() & 0xFF);
+        }
+        try {
+            com.mcchajian.rt.chat.MessageBridge.sendTo(this.networkEntityId,
+                    PACKET_UPDATE_ATTRIBUTES, out.toByteArray());
+        } catch (final UnsatisfiedLinkError ignored) {
+            // 同上：状态真实，网络通道不可用时不伪造送达。
+        }
+    }
+
+    private static void writeF64(final java.io.ByteArrayOutputStream out, final double value) {
+        final long bits = Double.doubleToLongBits(value);
+        for (int i = 7; i >= 0; i--) {
+            out.write((int) ((bits >>> (i * 8)) & 0xFFL));
+        }
+    }
+
+    private static void writeF32(final java.io.ByteArrayOutputStream out, final float value) {
+        final int bits = Float.floatToIntBits(value);
+        out.write((bits >>> 24) & 0xFF);
+        out.write((bits >>> 16) & 0xFF);
+        out.write((bits >>> 8) & 0xFF);
+        out.write(bits & 0xFF);
     }
 
     @Override
@@ -4517,6 +4639,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setMaxHealth(double p0) {
+        final org.bukkit.attribute.AttributeInstance inst =
+                getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH);
+        if (inst != null) {
+            inst.setBaseValue(p0);
+            return;
+        }
         this.maxHealth = Math.max(1.0d, p0);
     }
 
@@ -4527,6 +4655,13 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void resetMaxHealth() {
+        final org.bukkit.attribute.AttributeInstance inst =
+                getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH);
+        if (inst != null) {
+            inst.setBaseValue(AttributeInstanceImpl.defaultValue(
+                    org.bukkit.attribute.Attribute.MAX_HEALTH));
+            return;
+        }
         this.maxHealth = 20.0d;
     }
 

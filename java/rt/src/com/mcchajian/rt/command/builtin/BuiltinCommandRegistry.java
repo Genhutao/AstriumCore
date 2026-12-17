@@ -105,6 +105,8 @@ public final class BuiltinCommandRegistry {
             new TransferCommand(),
             // ---- 第十三批：旁观（真实执行器：Set Camera 0x5B 镜头跟随）----
             new SpectateCommand(),
+            // ---- 第十四批：玩家属性（真实执行器：base/修饰符 + UpdateAttributes 0x81）----
+            new AttributeCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -222,8 +224,6 @@ public final class BuiltinCommandRegistry {
         switch (name) {
             case "fillbiome":
                 return "缺群系写回通道（第四轮复核）：McWorld.setBiome 三个重载均 UOE；native 只提供 mc_attrs_biome() 只读查询，没有改区块 biome 调色板并写回 region 的路径，故不伪造 /fillbiome";
-            case "attribute":
-                return "缺属性系统：本运行时无属性修饰符注册表（attribute 修饰符/基础值数据源），不伪造属性变更";
             case "data":
                 return "缺实体/方块实体 NBT 读写数据源（第四轮复核）：McWorld/Block 没有暴露方块实体 NBT 视图（容器/告示牌等仅 native 侧解析，Java 无 BlockEntity 对象），McEntity.getPersistentDataContainer 为 UOE，无通用 NBT 路径；/tag 仅做实体标签，/item 仅槽位，不冒充 NBT get/merge/modify";
             case "place":

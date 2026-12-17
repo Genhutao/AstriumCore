@@ -109,10 +109,10 @@ public final class SpectateCommand implements BuiltinCommand {
             spectator = self;
         }
         if (target == spectator) {
-            return CommandSupport.error(sender, "You cannot spectate yourself");
+            return CommandSupport.error(sender, "Cannot spectate yourself");
         }
         if (spectator.getGameMode() != GameMode.SPECTATOR) {
-            return CommandSupport.error(sender, "Player " + spectator.getName()
+            return CommandSupport.error(sender, spectator.getName()
                     + " is not in spectator mode");
         }
         try {

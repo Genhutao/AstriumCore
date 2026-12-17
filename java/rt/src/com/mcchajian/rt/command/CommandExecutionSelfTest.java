@@ -1,5 +1,7 @@
 package com.mcchajian.rt.command;
 
+import com.mcchajian.rt.bukkit.AttributeInstanceImpl;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -40,7 +42,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（75 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（76 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -76,10 +78,11 @@ public final class CommandExecutionSelfTest {
      * + 第十批 1（/datapack 世界数据包运行期启停，真实影响函数/标签查找）
      * + 第十一批 1（/loot 战利品表真实求值 + give/spawn）
      * + 第十二批 1（/transfer 跨服转移：真实 Transfer 0x7F 包 + 断开）
-     * + 第十三批 1（/spectate 旁观：真实 Set Camera 0x5B 镜头跟随）。
+     * + 13 旁观（/spectate 真实 Set Camera 0x5B）
+     * + 14 属性（/attribute 真实属性模型 + UpdateAttributes 0x81 + max_health 效果）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 75;
+    private static final int EXPECTED_IMPLEMENTED = 76;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -241,7 +244,7 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "setworldspawn.no world", "/setworldspawn", "No world is available.");
         expectContains(allowed, "setworldspawn.no world with rotation", "/setworldspawn 1 2 3 90 0",
                 "No world is available.");
-        expectContains(allowed, "gap.attribute registered with explicit reason", "/attribute", "no executor");
+        expectContains(allowed, "gap.fillbiome registered with explicit reason", "/fillbiome", "no executor");
 
         // ---------------- 7a 第三批命令：已实现（真实执行器，不再是 Unimplemented） ----------------
         clear(allowed);
@@ -1613,6 +1616,63 @@ public final class CommandExecutionSelfTest {
         check("spectate.unknown player with explicit spectator target explicit",
                 allowed.last() != null && allowed.last().contains("Player not found: Nobody"),
                 String.valueOf(allowed.last()));
+
+        // ---------------- 13g 玩家属性：/attribute（真实属性表/公式静态断言 + 命令错误路径） ----------------
+        clear(allowed);
+        dispatch(allowed, "/attribute");
+        check("attribute.usage", allowed.last() != null
+                        && allowed.last().contains("Usage: /attribute"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "attribute.unknown player explicit",
+                "/attribute Nobody minecraft:max_health get", "Player not found: Nobody");
+        expectContains(allowed, "attribute.too few args explicit",
+                "/attribute Nobody max_health", "Usage: /attribute");
+        clear(allowed);
+        dispatch(allowed, "/attribute @e minecraft:max_health get");
+        check("attribute.@e selector explicit",
+                allowed.last() != null && (allowed.last().contains("selector")
+                        || allowed.last().contains("permission")),
+                String.valueOf(allowed.last()));
+        check("attribute parsing: bare / minecraft: / generic. / player. / unknown",
+                AttributeInstanceImpl.parseAttribute("max_health")
+                        == org.bukkit.attribute.Attribute.MAX_HEALTH
+                        && AttributeInstanceImpl.parseAttribute("minecraft:max_health")
+                        == org.bukkit.attribute.Attribute.MAX_HEALTH
+                        && AttributeInstanceImpl.parseAttribute("minecraft:generic.movement_speed")
+                        == org.bukkit.attribute.Attribute.MOVEMENT_SPEED
+                        && AttributeInstanceImpl.parseAttribute("player.block_interaction_range")
+                        == org.bukkit.attribute.Attribute.BLOCK_INTERACTION_RANGE
+                        && AttributeInstanceImpl.parseAttribute("nope") == null
+                        && AttributeInstanceImpl.parseAttribute("othermod:max_health") == null,
+                "parse checks");
+        check("attribute network ids (6/10/19/22) + defaults",
+                AttributeInstanceImpl.networkId(org.bukkit.attribute.Attribute.BLOCK_INTERACTION_RANGE) == 6
+                        && AttributeInstanceImpl.networkId(org.bukkit.attribute.Attribute.ENTITY_INTERACTION_RANGE) == 10
+                        && AttributeInstanceImpl.networkId(org.bukkit.attribute.Attribute.MAX_HEALTH) == 19
+                        && AttributeInstanceImpl.networkId(org.bukkit.attribute.Attribute.MOVEMENT_SPEED) == 22
+                        && AttributeInstanceImpl.defaultValue(org.bukkit.attribute.Attribute.MAX_HEALTH) == 20.0
+                        && AttributeInstanceImpl.defaultValue(org.bukkit.attribute.Attribute.MOVEMENT_SPEED)
+                                == (double) 0.1F
+                        && AttributeInstanceImpl.defaultValue(org.bukkit.attribute.Attribute.BLOCK_INTERACTION_RANGE) == 4.5
+                        && AttributeInstanceImpl.defaultValue(org.bukkit.attribute.Attribute.ENTITY_INTERACTION_RANGE) == 3.0,
+                "ids/defaults");
+        final java.util.List<org.bukkit.attribute.AttributeModifier> mods =
+                java.util.List.of(
+                        new org.bukkit.attribute.AttributeModifier(
+                                org.bukkit.NamespacedKey.fromString("minecraft:add"),
+                                5.0, org.bukkit.attribute.AttributeModifier.Operation.ADD_NUMBER),
+                        new org.bukkit.attribute.AttributeModifier(
+                                org.bukkit.NamespacedKey.fromString("minecraft:scalar"),
+                                0.5, org.bukkit.attribute.AttributeModifier.Operation.ADD_SCALAR),
+                        new org.bukkit.attribute.AttributeModifier(
+                                org.bukkit.NamespacedKey.fromString("minecraft:total"),
+                                0.2, org.bukkit.attribute.AttributeModifier.Operation.MULTIPLY_SCALAR_1));
+        check("attribute vanilla formula: (20+5+20*0.5)*(1+0.2) = 42.0",
+                AttributeInstanceImpl.computeValue(20.0, mods) == 42.0,
+                "value=" + AttributeInstanceImpl.computeValue(20.0, mods));
+        check("attribute modifier key normalization (namespaced key string)",
+                "minecraft:add".equals(AttributeInstanceImpl.modifierKeyString(mods.get(0))),
+                AttributeInstanceImpl.modifierKeyString(mods.get(0)));
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);

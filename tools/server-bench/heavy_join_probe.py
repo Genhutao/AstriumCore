@@ -1761,7 +1761,7 @@ def run_slug(slug: str, args) -> dict:
                 'gamemode_set': "Set HeavyProbe2's game mode to Spectator mode" in r_gm['reply'],
                 'reply_ok': 'Now spectating HeavyProbe' in r_sp['reply'],
                 'set_camera_0x5b': bool(cam and cam['camera_entity_id'] == bot.entity_id),
-                'self_rejected': 'You cannot spectate yourself' in r_self['reply'],
+                'self_rejected': 'Cannot spectate yourself' in r_self['reply'],
                 'not_spectator_rejected': 'is not in spectator mode' in r_not['reply'],
                 'not_found': 'Player not found: Nobody' in r_none['reply'],
                 'selector_rejected': ('selector' in r_sel['reply']
@@ -1976,6 +1976,144 @@ def run_slug(slug: str, args) -> dict:
         }
         result['evidence']['server_loot'] = lt
         check('server.loot_command', all(lt['checks'].values()), lt)
+
+        # 4b-nonies. /attribute: real attribute state + UpdateAttributes(0x81) + max_health
+        # clamp (Set Health 0x66) + modifiers (vanilla formula); all replies/messages vanilla.
+        at = {'attempted': True}
+
+        def parse_attr_frames(pkts):
+            frames = []
+            for pkt in pkts:
+                if pkt[0] != 0x81:
+                    continue
+                body = pkt[1]
+                eid, off = fp.read_vi(body, 0)
+                cnt, off = fp.read_vi(body, off)
+                entries = []
+                for _ in range(cnt):
+                    aid, off = fp.read_vi(body, off)
+                    base = struct.unpack('>d', body[off:off + 8])[0]
+                    off += 8
+                    mc, off = fp.read_vi(body, off)
+                    mods_p = []
+                    for _m in range(mc):
+                        k, off = read_mcstr(body, off)
+                        amt = struct.unpack('>d', body[off:off + 8])[0]
+                        off += 8
+                        op = body[off]
+                        off += 1
+                        mods_p.append({'key': k, 'amount': amt, 'op': op})
+                    entries.append({'attr_id': aid, 'base': base, 'mods': mods_p})
+                frames.append({'entity_id': eid, 'entries': entries})
+            return frames
+
+        r_get0 = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health get',
+                         'The value of attribute minecraft:max_health', timeout=5.0)
+        r_base0 = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health base get',
+                          'The base value of attribute minecraft:max_health', timeout=5.0)
+        st_at = len(bot.packets)
+        r_set40 = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health base set 40',
+                          'set to 40.0', timeout=5.0)
+        time.sleep(0.4)
+        f40 = parse_attr_frames(bot.packets[st_at:])
+        r_get40 = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health get', timeout=5.0)
+        r_reset0 = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health base reset',
+                           'reset to default 20.0', timeout=5.0)
+        time.sleep(0.3)
+        st_mod = len(bot.packets)
+        r_mod = run_cmd(bot,
+                        '/attribute HeavyProbe minecraft:max_health modifier add minecraft:test 5 add_value',
+                        'Added modifier minecraft:test', timeout=5.0)
+        time.sleep(0.4)
+        fmod = parse_attr_frames(bot.packets[st_mod:])
+        r_getmod = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health get', timeout=5.0)
+        r_mv = run_cmd(bot,
+                       '/attribute HeavyProbe minecraft:max_health modifier value get minecraft:test',
+                       'The value of modifier minecraft:test', timeout=5.0)
+        r_dup = run_cmd(bot,
+                        '/attribute HeavyProbe minecraft:max_health modifier add minecraft:test 5 add_value')
+        r_rm = run_cmd(bot,
+                       '/attribute HeavyProbe minecraft:max_health modifier remove minecraft:test',
+                       'Removed modifier minecraft:test', timeout=5.0)
+        r_miss = run_cmd(bot,
+                         '/attribute HeavyProbe minecraft:max_health modifier remove minecraft:test')
+        st_clamp = len(bot.packets)
+        r_set10 = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health base set 10',
+                          'set to 10.0', timeout=5.0)
+        time.sleep(0.6)
+        clamp_health = None
+        for pkt in bot.packets[st_clamp:]:
+            if pkt[0] == 0x66 and len(pkt[1]) >= 4:
+                clamp_health = struct.unpack('>f', pkt[1][:4])[0]
+        f10 = parse_attr_frames(bot.packets[st_clamp:])
+        r_get10 = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health get', timeout=5.0)
+        r_reset = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health base reset',
+                          'reset to default 20.0', timeout=5.0)
+        r_get_reset = run_cmd(bot, '/attribute HeavyProbe minecraft:max_health get', timeout=5.0)
+        r_unk = run_cmd(bot, '/attribute HeavyProbe minecraft:nope get')
+        r_other = run_cmd(bot, '/attribute HeavyProbe minecraft:movement_speed get', timeout=5.0)
+        at.update({
+            'get_initial': r_get0['reply'][:200],
+            'base_initial': r_base0['reply'][:200],
+            'set40': r_set40['reply'][:200],
+            'frames_40': f40[:2],
+            'get40': r_get40['reply'][:200],
+            'reset0': r_reset0['reply'][:200],
+            'mod_add': r_mod['reply'][:220],
+            'frames_mod': fmod[-1:],
+            'get_with_mod': r_getmod['reply'][:200],
+            'mod_value': r_mv['reply'][:220],
+            'dup_mod': r_dup['reply'][:220],
+            'remove': r_rm['reply'][:200],
+            'missing_mod': r_miss['reply'][:220],
+            'set10': r_set10['reply'][:200],
+            'clamp_health_0x66': clamp_health,
+            'frames_10': f10[:2],
+            'get10': r_get10['reply'][:200],
+            'reset': r_reset['reply'][:200],
+            'get_reset': r_get_reset['reply'][:200],
+            'unknown_attr': r_unk['reply'][:160],
+            'movement_speed': r_other['reply'][:200],
+        })
+        def _has_attr(frames, attr_id, base=None, want_mod=None):
+            for fr in frames:
+                for e in fr['entries']:
+                    if e['attr_id'] != attr_id:
+                        continue
+                    if base is not None and abs(e['base'] - base) > 1e-9:
+                        continue
+                    if want_mod is None:
+                        return True
+                    if any(m['key'] == want_mod[0] and abs(m['amount'] - want_mod[1]) < 1e-9
+                           and m['op'] == want_mod[2] for m in e['mods']):
+                        return True
+            return False
+        at['checks'] = {
+            'get_initial_20': 'is 20.0' in r_get0['reply'],
+            'base_initial_20': 'is 20.0' in r_base0['reply'],
+            'set40_reply': 'set to 40.0' in r_set40['reply'],
+            'update_attr_0x81_base40': _has_attr(f40, 19, base=40.0),
+            'get_40': 'is 40.0' in r_get40['reply'],
+            'reset0_reply': 'reset to default 20.0' in r_reset0['reply'],
+            'mod_add_reply': ('Added modifier minecraft:test to attribute minecraft:max_health for entity HeavyProbe'
+                              in r_mod['reply']),
+            'mod_in_0x81': _has_attr(fmod, 19, want_mod=('minecraft:test', 5.0, 0)),
+            'get_with_mod_25': 'is 25.0' in r_getmod['reply'],
+            'mod_value_5': 'is 5.0' in r_mv['reply'],
+            'dup_rejected': 'is already present on attribute minecraft:max_health for entity HeavyProbe' in r_dup['reply'],
+            'remove_reply': 'Removed modifier minecraft:test from attribute minecraft:max_health for entity HeavyProbe' in r_rm['reply'],
+            'missing_mod_error': 'Attribute minecraft:max_health for entity HeavyProbe has no modifier minecraft:test' in r_miss['reply'],
+            'clamp_reply': 'set to 10.0' in r_set10['reply'],
+            'clamp_health_sync_10': clamp_health is not None and abs(clamp_health - 10.0) < 1e-3,
+            'update_attr_0x81_base10': _has_attr(f10, 19, base=10.0),
+            'get_10': 'is 10.0' in r_get10['reply'],
+            'reset_reply': 'reset to default 20.0' in r_reset['reply'],
+            'get_reset_20': 'is 20.0' in r_get_reset['reply'],
+            'unknown_attr_rejected': 'Unknown attribute: minecraft:nope' in r_unk['reply'],
+            'movement_speed_default': 'is 0.10000000149011612' in r_other['reply'],
+        }
+        result['evidence']['server_attribute'] = at
+        check('server.attribute_command', all(at['checks'].values()), at)
 
         # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
         # survival right-click (Use Item On) places the runtime block & consumes 1 item ->

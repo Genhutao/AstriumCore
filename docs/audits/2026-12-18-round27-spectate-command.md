@@ -36,8 +36,8 @@ RecipeBookSettings 0x4A、SetPassengers 0x69、Transfer 0x7F 均吻合。`Client
 |---|---|
 | （bot1 OP）`/gamemode spectator HeavyProbe2` | `Set HeavyProbe2's game mode to Spectator mode` |
 | （bot1 OP）`/spectate HeavyProbe HeavyProbe2` | 回复 `Now spectating HeavyProbe (as HeavyProbe2)`；**目标连接收到 `0x5B`**，payload 解析 `camera_entity_id=1`（raw_len=1）== `HeavyProbe`（bot1）网络实体 id |
-| `/spectate HeavyProbe2 HeavyProbe2` | `You cannot spectate yourself`（原版 self 检查优先） |
-| `/spectate HeavyProbe2 HeavyProbe` | `Player HeavyProbe is not in spectator mode`（旁观者非旁观模式） |
+| `/spectate HeavyProbe2 HeavyProbe2` | `Cannot spectate yourself`（原版 self 检查优先） |
+| `/spectate HeavyProbe2 HeavyProbe` | `HeavyProbe is not in spectator mode`（旁观者非旁观模式） |
 | `/spectate Nobody` | `Player not found: Nobody` |
 | `/spectate @e HeavyProbe2` | `Unsupported player selector @e. Supported selectors are @a, @p, @r and @s without options.` |
 
@@ -52,7 +52,7 @@ RecipeBookSettings 0x4A、SetPassengers 0x69、Transfer 0x7F 均吻合。`Client
 | `native/src/net/play_state.h` | 新增 `kPlayClientboundSetCamera = 0x5B`（含 ID 推导与交叉核对注释）。 |
 | `McPlayer.setSpectatorTarget(Entity)` | 真实实现：`null` → camera id = 自身网络实体 id（恢复自身视角）；否则取目标 `getEntityId()`（玩家=网络实体 id，实体池实体=wire id）；`VarInt(cameraId)` 经 `MessageBridge.sendTo(networkEntityId, 0x5B, payload)` 发给本玩家连接；无连接/`sendPlayPacket` 未绑定/写出 0 条连接时抛 `IllegalStateException`（不伪造送达）；目标为自身抛 `IllegalArgumentException`。记录 `spectatorCameraEntityId` 与 `spectatorTarget`。 |
 | `McPlayer.getSpectatorTarget()` | 真实状态：返回最近一次 Set Camera 目标；目标玩家已离线时返回 `null`。 |
-| `SpectateCommand`（新） | `/spectate <target> [player]`：目标与旁观者均由选择器层解析（`@s/@p/@a/@r`/名字/UUID，必须恰一个在线玩家）；检查顺序同原版：`target == spectator` → `You cannot spectate yourself`；旁观者非 `GameMode.SPECTATOR` → `Player <name> is not in spectator mode`；调用 `setSpectatorTarget`；回复 `Now spectating <target>`（显式指定他人旁观时附 `(as <spectator>)`）；控制台缺 `player` 参数明确报错；`@e`/多目标/未知玩家明确报错；补全玩家目标。 |
+| `SpectateCommand`（新） | `/spectate <target> [player]`：目标与旁观者均由选择器层解析（`@s/@p/@a/@r`/名字/UUID，必须恰一个在线玩家）；检查顺序同原版：`target == spectator` → `Cannot spectate yourself`；旁观者非 `GameMode.SPECTATOR` → `Player <name> is not in spectator mode`；调用 `setSpectatorTarget`；回复 `Now spectating <target>`（显式指定他人旁观时附 `(as <spectator>)`）；控制台缺 `player` 参数明确报错；`@e`/多目标/未知玩家明确报错；补全玩家目标。 |
 | `BuiltinCommandRegistry` | `IMPLEMENTED` 74→75；`missingReason` 删除 `spectate` 占位（剩余 8）。 |
 | `CommandExecutionSelfTest` | `EXPECTED_IMPLEMENTED` 75；6 项断言：usage、未知玩家、参数过多、`@e` 选择器明确拒绝、`@a` 无在线玩家、带显式旁观者时的未知目标。 |
 | `heavy_join_probe` | 4b-octies：`HeavyProbe2` 重连 → bot1 设其旁观模式 → `/spectate HeavyProbe HeavyProbe2` → 解析 bot2 收到的 `0x5B`（VarInt == bot1 实体 id）→ self / 非旁观者 / 未知玩家 / `@e` 错误路径 → `server.spectate_command`。 |
