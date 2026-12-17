@@ -67,6 +67,8 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
     /** {@code enchantment_glint_override}。 */
     Boolean glintOverride;
     BasePotionContents potionContents;
+    /** {@code trim}（盔甲纹饰；null = 无）。 */
+    ArmorTrimValue trim;
     /** {@code custom_data}（= PDC 根 compound；空 compound 也视为无组件）。 */
     Nbt.CompoundTag customData;
     /** 数据版本（legacy CraftMetaItem 语义；只保存，不参与编码）。 */
@@ -92,6 +94,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         copy.repairCost = repairCost;
         copy.glintOverride = glintOverride;
         copy.potionContents = potionContents;
+        copy.trim = trim;
         copy.customData = (customData == null) ? null : copyCompound(customData);
         copy.version = version;
         return copy;
@@ -108,6 +111,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         return customName == null && itemName == null && lore == null && enchantments == null
                 && damage == null && !unbreakable && customModelData == null && maxStackSize == null
                 && repairCost == null && glintOverride == null && potionContents == null
+                && trim == null
                 && (customData == null || customData.isEmpty());
     }
 
@@ -963,6 +967,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                 && repairCost == other.repairCost
                 && glintOverride == other.glintOverride
                 && java.util.Objects.equals(potionContents, other.potionContents)
+                && java.util.Objects.equals(trim, other.trim)
                 && compoundEqual(customData, other.customData);
     }
 
@@ -1033,6 +1038,7 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
         hash = 31 * hash + (lore == null ? 0 : lore.hashCode());
         hash = 31 * hash + (enchantments == null ? 0 : enchantments.hashCode());
         hash = 31 * hash + java.util.Objects.hashCode(potionContents);
+        hash = 31 * hash + java.util.Objects.hashCode(trim);
         hash = 31 * hash + (damage == null ? 0 : damage);
         hash = 31 * hash + (unbreakable ? 1 : 0);
         hash = 31 * hash + (customModelData == null ? 0 : customModelData);
@@ -1172,6 +1178,16 @@ public final class ItemMetaImpl implements ItemMeta, Damageable, Repairable {
                     throw new IllegalArgumentException("enchantment_glint_override 需要 Boolean: " + value.getClass());
                 }
                 glintOverride = (Boolean) value;
+                break;
+            case ItemComponentCodec.TRIM:
+                if (value == null) {
+                    trim = null;
+                } else if (value instanceof ArmorTrimValue) {
+                    trim = (ArmorTrimValue) value;
+                } else {
+                    throw new IllegalArgumentException(
+                            "trim 需要 ArmorTrimValue: " + value.getClass());
+                }
                 break;
             case ItemComponentCodec.POTION_CONTENTS:
                 if (value == null) {

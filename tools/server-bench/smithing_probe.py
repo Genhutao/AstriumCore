@@ -61,6 +61,8 @@ class Stack(NamedTuple):
     count: int = 1
     damage: int = 0
     name: str = ''
+    # ArmourTrim as (material registry id, pattern registry id), both network ids.
+    trim: tuple = ()
 
 
 EMPTY = Stack(0, 0)
@@ -180,10 +182,17 @@ class Reader:
         assert item > 0 and 0 < count <= 64 and added in (0, 2) and removed == 0, (item, count, added, removed)
         patch = {}
         for _ in range(added):
-            key = self.vi()  # DataComponents 774: DAMAGE=3 (VarInt), CUSTOM_NAME=6 (Component)
-            assert key in (3, 6) and key not in patch, (item, key, patch)
-            patch[key] = self.vi() if key == 3 else plain_text(self.text_component())
-        return Stack(item, count, patch.get(3, 0), patch.get(6, ''))
+            # DataComponents 774 wire ids are the registration index - 1:
+            #   DAMAGE=3, CUSTOM_NAME=6, TRIM=54 (ArmorTrim: material Holder, pattern Holder).
+            key = self.vi()
+            assert key in (3, 6, 54) and key not in patch, (item, key, patch)
+            if key == 3:
+                patch[key] = self.vi()
+            elif key == 6:
+                patch[key] = plain_text(self.text_component())
+            else:
+                patch[key] = (self.vi(), self.vi())
+        return Stack(item, count, patch.get(3, 0), patch.get(6, ''), patch.get(54, ()))
 
     def end(self):
         assert self.off == len(self.body), ('trailing packet data', self.off, len(self.body))

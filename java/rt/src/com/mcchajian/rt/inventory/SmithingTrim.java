@@ -34,17 +34,8 @@ public final class SmithingTrim {
     private SmithingTrim() {
     }
 
-    /** {@code minecraft:trim_pattern} wire order (18 entries). */
-    private static final String[] PATTERNS = {
-        "bolt", "coast", "dune", "eye", "flow", "host", "raiser", "rib", "sentry",
-        "shaper", "silence", "snout", "spire", "tide", "vex", "ward", "wayfinder", "wild",
-    };
-
-    /** {@code minecraft:trim_material} wire order (11 entries). */
-    private static final String[] MATERIALS = {
-        "amethyst", "copper", "diamond", "emerald", "gold", "iron", "lapis",
-        "netherite", "quartz", "redstone", "resin",
-    };
+    // The trim pattern/material wire tables live in ArmorTrimValue so the component codec and
+    // the smithing writer can never disagree about the registry order.
 
     /** Armour item ids that accept a trim (vanilla trimmable tag: the armour pieces). */
     private static final String[] TRIMMABLE = {
@@ -65,12 +56,12 @@ public final class SmithingTrim {
 
     /** Number of {@code trim_material} entries (native wire table size). */
     public static int materialCount() {
-        return MATERIALS.length;
+        return ArmorTrimValue.MATERIALS.length;
     }
 
     /** Number of {@code trim_pattern} entries (native wire table size). */
     public static int patternCount() {
-        return PATTERNS.length;
+        return ArmorTrimValue.PATTERNS.length;
     }
 
     /**
@@ -84,16 +75,15 @@ public final class SmithingTrim {
      */
     public static byte[] smithingTrimPayload(final String baseId, final byte[] payload,
                                             final int material, final int pattern) {
-        if (baseId == null || material < 0 || material >= MATERIALS.length
-                || pattern < 0 || pattern >= PATTERNS.length) {
+        if (baseId == null || material < 0 || material >= ArmorTrimValue.MATERIALS.length
+                || pattern < 0 || pattern >= ArmorTrimValue.PATTERNS.length) {
             return null;
         }
         final String id = baseId.trim().toLowerCase(Locale.ROOT);
         if (Arrays.stream(TRIMMABLE).noneMatch(id::equals)) {
             return null;
         }
-        final String materialId = "minecraft:" + MATERIALS[material];
-        final String patternId = "minecraft:" + PATTERNS[pattern];
+        final ArmorTrimValue wanted = new ArmorTrimValue(material, pattern);
 
         final CompoundTag root;
         try {
@@ -114,20 +104,12 @@ public final class SmithingTrim {
             return null;
         }
         final Tag existingTrim = components.get("minecraft:trim");
-        if (existingTrim instanceof CompoundTag trim && materialId.equals(stringValue(trim, "material"))
-                && patternId.equals(stringValue(trim, "pattern"))) {
+        if (existingTrim instanceof CompoundTag current
+                && wanted.equals(ArmorTrimValue.fromDisk(current))) {
             return new byte[0];
         }
-        final CompoundTag trim = new CompoundTag();
-        trim.putString("material", materialId);
-        trim.putString("pattern", patternId);
-        components.put("minecraft:trim", trim);
+        components.put("minecraft:trim", wanted.disk());
         return writeRoot(components);
-    }
-
-    private static String stringValue(final CompoundTag compound, final String name) {
-        final Tag tag = compound.get(name);
-        return tag instanceof StringTag string ? string.value() : null;
     }
 
     /** Reads the {@code {components:{...}}} root; a null/empty payload yields an empty component set. */
