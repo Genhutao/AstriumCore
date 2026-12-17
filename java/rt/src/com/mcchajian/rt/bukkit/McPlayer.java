@@ -108,6 +108,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private static final int PACKET_DISCONNECT = 0x20;
     /** ClientboundTransfer（774 PLAY common 内联包）：payload = hostname Utf + port VarInt。 */
     private static final int PACKET_TRANSFER = 0x7F;
+    /** ClientboundSetCamera：payload = VarInt(camera entity id)。 */
+    private static final int PACKET_SET_CAMERA = 0x5B;
     /** 经验同步证据日志预算（首次 64 条；无连接的合成路径完全不打印）。 */
     private static final java.util.concurrent.atomic.AtomicLong XP_SYNC_LOG_BUDGET =
             new java.util.concurrent.atomic.AtomicLong(0L);
@@ -401,6 +403,10 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private boolean listed = true;
     /** 是否已被跨服转移（{@link #transfer(String, int)} 真实发出 0x7F 后置 true）。 */
     private boolean transferred;
+    /** 旁观镜头目标（{@link #setSpectatorTarget(org.bukkit.entity.Entity)} 最近一次下发；null = 自身视角）。 */
+    private org.bukkit.entity.Entity spectatorTarget;
+    /** 最近一次 Set Camera 下发的 camera entity id（自身 id = 恢复正常视角）。 */
+    private int spectatorCameraEntityId;
     /** 客户端 locale（合成玩家无客户端上报 → 构造时取 API 默认 en_US）。 */
     private java.util.Locale locale = java.util.Locale.US;
     /** 主手（默认右手）。 */
@@ -2807,7 +2813,41 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setSpectatorTarget(org.bukkit.entity.Entity p0) {
-        throw new UnsupportedOperationException("not implemented: setSpectatorTarget（缺旁观者目标状态：无客户端输入/旁观子系统）");
+        // 真实实现：发送 774 ClientboundSetCamera(0x5B)（VarInt camera entity id）到本玩家连接。
+        // target == null 时把镜头重置回自己（camera id = 本玩家网络实体 id）。
+        if (this.networkEntityId <= 0) {
+            throw new IllegalStateException("Player is not connected (no network entity id;"
+                    + " cannot send Set Camera)");
+        }
+        final int cameraId;
+        if (p0 == null) {
+            cameraId = this.networkEntityId;
+        } else {
+            if (p0 == this) {
+                throw new IllegalArgumentException("You cannot spectate yourself");
+            }
+            cameraId = p0.getEntityId();
+            if (cameraId <= 0) {
+                throw new IllegalArgumentException("Target entity has no network entity id: "
+                        + p0);
+            }
+        }
+        final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(8);
+        writeVarInt(out, cameraId);
+        final int sent;
+        try {
+            sent = com.mcchajian.rt.chat.MessageBridge.sendTo(this.networkEntityId,
+                    PACKET_SET_CAMERA, out.toByteArray());
+        } catch (final UnsatisfiedLinkError unbound) {
+            throw new IllegalStateException("Set Camera packet channel is not available"
+                    + " (NativeBridge.sendPlayPacket unbound)");
+        }
+        if (sent <= 0) {
+            throw new IllegalStateException("Player is not connected (Set Camera packet was not"
+                    + " written to any PLAY connection)");
+        }
+        this.spectatorCameraEntityId = cameraId;
+        this.spectatorTarget = (p0 == this) ? null : p0;
     }
 
     @Override
@@ -2928,7 +2968,16 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.entity.Entity getSpectatorTarget() {
-        throw new UnsupportedOperationException("not implemented: getSpectatorTarget（缺旁观者目标状态：无客户端输入/旁观子系统）");
+        // 真实状态：最近一次 Set Camera 的目标；目标玩家已离线时返回 null（镜头不再跟随）。
+        final org.bukkit.entity.Entity target = this.spectatorTarget;
+        if (target == null) {
+            return null;
+        }
+        if (target instanceof org.bukkit.entity.Player
+                && !((org.bukkit.entity.Player) target).isOnline()) {
+            return null;
+        }
+        return target;
     }
 
     @Override

@@ -1709,6 +1709,77 @@ def run_slug(slug: str, args) -> dict:
                    and all(tf['checks'].values())),
               tf)
 
+        # 4b-octies. /spectate: HeavyProbe2 rejoins, bot1 sets it to spectator mode, then
+        # /spectate HeavyProbe HeavyProbe2 -> real Set Camera(0x5B) with bot1's entity id;
+        # self / not-spectator / unknown / @e selector errors; reply "Now spectating ...".
+        sp = {'attempted': True}
+        b4 = None
+        for attempt in range(6):
+            cand = HeavyBot(port, 2, 'HeavyProbe2', result, known_packs=known_packs)
+            cand.name = 'HeavyProbe2'
+            cand.start()
+            end = time.monotonic() + 15
+            while time.monotonic() < end:
+                if cand.ready.is_set() or cand.error is not None or not cand.is_alive():
+                    break
+                time.sleep(0.05)
+            if cand.error is None and cand.state == 'play' and cand.entity_id is not None:
+                b4 = cand
+                break
+            try:
+                cand.close()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.5)
+        sp['bot2_joined'] = b4 is not None
+        if b4 is not None:
+            time.sleep(0.4)
+            r_gm = run_cmd(bot, '/gamemode spectator HeavyProbe2',
+                           "Set HeavyProbe2's game mode to Spectator mode", timeout=6.0)
+            sp['gamemode_reply'] = r_gm['reply'][:180]
+            st_sp = len(b4.packets)
+            r_sp = run_cmd(bot, '/spectate HeavyProbe HeavyProbe2', 'Now spectating', timeout=6.0)
+            time.sleep(0.8)
+            sp['reply'] = r_sp['reply'][:240]
+            cam = None
+            for pkt in b4.packets[st_sp:]:
+                if pkt[0] == 0x5B:
+                    cam_id, _ = fp.read_vi(pkt[1], 0)
+                    cam = {'camera_entity_id': cam_id, 'raw_len': len(pkt[1])}
+                    break
+            sp['set_camera'] = cam
+            sp['bot1_entity_id'] = bot.entity_id
+            r_self = run_cmd(bot, '/spectate HeavyProbe2 HeavyProbe2')
+            sp['self_error'] = r_self['reply'][:200]
+            r_not = run_cmd(bot, '/spectate HeavyProbe2 HeavyProbe')
+            sp['not_spectator_error'] = r_not['reply'][:220]
+            r_none = run_cmd(bot, '/spectate Nobody')
+            sp['not_found_error'] = r_none['reply'][:200]
+            r_sel = run_cmd(bot, '/spectate @e HeavyProbe2')
+            sp['selector_error'] = r_sel['reply'][:220]
+            sp['checks'] = {
+                'gamemode_set': "Set HeavyProbe2's game mode to Spectator mode" in r_gm['reply'],
+                'reply_ok': 'Now spectating HeavyProbe' in r_sp['reply'],
+                'set_camera_0x5b': bool(cam and cam['camera_entity_id'] == bot.entity_id),
+                'self_rejected': 'You cannot spectate yourself' in r_self['reply'],
+                'not_spectator_rejected': 'is not in spectator mode' in r_not['reply'],
+                'not_found': 'Player not found: Nobody' in r_none['reply'],
+                'selector_rejected': ('selector' in r_sel['reply']
+                                      or 'No players matched' in r_sel['reply']),
+            }
+            try:
+                b4.close()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.4)
+        else:
+            sp['error'] = 'HeavyProbe2 could not rejoin'
+        result['evidence']['server_spectate'] = sp
+        check('server.spectate_command',
+              bool(sp.get('bot2_joined') and sp.get('checks')
+                   and all(sp['checks'].values())),
+              sp)
+
         # 4b-quater. /tick control: freeze pauses the world tick, step advances exactly N,
         # unfreeze resumes, rate changes target period, sprint rushes ticks.
         def tick_query():

@@ -270,6 +270,11 @@ inline constexpr std::int32_t kPlayClientboundServerData = 0x54;
 // 同表交叉核对 Disconnect=0x20 / CustomPayload=0x18 / KeepAlive=0x2B / ServerData=0x54 /
 // ResourcePackPush=0x4F 均与既有实测一致。
 inline constexpr std::int32_t kPlayClientboundTransfer = 0x7F;
+// 774 clientbound PLAY Set Camera：payload = VarInt(camera entity id)（javap
+// ClientboundSetCameraPacket#write 实测）。ID 取自 1.21.11 GameProtocols clientbound 注册序
+// （index 90 + BundleDelimiter 偏移 1）；同表交叉核对 RecipeBookAdd=0x48 / Remove=0x49 /
+// Settings=0x4A / SetPassengers=0x69 / Transfer=0x7F 均吻合。
+inline constexpr std::int32_t kPlayClientboundSetCamera = 0x5B;
 inline constexpr std::int32_t kPlayClientboundSetDefaultSpawnPosition = 0x5F;
 inline constexpr std::int32_t kPlayClientboundSetExperience = 0x65;
 inline constexpr std::int32_t kPlayClientboundSetHealth = 0x66;

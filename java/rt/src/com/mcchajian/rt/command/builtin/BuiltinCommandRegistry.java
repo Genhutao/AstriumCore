@@ -103,6 +103,8 @@ public final class BuiltinCommandRegistry {
             new LootCommand(),
             // ---- 第十二批：跨服转移（真实执行器：Transfer 0x7F 包 + 断开当前连接）----
             new TransferCommand(),
+            // ---- 第十三批：旁观（真实执行器：Set Camera 0x5B 镜头跟随）----
+            new SpectateCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -228,8 +230,6 @@ public final class BuiltinCommandRegistry {
                 return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
             case "recipe":
                 return "缺完整玩家配方发现写路径（第四轮复核）：RecipeRegistry 已挂载（宿主实测 1470 条配方），但 RecipeBookWire 只对 minecraft:crafting_table 有已验证的 0x48 显示元数据（display id 284），其他配方无法真实下发；RecipeBook 无 undiscover 且无已验证的 Recipe Book Remove(0x49) 包编码；PlayerProgression 的 Session/book 为私有且需 bookSent 状态。只做单一配方或只改内存会造成客户端不同步，故不伪造 give/take";
-            case "spectate":
-                return "缺旁观镜头跟随数据源（第四轮复核）：本运行时没有 Set Camera 实体镜头包/旁观状态机；仅切 spectator 模式+传送到目标不能让客户端镜头跟随目标移动，不等于 vanilla /spectate，故不伪造";
             case "setidletimeout":
                 return "空闲踢出未实现（无 idle 计时与玩家会话空闲跟踪；native 连接层只做 keepalive 存活，不暴露 idle 超时配置）";
             case "debug":
