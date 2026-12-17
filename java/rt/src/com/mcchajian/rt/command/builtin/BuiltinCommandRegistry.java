@@ -118,6 +118,8 @@ public final class BuiltinCommandRegistry {
             new DataCommand(),
             // ---- 第十九批：配方书（/recipe：Paper 抓包 display 元数据，1470 配方 / 1458 显示）----
             new RecipeCommand(),
+            // ---- 第二十批：结构模板放置（/place template：数据包 + 模组 jar 模板真实放置）----
+            new PlaceCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -232,11 +234,8 @@ public final class BuiltinCommandRegistry {
      * 这是诚实缺口，不是静默空操作。
      */
     private static String missingReason(final String name) {
-        switch (name) {
-            case "place":
-                return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
-            default:
-                return "该命令依赖的实体/物品/世界/记分板子系统未实现（不伪造执行结果）";
-        }
+        // 86 个已知命令名现均有真实执行器或原生实现（place 于第 34 轮实现）；此方法仅防御
+        // 权限表新增但未实现的命令名：明确报缺失，不伪造执行结果。
+        return "该命令依赖的实体/物品/世界/记分板子系统未实现（不伪造执行结果）";
     }
 }

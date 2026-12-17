@@ -2,6 +2,7 @@ package com.mcchajian.rt.command;
 
 import com.mcchajian.rt.bukkit.AttributeInstanceImpl;
 import com.mcchajian.rt.command.builtin.FillBiomeCommand;
+import com.mcchajian.rt.command.builtin.PlaceCommand;
 import com.mcchajian.rt.recipe.RecipeBook;
 import com.mcchajian.rt.recipe.RecipeBookDisplays;
 
@@ -45,7 +46,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（82 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（83 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -87,10 +88,11 @@ public final class CommandExecutionSelfTest {
      * + 16 调试/发布（/debug 真实 tick 分析器；/publish 专用服已托管端口语义）
      * + 17 群系填充（/fillbiome 量化 cell 覆盖 + 区块重发 + biomes.dat 持久化）
      * + 18 NBT 数据（/data：命令存储全量 + 玩家实体 NBT 只读子集）
-     * + 19 配方书（/recipe：Paper 抓包 display 元数据，1470 配方 / 1458 显示）。
+     * + 19 配方书（/recipe：Paper 抓包 display 元数据，1470 配方 / 1458 显示）
+     * + 20 结构模板放置（/place template：数据包 + 模组 jar 模板真实写入世界；最后一个占位命令清零）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 82;
+    private static final int EXPECTED_IMPLEMENTED = 83;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -252,7 +254,7 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "setworldspawn.no world", "/setworldspawn", "No world is available.");
         expectContains(allowed, "setworldspawn.no world with rotation", "/setworldspawn 1 2 3 90 0",
                 "No world is available.");
-        expectContains(allowed, "gap.place registered with explicit reason", "/place", "no executor");
+        // 最后一个显式占位（place）已于第 34 轮实现：86 个已知命令名不再有占位命令。
 
         // ---------------- 7a 第三批命令：已实现（真实执行器，不再是 Unimplemented） ----------------
         clear(allowed);
@@ -2078,6 +2080,51 @@ public final class CommandExecutionSelfTest {
                 "/recipe give Nobody minecraft:melon", "Player not found: Nobody");
         expectContains(allowed, "recipe.@e selector explicit",
                 "/recipe give @e minecraft:melon", "Unsupported player selector @e");
+
+        // ---------------- 13l 结构模板放置：/place（template 真实；feature/jigsaw/structure 明确未实现） ----------------
+        final PlaceCommand placeCmd = new PlaceCommand();
+        check("place.usage exact", ("/place <template <id> [pos] [rotation] [mirror]"
+                        + " [integrity] [seed] [strict]|feature <id> [pos]|jigsaw <pool> <target>"
+                        + " <max_depth> [pos]|structure <id> [pos]>").equals(placeCmd.usage()),
+                placeCmd.usage());
+        check("place.name/permission", "place".equals(placeCmd.name())
+                        && "minecraft.command.place".equals(placeCmd.permission()),
+                placeCmd.name() + "/" + placeCmd.permission());
+        clear(allowed);
+        dispatch(allowed, "/place");
+        check("place.no args usage", allowed.last() != null
+                        && allowed.last().contains("Usage: /place"), String.valueOf(allowed.last()));
+        expectContains(allowed, "place.unknown action explicit", "/place bogus",
+                "Unknown place action: bogus");
+        expectContains(allowed, "place.feature not implemented",
+                "/place feature minecraft:oak", "Feature placement is not implemented");
+        expectContains(allowed, "place.jigsaw not implemented",
+                "/place jigsaw a b 1", "Jigsaw placement is not implemented");
+        expectContains(allowed, "place.structure not implemented",
+                "/place structure minecraft:village_plains",
+                "Structure placement is not implemented");
+        expectContains(allowed, "place.template incomplete", "/place template",
+                "Usage: /place");
+        expectContains(allowed, "place.template no world",
+                "/place template r19place:place_test 2 100 2", "No world is available.");
+        expectContains(allowed, "place.template invalid rotation",
+                "/place template x 0 0 0 bad", "Invalid rotation: bad");
+        expectContains(allowed, "place.template invalid mirror",
+                "/place template x 0 0 0 none bad", "Invalid mirror: bad");
+        expectContains(allowed, "place.template invalid integrity",
+                "/place template x 0 0 0 none none 2.0", "Invalid integrity: 2.0");
+        expectContains(allowed, "place.template invalid seed",
+                "/place template x 0 0 0 none none 1.0 abc", "Invalid seed: abc");
+        expectContains(allowed, "place.template invalid pos",
+                "/place template x abc 0 0", "Invalid position: abc 0 0");
+        expectContains(allowed, "place.template strict keyword required",
+                "/place template x 0 0 0 none none 1.0 1 bogus", "Usage: /place");
+        expectContains(allowed, "place.template strict accepted without world",
+                "/place template x 0 0 0 none none 1.0 1 strict", "No world is available.");
+        expectContains(allowed, "place.template too many args",
+                "/place template x 0 0 0 none none 1.0 1 strict extra", "Usage: /place");
+        expectContains(allowed, "place.template omitted pos without world",
+                "/place template x", "No world is available.");
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);

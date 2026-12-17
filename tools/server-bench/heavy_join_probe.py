@@ -689,6 +689,20 @@ def resolve_world(explicit: str | None):
                      % ', '.join(str(c) for c in cands))
 
 
+def write_place_template_pack(world: Path) -> None:
+    """Stage world/datapacks/r19place with place_test + place_bad structure templates."""
+    import base64
+    pack = world / 'datapacks' / 'r19place'
+    (pack / 'data' / 'r19place' / 'structure').mkdir(parents=True, exist_ok=True)
+    (pack / 'pack.mcmeta').write_text(
+        '{"pack":{"pack_format":71,"description":"r34 place template probe datapack"}}\n',
+        encoding='utf8', newline='\n')
+    (pack / 'data' / 'r19place' / 'structure' / 'place_test.nbt').write_bytes(
+        base64.b64decode(PLACE_TEST_B64))
+    (pack / 'data' / 'r19place' / 'structure' / 'place_bad.nbt').write_bytes(
+        base64.b64decode(PLACE_BAD_B64))
+
+
 def write_probe_function_pack(world: Path, mod_item: str | None = None) -> None:
     """Stage a real datapack (world/datapacks/r19probe) for /function //datapack /loot tests."""
     pack = world / 'datapacks' / 'r19probe' / 'data'
@@ -939,6 +953,68 @@ MOD_ITEM_ID_FLOOR = 1505
 # get network ids from 157 upward (native mc_mobs_register_runtime_type).
 VANILLA_ENTITY_TYPE_COUNT = 157
 
+# ---- /place template test fixtures (gzip NBT, 1.21.11 template format) --------------
+# r19place:place_test — size [3,2,2]; palette 0 stone, 1 oak_stairs[facing=north],
+# 2 oak_log[axis=x], 3 oak_stairs[facing=east]; 9 blocks (see PLACE_BLOCKS).
+PLACE_TEST_B64 = ('H4sIAAAAAAACCp2QQW/CMAyFX9oAbThMm/g1XLhwRpy4IlMZFlGSKvYB7dePbioIFgk0Sz5Y/p5fXhxQw4r/4hLA0EXfNSYdtazK7jLaCnZFJ8bbyQduEu11LhoDY1jMbotIx60o+SQObp1ix0k9S4XxnhofDhiFmPQTV+37vbaNhwehpbMXmDP+ZWeZRPuk410bm6P0geoaZRdliHytEqPLLeWf4Z4xGcY8MEWGKfDXy7zg9YwpMkyJfC7zQi7zxCvHVBzU97/tfh8yXZLShpP4GICPBb4B7wc3/mICAAA=')
+# r19place:place_bad — size [2,1,1]; palette stone + minecraft:no_such_block; 2 blocks.
+PLACE_BAD_B64 = ('H4sIAAAAAAACCm2NwQrCMBBEp6ZqUw+CF//FixfPHr2WNawYbJPSXS9+vUmgiuDCwO7OY6YFLGrxLzYAshZJVZbFeqSeVbnN7wb1mQbGdvCB3UQ3PYjGwJiN/dcIsZOnu3fXPrpHKliVRUqOhRmjzG2fMViKknI5fpnqD1MlpuGgXj2X3GRuTqR04Ul8DMDuiDeEma5g3QAAAA==')
+PLACE_PALETTE = ['minecraft:stone', 'minecraft:oak_stairs[facing=north]',
+                 'minecraft:oak_log[axis=x]', 'minecraft:oak_stairs[facing=east]']
+PLACE_BLOCKS = [(0, 0, 0, 0), (1, 0, 0, 1), (2, 0, 0, 2), (0, 1, 0, 0), (1, 1, 0, 0),
+                (2, 1, 0, 3), (0, 0, 1, 0), (1, 0, 1, 0), (2, 0, 1, 0)]
+
+
+def place_transform(sx, sy, sz, x, y, z, rotation, mirror):
+    """Mirror of PlaceCommand.transformPos (mirror first, then rotation, bbox normalised)."""
+    mx, mz = x, z
+    if mirror == 'left_right':
+        mz = sz - 1 - z
+    elif mirror == 'front_back':
+        mx = sx - 1 - x
+    if rotation == 'clockwise_90':
+        return (sz - 1 - mz, y, mx)
+    if rotation == '180':
+        return (sx - 1 - mx, y, sz - 1 - mz)
+    if rotation == 'counterclockwise_90':
+        return (mz, y, sx - 1 - mx)
+    return (mx, y, mz)
+
+
+def place_token(token, rotation, mirror):
+    """Expected block token after rotation/mirror (facing/axis props only; matches PlaceCommand)."""
+    if '[' not in token:
+        return token
+    name, rest = token.split('[', 1)
+    props = dict(kv.split('=') for kv in rest[:-1].split(','))
+    if 'facing' in props:
+        f = props['facing']
+        if mirror == 'left_right':
+            f = {'north': 'south', 'south': 'north'}.get(f, f)
+        elif mirror == 'front_back':
+            f = {'east': 'west', 'west': 'east'}.get(f, f)
+        if rotation == 'clockwise_90':
+            f = {'north': 'east', 'east': 'south', 'south': 'west', 'west': 'north'}[f]
+        elif rotation == '180':
+            f = {'north': 'south', 'south': 'north', 'east': 'west', 'west': 'east'}[f]
+        elif rotation == 'counterclockwise_90':
+            f = {'north': 'west', 'west': 'south', 'south': 'east', 'east': 'north'}[f]
+        props['facing'] = f
+    if 'axis' in props and rotation in ('clockwise_90', 'counterclockwise_90') \
+            and props['axis'] != 'y':
+        props['axis'] = 'z' if props['axis'] == 'x' else 'x'
+    return name + '[' + ','.join(k + '=' + v for k, v in props.items()) + ']'
+
+
+def java_random_floats(seed, count):
+    """java.util.Random(seed).nextFloat() sequence (48-bit LCG)."""
+    s = (seed ^ 0x5DEECE66D) & ((1 << 48) - 1)
+    out = []
+    for _ in range(count):
+        s = (s * 0x5DEECE66D + 0xB) & ((1 << 48) - 1)
+        out.append((s >> 24) / float(1 << 24))
+    return out
+
 
 def _read_vi(data: bytes, off: int):
     result = 0
@@ -1158,6 +1234,7 @@ def run_slug(slug: str, args) -> dict:
     stage_world(world_src, world)
     first_mod_item = (TARGETS.get(slug) or {}).get('items') or []
     write_probe_function_pack(world, first_mod_item[0] if first_mod_item else None)
+    write_place_template_pack(world)
     print('[heavy-join] mods=%d jars closure=%s deps_cp=%d(+%d) world_src=%s'
           % (len(jars), sorted(rows[k]['mod'] for k in keys), dep_count, extra_count,
              world_src), flush=True)
@@ -1211,6 +1288,7 @@ def run_slug(slug: str, args) -> dict:
     fill_state = {}
     data_state = {}
     recipe_state = {}
+    place_state = {}
     result = {
         'probe_version': 'round2',
         'slug': slug,
@@ -2604,6 +2682,170 @@ def run_slug(slug: str, args) -> dict:
         result['evidence']['server_recipe'] = rc
         check('server.recipe_command', all(rc['checks'].values()), rc)
 
+        # 4b-tricies. /place: real structure-template placement from world datapacks and
+        # mod jars (r19place:place_test / place_bad + fishofthieves:guardian_fruit_tree_1).
+        pl = {'attempted': True}
+
+        def ifblock(x, y, z, token, tag='r34-place-ok'):
+            r = run_cmd(bot, '/execute if block %d %d %d %s run say %s'
+                        % (x, y, z, token, tag), tag, timeout=6.0)
+            return tag in r['reply']
+
+        def expect_place(origin, rotation, mirror):
+            ox, oy, oz = origin
+            out = []
+            for (x, y, z, st) in PLACE_BLOCKS:
+                tx, ty, tz = place_transform(3, 2, 2, x, y, z, rotation, mirror)
+                out.append((ox + tx, oy + ty, oz + tz,
+                            place_token(PLACE_PALETTE[st], rotation, mirror)))
+            return out
+
+        r_pu = run_cmd(bot, '/place', 'Usage: /place', timeout=6.0)
+        r_pb = run_cmd(bot, '/place bogus', timeout=6.0)
+        r_pf = run_cmd(bot, '/place feature minecraft:oak', timeout=6.0)
+        r_pj = run_cmd(bot, '/place jigsaw minecraft:village/plains/houses minecraft:empty 1',
+                       timeout=6.0)
+        r_ps = run_cmd(bot, '/place structure minecraft:village_plains', timeout=6.0)
+        r_pt = run_cmd(bot, '/place template r19place:nope 2 100 2', timeout=6.0)
+        r_pnl = run_cmd(bot, '/place template r19place:place_test 2000 100 2000', timeout=6.0)
+        r_prot = run_cmd(bot, '/place template r19place:place_test 2 100 2 bad', timeout=6.0)
+        r_pmir = run_cmd(bot, '/place template r19place:place_test 2 100 2 none bad',
+                         timeout=6.0)
+        r_pint = run_cmd(bot, '/place template r19place:place_test 2 100 2 none none 2.0',
+                         timeout=6.0)
+        r_pseed = run_cmd(bot, '/place template r19place:place_test 2 100 2 none none 1.0 abc',
+                          timeout=6.0)
+        r_ppos = run_cmd(bot, '/place template r19place:place_test abc 100 2', timeout=6.0)
+
+        scenarios = [
+            ((2, 100, 2), 'none', 'none', 'r34-place-a'),
+            ((8, 100, 4), 'clockwise_90', 'none', 'r34-place-b'),
+            ((2, 100, 10), 'none', 'left_right', 'r34-place-c'),
+            ((8, 100, 10), 'none', 'front_back', 'r34-place-d'),
+            ((14, 100, 4), 'counterclockwise_90', 'none', 'r34-place-e'),
+            ((20, 100, 2), 'clockwise_90', 'front_back', 'r34-place-f'),
+        ]
+        place_obs = {}
+        for origin, rot, mir, tag in scenarios:
+            cmd = '/place template r19place:place_test %d %d %d' % origin
+            if rot != 'none' or mir != 'none':
+                cmd += ' ' + rot + ' ' + mir
+            exp_reply = 'Loaded template "r19place:place_test" at %d, %d, %d' % origin
+            r = run_cmd(bot, cmd, exp_reply, timeout=8.0)
+            exp = expect_place(origin, rot, mir)
+            obs = [ifblock(x, y, z, tok, tag) for (x, y, z, tok) in exp]
+            place_obs['%s_%s_%s' % (origin, rot, mir)] = {
+                'reply': r['reply'][:140], 'expected': ['%d,%d,%d %s' % e for e in exp],
+                'observed': obs, 'ok': all(obs) and exp_reply in r['reply'],
+            }
+
+        # bad template: non-strict skips unknown block, strict fails before writing anything.
+        r_bad = run_cmd(bot, '/place template r19place:place_bad 26 100 2', timeout=6.0)
+        bad_stone = ifblock(26, 100, 2, 'minecraft:stone', 'r34-bad-ok')
+        bad_air = ifblock(27, 100, 2, 'minecraft:air', 'r34-bad-air')
+        r_strict = run_cmd(bot,
+                           '/place template r19place:place_bad 30 100 2 none none 1.0 0 strict',
+                           timeout=6.0)
+        strict_air = ifblock(30, 100, 2, 'minecraft:air', 'r34-strict-air')
+
+        # integrity=0.5 seed=42: deterministic java.util.Random(42).nextFloat() sampling over
+        # PLACE_BLOCKS order; dropped blocks leave the previous (air) block untouched.
+        r_int = run_cmd(bot,
+                        '/place template r19place:place_test 34 100 2 none none 0.5 42',
+                        timeout=6.0)
+        floats = java_random_floats(42, len(PLACE_BLOCKS))
+        int_ok = True
+        int_kept = 0
+        int_dropped = 0
+        for (x, y, z, st), f in zip(PLACE_BLOCKS, floats):
+            wx, wy, wz = 34 + x, 100 + y, 2 + z
+            if f <= 0.5:
+                int_kept += 1
+                tok = PLACE_PALETTE[st]
+                if not ifblock(wx, wy, wz, tok, 'r34-int-kept'):
+                    int_ok = False
+            else:
+                int_dropped += 1
+                if not ifblock(wx, wy, wz, 'minecraft:air', 'r34-int-drop'):
+                    int_ok = False
+
+        # mod-jar template: fishofthieves:guardian_fruit_tree_1 (13x8x13, 88 blocks, 69
+        # prismarine + mod blocks prismarized_log / budding_prismarized_log + structure_block).
+        r_mod = None
+        mod_ok = True
+        mod_checks = {}
+        if slug == 'fish-of-thieves':
+            r_mod = run_cmd(bot,
+                            '/place template fishofthieves:guardian_fruit_tree_1 2 100 20',
+                            'Loaded template "fishofthieves:guardian_fruit_tree_1" at 2, 100, 20',
+                            timeout=10.0)
+            mod_checks = {
+                'reply': r_mod['reply'][:160],
+                'prismarine': ifblock(4, 100, 24, 'minecraft:prismarine', 'r34-mod-1'),
+                'prismarized_log': ifblock(8, 101, 26, 'fishofthieves:prismarized_log',
+                                           'r34-mod-2'),
+                'budding': ifblock(4, 104, 26, 'fishofthieves:budding_prismarized_log',
+                                   'r34-mod-3'),
+                'mod_log2': ifblock(5, 104, 26, 'fishofthieves:prismarized_log',
+                                    'r34-mod-4'),
+            }
+            # Mod blocks are namespaced runtime blocks: BlockStates resolves them to their
+            # default state (palette Properties like axis/bud do not exist on the runtime
+            # single-state mod block), so the mod blocks are placed and match by base id.
+            mod_ok = (all(v for k, v in mod_checks.items() if k != 'reply')
+                      and 'Loaded template "fishofthieves:guardian_fruit_tree_1" at 2, 100, 20'
+                      in r_mod['reply'])
+
+        pl.update({
+            'usage': r_pu['reply'][:120], 'unknown_action': r_pb['reply'][:120],
+            'feature': r_pf['reply'][:160], 'jigsaw': r_pj['reply'][:160],
+            'structure': r_ps['reply'][:160], 'unknown_template': r_pt['reply'][:140],
+            'not_loaded': r_pnl['reply'][:120], 'bad_rotation': r_prot['reply'][:120],
+            'bad_mirror': r_pmir['reply'][:120], 'bad_integrity': r_pint['reply'][:120],
+            'bad_seed': r_pseed['reply'][:120], 'bad_pos': r_ppos['reply'][:120],
+            'scenarios': place_obs,
+            'bad_nonstrict_reply': r_bad['reply'][:200],
+            'bad_nonstrict_stone': bad_stone, 'bad_nonstrict_other_air': bad_air,
+            'bad_strict_reply': r_strict['reply'][:140],
+            'bad_strict_untouched_air': strict_air,
+            'integrity_reply': r_int['reply'][:200], 'integrity_ok': int_ok,
+            'integrity_kept': int_kept, 'integrity_dropped': int_dropped,
+            'mod_template_checks': mod_checks,
+        })
+        all_scen = all(v['ok'] for v in place_obs.values())
+        pl['checks'] = {
+            'usage': 'Usage: /place' in r_pu['reply'],
+            'unknown_action': 'Unknown place action: bogus' in r_pb['reply'],
+            'feature_not_implemented': 'Feature placement is not implemented' in r_pf['reply'],
+            'jigsaw_not_implemented': 'Jigsaw placement is not implemented' in r_pj['reply'],
+            'structure_not_implemented': 'Structure placement is not implemented'
+                                         in r_ps['reply'],
+            'unknown_template': 'There is no template with id "r19place:nope"'
+                                in r_pt['reply'],
+            'not_loaded': 'That position is not loaded' in r_pnl['reply'],
+            'bad_rotation': 'Invalid rotation: bad' in r_prot['reply'],
+            'bad_mirror': 'Invalid mirror: bad' in r_pmir['reply'],
+            'bad_integrity': 'Invalid integrity: 2.0' in r_pint['reply'],
+            'bad_seed': 'Invalid seed: abc' in r_pseed['reply'],
+            'bad_pos': 'Invalid position: abc 100 2' in r_ppos['reply'],
+            'scenarios_all_ok': all_scen,
+            'bad_nonstrict': ('Loaded template "r19place:place_bad" at 26, 100, 2'
+                              in r_bad['reply']
+                              and '1 block(s) skipped: unsupported block state'
+                              in r_bad['reply'] and bad_stone and bad_air),
+            'bad_strict': ('Failed to place template' in r_strict['reply']
+                           and 'Loaded template' not in r_strict['reply'] and strict_air),
+            'integrity': ('Loaded template "r19place:place_test" at 34, 100, 2'
+                          in r_int['reply'] and 'dropped by integrity=0.5 (seed=42)'
+                          in r_int['reply'] and int_ok and int_kept > 0 and int_dropped > 0),
+            'mod_template': mod_ok,
+        }
+        place_state.update({'persisted_pos': [9, 100, 5, 'oak_stairs[facing=east]']})
+        result['evidence']['server_place'] = pl
+        check('server.place_command', all(pl['checks'].values()), pl)
+        if slug == 'fish-of-thieves':
+            check('server.place_mod_template', mod_ok, mod_checks)
+
         # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
         # survival right-click (Use Item On) places the runtime block & consumes 1 item ->
         # survival START/STOP destroy -> item drop/pickup restores the count in the wire sync.
@@ -3304,6 +3546,18 @@ def run_slug(slug: str, args) -> dict:
                             'take_0x49_ids': rr_ids,
                             'take_id_ok': rr_ids == [771],
                         }
+                    # /place persistence: a template-placed rotated stair survives restart.
+                    if place_state.get('persisted_pos'):
+                        px, py, pz, ptok = place_state['persisted_pos']
+                        r_pp = run_cmd(bot3,
+                                       '/execute if block %d %d %d %s run say r34-place-persisted'
+                                       % (px, py, pz, ptok), 'r34-place-persisted',
+                                       timeout=6.0)
+                        restart['place'] = {
+                            'pos': [px, py, pz, ptok],
+                            'reply': r_pp['reply'][:140],
+                            'persisted': 'r34-place-persisted' in r_pp['reply'],
+                        }
                     if fill_state.get('desert_id') is not None:
                         r00 = decode_chunk_biomes(bot3.packets, 0, 0)
                         r10 = decode_chunk_biomes(bot3.packets, 1, 0)
@@ -3367,12 +3621,18 @@ def run_slug(slug: str, args) -> dict:
                   bool(rr and rr.get('initial_count_ok') and rr.get('take_ok')
                        and rr.get('take_id_ok')),
                   rr if rr else {'error': 'restart joined but no recipe check'})
+            rpl = restart.get('place')
+            check('server.place_persist',
+                  bool(rpl and rpl.get('persisted')),
+                  rpl if rpl else {'error': 'restart joined but no place check'})
         else:
             check('server.fillbiome_persist', True,
                   {'note': 'restart not attempted for this target'})
             check('server.data_persist', True,
                   {'note': 'restart not attempted for this target'})
             check('server.recipe_persist', True,
+                  {'note': 'restart not attempted for this target'})
+            check('server.place_persist', True,
                   {'note': 'restart not attempted for this target'})
     except Exception as exc:  # noqa: BLE001
         result['error'] = repr(exc)
