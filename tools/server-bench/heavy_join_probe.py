@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -1098,7 +1099,7 @@ def run_slug(slug: str, args) -> dict:
     out_name = out.relative_to(base).as_posix()
     out.mkdir(parents=True, exist_ok=True)
     host_log = out / 'host.log'
-    for stale in ('host.log', 'wire.json', 'result.json'):
+    for stale in ('host.log', 'host2.log', 'wire.json', 'result.json'):
         try:
             (out / stale).unlink()
         except FileNotFoundError:
@@ -1433,9 +1434,9 @@ def run_slug(slug: str, args) -> dict:
         baseline['give_vanilla'] = run_cmd(bot, '/give %s stone 1' % BOT_NAME,
                                            'Gave 1 stone to')
         st_sum = len(bot.packets)
-        # Far away (2000,100,2000): heavy/slow runs must not let the baseline hostile mob
-        # reach and kill the probe player during later checks.
-        baseline['summon_vanilla'] = run_cmd(bot, '/summon zombie 2000 100 2000',
+        # Passive cow (a hostile zombie from the baseline would walk to spawn and kill the
+        # probe player on slow/heavy runs; far-away summon is rejected: chunk not loaded).
+        baseline['summon_vanilla'] = run_cmd(bot, '/summon cow 20 100 16',
                                              'Summoned new')
         m_id = re.search(r'network entity id (\d+)', baseline['summon_vanilla']['reply'])
         baseline['summon_vanilla']['network_id'] = int(m_id.group(1)) if m_id else None
@@ -1831,6 +1832,7 @@ def run_slug(slug: str, args) -> dict:
         mb = {'applicable': bool(hand_blocks)}
         hand_ok = False
         break_ok = False
+        placed_leave_pos = None
         if hand_blocks:
             block_id = hand_blocks[0]
             r_gm = run_cmd(bot, '/gamemode survival')
@@ -1909,6 +1911,41 @@ def run_slug(slug: str, args) -> dict:
                             and w['count'] == give_count for w in pickup_sync)
             break_ok = bool(broken.get('state', -1) == 0
                             and 'r21-broken-air' in broken_obs['reply'] and picked_ok)
+            # Leave a mod block placed in the world: the shutdown save must persist it via
+            # the modblocks sidecar (placeholder air in the chunk NBT) and restore it on restart.
+            try:
+                bot.send(0x34, struct.pack('>h', hotbar_slot))
+                time.sleep(0.15)
+                leave_pos = None
+                for attempt, (tx, ty, tz, seq) in enumerate(
+                        [(2, -60, 1, 105), (0, -60, 0, 106)]):
+                    st_leave = len(bot.packets)
+                    bot.use_item_on(tx, ty, tz, 1, seq)
+                    time.sleep(0.6)
+                    for pkt in bot.packets[st_leave:]:
+                        if pkt[0] == 0x08 and len(pkt[1]) > 8:
+                            bx, by, bz = fp.unpack_block_pos(
+                                struct.unpack('>q', pkt[1][:8])[0])
+                            bstate, _ = fp.read_vi(pkt[1], 8)
+                            if bstate > 0:
+                                leave_pos = (bx, by, bz)
+                    if leave_pos is not None:
+                        break
+                if leave_pos is not None:
+                    placed_leave_pos = leave_pos
+                    obs_leave = run_cmd(
+                        bot, '/execute if block %d %d %d %s run say r18-left-placed'
+                        % (leave_pos[0], leave_pos[1], leave_pos[2], block_id),
+                        'r18-left-placed', timeout=5.0)
+                    mb['left_placed'] = {'pos': list(leave_pos),
+                                          'observed': 'r18-left-placed' in obs_leave['reply'],
+                                          'reply': obs_leave['reply'][:180]}
+                else:
+                    mb['left_placed'] = {'pos': None, 'observed': False}
+            except Exception as leave_exc:  # noqa: BLE001
+                mb['left_placed'] = {'pos': None, 'observed': False,
+                                      'error': repr(leave_exc)}
+            mb['leave_place_pos'] = list(placed_leave_pos) if placed_leave_pos else None
             r_gm2 = run_cmd(bot, '/gamemode creative')
             mb['gamemode_restore'] = r_gm2['reply'][:180]
         result['evidence']['mod_block_hand_loop'] = mb
@@ -2005,13 +2042,17 @@ def run_slug(slug: str, args) -> dict:
             # Disconnect: native writes the playerdata .dat on leave.
             # Pre-disconnect inventory counts (a later round may have changed stack counts, e.g.
             # the mod-block hand loop gives +3 and picks the dropped item back up).
+            # Latest per-item counts in wire order: 0x12 is full content, 0x14/0x6A are
+            # single-slot updates (later frames overwrite earlier ones).
             pre_counts = {}
             for pkt in bot.packets:
                 if pkt[0] in (0x12, 0x14, 0x6A):
                     for w in decode_inventory_sync([pkt]):
-                        if w['mod_id'] and w['count'] > 0:
-                            pre_counts[w['item_id']] = max(
-                                pre_counts.get(w['item_id'], 0), w['count'])
+                        if w['mod_id']:
+                            if w['count'] > 0:
+                                pre_counts[w['item_id']] = w['count']
+                            else:
+                                pre_counts.pop(w['item_id'], None)
             reconnect_info['pre_counts'] = pre_counts
             saves_before = read_log(host_log).count('save uuid')
             try:
@@ -2310,6 +2351,99 @@ def run_slug(slug: str, args) -> dict:
             rc = hp.wait_exit(8.0)
         result['host']['exit_code'] = rc
         result['host']['killed_by_probe'] = killed
+
+        # ---- 5b. restart persistence: placed mod block + same-chunk vanilla edit survive ----
+        restart = {'attempted': False}
+        if hand_blocks and not killed and rc == 0 and placed_leave_pos:
+            restart['attempted'] = True
+            restart['placed_at'] = list(placed_leave_pos)
+            block_id = hand_blocks[0]
+            first_log = read_log(host_log)
+            restart['first_save_clean'] = 'region 写回失败' not in first_log
+            restart['sidecar_log'] = '侧车已写回' in first_log
+            sidecar_path = world / 'modblocks.dat'
+            restart['sidecar_exists'] = sidecar_path.is_file()
+            sidecar_text = (sidecar_path.read_text(encoding='utf8')
+                            if sidecar_path.is_file() else '')
+            restart['sidecar_has_block'] = block_id in sidecar_text
+            restart['sidecar_lines'] = sidecar_text.strip().splitlines()[:8]
+            port2 = fp.free_port()
+            cmd2 = [str(host), '40', '--fast', '--no-probe', '--net-port', str(port2),
+                    '--bind-ip', '127.0.0.1', '--store-attach', str(world / 'region'),
+                    '--store-area', '4', '--hold-seconds', '45', '--classes', classes,
+                    '--max-players', '8', '--motd', 'HeavyJoin', '--world-time', '6000',
+                    '--mods', str(mods), '--mc-version', '1.21.11']
+            host2_log = out / 'host2.log'
+            hp2 = HostProc(cmd2, out, env, host2_log, limit=not args.no_limit)
+            bot3 = None
+            try:
+                # Wait for bootstrap to finish (mod summary printed == login_ready soon),
+                # then join with retries — mirrors the first join flow.
+                sum_deadline = time.monotonic() + 60
+                while time.monotonic() < sum_deadline:
+                    if hp2.poll() is not None:
+                        break
+                    if SUMMARY_RE.search(read_log(host2_log)):
+                        break
+                    time.sleep(0.2)
+                join_deadline = time.monotonic() + 70
+                for attempt in range(8):
+                    if hp2.poll() is not None or time.monotonic() > join_deadline:
+                        break
+                    cand = HeavyBot(port2, 2, BOT_NAME, result, known_packs=known_packs)
+                    cand.name = BOT_NAME
+                    cand.start()
+                    end = time.monotonic() + 20
+                    while time.monotonic() < end:
+                        if cand.ready.is_set() or cand.error is not None or not cand.is_alive():
+                            break
+                        time.sleep(0.05)
+                    if (cand.error is None and cand.state == 'play'
+                            and cand.entity_id is not None):
+                        bot3 = cand
+                        break
+                    try:
+                        cand.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(0.6)
+                restart['joined'] = bot3 is not None
+                if bot3 is not None:
+                    time.sleep(0.8)
+                    lx, ly, lz = placed_leave_pos
+                    r_mb = run_cmd(
+                        bot3, '/execute if block %d %d %d %s run say r18-persisted-modblock'
+                        % (lx, ly, lz, block_id), 'r18-persisted-modblock', timeout=6.0)
+                    r_vn = run_cmd(bot3, '/execute if block 10 100 10 stone run say r18-persisted-vanilla',
+                                   'r18-persisted-vanilla', timeout=6.0)
+                    restart['modblock_observed'] = 'r18-persisted-modblock' in r_mb['reply']
+                    restart['vanilla_observed'] = 'r18-persisted-vanilla' in r_vn['reply']
+                    restart['replies'] = {'modblock': r_mb['reply'][:200],
+                                          'vanilla': r_vn['reply'][:200]}
+                    try:
+                        run_cmd(bot3, '/stop', 'Stopping the server', timeout=3.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                if bot3 is not None:
+                    try:
+                        bot3.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                rc2 = hp2.wait_exit(20.0)
+                if rc2 is None:
+                    rc2 = hp2.poll()
+                if rc2 is None:
+                    hp2.kill()
+                    rc2 = hp2.wait_exit(8.0)
+                fin2, k2, _peak2 = hp2.finish(kill=False)
+                restart['exit_code'] = rc2 if rc2 is not None else fin2
+                restart['killed'] = bool(k2)
+                log2 = read_log(host2_log)
+                restart['second_save_clean'] = 'region 写回失败' not in log2
+                restart['second_region_ok'] = 'region 写回：' in log2
+                restart['modlog'] = [ln for ln in log2.splitlines() if '[modblocks]' in ln][:6]
+        result['evidence']['restart_persist'] = restart
     except Exception as exc:  # noqa: BLE001
         result['error'] = repr(exc)
         print('[heavy-join] ERROR: %r' % (exc,), flush=True)
@@ -2361,6 +2495,24 @@ def run_slug(slug: str, args) -> dict:
           'exit_code=%r killed=%r g1_ok=%r' % (exit_code, killed_by_probe, log['has_g1_ok']))
     check('host.g1_ok_or_mod_shutdown', log['has_g1_ok'] or log['has_mod_shutdown'],
           'g1_ok=%r mod_shutdown=%r' % (log['has_g1_ok'], log['has_mod_shutdown']))
+
+    # ---- 6b. mod-block persistence + clean world save (round 25) ----
+    rp = result['evidence'].get('restart_persist', {})
+    rp_ok = bool(rp.get('attempted') and rp.get('sidecar_has_block')
+                 and rp.get('joined') and rp.get('modblock_observed')
+                 and rp.get('vanilla_observed') and rp.get('first_save_clean')
+                 and rp.get('second_save_clean'))
+    _tgt = result.get('target', {})
+    hand_blocks_now = _tgt.get('hand_blocks') or [
+        b for b in _tgt.get('blocks', []) if b in _tgt.get('items', [])]
+    check('server.modblock_persistence', rp_ok if hand_blocks_now else True,
+          {k: rp.get(k) for k in ('attempted', 'placed_at', 'sidecar_exists',
+                                  'sidecar_has_block', 'first_save_clean', 'sidecar_log',
+                                  'joined', 'modblock_observed', 'vanilla_observed',
+                                  'second_save_clean', 'second_region_ok', 'replies',
+                                  'sidecar_lines', 'modlog')})
+    check('server.world_save_clean', 'region 写回失败' not in read_log(host_log),
+          [ln for ln in read_log(host_log).splitlines() if 'region 写回' in ln][-3:])
 
     # ---- 7. verdict (round2: separate join/root, bridge, tri-state content, real gaps) ----
     join_ok = all(result['checks'].get(k, False) for k in (

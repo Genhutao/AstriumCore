@@ -40,6 +40,7 @@
 #endif
 
 #include "anvil.h"
+#include "../bridge/modblocks.h"
 #include "blockentity.h"
 #include "leveldat.h"
 #include "light.h"
@@ -844,9 +845,12 @@ struct SaveCapture {
     std::span<const ChunkCoordinate> chunks;
     std::vector<ChunkStates> block_states;
     mc::containers::SaveUpdates container_updates;
+    // 模组方块侧车条目（第 25 轮）：区块本体把运行时 state 降级为空气，真实方块记到这里。
+    std::vector<mc::modblocks::Entry> mod_blocks;
 
     void copy_states() {
         block_states.resize(chunks.size());
+        mod_blocks.clear();
         for (std::size_t i = 0; i < chunks.size(); ++i) {
             const auto [cx, cz] = chunks[i];
             for (int sy = 0; sy < kSections; ++sy) {
@@ -856,8 +860,28 @@ struct SaveCapture {
                 for (std::size_t j = 0; j < copy->size(); ++j) {
                     // Native writes use atomic_ref and Java uses aligned CAS. Ordinary
                     // changes can race this copy, and managed transitions hold the lock.
-                    (*copy)[j] = std::atomic_ref<const std::uint16_t>(source[j])
-                                     .load(std::memory_order_relaxed);
+                    std::uint16_t value = std::atomic_ref<const std::uint16_t>(source[j])
+                                              .load(std::memory_order_relaxed);
+                    if (value >= mc_reg_state_count()) {
+                        // 运行时模组方块（state 29671..32767，超出原版方块注册表 0..29670）：
+                        // 区块 NBT 调色板无法表示 → 本体写占位空气，真实方块写入 modblocks
+                        // 侧车（加载/模组注册后还原）。这样同区块的普通方块改动仍能落盘，
+                        // 不再整块失败（第 24 轮 rc=-5 not representable）。
+                        const int32_t bi = mc_reg_runtime_block_of_state(value);
+                        const char* nm = (bi >= 0)
+                            ? mc_reg_runtime_block_name(static_cast<std::uint32_t>(bi))
+                            : nullptr;
+                        if (nm != nullptr && nm[0] != '\0') {
+                            const int lx = static_cast<int>(j & 15U);
+                            const int lz = static_cast<int>((j >> 4) & 15U);
+                            const int ly = static_cast<int>(j >> 8);
+                            mod_blocks.push_back({cx, cz, cx * 16 + lx,
+                                                  sy * 16 + ly - 64, cz * 16 + lz,
+                                                  std::string(nm)});
+                        }
+                        value = 0;
+                    }
+                    (*copy)[j] = value;
                 }
                 block_states[i][static_cast<std::size_t>(sy)] = std::move(copy);
             }
@@ -1668,6 +1692,52 @@ int write_captured_chunks(mc_chunk_store* s, const char* region_dir, int compres
     return MC_WS_OK;
 }
 
+// 模组方块侧车（第 25 轮）：region 写回成功后，按本次保存的区块重建侧车条目；
+// 未保存区块保留旧条目（可能未装载，只能沿用旧快照）。旧文件不可读时不覆盖。
+void update_modblocks_sidecar(const char* region_dir,
+                              const std::vector<std::pair<int, int>>& saved_chunks_vec,
+                              const std::vector<mc::modblocks::Entry>& entries) {
+    if (region_dir == nullptr || region_dir[0] == '\0') {
+        return;
+    }
+    const std::string sidecar = mc::modblocks::sidecar_path_for_region_dir(region_dir);
+    std::error_code exists_ec;
+    const bool old_exists = std::filesystem::exists(sidecar, exists_ec);
+    std::vector<mc::modblocks::Entry> old;
+    std::string load_err;
+    if (!mc::modblocks::load(sidecar, old, load_err)) {
+        std::fprintf(stderr, "[modblocks] 侧车读取失败（保留旧文件不覆盖）: %s\n",
+                     load_err.c_str());
+        return;
+    }
+    std::set<std::pair<int, int>> saved;
+    for (const auto& c : saved_chunks_vec) {
+        saved.emplace(c.first, c.second);
+    }
+    std::vector<mc::modblocks::Entry> merged;
+    merged.reserve(old.size() + entries.size());
+    for (auto& e : old) {
+        if (saved.find({e.cx, e.cz}) == saved.end()) {
+            merged.push_back(std::move(e));
+        }
+    }
+    for (const auto& e : entries) {
+        merged.push_back(e);
+    }
+    if (merged.empty() && !old_exists) {
+        return;
+    }
+    std::string save_err;
+    if (!mc::modblocks::save(sidecar, merged, save_err)) {
+        std::fprintf(stderr,
+                     "[modblocks] 侧车写回失败（本次保存的模组方块重启后不可恢复）: %s\n",
+                     save_err.c_str());
+    } else if (!merged.empty()) {
+        std::fprintf(stderr, "[modblocks] 侧车已写回 %zu 个模组方块 -> %s\n",
+                     merged.size(), sidecar.c_str());
+    }
+}
+
 int save_chunks_grouped(mc_chunk_store* s, const char* region_dir, int compression,
                         const std::vector<ChunkCoordinate>& chunk_list, mc_ws_stats* stats) {
     for (const auto& [cx, cz] : chunk_list) {
@@ -1677,14 +1747,18 @@ int save_chunks_grouped(mc_chunk_store* s, const char* region_dir, int compressi
         }
     }
     std::lock_guard save_guard(g_store_save_mutex);
-    SaveCapture captured{s, chunk_list, {}, {}};
+    SaveCapture captured{s, chunk_list, {}, {}, {}};
     captured.container_updates = mc::containers::capture_for_save(s, &captured,
         [](void* context) -> std::span<const ChunkCoordinate> {
             auto& capture = *static_cast<SaveCapture*>(context);
             capture.copy_states();
             return capture.chunks;
         });
-    return write_captured_chunks(s, region_dir, compression, captured, stats);
+    const int save_rc = write_captured_chunks(s, region_dir, compression, captured, stats);
+    if (save_rc == MC_WS_OK) {
+        update_modblocks_sidecar(region_dir, chunk_list, captured.mod_blocks);
+    }
+    return save_rc;
 }
 
 int collect_loaded_chunks(mc_chunk_store* s, int rx, int rz,
@@ -2286,7 +2360,7 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
                 g_dirty_chunks.merge(selected);
             }
         }
-    } capture{{s, {}, {}, {}}, {}, {}};
+    } capture{{s, {}, {}, {}, {}}, {}, {}};
     try {
         capture.data.container_updates = mc::containers::capture_for_save(s, &capture,
             [](void* context) -> std::span<const ChunkCoordinate> {
@@ -2319,6 +2393,9 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
             if (writable != MC_WS_OK) return writable;
             const int result = write_captured_chunks(s, region_dir, compression, capture.data, out);
             if (result != MC_WS_OK) return result;
+            // 模组方块侧车（第 25 轮）：shutdown 走本路径（mc_world_dirty_flush），
+            // 与 region 写回同一事务后重建侧车条目。
+            update_modblocks_sidecar(region_dir, capture.loaded, capture.data.mod_blocks);
         }
         capture.saved = true;
         return MC_WS_OK;

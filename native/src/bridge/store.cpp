@@ -28,6 +28,7 @@
 //        即世界底部 y=-64 对应回调 y=0；段索引 sy = y >> 4 ∈ [0,24)。
 // ============================================================================
 #include "store.h"
+#include "modblocks.h"
 #include "blockentity.h"
 #include "storeview.h"
 #include "play_state.h"  // P0：Java setDropItems(false) 下行通知的登记/消费接口 + flags 常量
@@ -45,6 +46,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -201,6 +203,11 @@ struct mc_chunk_store {
 
     // P11-2：源 region 目录（写回时读回原 chunk 用；只读访问器见 mc_store_source_dir）。
     std::string             source_dir;
+    // 模组方块侧车（第 25 轮）：chunk_key -> 尚未落地的运行时方块条目。
+    // 加载时/运行时方块注册后应用到已装载区块；未装载区块保留条目等待加载。
+    std::mutex              modblocks_mu;
+    bool                    modblocks_loaded = false;
+    std::unordered_map<std::uint64_t, std::vector<mc::modblocks::Entry>> modblocks;
     mc::flat::Preset        flat_preset;
 
     // P0 动态世界生成：装载时解析一次（env 开关 / overworld / flat / seed）。
@@ -271,6 +278,8 @@ void store_clear(mc_chunk_store* s) noexcept {
     s->sections_allocated.store(0, std::memory_order_relaxed);
     s->overlay_count = 0; // 覆盖层随装载清空（bridge 绑定时效跨装载保持）
     s->source_dir.clear(); // P11-2：源目录随内容失效（装载成功后再记录）
+    s->modblocks_loaded = false;
+    s->modblocks.clear();
     s->flat_preset = {};
     s->worldgen_enabled = false;
     s->worldgen_seed = mc::worldgen::kDefaultSeed;
@@ -472,6 +481,10 @@ struct store_load_task {
     std::vector<mc_anvil_stats>* stats     = nullptr;
 };
 
+// 模组方块侧车应用（定义在文件后部：需要 lookup_chunk / store_section_alloc）。
+void modblocks_ensure_loaded(mc_chunk_store* s);
+void modblocks_apply_chunk(mc_chunk_store* s, int cx, int cz, store_chunk*& ch);
+
 void store_load_one_chunk(void* user, int index) {
     auto* t = static_cast<store_load_task*>(user);
     if (t == nullptr || t->s == nullptr || t->s->grid == nullptr || t->region_dir == nullptr ||
@@ -489,6 +502,10 @@ void store_load_one_chunk(void* user, int index) {
     // 段数统计以装载后按 grid 重数为准（与旧实现同口径），装载期不累加。
 
     (*t->rcs)[li] = decode_chunk(t->region_dir, cx, cz, ctx, (*t->stats)[li], &t->s->flat_preset, false);
+    if ((*t->rcs)[li] == 0) {
+        // 模组方块侧车：已注册的运行时方块还原进区块；未注册的留待注册后应用。
+        modblocks_apply_chunk(t->s, cx, cz, ctx.chunk);
+    }
     t->s->grid[li] = ctx.chunk;
 }
 
@@ -609,6 +626,8 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     task.written    = &written;
     task.rcs        = &rcs;
     task.stats      = &stats;
+    // 模组方块侧车在并行装载前一次性读入（避免多线程首次加载竞态）。
+    modblocks_ensure_loaded(s);
     mc_threadpool_parallel_for(static_cast<int>(cell_count), &store_load_one_chunk, &task);
 
     std::uint64_t unresolved_total = 0;
@@ -884,6 +903,152 @@ int store_apply_block_ex(mc_chunk_store* s, int x, int y, int z, std::uint32_t s
     auto previous = static_cast<std::uint16_t>(expected);
     return std::atomic_ref<std::uint16_t>(sec[idx]).compare_exchange_strong(
         previous, v, std::memory_order_relaxed);
+}
+
+// ============================================================================
+//  模组方块侧车应用（lookup_chunk / store_section_alloc 之后）
+// ============================================================================
+
+std::uint64_t modblocks_key(int cx, int cz) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
+           static_cast<std::uint64_t>(static_cast<std::uint32_t>(cz));
+}
+
+void modblocks_ensure_loaded(mc_chunk_store* s) {
+    if (s == nullptr || s->source_dir.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(s->modblocks_mu);
+    if (s->modblocks_loaded) {
+        return;
+    }
+    s->modblocks_loaded = true;
+    const std::string path = mc::modblocks::sidecar_path_for_region_dir(s->source_dir);
+    std::vector<mc::modblocks::Entry> entries;
+    std::string err;
+    if (!mc::modblocks::load(path, entries, err)) {
+        std::fprintf(stderr, "[modblocks] 侧车读取失败（模组方块不会还原）: %s\n", err.c_str());
+        return;
+    }
+    if (!err.empty()) {
+        std::fprintf(stderr, "[modblocks] 侧车加载警告: %s\n", err.c_str());
+    }
+    for (auto& e : entries) {
+        s->modblocks[modblocks_key(e.cx, e.cz)].push_back(std::move(e));
+    }
+}
+
+// 把一个侧车条目写进区块；返回 true = 已处理（写入或域外丢弃），false = 方块尚未注册（保留等待）。
+bool modblocks_write_entry(mc_chunk_store* s, store_chunk*& ch, const mc::modblocks::Entry& e) {
+    const int32_t bi = mc_reg_runtime_find_block(e.name.c_str());
+    if (bi < 0) {
+        return false;
+    }
+    const std::uint32_t state = mc_reg_runtime_default_state(static_cast<std::uint32_t>(bi));
+    if (state == 0u || state > 0xFFFFu) {
+        return false;
+    }
+    if (e.x < -1048576 || e.x >= 1048576 || e.z < -1048576 || e.z >= 1048576 ||
+        e.y < kMinY || e.y > kMaxY) {
+        return true; // 域外条目：丢弃（不保留）
+    }
+    const int sy = (e.y + 64) >> kChunkShift;
+    if (sy < 0 || sy >= kSections) {
+        return true;
+    }
+    if (ch == nullptr) {
+        ch = new (std::nothrow) store_chunk();
+        if (ch == nullptr) {
+            return false;
+        }
+    }
+    const int yr = e.y + 64;
+    const std::size_t idx =
+        ((static_cast<std::size_t>(yr & 15) * 16U +
+          static_cast<std::size_t>(e.z & 15)) * 16U) +
+        static_cast<std::size_t>(e.x & 15);
+    bool wrote_early = false;
+    std::uint16_t* sec = store_section_alloc(s, ch, sy, idx,
+                                             static_cast<std::uint16_t>(state), &wrote_early);
+    if (sec == nullptr) {
+        return false;
+    }
+    if (!wrote_early) {
+        std::atomic_ref<std::uint16_t>(sec[idx]).store(static_cast<std::uint16_t>(state),
+                                                       std::memory_order_relaxed);
+    }
+    return true;
+}
+
+// 对一块已解码/已装载区块应用侧车条目；全部未注册时原样保留。
+void modblocks_apply_chunk(mc_chunk_store* s, int cx, int cz, store_chunk*& ch) {
+    if (s == nullptr) {
+        return;
+    }
+    modblocks_ensure_loaded(s);
+    std::lock_guard<std::mutex> lock(s->modblocks_mu);
+    auto it = s->modblocks.find(modblocks_key(cx, cz));
+    if (it == s->modblocks.end()) {
+        return;
+    }
+    std::vector<mc::modblocks::Entry> pending;
+    for (const auto& e : it->second) {
+        if (!modblocks_write_entry(s, ch, e)) {
+            pending.push_back(e);
+        }
+    }
+    if (pending.size() == it->second.size()) {
+        return; // 全部未注册：保留等待
+    }
+    if (pending.empty()) {
+        s->modblocks.erase(it);
+    } else {
+        it->second = std::move(pending);
+    }
+}
+
+// 运行时方块注册后：把已装载区块中等待该名字的条目落地；未装载区块保留。
+void modblocks_apply_registered(mc_chunk_store* s, const char* name) {
+    if (s == nullptr || name == nullptr || name[0] == '\0') {
+        return;
+    }
+    modblocks_ensure_loaded(s);
+    std::lock_guard<std::mutex> lock(s->modblocks_mu);
+    for (auto it = s->modblocks.begin(); it != s->modblocks.end();) {
+        const std::uint64_t key = it->first;
+        const int cx = static_cast<int>(static_cast<std::int32_t>(key >> 32));
+        const int cz = static_cast<int>(static_cast<std::int32_t>(key & 0xFFFFFFFFULL));
+        bool any_match = false;
+        for (const auto& e : it->second) {
+            if (e.name == name) {
+                any_match = true;
+                break;
+            }
+        }
+        if (!any_match) {
+            ++it;
+            continue;
+        }
+        store_chunk* ch = lookup_chunk(s, cx, cz);
+        if (ch == nullptr) {
+            ++it; // 区块尚未装载：保留条目，加载时应用
+            continue;
+        }
+        std::vector<mc::modblocks::Entry> pending;
+        for (const auto& e : it->second) {
+            if (e.name == name) {
+                (void)modblocks_write_entry(s, ch, e);
+            } else {
+                pending.push_back(e);
+            }
+        }
+        if (pending.empty()) {
+            it = s->modblocks.erase(it);
+        } else {
+            it->second = std::move(pending);
+            ++it;
+        }
+    }
 }
 
 } // namespace
@@ -1559,6 +1724,9 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
             return fail(gen_error[0] != '\0' ? gen_error : "worldgen failed");
         }
     }
+    // 模组方块侧车：把该区块的运行时方块还原进刚解码的区块（未注册的留待注册后应用；
+    // 只有侧车条目且方块已注册时才会在 ctx.chunk==nullptr 时分配区块）。
+    modblocks_apply_chunk(s, cx, cz, ctx.chunk);
     if (ctx.chunk == nullptr) {
         // The Anvil visitor reports both a missing region and an empty location
         // entry as a successful read of zero chunks. Expire misses so a region
@@ -1932,6 +2100,15 @@ extern "C" void mc_store_set_current(mc_chunk_store* s) {
 
 extern "C" mc_chunk_store* mc_store_current(void) {
     return g_store_current;
+}
+
+// 模组方块持久化：运行时方块注册后由 regstate_runtime.cpp 调用（g_mutex 之外）。
+extern "C" void mc_store_on_runtime_block_registered(const char* name) {
+    mc_chunk_store* s = mc_store_current();
+    if (s == nullptr || name == nullptr || name[0] == '\0') {
+        return;
+    }
+    modblocks_apply_registered(s, name);
 }
 
 // R13：装载期未解析 palette 项计数（0 = 干净；>0 时写回必须拒绝，否则会不可逆丢块）

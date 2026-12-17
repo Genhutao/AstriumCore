@@ -31,6 +31,7 @@
 //  Java 注册表，世界层如实返回 java-registry-only，不静默截断）。
 // ============================================================================
 #include "mcchajian/registry/api.h"
+#include "store.h"   // 模组方块持久化：注册后落地侧车条目
 
 #include <cstdint>
 #include <cstring>
@@ -112,7 +113,7 @@ uint32_t mc_reg_runtime_register_block(const char* name, uint32_t flags,
         return fail("light levels must be 0..15");
     }
 
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     if (g_by_name.find(name) != g_by_name.end()) {
         return fail("duplicate runtime block name");
     }
@@ -139,6 +140,10 @@ uint32_t mc_reg_runtime_register_block(const char* name, uint32_t flags,
     if (out_reason != nullptr) {
         *out_reason = nullptr;
     }
+    lock.unlock();
+    // 模组方块持久化：注册完成后立刻把已加载区块中等待该方块的侧车条目落地
+    // （必须在 g_mutex 之外调用：modblocks 落地会再查运行时方块表，持锁调用会自锁）。
+    mc_store_on_runtime_block_registered(name);
     return block.block_index;
 }
 
