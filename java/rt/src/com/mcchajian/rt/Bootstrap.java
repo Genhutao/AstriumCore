@@ -1120,6 +1120,8 @@ public final class Bootstrap {
         }
         // 真实墙钟 tick 间隔采样（/timings、/perf 数据源；零分配、只写环形缓冲）。
         com.mcchajian.rt.command.TickTimings.onTick(tick);
+        // /debug start|stop：激活期间逐 tick 采样墙钟间隔（真实 tick 分析器）。
+        com.mcchajian.rt.command.DebugProfiler.onTick(tick);
         tickCount++;
 
         // P16/R29：readTicks A/B 校准改在【首个 tick>0】做一次（tick 0 之前 native/unsafe
@@ -1290,6 +1292,7 @@ public final class Bootstrap {
         // 5s → 超时才 shutdownNow）。默认运行（从未用过调度器）时只清空空队列、不建线程。
         // 关闭路径：回收仍在运行的 JFR 录制（未落盘的录制丢弃；已落盘文件保留）。
         com.mcchajian.rt.command.JfrRecordings.stopAll();
+        com.mcchajian.rt.command.DebugProfiler.shutdown();
         com.mcchajian.rt.command.CommandFunctions.shutdown();
         com.mcchajian.rt.scheduler.McScheduler.instance().shutdown();
         if (!summaryPrinted) {

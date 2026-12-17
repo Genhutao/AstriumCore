@@ -109,6 +109,9 @@ public final class BuiltinCommandRegistry {
             new AttributeCommand(),
             // ---- 第十五批：空闲踢出（真实执行器：native 空闲计时 + Disconnect 0x20）----
             new SetIdleTimeoutCommand(),
+            // ---- 第十六批：调试/局域网发布（/debug 真实 tick 分析器；/publish 专用服语义）----
+            new DebugCommand(),
+            new PublishCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -232,11 +235,6 @@ public final class BuiltinCommandRegistry {
                 return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
             case "recipe":
                 return "缺完整玩家配方发现写路径（第四轮复核）：RecipeRegistry 已挂载（宿主实测 1470 条配方），但 RecipeBookWire 只对 minecraft:crafting_table 有已验证的 0x48 显示元数据（display id 284），其他配方无法真实下发；RecipeBook 无 undiscover 且无已验证的 Recipe Book Remove(0x49) 包编码；PlayerProgression 的 Session/book 为私有且需 bookSent 状态。只做单一配方或只改内存会造成客户端不同步，故不伪造 give/take";
-            case "debug":
-                return "调试订阅命令未实现（/debug start|stop 等调试订阅未建；性能采样请用"
-                        + "真实执行器 /timings、/perf、/jfr）";
-            case "publish":
-                return "局域网发布未实现（无 LAN 发布/端口重绑子系统；acceptor 端口在启动期绑定，无运行期 publish 通道）";
             default:
                 return "该命令依赖的实体/物品/世界/记分板子系统未实现（不伪造执行结果）";
         }

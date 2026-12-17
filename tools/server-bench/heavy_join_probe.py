@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import re as _re
 import json
 import os
 import re
@@ -2114,6 +2115,77 @@ def run_slug(slug: str, args) -> dict:
         }
         result['evidence']['server_attribute'] = at
         check('server.attribute_command', all(at['checks'].values()), at)
+
+        # 4b-undecies. /publish (dedicated server: already hosted on bound port) + /debug
+        # (real tick profiler: start/stop reply + debug/profile-results-*.txt).
+        dpub = {'attempted': True}
+        r_pub = run_cmd(bot, '/publish', 'Multiplayer game is already hosted on port', timeout=5.0)
+        r_pub_bad = run_cmd(bot, '/publish allowCommands maybe')
+        r_pub_gm = run_cmd(bot, '/publish allowCommands true gamemode nope')
+        r_pub_port = run_cmd(bot, '/publish allowCommands true gamemode survival port 70000')
+        r_pub_chain = run_cmd(bot, '/publish port 25565')
+        dpub.update({'publish': r_pub['reply'][:200], 'bad_bool': r_pub_bad['reply'][:160],
+                     'bad_gm': r_pub_gm['reply'][:160], 'bad_port': r_pub_port['reply'][:160],
+                     'bad_chain': r_pub_chain['reply'][:160]})
+        # /debug: stop-not-running -> start -> duplicate -> 0.9s profiling -> stop -> file
+        r_dbg_usage = run_cmd(bot, '/debug')
+        r_dbg_stop0 = run_cmd(bot, '/debug stop')
+        r_dbg_start = run_cmd(bot, '/debug start', 'Started tick profiling', timeout=5.0)
+        r_dbg_dup = run_cmd(bot, '/debug start')
+        time.sleep(0.9)
+        r_dbg_stop = run_cmd(bot, '/debug stop', 'Stopped tick profiling after', timeout=6.0)
+        m_dbg = _re.search(
+            r'Stopped tick profiling after ([0-9.]+) second\(s\) and (\d+) tick\(s\)'
+            r' \(([0-9.]+) tick\(s\) per second\)', r_dbg_stop['reply'])
+        dbg_dir = out / 'debug'
+        dbg_files = sorted(dbg_dir.glob('profile-results-*.txt')) if dbg_dir.is_dir() else []
+        dbg_file = dbg_files[-1] if dbg_files else None
+        dbg_text = dbg_file.read_text(encoding='utf8', errors='replace') if dbg_file else ''
+        r_dbg_stop2 = run_cmd(bot, '/debug stop')
+        r_dbg_fn = run_cmd(bot, '/debug function r19probe:hello')
+        r_dbg_unk = run_cmd(bot, '/debug bogus')
+        dpub.update({
+            'debug_usage': r_dbg_usage['reply'][:160],
+            'debug_stop0': r_dbg_stop0['reply'][:160],
+            'debug_start': r_dbg_start['reply'][:160],
+            'debug_dup': r_dbg_dup['reply'][:160],
+            'debug_stop': r_dbg_stop['reply'][:200],
+            'debug_parsed': list(m_dbg.groups()) if m_dbg else None,
+            'debug_file': dbg_file.name if dbg_file else None,
+            'debug_file_head': dbg_text[:260],
+            'debug_stop2': r_dbg_stop2['reply'][:160],
+            'debug_function': r_dbg_fn['reply'][:200],
+            'debug_unknown': r_dbg_unk['reply'][:160],
+        })
+        dbg_ticks = int(m_dbg.group(2)) if m_dbg else 0
+        dpub['checks'] = {
+            'publish_already_hosted_port': ('Multiplayer game is already hosted on port %d' % port)
+                                           in r_pub['reply'],
+            'publish_bad_bool': 'Invalid allowCommands: maybe' in r_pub_bad['reply'],
+            'publish_bad_gamemode': 'Invalid gamemode: nope' in r_pub_gm['reply'],
+            'publish_bad_port': 'Invalid port: 70000' in r_pub_port['reply'],
+            'publish_bad_chain': 'Usage: /publish' in r_pub_chain['reply'],
+            'debug_usage': 'Usage: /debug' in r_dbg_usage['reply'],
+            'debug_stop_not_running': "The tick profiler hasn't started" in r_dbg_stop0['reply'],
+            'debug_started': 'Started tick profiling' in r_dbg_start['reply'],
+            'debug_duplicate': 'The tick profiler is already started' in r_dbg_dup['reply'],
+            'debug_stop_parsed': bool(m_dbg) and dbg_ticks >= 8,
+            'debug_real_file': bool(dbg_file) and ('ticks=%d' % dbg_ticks) in dbg_text
+                               and '# tick interval_ms' in dbg_text and 'started_tick=' in dbg_text,
+            'debug_stop2': "The tick profiler hasn't started" in r_dbg_stop2['reply'],
+            'debug_function_unsupported': 'Debug function tracing is not implemented' in r_dbg_fn['reply'],
+            'debug_unknown_action': 'Unknown debug action: bogus' in r_dbg_unk['reply'],
+        }
+        result['evidence']['server_debug_publish'] = dpub
+        check('server.publish_command',
+              all(dpub['checks'][k] for k in dpub['checks'] if k.startswith('publish_')),
+              {k: dpub[k] for k in ('publish', 'bad_bool', 'bad_gm', 'bad_port', 'bad_chain')})
+        check('server.debug_profiler',
+              all(dpub['checks'][k] for k in dpub['checks'] if k.startswith('debug_')),
+              {k: dpub.get(k) for k in ('debug_usage', 'debug_stop0', 'debug_start', 'debug_dup',
+                                        'debug_stop', 'debug_parsed', 'debug_file',
+                                        'debug_file_head', 'debug_stop2', 'debug_function',
+                                        'debug_unknown')})
 
         # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
         # survival right-click (Use Item On) places the runtime block & consumes 1 item ->

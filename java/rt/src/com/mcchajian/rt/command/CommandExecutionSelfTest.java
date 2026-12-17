@@ -42,7 +42,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（77 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（79 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -80,10 +80,11 @@ public final class CommandExecutionSelfTest {
      * + 第十二批 1（/transfer 跨服转移：真实 Transfer 0x7F 包 + 断开）
      * + 13 旁观（/spectate 真实 Set Camera 0x5B）
      * + 14 属性（/attribute 真实属性模型 + UpdateAttributes 0x81 + max_health 效果）
-     * + 15 空闲踢出（/setidletimeout native 空闲计时 + Disconnect 0x20）。
+     * + 15 空闲踢出（/setidletimeout native 空闲计时 + Disconnect 0x20）
+     * + 16 调试/发布（/debug 真实 tick 分析器；/publish 专用服已托管端口语义）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 77;
+    private static final int EXPECTED_IMPLEMENTED = 79;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -1186,6 +1187,78 @@ public final class CommandExecutionSelfTest {
                     String.valueOf(allowed.last()));
             clear(allowed);
             dispatch(allowed, "/perf stop");
+
+            // /debug：真实 tick 分析器（start/stop + debug/profile-results-*.txt）。
+            clear(allowed);
+            dispatch(allowed, "/debug");
+            check("debug.usage", allowed.last() != null
+                            && allowed.last().contains("Usage: /debug"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "debug.stop not running explicit", "/debug stop",
+                    "The tick profiler hasn't started");
+            clear(allowed);
+            dispatch(allowed, "/debug start");
+            check("debug.start acknowledged", allowed.last() != null
+                            && allowed.last().contains("Started tick profiling"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/debug start");
+            check("debug.start duplicate explicit", allowed.last() != null
+                            && allowed.last().contains("The tick profiler is already started"),
+                    String.valueOf(allowed.last()));
+            // 独立 JVM 无宿主 tick 循环：直接向分析器注入 2 个真实采样（间隔 60ms）。
+            DebugProfiler.onTick(100L);
+            try {
+                Thread.sleep(60L);
+            } catch (final InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            DebugProfiler.onTick(101L);
+            clear(allowed);
+            dispatch(allowed, "/debug stop");
+            final String dbgReply = String.join(" | ", allowed.messages);
+            Path dbgFile = null;
+            try (java.util.stream.Stream<Path> files = Files.list(debugDir)) {
+                for (final Path file : (Iterable<Path>) files::iterator) {
+                    final String name = file.getFileName().toString();
+                    if (name.startsWith("profile-results-") && name.endsWith(".txt")) {
+                        dbgFile = file;
+                    }
+                }
+            }
+            final String dbgReport = dbgFile != null ? Files.readString(dbgFile) : "";
+            check("debug.stop reports real profiling (2 ticks, seconds/tps, file written)",
+                    dbgReply.contains("Stopped tick profiling after ")
+                            && dbgReply.contains("2 tick(s)")
+                            && dbgReply.contains("tick(s) per second")
+                            && dbgFile != null
+                            && dbgReport.contains("ticks=2")
+                            && dbgReport.contains("# tick interval_ms")
+                            && dbgReport.contains("started_tick=100 ended_tick=101"),
+                    "reply=" + dbgReply + " file=" + dbgFile + " report="
+                            + dbgReport.replace('\n', '/'));
+            clear(allowed);
+            dispatch(allowed, "/debug stop");
+            check("debug.stop second call explicit", allowed.last() != null
+                            && allowed.last().contains("The tick profiler hasn't started"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "debug.function explicit unsupported",
+                    "/debug function r19test:hello", "Debug function tracing is not implemented");
+            expectContains(allowed, "debug.unknown action explicit", "/debug bogus",
+                    "Unknown debug action: bogus");
+
+            // /publish：专用服 isPublished()==true；独立 JVM 无监听端口 → 原版 publishServer()==false 文案。
+            expectContains(allowed, "publish.no bound port fallback explicit", "/publish",
+                    "Unable to host local game");
+            expectContains(allowed, "publish.invalid bool explicit",
+                    "/publish allowCommands maybe", "Invalid allowCommands: maybe");
+            expectContains(allowed, "publish.invalid gamemode explicit",
+                    "/publish allowCommands true gamemode nope", "Invalid gamemode: nope");
+            expectContains(allowed, "publish.invalid port explicit",
+                    "/publish allowCommands true gamemode survival port 70000",
+                    "Invalid port: 70000");
+            expectContains(allowed, "publish.bad arg chain explicit", "/publish port 25565",
+                    "Usage: /publish");
           } catch (final java.io.IOException ioEx) {
             check("diag.io-exception", false, String.valueOf(ioEx));
           }
