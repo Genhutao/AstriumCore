@@ -198,6 +198,14 @@ public final class MixinScanner {
                         // no member. Accept and ignore (GlitchCore and 98 others use it).
                         return null;
                     }
+                    if ((SPONGE_PKG + "Mutable;").equals(annotationDesc)) {
+                        // @Mutable on a @Shadow field only permits writing a final target field.
+                        // Generated shadow fields are already non-final and writable, so there is
+                        // nothing to relax; accept and ignore instead of skipping the mixin
+                        // (Fabric BlockEntityTypeMixin and bigglobe BlockEntityType_AddBlockHook
+                        // were both dropped here).
+                        return null;
+                    }
                     if (DESC_UNIQUE.equals(annotationDesc)
                             || (SPONGE_PKG + "Unique;").equals(annotationDesc)) {
                         // @Unique declares a field that exists only in the mixin; nothing to apply

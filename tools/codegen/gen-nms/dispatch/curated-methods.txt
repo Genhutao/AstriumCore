@@ -1148,7 +1148,7 @@ net/minecraft/world/level/block/state/BlockBehaviour$Properties#of:()Lnet/minecr
 net/minecraft/world/level/block/state/BlockBehaviour$Properties#ofFullCopy:(Lnet/minecraft/world/level/block/state/BlockBehaviour;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:new net.minecraft.class_4970.class_2251()
 net/minecraft/world/level/block/state/BlockBehaviour$Properties#ofLegacyCopy:(Lnet/minecraft/world/level/block/state/BlockBehaviour;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:new net.minecraft.class_4970.class_2251()
 net/minecraft/world/level/block/state/BlockBehaviour$Properties#offsetType:(Lnet/minecraft/world/level/block/state/BlockBehaviour$OffsetType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:this
-net/minecraft/world/level/block/state/BlockBehaviour$Properties#overrideDescription:(Ljava/lang/String;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:this
+net/minecraft/world/level/block/state/BlockBehaviour$Properties#overrideDescription:(Ljava/lang/String;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:net.minecraft.ShadowBlockBehaviour.overrideDescription(this, arg0)
 net/minecraft/world/level/block/state/BlockBehaviour$Properties#overrideLootTable:(Ljava/util/Optional;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:this
 net/minecraft/world/level/block/state/BlockBehaviour$Properties#randomTicks:()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:this
 net/minecraft/world/level/block/state/BlockBehaviour$Properties#replaceable:()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	expr:this
@@ -1395,7 +1395,7 @@ net/minecraft/core/Holder$Reference#bindValue:(Ljava/lang/Object;)V	java_native	
 # BlockBehaviour.getDescriptionId: real value comes from the block registry key (not derived
 # here); return a stable synthetic "block.minecraft.<identity>" string (non-null; prefab derives
 # item ids from it).  Block.toString -> identity string (real registry name not derived).
-net/minecraft/world/level/block/state/BlockBehaviour#getDescriptionId:()Ljava/lang/String;	java_native	stmts:return "block.minecraft.block_" + Integer.toHexString(System.identityHashCode(this));
+net/minecraft/world/level/block/state/BlockBehaviour#getDescriptionId:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowBlockBehaviour.descriptionId(this)
 net/minecraft/world/level/block/Block#toString:()Ljava/lang/String;	java_native	stmts:return "Block@" + Integer.toHexString(System.identityHashCode(this));
 
 # ============================================================================
@@ -2518,3 +2518,10 @@ net/minecraft/world/level/levelgen/VerticalAnchor#aboveBottom:(I)Lnet/minecraft/
 net/minecraft/world/level/levelgen/VerticalAnchor#belowTop:(I)Lnet/minecraft/world/level/levelgen/VerticalAnchor;	java_native	expr:new net.minecraft.class_5843.class_5846(arg0)
 net/minecraft/world/level/levelgen/VerticalAnchor#absolute:(I)Lnet/minecraft/world/level/levelgen/VerticalAnchor;	java_native	expr:new net.minecraft.class_5843.class_5845(arg0)
 net/minecraft/data/worldgen/placement/PlacementUtils#countExtra:(IFI)Lnet/minecraft/world/level/levelgen/placement/PlacementModifier;	java_native	expr:net.minecraft.ShadowPlacementUtils.countExtra(arg0, arg1, arg2)
+net/minecraft/resources/DependantName#fixed:(Ljava/lang/Object;)Lnet/minecraft/resources/DependantName;	java_native	expr:net.minecraft.ShadowBlockBehaviour.fixedName(arg0)
+net/minecraft/resources/ResourceKey#create:(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.ShadowRegistryKeys.create(arg0, arg1)
+net/minecraft/resources/ResourceKey#create:(Lnet/minecraft/resources/Identifier;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;	java_native	expr:new net.minecraft.class_5321(arg0, arg1)
+net/minecraft/resources/ResourceKey#createRegistryKey:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.ShadowRegistryKeys.createRegistryKey(arg0)
+net/minecraft/resources/ResourceKey#identifier:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.getField_25138()
+net/minecraft/resources/ResourceKey#registry:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.getField_25137()
+net/minecraft/resources/ResourceKey#registryKey:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.ShadowRegistryKeys.registryKeyOf(this)

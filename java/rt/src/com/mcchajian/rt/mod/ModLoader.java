@@ -1864,6 +1864,26 @@ public final class ModLoader {
         for (int i = 0; i < stack.length && i < 8; i++) {
             sb.append(" | at ").append(stack[i]);
         }
+        // Nested wrappers (e.g. ExceptionInInitializerError raised while another <clinit> failed)
+        // hide the real culprit behind their toString; list outer->inner cause types + messages so
+        // the failing class is visible without re-running with a debugger.
+        final java.util.List<Throwable> chain = new java.util.ArrayList<Throwable>();
+        for (Throwable t = throwable; t != null && chain.size() < 6 && !chain.contains(t);
+                t = t.getCause()) {
+            chain.add(t);
+        }
+        if (chain.size() > 1) {
+            sb.append(" | chain:");
+            for (int i = 0; i < chain.size(); i++) {
+                final Throwable t = chain.get(i);
+                sb.append(i == 0 ? " " : " <- ").append(t.getClass().getName());
+                final String m = t.getMessage();
+                if (m != null && !m.isEmpty()) {
+                    final String shortMsg = m.length() > 120 ? m.substring(0, 120) + "..." : m;
+                    sb.append("(").append(shortMsg).append(')');
+                }
+            }
+        }
         return sb.toString();
     }
 

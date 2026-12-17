@@ -52,6 +52,8 @@ public final class ClassFileIndex {
         /** field name -> JVM descriptor (exact type, recovered from the class file). */
         public final Map<String, String> fieldDescs = new LinkedHashMap<String, String>();
         public final Map<String, Integer> constructors = new LinkedHashMap<String, Integer>();
+        /** Class-level generic type parameter names, in declaration order (e.g. [T] for Registry<T>). */
+        public final List<String> typeParameters = new ArrayList<String>();
         public boolean deprecated;
 
         public boolean isInterface() {
@@ -241,9 +243,51 @@ public final class ClassFileIndex {
             // drop compiler-generated bridge entries that the TSRG/official mapping still lists
             info.methodFlags.put(name + desc, access);
         }
-        boolean classDep = skipAttributes(in, cp);
+        boolean classDep = skipAttributes(in, cp, info.typeParameters);
         info.deprecated = classDep;
         return info;
+    }
+
+    /**
+     * Extracts the top-level type parameter names from a class Signature attribute.
+     *
+     * <p>Grammar: {@code < TypeParameter+ > SuperclassSignature InterfaceSignature*}, where a type
+     * parameter is {@code Identifier ClassBound InterfaceBound*} and each bound starts with ':'.
+     * Colons only act as bound separators at the top level of the parameter list, so a single
+     * depth-tracking pass suffices: whenever a ':' appears at depth 1, the identifier immediately
+     * before it is a parameter name. Nested {@code <...>} (generic bounds) increases the depth and
+     * is skipped.</p>
+     */
+    static List<String> parseTypeParameterNames(final String signature) {
+        final List<String> names = new ArrayList<String>();
+        if (signature == null || signature.isEmpty() || signature.charAt(0) != '<') {
+            return names;
+        }
+        int depth = 0;
+        int i = 0;
+        final int n = signature.length();
+        while (i < n) {
+            final char ch = signature.charAt(i);
+            if (ch == '<') {
+                depth++;
+            } else if (ch == '>') {
+                depth--;
+                if (depth == 0) {
+                    break;
+                }
+            } else if (ch == ':' && depth == 1) {
+                int start = i - 1;
+                while (start >= 0 && Character.isJavaIdentifierPart(signature.charAt(start))) {
+                    start--;
+                }
+                final String name = signature.substring(start + 1, i);
+                if (!name.isEmpty() && !names.contains(name)) {
+                    names.add(name);
+                }
+            }
+            i++;
+        }
+        return names;
     }
 
     private static String classNameAt(Cp cp, int classIndex) {
@@ -263,6 +307,16 @@ public final class ClassFileIndex {
 
     /** Skip an attributes table, returning whether a {@code Deprecated} attribute was present. */
     private static boolean skipAttributes(DataInputStream in, Cp cp) throws IOException {
+        return skipAttributes(in, cp, null);
+    }
+
+    /**
+     * Skip an attributes table, returning whether a {@code Deprecated} attribute was present.
+     * When {@code typeParametersOut} is non-null (class-level table), a {@code Signature}
+     * attribute's type parameter names are appended to it.
+     */
+    private static boolean skipAttributes(DataInputStream in, Cp cp,
+                                          List<String> typeParametersOut) throws IOException {
         boolean deprecated = false;
         int count = u2(in);
         for (int i = 0; i < count; i++) {
@@ -270,6 +324,11 @@ public final class ClassFileIndex {
             int len = u4(in);
             if ("Deprecated".equals(name)) {
                 deprecated = true;
+            }
+            if (typeParametersOut != null && "Signature".equals(name) && len == 2) {
+                final int sigIndex = u2(in);
+                typeParametersOut.addAll(parseTypeParameterNames(cp.utf8[sigIndex]));
+                continue;
             }
             in.skipBytes(len);
         }

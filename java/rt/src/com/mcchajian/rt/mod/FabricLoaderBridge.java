@@ -110,10 +110,14 @@ public final class FabricLoaderBridge {
                                 return runtimeNamespace;
                             case "mapClassName":
                             case "unmapClassName":
+                                // (namespace, className)
                                 return args != null && args.length > 1 ? args[1] : null;
                             case "mapMethodName":
                             case "mapFieldName":
-                                return args != null && args.length > 1 ? args[1] : null;
+                                // (namespace, owner, name, descriptor): the MEMBER name is args[2].
+                                // Returning args[1] (the owner class name) made callers do
+                                // getDeclaredMethod("net.minecraft.class_4970") -> NoSuchMethodException.
+                                return args != null && args.length > 2 ? args[2] : null;
                             case "toString":
                                 return "MappingResolver[" + runtimeNamespace + "]";
                             case "hashCode":

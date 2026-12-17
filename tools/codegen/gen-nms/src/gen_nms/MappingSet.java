@@ -66,6 +66,8 @@ public final class MappingSet {
          * shell whose ordinals match the server enum exactly.
          */
         public final List<FieldMapping> enumConstantOrder = new ArrayList<FieldMapping>();
+        /** Class-level generic type parameter names from the class file Signature (e.g. [T]). */
+        public final List<String> typeParameters = new ArrayList<String>();
 
         ClassMapping(MappingSet owner, String[] names) {
             this.owner = owner;

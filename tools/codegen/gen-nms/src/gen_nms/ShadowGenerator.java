@@ -2925,6 +2925,10 @@ public final class ShadowGenerator {
             c.isInterface = info.isInterface();
             c.isEnum = info.isEnum();
             c.deprecated = c.deprecated || info.deprecated;
+            if (!info.typeParameters.isEmpty()) {
+                c.typeParameters.clear();
+                c.typeParameters.addAll(info.typeParameters);
+            }
             if (info.superName != null && !info.superName.equals("java/lang/Object")) {
                 ClassMapping sup = set.byName(ns, info.superName);
                 if (sup != null) {
@@ -3196,6 +3200,13 @@ public final class ShadowGenerator {
             return;
         }
         sb.append(isInterface ? "interface " : (enumShell ? "enum " : "class ")).append(simple);
+        if (!enumShell && !c.typeParameters.isEmpty()) {
+            // Mirror the real class's type-parameter arity: mods that reify generic vanilla types
+            // by reflection (e.g. bigglobe's AutoCodec calling ReifiedType.parameterize(Registry
+            // .class, ...)) check Class.getTypeParameters(). Bounds are left out on purpose - the
+            // generated bodies are erased and raw <T,...> keeps the emitted source compiling.
+            sb.append('<').append(String.join(", ", c.typeParameters)).append('>');
+        }
         if (!enumShell) {
             sb.append(hierarchyClause(set, c, ns, isInterface, generated, stats, emitHierarchy));
         } else {
@@ -3806,7 +3817,16 @@ public final class ShadowGenerator {
                 case "net/minecraft/class_6817.field_36084" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33846(8), net.minecraft.class_5843.method_33849(8))";
                 case "net/minecraft/class_6817.field_36085" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33846(4), net.minecraft.class_5843.method_33849(4))";
                 case "net/minecraft/class_6817.field_36086" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33840(), net.minecraft.class_5843.method_33841(256))";
-                default -> codecFieldInitializer(type);
+                // Fabric API's StrippableBlockRegistry / TillableBlockRegistry /
+                // FlattenableBlockRegistry write into these static maps through accessor mixins
+                // (AxeItem.STRIPPABLES, HoeItem.TILLABLES, ShovelItem.FLATTENABLES). The real
+                // <clinit> creates them with Maps.newHashMap(); the generated classes declared
+                // them null, so the first register() call NPE'd inside Map.put.
+                case "net/minecraft/class_1743.field_7898" -> "new java.util.HashMap()";
+                case "net/minecraft/class_1821.field_8912" -> "new java.util.HashMap()";
+                default -> "net/minecraft/class_7924".equals(targetName) && f.isStatic
+                        ? registryKeyInitializer(type, f.primaryName())
+                        : codecFieldInitializer(type);
             };
             if (isInterface) {
                 final String tagInit = tagKeyInitializer(c, f);
@@ -6338,6 +6358,21 @@ public final class ShadowGenerator {
     }
 
     /** Real initializer expression for static codec constants (null = keep default). */
+    /**
+     * Registries (class_7924) static constants: the generated class declares them but never runs
+     * the real <clinit>, so mods reading e.g. {@code Registries.BLOCK} got null. Seed each
+     * ResourceKey from its real registry path; ROOT_REGISTRY_NAME is the one Identifier field.
+     */
+    private static String registryKeyInitializer(String type, String primaryName) {
+        if ("net.minecraft.class_5321".equals(type)) {
+            return "net.minecraft.ShadowRegistryKeys.registryKey(\"" + primaryName + "\")";
+        }
+        if ("net.minecraft.class_2960".equals(type)) {
+            return "new net.minecraft.class_2960(\"minecraft\", \"root\")";
+        }
+        return codecFieldInitializer(type);
+    }
+
     private static String codecFieldInitializer(String type) {
         if ("com.mojang.serialization.Codec".equals(type)) {
             // MapCodec-backed, not Codec.STRING. Vanilla builds most static CODECs with

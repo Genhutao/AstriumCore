@@ -354,6 +354,12 @@ SPECIAL_ASSIGNS = {
     # sets; a missing name produced "biomeswevegone:null" Identifier failures.
     ('net/minecraft/class_8177', 'java.lang.String'):
         'comp_1289=arg0',
+    # Block(Properties): the generated ctor stored no reference to Properties, so a block's
+    # description id / id could not be derived afterwards. BlockBehaviour keeps the reference in
+    # field_23155 (properties); store it here through the inherited field so
+    # ShadowBlockBehaviour.descriptionId() can read the effective description id.
+    ('net/minecraft/class_2248', 'net.minecraft.class_4970.class_2251'):
+        'field_23155=arg0',
     # WoodType(String name, BlockSetType setType): the real 2-arg ctor delegates to the 6-arg one
     # with default sounds, so the name store is not visible in this method's bytecode.
     ('net/minecraft/class_4719', 'java.lang.String,net.minecraft.class_8177'):
@@ -421,6 +427,41 @@ def main():
     names = set(z.namelist())
     parsed_super = {}
     parsed_fields = {}
+    # Pre-pass: fill parsed_super for every class first. The ctor loop used to populate it
+    # lazily in sorted-name order, so a subclass processed before its ancestors saw a truncated
+    # super chain and the Block properties fallback below missed e.g. class_2356 -> class_2261 ->
+    # class_2248 -> class_4970 (field_23155=properties).
+    for entry in sorted(names):
+        if not entry.endswith('.class'):
+            continue
+        off = entry[:-6]
+        if off not in classes:
+            continue
+        try:
+            c0 = parse_class(z.read(entry))
+        except Exception:
+            continue
+        parsed_super[off] = c0['super']
+    block_official = next((o for o, v in classes.items() if v == 'net/minecraft/class_2248'), None)
+    block_behaviour_official = next((o for o, v in classes.items()
+                                     if v == 'net/minecraft/class_4970'), None)
+    properties_desc = None
+    for (fd, on, inn, named) in fields.get(block_behaviour_official, []):
+        if inn == 'field_23155':
+            properties_desc = fd
+            break
+    block_descendants = set()
+    if block_official is not None:
+        block_descendants.add(block_official)
+    for off2 in parsed_super:
+        cur2 = parsed_super.get(off2)
+        guard = 0
+        while cur2 is not None and guard < 12:
+            if cur2 == block_official:
+                block_descendants.add(off2)
+                break
+            cur2 = parsed_super.get(cur2)
+            guard += 1
     initializers = []
     rows = []
     skipped_ctors = 0
@@ -527,25 +568,18 @@ def main():
                 assigned_fields.add(iname)
                 assigned_params.add(pidx)
                 assigns.append((iname, pidx))
-            # inherited / super-chain fallback for params only passed to super(...)
-            chain = []
-            cur = parsed_super.get(off)
-            guard = 0
-            while cur is not None and guard < 8:
-                chain.append(cur)
-                cur = parsed_super.get(cur)
-                guard += 1
-            for pidx, pd in enumerate(pdescs):
-                if pidx in assigned_params:
-                    continue
-                for owner in chain:
-                    if not owner.startswith('net/minecraft/') or owner not in classes:
-                        continue
-                    cands = [n for n in field_names_by_type.get((owner, pd), [])
-                             if n not in assigned_fields]
-                    if cands:
-                        assigned_fields.add(cands[0])
-                        assigns.append((cands[0], pidx))
+            # Block subclasses: store the Properties argument into BlockBehaviour.field_23155.
+            # Generated subclass ctors call super(shadowBytes) directly and never run the real
+            # super ctor, so properties-derived state would be lost. Only the properties parameter
+            # is targeted: a generic "same-type inherited field" fallback misfired (it assigned
+            # explosionResistance = effectDuration, both float).
+            if off in block_descendants and properties_desc is not None:
+                for pidx, pd in enumerate(pdescs):
+                    if (pd == properties_desc and pidx not in assigned_params
+                            and 'field_23155' not in assigned_fields):
+                        assigned_fields.add('field_23155')
+                        assigned_params.add(pidx)
+                        assigns.append(('field_23155', pidx))
                         break
             # hand-verified overrides where the real ctor only chains this(...) and the
             # chained ctor's parameter stores are not visible in this method's bytecode
