@@ -109,6 +109,9 @@ std::int64_t mc_worldgen_default_seed(void);
 int mc_worldgen_height(std::int64_t seed, int x, int z);
 int mc_worldgen_biome(std::int64_t seed, int x, int z);
 int mc_worldgen_biome_by_key(const char* key);
+// /fillbiome：任意群系 key（namespace:path）→ 线缆 biome id（tag 生成注册表
+// minecraft:worldgen/biome 的条目序）；未知 key 返回 -1。
+int mc_worldgen_biome_wire_id(const char* key);
 // out 指向 24*64 字节；返回 0 成功。
 int mc_worldgen_chunk_biomes(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64);
 

@@ -403,6 +403,22 @@ public final class NativeBridge {
     /** 设置空闲踢出阈值（分钟；0 = 关闭）；负值由调用方拒绝，native 侧按 0 处理。 */
     public static native void setIdleTimeoutMinutes(int minutes);
 
+    // ==================================================================
+    //  /fillbiome：群系覆盖（sparse cell overrides + biomes.dat + chunk resend）
+    // ==================================================================
+
+    /** 群系 key（namespace:path）→ 线缆 biome id（tag 生成注册表序）；未知返回 -1。 */
+    public static native int worldBiomeWireId(String key);
+
+    /**
+     * 应用已量化（4 的倍数）的 /fillbiome 区域。
+     *
+     * @return 0=成功；-1=区域内有区块未装载；-2=参数/范围非法；-3=已应用并重发但 biomes.dat 写回失败
+     */
+    public static native int worldFillBiome(int minX, int minY, int minZ,
+                                            int maxX, int maxY, int maxZ,
+                                            int wireId, int[] outCounts);
+
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 

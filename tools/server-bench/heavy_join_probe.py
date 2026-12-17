@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import math
 import re as _re
 import json
 import os
@@ -52,6 +53,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import functional_probe as fp  # noqa: E402
+from worldgen_probe import parse_chunk_payload  # noqa: E402
 
 PROTOCOL = 774
 BOT_NAME = 'HeavyProbe'
@@ -490,6 +492,34 @@ def parse_registry_id_only(body: bytes):
     except Exception as exc:  # noqa: BLE001
         info['error'] = repr(exc)
     return info
+
+
+def biome_wire_ids_from_registry(frames):
+    """biome key -> wire id from the config Registry Data (minecraft:worldgen/biome order)."""
+    ids = {}
+    for body in frames:
+        r = parse_registry_id_only(body)
+        if r['ok'] and r['registry'] == 'minecraft:worldgen/biome':
+            for idx, name in enumerate(r['entries']):
+                ids[name] = idx
+            break
+    return ids
+
+
+def decode_chunk_biomes(packets, cx, cz):
+    """Decode the LAST Level Chunk With Light(0x2C) payload for chunk (cx,cz).
+    Returns the parse_chunk_payload dict or None."""
+    found = None
+    for pkt in packets:
+        if pkt[0] != 0x2C or len(pkt[1]) < 8:
+            continue
+        if struct.unpack_from('>ii', pkt[1], 0) != (cx, cz):
+            continue
+        try:
+            found = parse_chunk_payload(pkt[1], decode_blocks=False)
+        except Exception:  # noqa: BLE001
+            continue
+    return found
 
 
 def token_namespaces(body: bytes):
@@ -1178,6 +1208,7 @@ def run_slug(slug: str, args) -> dict:
           flush=True)
     hp = HostProc(cmd, out, env, host_log, limit=not args.no_limit)
 
+    fill_state = {}
     result = {
         'probe_version': 'round2',
         'slug': slug,
@@ -2187,6 +2218,101 @@ def run_slug(slug: str, args) -> dict:
                                         'debug_file_head', 'debug_stop2', 'debug_function',
                                         'debug_unknown')})
 
+        # 4b-duodecies. /fillbiome: quantized 4-block cell overrides, resent 0x2C biome
+        # palettes, exact vanilla replies/errors; restart persistence checked in 5b.
+        fb = {'attempted': True}
+        biome_ids = biome_wire_ids_from_registry(bot.registry_frames)
+        desert_id = biome_ids.get('minecraft:desert')
+        taiga_id = biome_ids.get('minecraft:taiga')
+        jungle_id = biome_ids.get('minecraft:jungle')
+        fb['biome_ids'] = {'desert': desert_id, 'taiga': taiga_id, 'jungle': jungle_id,
+                           'registry_biomes': len(biome_ids)}
+        pre00 = decode_chunk_biomes(bot.packets, 0, 0)
+        pre_s5 = pre00['sections'][5]['biomes'] if pre00 else None
+        r_fb_usage = run_cmd(bot, '/fillbiome')
+        r_fb_unk = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 minecraft:nope')
+        r_fb_tag = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 #minecraft:is_forest')
+        r_fb_rep = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 replace minecraft:desert')
+        r_fb_oow = run_cmd(bot, '/fillbiome 0 -100 0 15 15 15 minecraft:desert')
+        r_fb_big = run_cmd(bot, '/fillbiome -8000 -64 -8000 8000 319 8000 minecraft:desert')
+        r_fb_unl = run_cmd(bot, '/fillbiome 2000 -64 2000 2015 -49 2015 minecraft:desert')
+        # relative coords: bot at its sync position -> quantized cell.
+        qv = lambda v: (v >> 2) << 2
+        bpx = int(math.floor(bot.pos[0]))
+        bpy = int(math.floor(bot.pos[1]))
+        bpz = int(math.floor(bot.pos[2]))
+        rqx, rqy, rqz = qv(bpx), qv(bpy), qv(bpz)
+        rel_coord = '%d, %d, %d' % (rqx, rqy, rqz)
+        r_chunk = (rqx >> 4, rqz >> 4)
+        r_si = (rqy + 64) >> 4
+        r_idx = r_si * 64 + ((((rqy + 64) & 15) >> 2) * 4 + ((rqz & 15) >> 2)) * 4 + ((rqx & 15) >> 2)
+        st_rel = len(bot.packets)
+        r_fb_rel = run_cmd(bot, '/fillbiome ~ ~ ~ ~ ~ ~ minecraft:jungle',
+                           '1 biome entry/entries set between %s and %s' % (rel_coord, rel_coord),
+                           timeout=6.0)
+        time.sleep(0.9)
+        rel_chunk = decode_chunk_biomes(bot.packets[st_rel:], r_chunk[0], r_chunk[1])
+        rel_cell = (rel_chunk['sections'][r_si]['biomes'][r_idx]
+                    if rel_chunk and r_si < len(rel_chunk['sections']) else None)
+        # whole section 0 of chunk (0,0) -> desert; chunk (1,0) section 0 -> taiga.
+        st_des = len(bot.packets)
+        r_fb_des = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 minecraft:desert',
+                           '64 biome entry/entries set between 0, -64, 0 and 12, -52, 12',
+                           timeout=8.0)
+        time.sleep(1.2)
+        des00 = decode_chunk_biomes(bot.packets[st_des:], 0, 0)
+        des_s0 = des00['sections'][0]['biomes'] if des00 else None
+        des_s5 = des00['sections'][5]['biomes'] if des00 else None
+        st_tai = len(bot.packets)
+        r_fb_tai = run_cmd(bot, '/fillbiome 16 -64 0 31 -49 15 minecraft:taiga',
+                           '64 biome entry/entries set between 16, -64, 0 and 28, -52, 12',
+                           timeout=8.0)
+        time.sleep(1.2)
+        tai10 = decode_chunk_biomes(bot.packets[st_tai:], 1, 0)
+        tai_s0 = tai10['sections'][0]['biomes'] if tai10 else None
+        fb.update({
+            'pre_s0_first': pre00['sections'][0]['biomes'][0] if pre00 else None,
+            'usage': r_fb_usage['reply'][:160], 'unknown': r_fb_unk['reply'][:160],
+            'tag': r_fb_tag['reply'][:200], 'replace': r_fb_rep['reply'][:200],
+            'out_of_world': r_fb_oow['reply'][:160], 'too_big': r_fb_big['reply'][:220],
+            'not_loaded': r_fb_unl['reply'][:160],
+            'relative': r_fb_rel['reply'][:200], 'relative_coord': rel_coord,
+            'relative_chunk': list(r_chunk), 'relative_idx': r_idx,
+            'relative_cell': rel_cell,
+            'desert': r_fb_des['reply'][:200],
+            'desert_s0_sample': des_s0[:8] if des_s0 else None,
+            'other_section_unchanged': bool(des_s5 and pre_s5 and des_s5 == pre_s5),
+            'taiga': r_fb_tai['reply'][:200],
+            'taiga_s0_sample': tai_s0[:8] if tai_s0 else None,
+        })
+        fb['checks'] = {
+            'usage': 'Usage: /fillbiome' in r_fb_usage['reply'],
+            'unknown_biome': 'Unknown biome: minecraft:nope' in r_fb_unk['reply'],
+            'tag_unsupported': 'Biome tags are not supported' in r_fb_tag['reply'],
+            'replace_unsupported': 'Biome filter replacement' in r_fb_rep['reply'],
+            'out_of_world': 'That position is out of this world!' in r_fb_oow['reply'],
+            'too_big': ('Too many blocks in the specified volume (maximum 32768, but specified '
+                        in r_fb_big['reply']),
+            'not_loaded': 'That position is not loaded' in r_fb_unl['reply'],
+            'relative_reply': ('1 biome entry/entries set between %s and %s' % (rel_coord, rel_coord))
+                              in r_fb_rel['reply'],
+            'relative_cell_jungle': rel_cell is not None and rel_cell == jungle_id,
+            'desert_reply': ('64 biome entry/entries set between 0, -64, 0 and 12, -52, 12')
+                            in r_fb_des['reply'],
+            'desert_resent_0x2c': des00 is not None,
+            'desert_section0_all_desert': bool(des_s0) and len(des_s0) == 64
+                                          and all(v == desert_id for v in des_s0),
+            'desert_other_section_unchanged': bool(des_s5 and pre_s5 and des_s5 == pre_s5),
+            'taiga_reply': ('64 biome entry/entries set between 16, -64, 0 and 28, -52, 12')
+                           in r_fb_tai['reply'],
+            'taiga_resent_0x2c': tai10 is not None,
+            'taiga_section0_all_taiga': bool(tai_s0) and len(tai_s0) == 64
+                                        and all(v == taiga_id for v in tai_s0),
+        }
+        fill_state.update({'desert_id': desert_id, 'taiga_id': taiga_id})
+        result['evidence']['server_fillbiome'] = fb
+        check('server.fillbiome_command', all(fb['checks'].values()), fb)
+
         # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
         # survival right-click (Use Item On) places the runtime block & consumes 1 item ->
         # survival START/STOP destroy -> item drop/pickup restores the count in the wire sync.
@@ -2843,6 +2969,23 @@ def run_slug(slug: str, args) -> dict:
                 restart['joined'] = bot3 is not None
                 if bot3 is not None:
                     time.sleep(0.8)
+                    # /fillbiome persistence: restarted host's join chunks carry the
+                    # overrides loaded from <world>/biomes.dat.
+                    if fill_state.get('desert_id') is not None:
+                        r00 = decode_chunk_biomes(bot3.packets, 0, 0)
+                        r10 = decode_chunk_biomes(bot3.packets, 1, 0)
+                        rs0 = r00['sections'][0]['biomes'] if r00 else None
+                        rt0 = r10['sections'][0]['biomes'] if r10 else None
+                        restart['biome'] = {
+                            'desert_expected': fill_state['desert_id'],
+                            'taiga_expected': fill_state['taiga_id'],
+                            'desert_ok': bool(rs0) and len(rs0) == 64
+                                         and all(v == fill_state['desert_id'] for v in rs0),
+                            'taiga_ok': bool(rt0) and len(rt0) == 64
+                                        and all(v == fill_state['taiga_id'] for v in rt0),
+                            'desert_sample': rs0[:8] if rs0 else None,
+                            'taiga_sample': rt0[:8] if rt0 else None,
+                        }
                     lx, ly, lz = placed_leave_pos
                     r_mb = run_cmd(
                         bot3, '/execute if block %d %d %d %s run say r18-persisted-modblock'
@@ -2877,6 +3020,14 @@ def run_slug(slug: str, args) -> dict:
                 restart['second_region_ok'] = 'region 写回：' in log2
                 restart['modlog'] = [ln for ln in log2.splitlines() if '[modblocks]' in ln][:6]
         result['evidence']['restart_persist'] = restart
+        if restart.get('attempted'):
+            rb = restart.get('biome')
+            check('server.fillbiome_persist',
+                  bool(rb and rb.get('desert_ok') and rb.get('taiga_ok')),
+                  rb if rb else {'error': 'restart joined but no biome chunk decode'})
+        else:
+            check('server.fillbiome_persist', True,
+                  {'note': 'restart not attempted for this target'})
     except Exception as exc:  # noqa: BLE001
         result['error'] = repr(exc)
         print('[heavy-join] ERROR: %r' % (exc,), flush=True)

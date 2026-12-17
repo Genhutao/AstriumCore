@@ -37,6 +37,7 @@
 //       · Data 暂存缓冲与调色板表都是 thread_local：连接线程复用，写入零分配。
 // ============================================================================
 #include "chunk_packet.h"
+#include "../bridge/biome_overrides.h"
 
 #include <array>
 #include <atomic>
@@ -855,12 +856,36 @@ bool extract_block_entities(mc_nbt_tag* root, int cx, int cz, ChunkSideData& out
     return true;
 }
 
+// /fillbiome：把覆盖叠加到 side data 的群系 cells 上。未解码/缺失段先铺默认
+// plains(40) 再套覆盖（只拷贝被覆盖的段，避免未初始化 cell 进入线缆）。
+void apply_biome_overrides(int cx, int cz, ChunkSideData& out) {
+    static_assert(sizeof(out.biomes) == mc::biomeoverrides::kCellsPerChunk,
+                  "ChunkSideData bioimes layout");
+    std::uint8_t tmp[mc::biomeoverrides::kCellsPerChunk];
+    for (int s = 0; s < kSections; ++s) {
+        if ((out.biome_sections & (std::uint32_t{1} << s)) != 0) {
+            std::memcpy(tmp + static_cast<std::size_t>(s) * 64u, out.biomes[s].cells, 64u);
+        } else {
+            std::memset(tmp + static_cast<std::size_t>(s) * 64u, 40, 64u);
+        }
+    }
+    const std::uint32_t mask = mc::biomeoverrides::apply_chunk(cx, cz, tmp);
+    if (mask == 0) return;
+    for (int s = 0; s < kSections; ++s) {
+        if ((mask & (std::uint32_t{1} << s)) != 0) {
+            std::memcpy(out.biomes[s].cells, tmp + static_cast<std::size_t>(s) * 64u, 64u);
+        }
+    }
+    out.biome_sections |= mask;
+}
+
 // 解析整个区块的侧数据（biomes + block_entities）。失败时保持空值（调用方回退）。
 void load_chunk_side(mc_nbt_tag* root, int cx, int cz, ChunkSideData& out) {
     if (root == nullptr) {
         warn_once(g_warn_chunk_nbt,
                   "side data: chunk NBT not parseable; biomes fall back to plains(40), "
                   "block entities to 0");
+        apply_biome_overrides(cx, cz, out);
         return;
     }
     struct NbtGuard {
@@ -891,6 +916,7 @@ void load_chunk_side(mc_nbt_tag* root, int cx, int cz, ChunkSideData& out) {
         }
     }
     (void)extract_block_entities(root, cx, cz, out);
+    apply_biome_overrides(cx, cz, out);
 }
 
 std::uint64_t chunk_side_key(int cx, int cz) noexcept {
@@ -985,6 +1011,7 @@ private:
 
 struct ChunkSideCache {
     std::string source_dir;
+    std::uint64_t biome_generation = 0;
     std::unordered_map<std::uint64_t, ChunkSideEntry> entries;
     OversizedSideCache oversized;
 };
@@ -1004,6 +1031,13 @@ const ChunkSideData* chunk_side(const mc_chunk_store* s, int cx, int cz, ChunkSi
         cache.entries.clear();
         cache.oversized.clear();
         cache.source_dir = dir;
+    }
+    // /fillbiome：群系覆盖代际变化 → 丢弃已解析的存档侧数据缓存，按新覆盖重建。
+    const std::uint64_t biome_gen = mc::biomeoverrides::generation();
+    if (cache.biome_generation != biome_gen) {
+        cache.entries.clear();
+        cache.oversized.clear();
+        cache.biome_generation = biome_gen;
     }
 
     const auto key = chunk_side_key(cx, cz);
@@ -1069,6 +1103,8 @@ bool fill_worldgen_side(const mc_chunk_store* s, int cx, int cz, ChunkSideData& 
                     sizeof(out.biomes[si].cells));
     }
     out.biome_sections = (std::uint32_t{1} << kSections) - 1u;
+    // /fillbiome：覆盖叠加在世界生成基础群系之上。
+    apply_biome_overrides(cx, cz, out);
     return true;
 }
 

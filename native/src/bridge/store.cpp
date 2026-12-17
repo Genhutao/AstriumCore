@@ -29,6 +29,7 @@
 // ============================================================================
 #include "store.h"
 #include "modblocks.h"
+#include "biome_overrides.h"
 #include "blockentity.h"
 #include "storeview.h"
 #include "play_state.h"  // P0：Java setDropItems(false) 下行通知的登记/消费接口 + flags 常量
@@ -593,6 +594,9 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
         set_error(out, "out of memory");
         return 1;
     }
+
+    // /fillbiome：按 region 目录推导并加载群系覆盖侧车（<world>/biomes.dat）。
+    mc::biomeoverrides::set_region_dir(region_dir);
 
     s->min_cx = cx0;
     s->min_cz = cz0;
@@ -2114,6 +2118,12 @@ extern "C" void mc_store_on_runtime_block_registered(const char* name) {
 // R13：装载期未解析 palette 项计数（0 = 干净；>0 时写回必须拒绝，否则会不可逆丢块）
 extern "C" std::uint64_t mc_store_palette_unresolved(const mc_chunk_store* s) {
     return (s == nullptr) ? 0 : s->saved_unresolved.load(std::memory_order_acquire);
+}
+
+// /fillbiome：区块是否已装载/生成（lookup_chunk 非空；越界/未载入返回 0）。
+extern "C" int mc_store_chunk_is_loaded(const mc_chunk_store* s, int cx, int cz) {
+    if (s == nullptr || !chunk_coord_valid(cx, cz)) return 0;
+    return lookup_chunk(s, cx, cz) != nullptr ? 1 : 0;
 }
 
 // P0：worldgen 生成区块的群系 cells（供 chunk_packet.cpp 的 0x2C 群系钩子）。

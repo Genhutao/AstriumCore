@@ -790,6 +790,8 @@ struct PlaySlot {
     std::uint64_t conn_index = 0;          // 连接序号（仅日志/诊断用）
     // /setidletimeout：最近一次"玩家动作"入站包时间（steady ms；0 = 未初始化）。
     std::atomic<std::int64_t> last_action_ms{0};
+    // /fillbiome：群系覆盖变更后置位 → 连接线程重发本连接已发送的全部区块。
+    std::atomic<bool> chunk_resync_requested{false};
     std::uint8_t uuid[16] = {};            // 离线 UUID（Player Info 用）
     std::string name;                      // 玩家名（注册后不再修改）
     std::int32_t gamemode = 1;             // 与 Join Game 一致：1 = creative
@@ -15852,6 +15854,15 @@ int idle_timeout_minutes() noexcept {
     return g_idle_timeout_minutes.load(std::memory_order_relaxed);
 }
 
+// /fillbiome：群系覆盖变更后通知所有在线连接重发已发送区块。
+void play_request_chunk_resync_all() noexcept {
+    for (const PlaySlotPtr& slot : play_slots_snapshot_all()) {
+        if (slot) {
+            slot->chunk_resync_requested.store(true, std::memory_order_release);
+        }
+    }
+}
+
 void managed_placement_enable(bool enabled, bool break_enabled) noexcept {
     std::lock_guard<std::mutex> guard(managed_placement_mutex);
     managed_placement_enabled.store(enabled, std::memory_order_release);
@@ -17210,6 +17221,31 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                             idle_sent ? 1 : 0);
                     break;
                 }
+            }
+            // /fillbiome：群系覆盖变更后重发本连接已发送的全部区块（Level Chunk With
+            // Light 0x2C + Chunk Batch）；客户端据此替换群系调色板。
+            if (play_runtime.slot &&
+                play_runtime.slot->chunk_resync_requested.exchange(false,
+                                                                   std::memory_order_acq_rel)) {
+                mc::net::PlayChunkDelta biome_resend;
+                biome_resend.added.reserve(play_runtime.chunk_view.sent.size());
+                for (const std::uint64_t chunk_key : play_runtime.chunk_view.sent) {
+                    biome_resend.added.emplace_back(
+                        static_cast<int>(static_cast<std::uint32_t>(chunk_key >> 32)),
+                        static_cast<int>(static_cast<std::uint32_t>(chunk_key & 0xFFFFFFFFu)));
+                }
+                std::string resync_err;
+                if (!send_play_chunk_delta(index, play_runtime, false, biome_resend,
+                                           resync_err)) {
+                    close_reason = "biome chunk resync failed: " + resync_err;
+                    log_net("play conn=%llu biome resync failed: %s -> closing connection",
+                            static_cast<unsigned long long>(index), resync_err.c_str());
+                    break;
+                }
+                log_net("play conn=%llu biome resync: resent %zu chunk(s) "
+                        "Level Chunk With Light(0x%X) after biome override change",
+                        static_cast<unsigned long long>(index), biome_resend.added.size(),
+                        static_cast<unsigned>(kPlayClientboundChunkData));
             }
             // P0：首屏客户端状态包补发（JVM/Bootstrap 就绪晚于 PLAY 首屏时）。
             // 内部 1 s 节流；两个包都发过之后只剩一次 bool 判断（稳态零 JNI）。

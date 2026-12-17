@@ -1,6 +1,7 @@
 package com.mcchajian.rt.command;
 
 import com.mcchajian.rt.bukkit.AttributeInstanceImpl;
+import com.mcchajian.rt.command.builtin.FillBiomeCommand;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -42,7 +43,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（79 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（80 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -81,10 +82,11 @@ public final class CommandExecutionSelfTest {
      * + 13 旁观（/spectate 真实 Set Camera 0x5B）
      * + 14 属性（/attribute 真实属性模型 + UpdateAttributes 0x81 + max_health 效果）
      * + 15 空闲踢出（/setidletimeout native 空闲计时 + Disconnect 0x20）
-     * + 16 调试/发布（/debug 真实 tick 分析器；/publish 专用服已托管端口语义）。
+     * + 16 调试/发布（/debug 真实 tick 分析器；/publish 专用服已托管端口语义）
+     * + 17 群系填充（/fillbiome 量化 cell 覆盖 + 区块重发 + biomes.dat 持久化）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 79;
+    private static final int EXPECTED_IMPLEMENTED = 80;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -246,7 +248,7 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "setworldspawn.no world", "/setworldspawn", "No world is available.");
         expectContains(allowed, "setworldspawn.no world with rotation", "/setworldspawn 1 2 3 90 0",
                 "No world is available.");
-        expectContains(allowed, "gap.fillbiome registered with explicit reason", "/fillbiome", "no executor");
+        expectContains(allowed, "gap.recipe registered with explicit reason", "/recipe", "no executor");
 
         // ---------------- 7a 第三批命令：已实现（真实执行器，不再是 Unimplemented） ----------------
         clear(allowed);
@@ -1767,6 +1769,46 @@ public final class CommandExecutionSelfTest {
                         && allowed.last().contains("Idle timeout control is unavailable")
                         && allowed.last().contains("not bound"),
                 String.valueOf(allowed.last()));
+
+        // ---------------- 13i 群系填充：/fillbiome（静态量化 + 错误路径；独立 JVM 无 native 明确报不可用） ----------------
+        clear(allowed);
+        dispatch(allowed, "/fillbiome");
+        check("fillbiome.usage", allowed.last() != null
+                        && allowed.last().contains("Usage: /fillbiome"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "fillbiome.missing biome usage explicit",
+                "/fillbiome 0 0 0 15 15 15", "Usage: /fillbiome");
+        expectContains(allowed, "fillbiome.tag unsupported explicit",
+                "/fillbiome 0 0 0 15 15 15 #minecraft:is_forest",
+                "Biome tags are not supported");
+        expectContains(allowed, "fillbiome.replace filter unsupported explicit",
+                "/fillbiome 0 0 0 15 15 15 replace minecraft:desert",
+                "Biome filter replacement");
+        expectContains(allowed, "fillbiome.out of world explicit",
+                "/fillbiome 0 -100 0 15 15 15 minecraft:desert",
+                "That position is out of this world!");
+        expectContains(allowed, "fillbiome.too big explicit",
+                "/fillbiome -8000 -64 -8000 8000 319 8000 minecraft:desert",
+                "Too many blocks in the specified volume (maximum 32768, but specified ");
+        expectContains(allowed, "fillbiome.console relative explicit",
+                "/fillbiome ~ ~ ~ ~ ~ ~ minecraft:desert",
+                "Relative coordinates (~) require a player sender");
+        expectContains(allowed, "fillbiome.invalid coord explicit",
+                "/fillbiome abc 0 0 15 15 15 minecraft:desert", "Invalid coordinate: abc");
+        clear(allowed);
+        dispatch(allowed, "/fillbiome 0 0 0 15 15 15 minecraft:desert");
+        check("fillbiome.unbound native explicit (not fake fill)",
+                allowed.last() != null
+                        && allowed.last().contains("Biome registry is unavailable")
+                        && allowed.last().contains("not bound"),
+                String.valueOf(allowed.last()));
+        check("fillbiome.quantize floors to 4-block cells",
+                FillBiomeCommand.quantize(15) == 12
+                        && FillBiomeCommand.quantize(-49) == -52
+                        && FillBiomeCommand.quantize(-64) == -64
+                        && FillBiomeCommand.quantize(16) == 16,
+                "q(15)=" + FillBiomeCommand.quantize(15) + " q(-49)="
+                        + FillBiomeCommand.quantize(-49));
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);

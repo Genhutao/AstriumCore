@@ -354,6 +354,23 @@ const char* biome_key(Biome biome) noexcept {
     }
 }
 
+// /fillbiome：任意群系 key → 线缆 biome id（生成注册表 minecraft:worldgen/biome 序）。
+int biome_wire_id_any_key(const char* key) {
+    if (key == nullptr || key[0] == '\0') return -1;
+    const std::size_t count = mc::net::tags_generated_core_registry_count();
+    const mc::net::GeneratedRegistry* regs = mc::net::tags_generated_core_registries();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::strcmp(regs[i].key, "minecraft:worldgen/biome") != 0) continue;
+        for (std::size_t e = 0; e < regs[i].entry_count; ++e) {
+            if (std::strcmp(regs[i].entries[e], key) == 0) {
+                return static_cast<int>(e);
+            }
+        }
+        return -1;
+    }
+    return -1;
+}
+
 int biome_wire_id_for_key(const char* key) {
     if (key == nullptr) return -1;
     for (int b = 0; b < kBiomeCount; ++b) {
@@ -684,6 +701,10 @@ int mc_worldgen_biome(std::int64_t seed, int x, int z) {
 
 int mc_worldgen_biome_by_key(const char* key) {
     return mc::worldgen::biome_wire_id_for_key(key);
+}
+
+int mc_worldgen_biome_wire_id(const char* key) {
+    return mc::worldgen::biome_wire_id_any_key(key);
 }
 
 int mc_worldgen_chunk_biomes(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64) {

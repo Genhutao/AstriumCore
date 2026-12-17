@@ -850,6 +850,10 @@ void play_set_join_game_config(const PlayJoinGameConfig& config) noexcept;
 // 后台包不重置）；触发时发 Disconnect(0x20) "You have been idle for too long!" 并关闭连接。
 void set_idle_timeout_minutes(int minutes) noexcept;
 int idle_timeout_minutes() noexcept;
+
+// /fillbiome：请求所有在线连接重发其当前已发送的全部区块（群系覆盖变更后；
+// 连接线程在 ≤200ms 循环内执行，重发 Level Chunk With Light 0x2C）。
+void play_request_chunk_resync_all() noexcept;
 // 读取当前配置（主要供自测/日志使用；连接线程也可安全调用）。
 PlayJoinGameConfig play_join_game_config() noexcept;
 

@@ -40,6 +40,8 @@ std::uint32_t mc_reg_runtime_registry_total(void);
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "tick_control.h"          // /tick：冻结/单步/冲刺/目标速率
 #include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
+#include "../world/worldgen.h"   // /fillbiome：群系 key -> 线缆 biome id
+#include "../bridge/biome_overrides.h" // /fillbiome：群系覆盖 + 区块重发 + biomes.dat
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
 #include "../net/acceptor.h"
 #include "../net/play_state.h"  // P0：World.save() 落盘期间持 store 写锁
@@ -2053,6 +2055,39 @@ void JNICALL mc_jni_setIdleTimeoutMinutes(JNIEnv*, jclass, jint minutes) {
     mc::net::set_idle_timeout_minutes(static_cast<int>(minutes));
 }
 
+// /fillbiome：群系 key（namespace:path）→ 线缆 biome id（-1 = 未知）。
+jint JNICALL mc_jni_worldBiomeWireId(JNIEnv* env, jclass, jstring key) {
+    if (key == nullptr) return -1;
+    const char* raw = env->GetStringUTFChars(key, nullptr);
+    if (raw == nullptr) return -1;
+    const int id = mc_worldgen_biome_wire_id(raw);
+    env->ReleaseStringUTFChars(key, raw);
+    return static_cast<jint>(id);
+}
+
+// /fillbiome：应用已量化区域（min/max 为 4 的倍数）；返回 FillStatus（0 ok / -1 not
+// loaded / -2 invalid / -3 persist failed），outCounts[0]=cells、[1]=chunks。
+jint JNICALL mc_jni_worldFillBiome(JNIEnv* env, jclass, jint min_x, jint min_y, jint min_z,
+                                   jint max_x, jint max_y, jint max_z, jint wire_id,
+                                   jintArray out_counts) {
+    int cells = 0;
+    int chunks = 0;
+    std::string err;
+    const mc::biomeoverrides::FillStatus st = mc::biomeoverrides::fill_region(
+        static_cast<int>(min_x), static_cast<int>(min_y), static_cast<int>(min_z),
+        static_cast<int>(max_x), static_cast<int>(max_y), static_cast<int>(max_z),
+        static_cast<int>(wire_id), &cells, &chunks, &err);
+    if (out_counts != nullptr) {
+        const jint vals[2] = {static_cast<jint>(cells), static_cast<jint>(chunks)};
+        env->SetIntArrayRegion(out_counts, 0, 2, vals);
+    }
+    if (st != mc::biomeoverrides::kOk) {
+        std::fprintf(stderr, "[fillbiome] native fill failed (status=%d): %s\n",
+                     static_cast<int>(st), err.c_str());
+    }
+    return static_cast<jint>(st);
+}
+
 #if defined(_MSC_VER)
 #pragma optimize("", off) // 恢复宿主 Debug 目标的默认 /Od（后续代码保持原行为）
 #endif
@@ -2787,6 +2822,9 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldTickStep"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldTickStep)},
         // /setidletimeout 空闲踢出
         {const_cast<char*>("setIdleTimeoutMinutes"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_setIdleTimeoutMinutes)},
+        // /fillbiome 群系覆盖（key -> wire id；区域覆盖 + 重发 + 侧车）
+        {const_cast<char*>("worldBiomeWireId"), const_cast<char*>("(Ljava/lang/String;)I"), to_jni_fn(&mc_jni_worldBiomeWireId)},
+        {const_cast<char*>("worldFillBiome"), const_cast<char*>("(IIIIIII[I)I"), to_jni_fn(&mc_jni_worldFillBiome)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

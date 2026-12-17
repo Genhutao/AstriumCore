@@ -112,6 +112,8 @@ public final class BuiltinCommandRegistry {
             // ---- 第十六批：调试/局域网发布（/debug 真实 tick 分析器；/publish 专用服语义）----
             new DebugCommand(),
             new PublishCommand(),
+            // ---- 第十七批：群系填充（真实覆盖 + 区块重发 + biomes.dat 持久化）----
+            new FillBiomeCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -227,8 +229,6 @@ public final class BuiltinCommandRegistry {
      */
     private static String missingReason(final String name) {
         switch (name) {
-            case "fillbiome":
-                return "缺群系写回通道（第四轮复核）：McWorld.setBiome 三个重载均 UOE；native 只提供 mc_attrs_biome() 只读查询，没有改区块 biome 调色板并写回 region 的路径，故不伪造 /fillbiome";
             case "data":
                 return "缺实体/方块实体 NBT 读写数据源（第四轮复核）：McWorld/Block 没有暴露方块实体 NBT 视图（容器/告示牌等仅 native 侧解析，Java 无 BlockEntity 对象），McEntity.getPersistentDataContainer 为 UOE，无通用 NBT 路径；/tag 仅做实体标签，/item 仅槽位，不冒充 NBT get/merge/modify";
             case "place":

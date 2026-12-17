@@ -59,6 +59,9 @@ int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
 // 等待该方块的侧车条目落成运行时 state（未装载区块的条目留待区块加载时应用）。
 void mc_store_on_runtime_block_registered(const char* name);
 
+// /fillbiome：区块是否已装载/生成（lookup_chunk 非空；越界/未载入返回 0）。
+int mc_store_chunk_is_loaded(const mc_chunk_store* s, int cx, int cz);
+
 uint32_t mc_store_get(const mc_chunk_store* s, int x, int y, int z);
 
 // P9b-2：只读取已分配段的首地址（镜像摊平按段 memcpy 用，段内 local=(ly*16+lz)*16+lx）。
