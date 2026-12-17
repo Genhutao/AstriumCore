@@ -101,6 +101,8 @@ public final class BuiltinCommandRegistry {
             new DatapackCommand(),
             // ---- 第十一批：战利品表（真实执行器：真实求值 + give 入包 / spawn 掉落物）----
             new LootCommand(),
+            // ---- 第十二批：跨服转移（真实执行器：Transfer 0x7F 包 + 断开当前连接）----
+            new TransferCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -230,8 +232,6 @@ public final class BuiltinCommandRegistry {
                 return "缺旁观镜头跟随数据源（第四轮复核）：本运行时没有 Set Camera 实体镜头包/旁观状态机；仅切 spectator 模式+传送到目标不能让客户端镜头跟随目标移动，不等于 vanilla /spectate，故不伪造";
             case "setidletimeout":
                 return "空闲踢出未实现（无 idle 计时与玩家会话空闲跟踪；native 连接层只做 keepalive 存活，不暴露 idle 超时配置）";
-            case "transfer":
-                return "缺跨服转移通道（第四轮复核）：McPlayer.transfer 明确 UOE，native/Java 均无 Transfer 包编码与重连下发路径，不伪造转服";
             case "debug":
                 return "调试订阅命令未实现（/debug start|stop 等调试订阅未建；性能采样请用"
                         + "真实执行器 /timings、/perf、/jfr）";

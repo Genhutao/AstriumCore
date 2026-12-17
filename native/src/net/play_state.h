@@ -265,6 +265,11 @@ inline constexpr std::int32_t kPlayClientboundChangeDifficulty = 0x0A;
 inline constexpr std::int32_t kPlayClientboundDeclareCommands = 0x10;
 inline constexpr std::int32_t kPlayClientboundPlayerAbilities = 0x3E;
 inline constexpr std::int32_t kPlayClientboundServerData = 0x54;
+// 774 common（内联进 PLAY）ClientboundTransfer：payload = hostname Utf + port VarInt。
+// ID 由 1.21.11 GameProtocols clientbound PLAY 注册序推导（index 126 + BundleDelimiter 偏移 1）：
+// 同表交叉核对 Disconnect=0x20 / CustomPayload=0x18 / KeepAlive=0x2B / ServerData=0x54 /
+// ResourcePackPush=0x4F 均与既有实测一致。
+inline constexpr std::int32_t kPlayClientboundTransfer = 0x7F;
 inline constexpr std::int32_t kPlayClientboundSetDefaultSpawnPosition = 0x5F;
 inline constexpr std::int32_t kPlayClientboundSetExperience = 0x65;
 inline constexpr std::int32_t kPlayClientboundSetHealth = 0x66;

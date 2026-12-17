@@ -40,7 +40,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（73 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（74 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -74,10 +74,11 @@ public final class CommandExecutionSelfTest {
      * + 第八批 3（/function 数据包函数执行 / /return 返回值 / /schedule 定时函数）
      * + 第九批 1（/tick 世界 tick 冻结/单步/冲刺/速率/查询）
      * + 第十批 1（/datapack 世界数据包运行期启停，真实影响函数/标签查找）
-     * + 第十一批 1（/loot 战利品表真实求值 + give/spawn）。
+     * + 第十一批 1（/loot 战利品表真实求值 + give/spawn）
+     * + 第十二批 1（/transfer 跨服转移：真实 Transfer 0x7F 包 + 断开）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 73;
+    private static final int EXPECTED_IMPLEMENTED = 74;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -1561,6 +1562,28 @@ public final class CommandExecutionSelfTest {
         dispatch(allowed, "/tick freeze");
         check("tick.freeze unbound native explicit (not fake freeze)",
                 allowed.last() != null && allowed.last().contains("Tick control is unavailable"),
+                String.valueOf(allowed.last()));
+
+        // ---------------- 13e 跨服转移：/transfer（参数/错误路径；真实发包由 heavy_join_probe） ----------------
+        clear(allowed);
+        dispatch(allowed, "/transfer");
+        check("transfer.usage", allowed.last() != null && allowed.last().contains("Usage: /transfer"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "transfer.invalid port explicit", "/transfer example.com badport 1",
+                "Invalid port: badport (expected 1..65535)");
+        expectContains(allowed, "transfer.port out of range explicit", "/transfer example.com 70000 1",
+                "Invalid port: 70000 (expected 1..65535)");
+        expectContains(allowed, "transfer.no players matched (name)", "/transfer example.com Nobody",
+                "No players matched: Nobody");
+        expectContains(allowed, "transfer.no players matched (port path)",
+                "/transfer example.com 25565 Nobody", "No players matched: Nobody");
+        expectContains(allowed, "transfer.too many args", "/transfer a 1 b c",
+                "Usage: /transfer");
+        clear(allowed);
+        dispatch(allowed, "/transfer example.com @s");
+        check("transfer.@s from non-player source rejected explicitly",
+                allowed.last() != null && (allowed.last().contains("No players matched: @s")
+                        || allowed.last().contains("do not have permission")),
                 String.valueOf(allowed.last()));
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------

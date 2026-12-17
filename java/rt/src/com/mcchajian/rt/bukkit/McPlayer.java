@@ -106,6 +106,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * 时走既有断线清理（PlayerRegistry.onLeave / 存档落盘）。
      */
     private static final int PACKET_DISCONNECT = 0x20;
+    /** ClientboundTransfer（774 PLAY common 内联包）：payload = hostname Utf + port VarInt。 */
+    private static final int PACKET_TRANSFER = 0x7F;
     /** 经验同步证据日志预算（首次 64 条；无连接的合成路径完全不打印）。 */
     private static final java.util.concurrent.atomic.AtomicLong XP_SYNC_LOG_BUDGET =
             new java.util.concurrent.atomic.AtomicLong(0L);
@@ -397,7 +399,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private int playerListOrder;
     /** Tab 可见性（默认 true）。 */
     private boolean listed = true;
-    /** 是否已被跨服转移（无转移子系统 → 恒 false，是真实状态）。 */
+    /** 是否已被跨服转移（{@link #transfer(String, int)} 真实发出 0x7F 后置 true）。 */
     private boolean transferred;
     /** 客户端 locale（合成玩家无客户端上报 → 构造时取 API 默认 en_US）。 */
     private java.util.Locale locale = java.util.Locale.US;
@@ -945,9 +947,64 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         throw new UnsupportedOperationException("not implemented: getAddress（缺网络连接层：本实现玩家为合成句柄，无真实 socket 地址）");
     }
 
+    /**
+     * 真实跨服转移：向本玩家连接发送 774 {@code ClientboundTransfer(0x7F)}（hostname Utf +
+     * port VarInt），随后发送 Disconnect(0x20)（"Transferred to host:port"）——与原版 Paper
+     * {@code PlayerGameConnection.transfer} 的 "Transfer + disconnect" 顺序一致。
+     *
+     * <p>服务端不做本地迁移：玩家数据在本连接离开时按正常退服流程写回；客户端收到 Transfer
+     * 后自行连接目标地址。合成玩家（无网络连接）抛 {@link IllegalStateException}，不伪造送达。
+     */
     @Override
     public void transfer(java.lang.String p0, int p1) {
-        throw new UnsupportedOperationException("not implemented: transfer（缺跨服转移子系统：无网络会话/代理协议）");
+        if (p0 == null || p0.isEmpty() || p0.length() > 255) {
+            throw new IllegalArgumentException("Invalid transfer host: " + p0
+                    + " (expected 1..255 characters)");
+        }
+        for (int i = 0; i < p0.length(); i++) {
+            final char c = p0.charAt(i);
+            if (c <= 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException("Invalid transfer host: " + p0
+                        + " (must not contain spaces or control characters)");
+            }
+        }
+        if (p1 < 1 || p1 > 65535) {
+            throw new IllegalArgumentException("Invalid transfer port: " + p1
+                    + " (expected 1..65535)");
+        }
+        if (this.networkEntityId <= 0) {
+            throw new IllegalStateException("Player is not connected (no network entity id;"
+                    + " cannot send Transfer)");
+        }
+        final byte[] hostBytes = p0.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        final java.io.ByteArrayOutputStream out =
+                new java.io.ByteArrayOutputStream(hostBytes.length + 8);
+        writeVarInt(out, hostBytes.length);
+        out.write(hostBytes, 0, hostBytes.length);
+        writeVarInt(out, p1);
+        final int sent;
+        try {
+            sent = sendToSelf(PACKET_TRANSFER, out.toByteArray());
+        } catch (final UnsatisfiedLinkError unbound) {
+            throw new IllegalStateException("Transfer packet channel is not available"
+                    + " (NativeBridge.sendPlayPacket unbound)");
+        }
+        if (sent <= 0) {
+            throw new IllegalStateException("Player is not connected (Transfer packet was not"
+                    + " written to any PLAY connection)");
+        }
+        this.transferred = true;
+        // 与原版一致：Transfer 之后断开当前连接（客户端按 Transfer 信息重连目标服务器）。
+        this.kickPlayer("Transferred to " + p0 + ":" + p1);
+    }
+
+    /** Minecraft VarInt 编码（Unsigned LEB128，最多 5 字节）。 */
+    private static void writeVarInt(final java.io.ByteArrayOutputStream out, int value) {
+        while ((value & ~0x7F) != 0) {
+            out.write((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        out.write(value & 0x7F);
     }
 
     @Override
@@ -2006,7 +2063,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean isTransferred() {
-        // 真实实现：本运行时无跨服转移子系统，玩家从未被转移 → false 是真实状态。
+        // 真实状态：/transfer 成功发出 Transfer(0x7F) 后为 true（连接随后断开）。
         return this.transferred;
     }
 

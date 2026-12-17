@@ -1627,6 +1627,88 @@ def run_slug(slug: str, args) -> dict:
         result['evidence']['server_datapack'] = dp
         check('server.datapack_command', all(dp['checks'].values()), dp)
 
+        # 4b-septies. /transfer: second bot joins; OP runs /transfer 127.0.0.1 <port>
+        # HeavyProbe2; verify reply, real ClientboundTransfer(0x7F) payload (host + port),
+        # Disconnect(0x20), and that HeavyProbe2 can rejoin afterwards (not a ban).
+        tf = {'attempted': True}
+        b2 = HeavyBot(port, 2, 'HeavyProbe2', result, known_packs=known_packs)
+        b2.name = 'HeavyProbe2'
+        b2.start()
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            if b2.ready.is_set() or b2.error is not None or not b2.is_alive():
+                break
+            time.sleep(0.05)
+        tf['bot2_joined'] = bool(b2.error is None and b2.state == 'play')
+        if tf['bot2_joined']:
+            time.sleep(0.5)
+            st_tf = len(b2.packets)
+            r_tf = run_cmd(bot, '/transfer 127.0.0.1 %d HeavyProbe2' % port,
+                           'Transferred HeavyProbe2 to', timeout=6.0)
+            time.sleep(1.3)
+            tf['reply'] = r_tf['reply'][:240]
+            xfer = None
+            disc = None
+            for pkt in b2.packets[st_tf:]:
+                if pkt[0] == 0x7F and xfer is None:
+                    body = pkt[1]
+                    xfer_host, off = read_mcstr(body, 0)
+                    port_v, _off2 = fp.read_vi(body, off)
+                    xfer = {'host': xfer_host, 'port': port_v, 'raw_len': len(body)}
+                if pkt[0] == 0x20 and disc is None:
+                    disc = len(pkt[1])
+            tf['transfer_packet'] = xfer
+            tf['disconnect_0x20_seen'] = disc is not None
+            tf['bot2_kicked'] = bool(b2.kicked)
+            tf['server_disconnect'] = (b2.server_disconnect or '')[:160]
+            tf['bot2_closed'] = not b2.is_alive()
+            try:
+                b2.close()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.6)
+            # Reconnect the same name: /transfer is not a ban; playerdata saved on leave.
+            b3 = None
+            for attempt in range(6):
+                cand = HeavyBot(port, 2, 'HeavyProbe2', result, known_packs=known_packs)
+                cand.name = 'HeavyProbe2'
+                cand.start()
+                end = time.monotonic() + 15
+                while time.monotonic() < end:
+                    if cand.ready.is_set() or cand.error is not None or not cand.is_alive():
+                        break
+                    time.sleep(0.05)
+                if (cand.error is None and cand.state == 'play'
+                        and cand.entity_id is not None):
+                    b3 = cand
+                    break
+                try:
+                    cand.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.5)
+            tf['rejoin_ok'] = b3 is not None
+            if b3 is not None:
+                try:
+                    b3.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            tf['checks'] = {
+                'reply_ok': ('Transferred HeavyProbe2 to 127.0.0.1:%d' % port) in r_tf['reply'],
+                'transfer_0x7f_payload': bool(
+                    xfer and xfer['host'] == '127.0.0.1' and xfer['port'] == port),
+                'disconnect_0x20': disc is not None,
+                'bot2_closed': bool(tf['bot2_closed']),
+                'rejoin_ok': bool(tf['rejoin_ok']),
+            }
+        else:
+            tf['error'] = b2.error or ('state=%s' % b2.state)
+        result['evidence']['server_transfer'] = tf
+        check('server.transfer_command',
+              bool(tf.get('bot2_joined') and tf.get('checks')
+                   and all(tf['checks'].values())),
+              tf)
+
         # 4b-quater. /tick control: freeze pauses the world tick, step advances exactly N,
         # unfreeze resumes, rate changes target period, sprint rushes ticks.
         def tick_query():
@@ -1919,6 +2001,7 @@ def run_slug(slug: str, args) -> dict:
                 leave_pos = None
                 for attempt, (tx, ty, tz, seq) in enumerate(
                         [(2, -60, 1, 105), (0, -60, 0, 106)]):
+                    want_pos = (tx, ty + 1, tz)  # face UP: placed into the cell above target
                     st_leave = len(bot.packets)
                     bot.use_item_on(tx, ty, tz, 1, seq)
                     time.sleep(0.6)
@@ -1927,7 +2010,9 @@ def run_slug(slug: str, args) -> dict:
                             bx, by, bz = fp.unpack_block_pos(
                                 struct.unpack('>q', pkt[1][:8])[0])
                             bstate, _ = fp.read_vi(pkt[1], 8)
-                            if bstate > 0:
+                            # Only the expected placement cell (unrelated world block updates can
+                            # arrive in the same window, e.g. random/block ticks on heavy mods).
+                            if bstate > 0 and (bx, by, bz) == want_pos:
                                 leave_pos = (bx, by, bz)
                     if leave_pos is not None:
                         break
