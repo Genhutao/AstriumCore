@@ -1444,7 +1444,15 @@ public final class ModLoader {
         }
     }
 
-    /** 解析 Fabric 入口点值：{@code com.example.Mod} 或 {@code com.example.Mod::method}。 */
+    /**
+     * 解析 Fabric 入口点值：{@code com.example.Mod}、{@code com.example.Mod::method} 或
+     * {@code com.example.Mod::INSTANCE}。
+     *
+     * <p>Fabric Loader 的真实语义（{@code EntrypointUtils}）：{@code A::b} 先按方法解析，
+     * 找不到同名无参方法时按<b>静态字段</b>解析，字段值必须实现该入口点接口（真实例子：
+     * cardinal-components-item 的 {@code StaticItemComponentPlugin::INSTANCE}）。这里保留
+     * {@code staticField} 标记，由 {@link #invokeEntrypoint} 按"方法优先、字段次之"解析。</p>
+     */
     private static Entrypoint parseEntrypoint(final String raw, final String defaultMethod) {
         final String text = raw == null ? "" : raw.trim();
         int sep = text.indexOf("::");
@@ -1464,10 +1472,18 @@ public final class ModLoader {
         final String methodName = entrypoint.methodName;
         final String className = entrypoint.className;
         Method method = findNoArgVoid(type, methodName);
+        if (method == null && entrypoint.explicitMethod) {
+            // Fabric Loader 语义：A::b 找不到方法 b()V 时按静态字段 b 解析，取字段值再调用
+            // 该对象上的入口点方法（真实例子 cardinal-components-item 的
+            // StaticItemComponentPlugin::INSTANCE，字段值本身实现 ModInitializer）。
+            final Object target = readEntrypointStaticField(loadedMod, type, className, methodName);
+            invokeEntrypointOnTarget(loadedMod, type, className, target);
+            return;
+        }
         if (method == null) {
             throw new ModException("入口点类 " + className + " 未实现 " + methodName
                     + "()V（期望 net.fabricmc.api.ModInitializer / DedicatedServerModInitializer；"
-                    + "或 entrypoints 写 Class::method 引用静态无参方法）");
+                    + "或 entrypoints 写 Class::method 引用静态无参方法 / Class::FIELD 引用静态字段）");
         }
         final Object instance;
         try {
@@ -1488,6 +1504,57 @@ public final class ModLoader {
                     + describe(e.getCause()) + frames(e.getCause()), e.getCause());
         } catch (ReflectiveOperationException e) {
             throw new ModException("调用入口点 " + className + "." + methodName + "() 失败: "
+                    + describe(e), e);
+        }
+    }
+
+    /**
+     * Resolves a {@code Class::FIELD} Fabric entrypoint: the field must be static and its value
+     * (or the value's class) must expose the default entrypoint method. Never fabricates a value.
+     */
+    private static Object readEntrypointStaticField(final LoadedMod loadedMod, final Class<?> type,
+                                                    final String className, final String fieldName) {
+        try {
+            final java.lang.reflect.Field field = type.getField(fieldName);
+            if (!Modifier.isStatic(field.getModifiers())) {
+                throw new ModException("入口点 " + className + "::" + fieldName
+                        + " 解析为实例字段；Fabric 只支持静态字段入口点");
+            }
+            field.setAccessible(true);
+            final Object value = field.get(null);
+            if (value == null) {
+                throw new ModException("入口点 " + className + "::" + fieldName
+                        + " 的静态字段值为 null（模组自身静态初始化失败，不能当作入口点）");
+            }
+            return value;
+        } catch (NoSuchFieldException e) {
+            throw new ModException("入口点类 " + className + " 既没有无参方法 " + fieldName
+                    + "()V 也没有静态字段 " + fieldName + "（fabric.mod.json entrypoints 与 jar 内容不一致）", e);
+        } catch (IllegalAccessException e) {
+            throw new ModException("无法读取入口点静态字段 " + className + "::" + fieldName
+                    + ": " + describe(e), e);
+        }
+    }
+
+    /** Invokes the entrypoint method on the object resolved from a {@code Class::FIELD} entrypoint. */
+    private static void invokeEntrypointOnTarget(final LoadedMod loadedMod, final Class<?> declaredType,
+                                                 final String className, final Object target) {
+        Method method = findNoArgVoid(target.getClass(), "onInitialize");
+        if (method == null) {
+            method = findNoArgVoid(target.getClass(), "onInitializeServer");
+        }
+        if (method == null) {
+            throw new ModException("入口点 " + className + "::实例（" + target.getClass().getName()
+                    + "）未实现 onInitialize()V / onInitializeServer()V");
+        }
+        try {
+            method.setAccessible(true);
+            method.invoke(target);
+        } catch (InvocationTargetException e) {
+            throw new ModException("入口点 " + className + "::实例." + method.getName() + "() 抛异常: "
+                    + describe(e.getCause()) + frames(e.getCause()), e.getCause());
+        } catch (ReflectiveOperationException e) {
+            throw new ModException("调用入口点 " + className + "::实例." + method.getName() + "() 失败: "
                     + describe(e), e);
         }
     }

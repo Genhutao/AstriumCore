@@ -56,6 +56,8 @@ public final class MixinScanner {
     static final String DESC_MODIFY_ARG = PKG + "ModifyArg;";
     static final String DESC_MODIFY_CONSTANT = PKG + "ModifyConstant;";
     static final String DESC_ACCESSOR = PKG + "Accessor;";
+    static final String DESC_UNIQUE = PKG + "Unique;";
+    static final String DESC_FINAL = PKG + "Final;";
     static final String DESC_INVOKER = PKG + "Invoker;";
 
     static final String SPONGE_MIXIN = SPONGE_PKG + "Mixin;";
@@ -111,6 +113,12 @@ public final class MixinScanner {
         private final List<ModifyVariableSpec> modifyVariables = new ArrayList<ModifyVariableSpec>();
         private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
         private final List<MixinInfo.AccessorSpec> accessors = new ArrayList<MixinInfo.AccessorSpec>();
+        private final List<MixinInfo.OverwriteSpec> overwrites =
+                new ArrayList<MixinInfo.OverwriteSpec>();
+        private final List<MixinInfo.UniqueMember> uniqueFields =
+                new ArrayList<MixinInfo.UniqueMember>();
+        private final List<MixinInfo.UniqueMember> uniqueMethods =
+                new ArrayList<MixinInfo.UniqueMember>();
 
         private Collector classMixin;
         private boolean spongeMixin;
@@ -149,6 +157,11 @@ public final class MixinScanner {
                 classMixin = new Collector();
                 return classMixin;
             }
+            if (DESC_UNIQUE.equals(descriptor) || (SPONGE_PKG + "Unique;").equals(descriptor)) {
+                // @Unique on the mixin class only marks members as mixin-private; it adds no
+                // behaviour. Accept and ignore (it used to abort the whole mixin).
+                return null;
+            }
             if (descriptor.startsWith(PKG) || descriptor.startsWith(SPONGE_PKG)) {
                 throw unsupportedAnnotation(descriptor, "class " + mixinFqn);
             }
@@ -160,12 +173,26 @@ public final class MixinScanner {
                                        String signature, Object value) {
             return new FieldVisitor(Opcodes.ASM9) {
                 private Collector shadow;
+                private boolean uniqueField;
 
                 @Override
                 public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
                     if (DESC_SHADOW.equals(annotationDesc) || SPONGE_SHADOW.equals(annotationDesc)) {
                         shadow = new Collector();
                         return shadow;
+                    }
+                    if ((SPONGE_PKG + "Final;").equals(annotationDesc)
+                            || DESC_FINAL.equals(annotationDesc)) {
+                        // @Final on a @Shadow field only asserts "do not write this field"; it adds
+                        // no member. Accept and ignore (GlitchCore and 98 others use it).
+                        return null;
+                    }
+                    if (DESC_UNIQUE.equals(annotationDesc)
+                            || (SPONGE_PKG + "Unique;").equals(annotationDesc)) {
+                        // @Unique declares a field that exists only in the mixin; nothing to apply
+                        // to the target, but the mixin itself must not be dropped.
+                        uniqueField = true;
+                        return null;
                     }
                     if (annotationDesc.startsWith(PKG) || annotationDesc.startsWith(SPONGE_PKG)) {
                         throw unsupportedAnnotation(annotationDesc, "field " + mixinFqn + "#" + name);
@@ -179,6 +206,10 @@ public final class MixinScanner {
                         String location = "field " + mixinFqn + "#" + name;
                         requireEmptyPrefix(shadow.values(), location);
                         shadows.add(new ShadowMember(true, name, descriptor, access));
+                    } else if (uniqueField) {
+                        // @Unique field: exists only in the mixin, but @Overwrite/@Inject bodies
+                        // reference it, so it must be merged into the target class.
+                        uniqueFields.add(new MixinInfo.UniqueMember(name, descriptor, access));
                     }
                 }
             };
@@ -194,6 +225,8 @@ public final class MixinScanner {
                 private Collector accessor;
                 private Collector invoker;
                 private boolean mutable;
+                private boolean overwrite;
+                private boolean uniqueMethod;
 
                 @Override
                 public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
@@ -229,9 +262,21 @@ public final class MixinScanner {
                         throw new UnsupportedMixinFeatureException("@Redirect", location,
                                 "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
                     }
-                    if (DESC_OVERWRITE.equals(annotationDesc)) {
-                        throw new UnsupportedMixinFeatureException("@Overwrite", location,
-                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    if (DESC_OVERWRITE.equals(annotationDesc)
+                            || (SPONGE_PKG + "Overwrite;").equals(annotationDesc)) {
+                        // @Overwrite replaces the target body with this mixin method's body. The
+                        // mixin class is compiled against the (intermediary) target, so its body is
+                        // directly transplantable; record it for MixinTransformer.
+                        overwrite = true;
+                        return null;
+                    }
+                    if (DESC_UNIQUE.equals(annotationDesc)
+                            || (SPONGE_PKG + "Unique;").equals(annotationDesc)) {
+                        // @Unique methods are mixin-private helpers. They are not applied to the
+                        // target, but @Inject handlers may call them, so the mixin class must be
+                        // kept (it is, as the handler holder) instead of aborting the mixin.
+                        uniqueMethod = true;
+                        return null;
                     }
                     if (DESC_MODIFY_ARG.equals(annotationDesc)) {
                         throw new UnsupportedMixinFeatureException("@ModifyArg", location,
@@ -259,6 +304,23 @@ public final class MixinScanner {
                     if (shadow != null) {
                         requireEmptyPrefix(shadow.values(), location);
                         shadows.add(new ShadowMember(false, name, descriptor, access));
+                    }
+                    if (uniqueMethod && shadow == null && inject == null
+                            && modifyVariable == null && accessor == null && invoker == null) {
+                        // @Unique method: helper merged into the target (referenced by @Overwrite
+                        // or @Inject bodies). Constructors and static initialisers are never
+                        // mergeable — a mixin <init> body cannot replace a target constructor.
+                        if (!"<init>".equals(name) && !"<clinit>".equals(name)) {
+                            uniqueMethods.add(new MixinInfo.UniqueMember(name, descriptor, access));
+                        }
+                    }
+                    if (overwrite) {
+                        // The mixin body replaces the target body verbatim; no handler injection.
+                        if (inject != null || modifyVariable != null) {
+                            throw new UnsupportedMixinFeatureException("@Overwrite", location,
+                                    "a method cannot be both @Overwrite and an injector");
+                        }
+                        overwrites.add(new MixinInfo.OverwriteSpec(name, descriptor));
                     }
                     if (inject != null) {
                         injects.add(buildInject(name, descriptor, inject.values(), location));
@@ -310,7 +372,7 @@ public final class MixinScanner {
                         + " declares no target class (@Mixin value/targets is empty)");
             }
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
-                    accessors, classInterface, spongeMixin);
+                    accessors, overwrites, uniqueFields, uniqueMethods, classInterface, spongeMixin);
         }
 
         // -------------------------------------------------------------- builders

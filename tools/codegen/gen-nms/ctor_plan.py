@@ -344,6 +344,20 @@ SPECIAL_ASSIGNS = {
     # 3-arg ctor chains this(width, height, height*0.85f, defaultAttachments, fixed).
     ('net/minecraft/class_4048', 'float,float,boolean'):
         'comp_2185=arg0;comp_2186=arg1;comp_2189=arg2',
+    # TextColor(int): the real body stores (value & 0xFFFFFF), so the PUTFIELD input is not the
+    # bare parameter and the automatic pass drops it. frostiful resolves colours through
+    # TextColor.fromLegacyFormat during static init and needs the value present.
+    ('net/minecraft/class_5251', 'int'):
+        'field_24364=arg0',
+    # BlockSetType(String name): record component stored via a canonical constructor whose
+    # PUTFIELD is not a bare parameter pass. biomeswevegone reads it while building custom wood
+    # sets; a missing name produced "biomeswevegone:null" Identifier failures.
+    ('net/minecraft/class_8177', 'java.lang.String'):
+        'comp_1289=arg0',
+    # WoodType(String name, BlockSetType setType): the real 2-arg ctor delegates to the 6-arg one
+    # with default sounds, so the name store is not visible in this method's bytecode.
+    ('net/minecraft/class_4719', 'java.lang.String,net.minecraft.class_8177'):
+        'comp_1299=arg0;comp_1300=arg1',
 }
 
 def block_entity_support(c, classes, field_by_off):

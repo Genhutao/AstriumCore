@@ -58,6 +58,10 @@ TARGETS = {
     # BlockPos.ZERO (biomeswevegone BWGSandSet / worldgen helpers read it): origin pos shell.
     "net/minecraft/core/BlockPos": ("pos", None),
     # DispenserBlock uses a generated IdentityHashMap, shared by registration and reads.
+    # MapColor / SoundType constants: Blocks.logProperties/woodProperties take them as arguments,
+    # so a mod registering custom wood blocks (biomeswevegone) passes null unless they are seeded.
+    "net/minecraft/world/level/material/MapColor": ("shell", None),
+    "net/minecraft/world/level/block/SoundType": ("shell", None),
 }
 
 # Registries.* (class_7924): static ResourceKey<Registry<T>> constants.  Real values are
@@ -85,6 +89,9 @@ RESOURCEKEY_TARGETS = {
 }
 
 SHELL_TARGETS = {
+    # Style.EMPTY (network chat formatting): mods call Style.EMPTY.withBold(...) during their
+    # static init (frostiful TextStyles.<clinit>); the field must hold a real Style shell.
+    "net/minecraft/network/chat/Style",
     "net/minecraft/world/item/Items",
     "net/minecraft/world/entity/EntityType",
     "net/minecraft/core/particles/ParticleTypes",

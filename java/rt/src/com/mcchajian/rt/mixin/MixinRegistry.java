@@ -233,8 +233,14 @@ public final class MixinRegistry implements Closeable {
                 list = new ArrayList<MixinApplication>();
                 applications.put(target, list);
             }
-            list.add(new MixinApplication(mixinFqn, target, info,
-                    SpawnGroupWeaver.candidate(info, bytes) ? bytes : null));
+            // @Overwrite/@Unique bodies are transplanted from the mixin class itself, so the
+            // binder must keep the bytes for those mixins (it used to keep them only for the
+            // spawn-group weaver, which made every @Overwrite a "no bytes recorded" skip).
+            final boolean needsBytes = SpawnGroupWeaver.candidate(info, bytes)
+                    || !info.overwrites().isEmpty()
+                    || !info.uniqueFields().isEmpty()
+                    || !info.uniqueMethods().isEmpty();
+            list.add(new MixinApplication(mixinFqn, target, info, needsBytes ? bytes : null));
         }
         mixins.add(info);
         // @Accessor/@Invoker：注册到全局表，供 ModClassLoader 改写调用方/混入类自身字节码。

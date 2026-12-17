@@ -155,6 +155,34 @@ public final class MixinTransformer {
                 }
             }
         }
+        // @Overwrite: transplant the mixin method body over the target method body.
+        // Only applied when the mixin declares no @Unique members: those members are referenced
+        // by the overwriting body but cannot be merged into the target class (their own types are
+        // mod-private, and merging them made the target fail to link). Such a mixin is skipped
+        // with an explicit note instead of producing a body that throws NoSuchFieldError.
+        for (MixinApplication application : applications) {
+            if (!application.targetInternalName().equals(classNode.name)
+                    || application.info().overwrites().isEmpty()) {
+                continue;
+            }
+            if (!application.info().uniqueFields().isEmpty()
+                    || !application.info().uniqueMethods().isEmpty()) {
+                recordTolerantSkip(application, classNode, "overwrite skipped",
+                        new MixinException("@Overwrite body references @Unique members "
+                                + "(" + application.info().uniqueFields().size() + " field(s), "
+                                + application.info().uniqueMethods().size() + " method(s)) which "
+                                + "cannot be merged into the target class without its private types"));
+                continue;
+            }
+            try {
+                applyOverwrites(application, classNode, typeResolver);
+            } catch (MixinException e) {
+                if (!application.info().tolerant()) {
+                    throw e;
+                }
+                recordTolerantSkip(application, classNode, "overwrite skipped", e);
+            }
+        }
         // @Accessor / @Invoker (Sponge gen package): merge real getstatic/putstatic/
         // getfield/putfield + invokestatic/invokevirtual methods into the target. Unresolved
         // declarations throw UnsupportedMixinFeatureException; the binder then drops the
@@ -185,6 +213,135 @@ public final class MixinTransformer {
                                            String what, MixinException e) {
         AccessorSupport.recordSkip(what + " " + application.mixinFqn() + " -> " + classNode.name
                 + ": " + e.getMessage());
+    }
+
+    /**
+     * Applies {@code @Overwrite}: the mixin method's body replaces the target method's body.
+     *
+     * <p>Real Mixin semantics: the overwriting method must have the same descriptor as the target;
+     * the target's original body is discarded entirely. The mixin class is compiled against the
+     * same (intermediary) target, so its instructions can be transplanted as-is. The mixin class
+     * is loaded through the shadow loader, so both sides use identical type names.</p>
+     *
+     * <p>Not reproduced: {@code @Overwrite} + {@code CallbackInfo} return chaining (a real
+     * overwrite must not take CallbackInfo), and access widening — the target keeps its original
+     * access flags. Both limitations are explicit failures, never silent substitutions.</p>
+     */
+    private static void applyOverwrites(MixinApplication application, ClassNode classNode,
+                                        ClassLoader typeResolver) {
+        final ClassNode mixinNode = loadMixinClass(application, typeResolver);
+        for (MixinInfo.OverwriteSpec spec : application.info().overwrites()) {
+            final String location = "method " + application.mixinFqn() + "#" + spec.methodName
+                    + spec.methodDescriptor;
+            MethodNode source = null;
+            for (MethodNode candidate : mixinNode.methods) {
+                if (candidate.name.equals(spec.methodName)
+                        && candidate.desc.equals(spec.methodDescriptor)) {
+                    source = candidate;
+                    break;
+                }
+            }
+            if (source == null) {
+                throw new MixinException("@Overwrite target method not found in the mixin class: "
+                        + location);
+            }
+            final List<MethodNode> matches = findMethods(classNode, spec.methodName,
+                    spec.methodDescriptor);
+            if (matches.isEmpty()) {
+                throw new MixinException("@Overwrite target " + classNode.name + "#"
+                        + spec.methodName + spec.methodDescriptor
+                        + " does not exist (require=1 for @Overwrite)");
+            }
+            for (MethodNode target : matches) {
+                // Keep the target's access flags and annotations; only the body is replaced.
+                target.instructions = source.instructions;
+                target.tryCatchBlocks = source.tryCatchBlocks;
+                target.localVariables = null;
+                target.maxLocals = source.maxLocals;
+                target.maxStack = source.maxStack;
+                if (target.instructions == null || target.instructions.size() == 0) {
+                    throw new MixinException("@Overwrite produced an empty body: " + location);
+                }
+            }
+        }
+    }
+
+    /**
+     * Merges {@code @Unique} fields and methods from the mixin class into the target class.
+     *
+     * <p>Real Mixin gives mixin-private members to the target instance so that overwritten or
+     * injected bodies can read them. Without this the transplanted body fails at runtime with
+     * {@code NoSuchFieldError}/{@code NoSuchMethodError}. Members that already exist on the target
+     * are never overwritten (that would change vanilla behaviour); the merge is skipped with an
+     * explicit note instead.</p>
+     */
+    private static void mergeUniqueMembers(MixinApplication application, ClassNode classNode) {
+        final ClassNode mixinNode = loadMixinClass(application, null);
+        for (MixinInfo.UniqueMember unique : application.info().uniqueFields()) {
+            if (findField(classNode, unique.name, unique.descriptor) != null) {
+                throw new MixinException("@Unique field " + unique.name
+                        + " already exists on the target " + classNode.name
+                        + "; refusing to overwrite it");
+            }
+            final FieldNode source = findField(mixinNode, unique.name, unique.descriptor);
+            if (source == null) {
+                throw new MixinException("@Unique field " + unique.name + unique.descriptor
+                        + " missing from the mixin class " + application.mixinFqn());
+            }
+            final FieldNode copy = new FieldNode(source.access, source.name, source.desc,
+                    source.signature, source.value);
+            classNode.fields.add(copy);
+        }
+        for (MixinInfo.UniqueMember unique : application.info().uniqueMethods()) {
+            if (findMethods(classNode, unique.name, unique.descriptor).size() > 0) {
+                throw new MixinException("@Unique method " + unique.name + unique.descriptor
+                        + " already exists on the target " + classNode.name
+                        + "; refusing to overwrite it");
+            }
+            final MethodNode source = findMethod(mixinNode, unique.name, unique.descriptor);
+            if (source == null) {
+                throw new MixinException("@Unique method " + unique.name + unique.descriptor
+                        + " missing from the mixin class " + application.mixinFqn());
+            }
+            final MethodNode copy = new MethodNode(source.access, source.name, source.desc,
+                    source.signature, source.exceptions == null ? null
+                    : source.exceptions.toArray(new String[0]));
+            copy.instructions = source.instructions;
+            copy.tryCatchBlocks = source.tryCatchBlocks;
+            copy.maxLocals = source.maxLocals;
+            copy.maxStack = source.maxStack;
+            classNode.methods.add(copy);
+        }
+    }
+
+    private static FieldNode findField(ClassNode node, String name, String desc) {
+        for (FieldNode field : node.fields) {
+            if (field.name.equals(name) && field.desc.equals(desc)) {
+                return field;
+            }
+        }
+        return null;
+    }
+
+    private static MethodNode findMethod(ClassNode node, String name, String desc) {
+        for (MethodNode method : node.methods) {
+            if (method.name.equals(name) && method.desc.equals(desc)) {
+                return method;
+            }
+        }
+        return null;
+    }
+
+    /** Parses the mixin class from the bytes the binder already read for this application. */
+    private static ClassNode loadMixinClass(MixinApplication application, ClassLoader typeResolver) {
+        final byte[] bytes = application.inlineSource;
+        if (bytes == null || bytes.length == 0) {
+            throw new MixinException("@Overwrite requires the mixin class bytes, but the binder "
+                    + "recorded none for " + application.mixinFqn());
+        }
+        final ClassNode node = new ClassNode();
+        new ClassReader(bytes).accept(node, 0);
+        return node;
     }
 
     private static void applyHead(MixinApplication application, InjectSpec spec, ClassNode classNode,

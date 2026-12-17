@@ -22,6 +22,12 @@ public final class MixinInfo {
     private final List<ModifyVariableSpec> modifyVariables;
     private final List<ShadowMember> shadows;
     private final List<AccessorSpec> accessors;
+    /** {@code @Overwrite} methods: the mixin body replaces the target body. */
+    private final List<OverwriteSpec> overwrites;
+    /** {@code @Unique} fields merged into the target (referenced by @Overwrite/@Inject bodies). */
+    private final List<UniqueMember> uniqueFields;
+    /** {@code @Unique} methods merged into the target. */
+    private final List<UniqueMember> uniqueMethods;
     /** True when the mixin class itself is an interface (real Mixin uses interface mixins for @Accessor/@Invoker). */
     private final boolean mixinInterface;
     /** 真实 Sponge 注解 mixin：超出支持子集/目标缺失时按"跳过该 mixin"降级，不阻塞模组加载。 */
@@ -56,6 +62,23 @@ public final class MixinInfo {
               List<AccessorSpec> accessors,
               boolean mixinInterface,
               boolean tolerant) {
+        this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, accessors,
+                new ArrayList<OverwriteSpec>(), new ArrayList<UniqueMember>(),
+                new ArrayList<UniqueMember>(), mixinInterface, tolerant);
+    }
+
+    MixinInfo(String mixinFqn,
+              String sourceEntry,
+              List<String> targets,
+              List<InjectSpec> injects,
+              List<ModifyVariableSpec> modifyVariables,
+              List<ShadowMember> shadows,
+              List<AccessorSpec> accessors,
+              List<OverwriteSpec> overwrites,
+              List<UniqueMember> uniqueFields,
+              List<UniqueMember> uniqueMethods,
+              boolean mixinInterface,
+              boolean tolerant) {
         this.mixinFqn = mixinFqn;
         this.mixinInternalName = mixinFqn.replace('.', '/');
         this.sourceEntry = sourceEntry;
@@ -64,6 +87,9 @@ public final class MixinInfo {
         this.modifyVariables = Collections.unmodifiableList(new ArrayList<ModifyVariableSpec>(modifyVariables));
         this.shadows = Collections.unmodifiableList(new ArrayList<ShadowMember>(shadows));
         this.accessors = Collections.unmodifiableList(new ArrayList<AccessorSpec>(accessors));
+        this.overwrites = Collections.unmodifiableList(new ArrayList<OverwriteSpec>(overwrites));
+        this.uniqueFields = Collections.unmodifiableList(new ArrayList<UniqueMember>(uniqueFields));
+        this.uniqueMethods = Collections.unmodifiableList(new ArrayList<UniqueMember>(uniqueMethods));
         this.mixinInterface = mixinInterface;
         this.tolerant = tolerant;
     }
@@ -76,6 +102,21 @@ public final class MixinInfo {
     /** {@code @Accessor}/{@code @Invoker} declarations, in source order. */
     public List<AccessorSpec> accessors() {
         return accessors;
+    }
+
+    /** {@code @Unique} fields to merge into the target. */
+    public List<UniqueMember> uniqueFields() {
+        return uniqueFields;
+    }
+
+    /** {@code @Unique} methods to merge into the target. */
+    public List<UniqueMember> uniqueMethods() {
+        return uniqueMethods;
+    }
+
+    /** {@code @Overwrite} declarations, in source order. */
+    public List<OverwriteSpec> overwrites() {
+        return overwrites;
     }
 
     /** True when the mixin is written against real Sponge annotations (tolerant skip policy). */
@@ -279,6 +320,30 @@ public final class MixinInfo {
      * transformer once the target shadow class is available (used when the mixin class itself
      * is loaded afterwards by a mod class loader).
      */
+    /** One {@code @Unique} member that must be merged into the target class. */
+    public static final class UniqueMember {
+        public final String name;
+        public final String descriptor;
+        public final int access;
+
+        UniqueMember(String name, String descriptor, int access) {
+            this.name = name;
+            this.descriptor = descriptor;
+            this.access = access;
+        }
+    }
+
+    /** One {@code @Overwrite} method: its body replaces the target method body. */
+    public static final class OverwriteSpec {
+        public final String methodName;
+        public final String methodDescriptor;
+
+        OverwriteSpec(String methodName, String methodDescriptor) {
+            this.methodName = methodName;
+            this.methodDescriptor = methodDescriptor;
+        }
+    }
+
     public static final class AccessorSpec {
 
         private final String methodName;

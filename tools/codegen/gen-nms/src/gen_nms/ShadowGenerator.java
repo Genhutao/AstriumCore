@@ -3481,6 +3481,20 @@ public final class ShadowGenerator {
                         case "net/minecraft/class_9298" -> sb.append(pad).append("        setComp_2416(this.comp_2416 = arg0);\n");
                         case "net/minecraft/class_9298$class_8751" -> sb.append(pad).append("        setComp_1838(this.comp_1838 = arg0); setComp_1839(this.comp_1839 = arg1);\n");
                     }
+                    if ("net/minecraft/class_2348".equals(targetName)) {
+                        // DefaultedMappedRegistry(String defaultKey, ResourceKey<? extends Registry<T>> key,
+                        // Lifecycle, boolean): the real body chains super(key, lifecycle, intrusive) and
+                        // stores Identifier.parse(defaultKey). Without the key the registry is unusable
+                        // (FabricRegistryBuilder.buildAndRegister -> RegistryAttributeHolder.get(key)
+                        // does computeIfAbsent(null) and throws NullPointerException).
+                        sb.append(pad).append("        this.field_41126 = arg1;\n");
+                        sb.append(pad).append("        this.setField_41126(arg1);\n");
+                        sb.append(pad).append("        this.field_26732 = arg2;\n");
+                        sb.append(pad).append("        this.setField_26732(arg2);\n");
+                        sb.append(pad).append("        this.field_11014 = net.minecraft.class_2960.method_12829(arg0);\n");
+                        sb.append(pad).append("        this.setField_11014(this.field_11014);\n");
+                        sb.append(pad).append("        if (this.field_11014 == null) throw new IllegalArgumentException(\"Invalid default key: \" + arg0);\n");
+                    }
                     if ("net/minecraft/class_1799".equals(targetName) && "net/minecraft/world/item/ItemStack".equals(c.canonicalName)) {
                         int argc = spec.paramTypes.length;
                         boolean empty = "java.lang.Void".equals(spec.paramTypes[0]);
@@ -6098,9 +6112,15 @@ public final class ShadowGenerator {
                 || "net/minecraft/world/item/component/UseEffects".equals(cn)
                 || "net/minecraft/world/item/component/SwingAnimation".equals(cn)
                 || "net/minecraft/world/item/component/TooltipDisplay".equals(cn)
-                || "net/minecraft/world/level/block/state/properties/Property$Value".equals(cn)) {
+                || "net/minecraft/world/level/block/state/properties/Property$Value".equals(cn)
+                // Tuple is a plain 2-field container read through method_15441/method_15442; the
+                // generated ctor must sync both slots or readers see null (moderner_beta NPE).
+                || "net/minecraft/util/Tuple".equals(cn)
+                || "net/minecraft/util/KeyDispatchDataCodec".equals(cn)) {
             // Record accessors must see the same values as direct reads by widened mod code.
-            setter = field.startsWith("comp_") ? "setComp_" + field.substring(5) : null;
+            // Tuple is not a record: its slots are field_15772/field_15773, so accept both prefixes.
+            setter = field.startsWith("comp_") ? "setComp_" + field.substring(5)
+                    : (field.startsWith("field_") ? "setField_" + field.substring(6) : null);
         } else if ("net/minecraft/tags/TagKey".equals(cn)) {
             setter = "comp_326".equals(field) ? "setComp_326"
                     : ("comp_327".equals(field) ? "setComp_327" : null);
