@@ -73,6 +73,30 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         }
     }
 
+    /**
+     * Raw class bytes for a class visible to this loader: shadow tree first, then the bound mod
+     * loader (mod / Fabric API jars). Used by {@link InterfaceMixinWeaver} to scan interface
+     * bytecode without loading the interface's method signature types (which recursed when an
+     * interface referenced the very shadow class being transformed).
+     */
+    public byte[] rawClassBytes(final String internalName) {
+        final byte[] shadow = source.readClass(internalName);
+        if (shadow != null) {
+            return shadow;
+        }
+        final ClassLoader mods = modLoader;
+        if (mods != null && mods != this) {
+            try (java.io.InputStream in = mods.getResourceAsStream(internalName + ".class")) {
+                if (in != null) {
+                    return in.readAllBytes();
+                }
+            } catch (java.io.IOException ignored) {
+                // fall through: caller reports the unreadable interface
+            }
+        }
+        return null;
+    }
+
     /** The mod class loader bound via {@link #bindModLoader}, or null. */
     public ClassLoader modLoader() {
         return modLoader;
@@ -259,7 +283,7 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
-        String internalName = name.replace('.', '/');
+                String internalName = name.replace('.', '/');
         byte[] bytes = source.readClass(internalName);
         if (bytes == null) {
             throw new ClassNotFoundException(name + " is not present in " + source.description());
@@ -349,6 +373,9 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         }
         final Class<?> defined = defineClass(name, bytes, 0, bytes.length);
         seedStaticFields(defined, internalName);
+        if ("net/minecraft/class_7923".equals(internalName)) {
+            syncBuiltinRegistryFields(defined);
+        }
         if (realTree && RealShadowSemantics.tracks(internalName)) {
             RealShadowRuntime.registerClass(internalName, defined);
         }
@@ -633,6 +660,35 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     } else {
                         value = shellCls.getDeclaredConstructor().newInstance();
                     }
+                } else if ("entity_type".equals(kind)) {
+                    // EntityType constants: real getDefaultLootTable() = Optional.of(ResourceKey(
+                    // LOOT_TABLE, "minecraft:entities/<name>")) unless the builder called
+                    // noLootTable(). critters registers loot modifiers via
+                    // EntityType.DROWNED.getDefaultLootTable().orElseThrow().
+                    final ClassLoader cl = defined.getClassLoader();
+                    final Class<?> etCls = Class.forName("net.minecraft.class_1299", true, cl);
+                    final Object shell = etCls.getDeclaredConstructor().newInstance();
+                    final String path = named.toLowerCase(java.util.Locale.ROOT);
+                    Object loot = java.util.Optional.empty();
+                    if (!NO_LOOT_ENTITY_TYPES.contains(path)) {
+                        final Class<?> idCls = Class.forName("net.minecraft.class_2960", true, cl);
+                        final Class<?> rkCls = Class.forName("net.minecraft.class_5321", true, cl);
+                        final Object loc = idCls.getConstructor(String.class, String.class)
+                                .newInstance("minecraft", "entities/" + path);
+                        final Object regId = idCls.getConstructor(String.class, String.class)
+                                .newInstance("minecraft", "loot_table");
+                        final Object key = rkCls.getConstructor(idCls, idCls).newInstance(regId, loc);
+                        loot = java.util.Optional.of(key);
+                    }
+                    try {
+                        etCls.getMethod("setField_16526", java.util.Optional.class).invoke(shell, loot);
+                    } catch (NoSuchMethodException ignored) {
+                        // plain field only
+                    }
+                    final java.lang.reflect.Field lootField = etCls.getDeclaredField("field_16526");
+                    lootField.setAccessible(true);
+                    lootField.set(shell, loot);
+                    value = shell;
                 } else if ("map".equals(kind)) {
                     value = new java.util.HashMap<Object, Object>();
                 } else if ("tool".equals(kind)) {
@@ -821,6 +877,61 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     throw new MixinException("cannot seed Fabric Blocks.FIRE", failure);
                 }
                 // leave null: the real failure remains explicit
+            }
+        }
+    }
+
+    /**
+     * EntityType constants whose real builder calls noLootTable() (extracted from 1.21.11
+     * EntityType.<clinit>); every other constant gets Optional.of(minecraft:entities/<name>).
+     */
+    private static final java.util.Set<String> NO_LOOT_ENTITY_TYPES = java.util.Set.of(
+            "acacia_boat", "acacia_chest_boat", "area_effect_cloud", "arrow", "bamboo_chest_raft",
+            "bamboo_raft", "birch_boat", "birch_chest_boat", "block_display", "breeze_wind_charge",
+            "cherry_boat", "cherry_chest_boat", "chest_minecart", "command_block_minecart",
+            "dark_oak_boat", "dark_oak_chest_boat", "dragon_fireball", "egg", "ender_pearl",
+            "end_crystal", "evoker_fangs", "experience_bottle", "experience_orb", "eye_of_ender",
+            "falling_block", "fireball", "firework_rocket", "furnace_minecart", "glow_item_frame",
+            "hopper_minecart", "interaction", "item", "item_display", "item_frame", "jungle_boat",
+            "jungle_chest_boat", "leash_knot", "lightning_bolt", "llama_spit", "mangrove_boat",
+            "mangrove_chest_boat", "marker", "minecart", "oak_boat", "oak_chest_boat",
+            "ominous_item_spawner", "painting", "pale_oak_boat", "pale_oak_chest_boat",
+            "splash_potion", "lingering_potion", "shulker_bullet", "small_fireball", "snowball",
+            "spawner_minecart", "spectral_arrow", "spruce_boat", "spruce_chest_boat", "text_display",
+            "tnt", "tnt_minecart", "trident", "wind_charge", "wither_skull", "fishing_bobber");
+
+    /**
+     * BuiltInRegistries' plain static fields are still null: the generated accessors were
+     * rewritten to real registry handles, but mod/API code that reflects over
+     * {@code BuiltInRegistries.class.getFields()} (GlitchCore reads every field whose type is
+     * assignable to FabricRegistry) or does a raw getstatic sees null. Copy each rewritten
+     * accessor's value into the matching plain static field once, right after the class is
+     * defined (the generated class has no <clinit> that could reset them).
+     */
+    private static void syncBuiltinRegistryFields(final Class<?> defined) {
+        for (java.lang.reflect.Field field : defined.getDeclaredFields()) {
+            if (!java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                continue;
+            }
+            final String name = field.getName();
+            if (!name.startsWith("field_")) {
+                continue;
+            }
+            final String type = field.getType().getName();
+            if (!"net.minecraft.class_2378".equals(type) && !"net.minecraft.class_7922".equals(type)
+                    && !"net.minecraft.class_2385".equals(type)) {
+                continue;
+            }
+            try {
+                final java.lang.reflect.Method getter = defined.getMethod(
+                        "getField_" + name.substring("field_".length()));
+                final Object value = getter.invoke(null);
+                if (value != null) {
+                    field.setAccessible(true);
+                    field.set(null, value);
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // accessor absent: nothing to mirror
             }
         }
     }

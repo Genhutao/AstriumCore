@@ -2679,6 +2679,14 @@ public final class RealShadowRuntime {
 
     /** Item 描述 id：{@code item.<ns>.<path>}（未注册且在 vanilla 表内时保持空串）。 */
     public static String itemDescriptionId(final Object item) {
+        // Description id computed by the Item(Properties) ctor hook (ShadowItemBehaviour) from
+        // setId/useBlockDescriptionPrefix/overrideDescription. BlockItems registered with
+        // useBlockDescriptionPrefix() are "block.ns.path", not "item.ns.path" (bigglobe's
+        // BigGlobeItems.register validates exactly that; Fabric's ItemGroup icons do not care).
+        final Object direct = callFieldGetter(item, "getField_8014");
+        if (direct instanceof String && !((String) direct).isEmpty()) {
+            return (String) direct;
+        }
         final String id = itemId(item);
         if (id == null) {
             return "";
@@ -2710,7 +2718,26 @@ public final class RealShadowRuntime {
 
     /** Block.asItem：查通过 BlockItem(Block, Properties) 绑定的物品；无则 null（不伪造）。 */
     public static Object blockAsItem(final Object block) {
-        return block == null ? null : BLOCK_ITEM.get(block);
+        if (block == null) {
+            return null;
+        }
+        final Object item = BLOCK_ITEM.get(block);
+        if (item != null) {
+            return item;
+        }
+        // Real Block.asItem() = Item.byBlock(this) = BY_BLOCK.getOrDefault(block, Items.AIR):
+        // a block without a BlockItem must yield Items.AIR, not null (biomeswevegone's
+        // BlockFeatures.registerCompostables does block.asItem().getDefaultInstance().is(Items.AIR)
+        // over every block, including item-less ones).
+        try {
+            final Object air = shadowClass("net/minecraft/class_1802").getField("field_8162").get(null);
+            if (air != null) {
+                return air;
+            }
+        } catch (Throwable ignored) {
+            // fall through to null
+        }
+        return null;
     }
 
     /** BlockItem 构造：记录 block↔item 关系（真实 BlockItem 语义）。 */

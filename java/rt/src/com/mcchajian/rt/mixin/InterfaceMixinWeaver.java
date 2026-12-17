@@ -81,12 +81,30 @@ final class InterfaceMixinWeaver implements Opcodes {
         new ClassReader(mixinBytes).accept(mixin, ClassReader.SKIP_FRAMES);
 
         // 1. Which interface methods does the target not already implement?
-        Set<String> wanted = new LinkedHashSet<String>();
+        //    A mixin method overrides an interface method - including a DEFAULT method, e.g.
+        //    Architectury's InjectedItemPropertiesExtension.arch$tab(...) default throws
+        //    UnsupportedOperationException - only when the mixin declares it. Abstract interface
+        //    methods the mixin does not declare are refusals; default methods the mixin does not
+        //    declare are inherited from the interface and need no transplant.
+        Map<String, Boolean> ifaceMethods = new LinkedHashMap<String, Boolean>();
         for (String iface : declared) {
-            for (String sig : interfaceMethods(iface, resolver)) {
-                if (!implementsMethod(target, sig)) {
+            ifaceMethods.putAll(interfaceMethods(iface, resolver));
+        }
+        Set<String> wanted = new LinkedHashSet<String>();
+        for (Map.Entry<String, Boolean> entry : ifaceMethods.entrySet()) {
+            final String sig = entry.getKey();
+            if (implementsMethod(target, sig)) {
+                continue;
+            }
+            final MethodNode impl = findMethod(mixin, sig);
+            if (impl == null) {
+                if (entry.getValue()) {
                     wanted.add(sig);
                 }
+                continue;
+            }
+            if (!isShadowMethod(info, sig)) {
+                wanted.add(sig);
             }
         }
         if (wanted.isEmpty()) {
@@ -112,10 +130,22 @@ final class InterfaceMixinWeaver implements Opcodes {
                 outcome.refused.add("interface method " + sig + " is not implemented by the mixin");
                 return outcome;
             }
+            if (isShadowMethod(info, sig)) {
+                // A @Shadow method is the target's own method (the mixin only declares it to
+                // refer to it); copying it in would duplicate the target member.
+                outcome.refused.add("interface method " + sig + " is a @Shadow: not implemented by the mixin");
+                return outcome;
+            }
             transplants.put(sig, impl);
             for (String ref : references(impl, mixin.name)) {
                 if (ref.startsWith("M:")) {
                     String callee = ref.substring(2);
+                    if (isShadowMethod(info, callee)) {
+                        // Calls to the target's own method: retarget() rewrites the owner, so
+                        // the method must NOT be copied from the mixin (it is a @Shadow
+                        // declaration, e.g. MappedRegistryMixin#method_40562).
+                        continue;
+                    }
                     if (visited.add(callee)) {
                         MethodNode helper = findMethod(mixin, callee);
                         if (helper == null) {
@@ -132,8 +162,13 @@ final class InterfaceMixinWeaver implements Opcodes {
         }
 
         // 3. Fields must not collide with the target; refuse rather than overwrite vanilla state.
+        //    A @Shadow field is the target's own field (the mixin only declares it to refer to
+        //    it): the references are retargeted, the field is neither copied nor a collision.
         for (String fieldSig : fields) {
             String name = fieldSig.substring(0, fieldSig.indexOf(':'));
+            if (isShadowField(info, name)) {
+                continue;
+            }
             for (FieldNode existing : target.fields) {
                 if (existing.name.equals(name)) {
                     outcome.refused.add("field " + name + " already exists on the target");
@@ -147,6 +182,10 @@ final class InterfaceMixinWeaver implements Opcodes {
             addInterface(target, iface, outcome);
         }
         for (String fieldSig : fields) {
+            final String fieldName = fieldSig.substring(0, fieldSig.indexOf(':'));
+            if (isShadowField(info, fieldName)) {
+                continue;
+            }
             FieldNode field = findField(mixin, fieldSig);
             if (field == null) {
                 outcome.refused.add("field " + fieldSig + " is missing from the mixin");
@@ -171,9 +210,21 @@ final class InterfaceMixinWeaver implements Opcodes {
         }
     }
 
-    /** Abstract method signatures ({@code name+descriptor}) declared by an interface and its parents. */
-    private static List<String> interfaceMethods(String iface, ClassLoader resolver) {
-        List<String> result = new ArrayList<String>();
+    /**
+     * Abstract method signatures ({@code name+descriptor}) declared by an interface and its
+     * parents, read from bytecode.
+     *
+     * <p>Reflection ({@code getDeclaredMethods}) was the wrong tool here: resolving a method
+     * signature loads its parameter/return types. FabricBlockState has a default method
+     * returning BlockState, so scanning it while class_2680 was being transformed re-entered
+     * ShadowClassLoader, whose recursion guard threw CNFE; ClassLoader.loadClass treats a
+     * parent's CNFE as "not found" and the child loaders then synthesized a stub copy of
+     * class_2680, producing loader-constraint LinkageErrors across the pack. ASM keeps
+     * everything as descriptor strings and never loads a type.
+     */
+    private static Map<String, Boolean> interfaceMethods(String iface, ClassLoader resolver) {
+        // signature -> abstract (true) or default (false); instance methods only
+        Map<String, Boolean> result = new LinkedHashMap<String, Boolean>();
         Deque<String> queue = new ArrayDeque<String>();
         Set<String> seen = new LinkedHashSet<String>();
         queue.add(iface);
@@ -182,26 +233,90 @@ final class InterfaceMixinWeaver implements Opcodes {
             if (!seen.add(current)) {
                 continue;
             }
-            Class<?> type;
-            try {
-                type = Class.forName(current.replace('/', '.'), false, resolver);
-            } catch (ClassNotFoundException | LinkageError e) {
-                throw new MixinException("interface " + current + " cannot be resolved by the "
-                        + "mixin class loader (" + e + ")");
+            final byte[] bytes = readInterfaceBytes(current, resolver);
+            if (bytes == null) {
+                throw new MixinException("interface " + current + " cannot be read by the "
+                        + "mixin class loader");
             }
-            if (!type.isInterface()) {
+            final ClassNode node = new ClassNode();
+            new ClassReader(bytes).accept(node, ClassReader.SKIP_CODE
+                    | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            if ((node.access & Opcodes.ACC_INTERFACE) == 0) {
                 throw new MixinException(current + " is declared as an interface edge but is not an interface");
             }
-            for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
-                if (java.lang.reflect.Modifier.isAbstract(method.getModifiers())) {
-                    result.add(method.getName() + org.objectweb.asm.Type.getMethodDescriptor(method));
+            for (MethodNode method : node.methods) {
+                if ((method.access & (Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE)) != 0) {
+                    continue; // static/private interface methods are not inherited
                 }
+                result.putIfAbsent(method.name + method.desc,
+                        (method.access & Opcodes.ACC_ABSTRACT) != 0);
             }
-            for (Class<?> parent : type.getInterfaces()) {
-                queue.add(parent.getName().replace('.', '/'));
-            }
+            queue.addAll(node.interfaces);
         }
         return result;
+    }
+
+    private static byte[] readInterfaceBytes(String internalName, ClassLoader resolver) {
+        if (resolver instanceof ShadowClassLoader) {
+            final byte[] bytes = ((ShadowClassLoader) resolver).rawClassBytes(internalName);
+            if (bytes != null) {
+                return bytes;
+            }
+        }
+        if (resolver != null) {
+            final byte[] bytes = readResource(resolver, internalName + ".class");
+            if (bytes != null) {
+                return bytes;
+            }
+        }
+        // Last resort: resolve the interface without touching its method signatures, then ask
+        // the defining loader for the resource.
+        try {
+            final Class<?> type = Class.forName(internalName.replace('/', '.'), false, resolver);
+            return readResource(type.getClassLoader(), internalName + ".class");
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static byte[] readResource(ClassLoader loader, String path) {
+        if (loader == null) {
+            return null;
+        }
+        try (java.io.InputStream in = loader.getResourceAsStream(path)) {
+            return in == null ? null : in.readAllBytes();
+        } catch (java.io.IOException e) {
+            return null;
+        }
+    }
+
+    /** A @Shadow method belongs to the target (the mixin only declares it to refer to it). */
+    private static boolean isShadowMethod(MixinInfo info, String sig) {
+        if (info == null || info.shadows() == null) {
+            return false;
+        }
+        final int colon = sig.indexOf('(');
+        final String name = sig.substring(0, colon);
+        final String desc = sig.substring(colon);
+        for (MixinInfo.ShadowMember shadow : info.shadows()) {
+            if (!shadow.isField() && shadow.name().equals(name) && shadow.desc().equals(desc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** A @Shadow field already exists on the target: not a collision and not to be copied in. */
+    private static boolean isShadowField(MixinInfo info, String name) {
+        if (info == null || info.shadows() == null) {
+            return false;
+        }
+        for (MixinInfo.ShadowMember shadow : info.shadows()) {
+            if (shadow.isField() && shadow.name().equals(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean implementsMethod(ClassNode target, String sig) {

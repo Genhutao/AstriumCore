@@ -43,6 +43,17 @@ public final class ShadowRegistryKeys {
         return createRegistryKey(self == null ? null : self.getField_25137());
     }
 
+    /**
+     * A Biomes constant ({@code net.minecraft.world.level.biome.Biomes}): vanilla builds every
+     * one with {@code register("<lowercase field name>")} =
+     * ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace(path)). Mods read
+     * these static fields (critters passes Biomes.PLAINS etc. to CACSpawnConfig.biome()).
+     */
+    public static class_5321 biomeKey(String fieldName) {
+        return new class_5321(new class_2960("minecraft", "worldgen/biome"),
+                new class_2960("minecraft", fieldName.toLowerCase(java.util.Locale.ROOT)));
+    }
+
     /** A registry key for {@code Registries.<FIELD>}, e.g. BLOCK -> minecraft:block. */
     public static class_5321 registryKey(String fieldName) {
         return new class_5321(ROOT, new class_2960("minecraft", pathFor(fieldName)));

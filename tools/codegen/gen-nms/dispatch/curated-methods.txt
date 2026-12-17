@@ -1302,17 +1302,17 @@ net/minecraft/world/item/Item$Properties#tool:(Lnet/minecraft/world/item/ToolMat
 net/minecraft/world/item/Item$Properties#attributes:(Lnet/minecraft/world/item/component/ItemAttributeModifiers;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_49636, arg0)
 net/minecraft/world/item/Item$Properties#wolfArmor:(Lnet/minecraft/world/item/equipment/ArmorMaterial;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#humanoidArmor:(Lnet/minecraft/world/item/equipment/ArmorMaterial;Lnet/minecraft/world/item/equipment/ArmorType;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#overrideDescription:(Ljava/lang/String;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#overrideDescription:(Ljava/lang/String;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:net.minecraft.ShadowItemBehaviour.overrideDescription(this, arg0)
 net/minecraft/world/item/Item$Properties#component:(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;	java_native	stmts:this.field_49265.method_57840(arg0, arg1); return this;
 net/minecraft/world/item/Item$Properties#requiredFeatures:([Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#useBlockDescriptionPrefix:()Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#useBlockDescriptionPrefix:()Lnet/minecraft/world/item/Item$Properties;	java_native	expr:net.minecraft.ShadowItemBehaviour.useBlockDescriptionPrefix(this)
 net/minecraft/world/item/Item$Properties#durability:(I)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this.method_57349(net.minecraft.class_9334.field_50072, arg0).method_7889(1).method_57349(net.minecraft.class_9334.field_49629, 0)
 net/minecraft/world/item/Item$Properties#trimMaterial:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#equippableUnswappable:(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#craftRemainder:(Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#axe:(Lnet/minecraft/world/item/ToolMaterial;FF)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#horseArmor:(Lnet/minecraft/world/item/equipment/ArmorMaterial;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
-net/minecraft/world/item/Item$Properties#useItemDescriptionPrefix:()Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
+net/minecraft/world/item/Item$Properties#useItemDescriptionPrefix:()Lnet/minecraft/world/item/Item$Properties;	java_native	expr:net.minecraft.ShadowItemBehaviour.useItemDescriptionPrefix(this)
 net/minecraft/world/item/Item$Properties#enchantable:(I)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#repairable:(Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
 net/minecraft/world/item/Item$Properties#hoe:(Lnet/minecraft/world/item/ToolMaterial;FF)Lnet/minecraft/world/item/Item$Properties;	java_native	expr:this
@@ -1429,6 +1429,7 @@ net/minecraft/network/syncher/SynchedEntityData#defineId:(Ljava/lang/Class;Lnet/
 # PackType.getDirectory -> stable "data" placeholder (real per-pack-type directory strings not derived).
 net/minecraft/server/packs/PackType#getDirectory:()Ljava/lang/String;	java_native	expr:"data"
 # IntProvider.codec(min, max) -> Codec.INT placeholder (real IntProvider codec not built).
+net/minecraft/util/valueproviders/FloatProvider#codec:(FF)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.FLOAT
 net/minecraft/util/valueproviders/IntProvider#codec:(II)Lcom/mojang/serialization/Codec;	java_native	expr:com.mojang.serialization.Codec.INT
 
 # ============================================================================
@@ -2525,3 +2526,19 @@ net/minecraft/resources/ResourceKey#createRegistryKey:(Lnet/minecraft/resources/
 net/minecraft/resources/ResourceKey#identifier:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.getField_25138()
 net/minecraft/resources/ResourceKey#registry:()Lnet/minecraft/resources/Identifier;	java_native	expr:this.getField_25137()
 net/minecraft/resources/ResourceKey#registryKey:()Lnet/minecraft/resources/ResourceKey;	java_native	expr:net.minecraft.ShadowRegistryKeys.registryKeyOf(this)
+net/minecraft/world/item/Item#getDescriptionId:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowItemBehaviour.descriptionId(this)
+net/minecraft/world/item/Item$Properties#effectiveDescriptionId:()Ljava/lang/String;	java_native	expr:net.minecraft.ShadowItemBehaviour.effectiveDescriptionId(this)
+net/minecraft/data/worldgen/placement/VegetationPlacements#treePlacement:(Lnet/minecraft/world/level/levelgen/placement/PlacementModifier;)Ljava/util/List;	java_native	expr:java.util.List.of(arg0, new net.minecraft.class_5450(), new net.minecraft.class_5934(0), net.minecraft.class_6817.field_36081, new net.minecraft.class_6792())
+net/minecraft/world/level/levelgen/placement/SurfaceWaterDepthFilter#forMaxDepth:(I)Lnet/minecraft/world/level/levelgen/placement/SurfaceWaterDepthFilter;	java_native	expr:new net.minecraft.class_5934(arg0)
+net/minecraft/util/valueproviders/UniformFloat#of:(FF)Lnet/minecraft/util/valueproviders/UniformFloat;	java_native	expr:new net.minecraft.class_5866(arg0, arg1)
+net/minecraft/util/valueproviders/BiasedToBottomInt#of:(II)Lnet/minecraft/util/valueproviders/BiasedToBottomInt;	java_native	expr:new net.minecraft.class_6333(arg0, arg1)
+net/minecraft/util/valueproviders/ConstantFloat#of:(F)Lnet/minecraft/util/valueproviders/ConstantFloat;	java_native	expr:new net.minecraft.class_5862(arg0)
+net/minecraft/util/valueproviders/ClampedNormalFloat#of:(FFFF)Lnet/minecraft/util/valueproviders/ClampedNormalFloat;	java_native	expr:new net.minecraft.class_5861(arg0, arg1, arg2, arg3)
+net/minecraft/util/valueproviders/TrapezoidFloat#of:(FFF)Lnet/minecraft/util/valueproviders/TrapezoidFloat;	java_native	expr:new net.minecraft.class_5865(arg0, arg1, arg2)
+net/minecraft/util/valueproviders/ClampedInt#of:(Lnet/minecraft/util/valueproviders/IntProvider;II)Lnet/minecraft/util/valueproviders/ClampedInt;	java_native	expr:new net.minecraft.class_6334(arg0, arg1, arg2)
+net/minecraft/world/item/equipment/ArmorMaterial#equals:(Ljava/lang/Object;)Z	java_native	expr:this == arg0 || (arg0 instanceof net.minecraft.class_1741 o && this.comp_3166() == o.comp_3166() && this.comp_3167() == o.comp_3167() && java.util.Objects.equals(this.comp_2298(), o.comp_2298()) && java.util.Objects.equals(this.comp_2300(), o.comp_2300()) && Float.compare(this.comp_2303(), o.comp_2303()) == 0 && Float.compare(this.comp_2304(), o.comp_2304()) == 0 && java.util.Objects.equals(this.comp_2301(), o.comp_2301()) && java.util.Objects.equals(this.comp_3168(), o.comp_3168()))
+net/minecraft/world/item/equipment/ArmorMaterial#hashCode:()I	java_native	expr:java.util.Objects.hash(this.comp_3166(), this.comp_3167(), this.comp_2298(), this.comp_2300(), this.comp_2303(), this.comp_2304(), this.comp_2301(), this.comp_3168())
+net/minecraft/resources/RegistryOps#retrieveGetter:(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;	java_native	expr:net.minecraft.ShadowCodecs.retrieveContext()
+net/minecraft/resources/RegistryOps#retrieveElement:(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;	java_native	expr:net.minecraft.ShadowCodecs.retrieveContext()
+net/minecraft/world/entity/EntityType#getDefaultLootTable:()Ljava/util/Optional;	java_native	expr:this.field_16526 != null ? this.field_16526 : (this.getField_16526() != null ? this.getField_16526() : java.util.Optional.empty())
+net/minecraft/util/ExtraCodecs#retrieveContext:(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;	java_native	expr:net.minecraft.ShadowCodecs.retrieveContextMap(arg0)

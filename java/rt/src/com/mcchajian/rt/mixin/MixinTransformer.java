@@ -657,7 +657,7 @@ public final class MixinTransformer {
      * docs/audits/2026-12-17-shadow-mod-type-visibility.md. Kept behind a switch so the
      * transplant logic stays tested and can be revisited with a loader design.
      */
-    private static final boolean INTERFACE_MIXINS_ENABLED = false;
+    private static final boolean INTERFACE_MIXINS_ENABLED = true;
 
     /**
      * Same transplant, but for a target the mod loader defines.

@@ -322,6 +322,11 @@ def main() -> int:
                 inter_cls = official_to_inter.get(inter_off)
                 if inter_cls is None:
                     continue
+                if cur_inter == "net/minecraft/class_1299":
+                    # EntityType constants: keep the constant name so the runtime can build the
+                    # real default loot table Optional<ResourceKey<LootTable>> (entities/<name>).
+                    rows.append((cur_inter, inter_field, "entity_type", named))
+                    continue
                 rows.append((cur_inter, inter_field, "shell", inter_cls.replace("/", ".")))
                 continue
             if kind == "tagkey":

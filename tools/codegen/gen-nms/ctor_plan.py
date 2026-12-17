@@ -510,7 +510,9 @@ def main():
             for pd in pdescs:
                 # This record already requires Guava in both its fields and its accessors.
                 # Keep the generic foreign-type filter for classes without that dependency.
-                if inter == 'net/minecraft/class_3852' and pd == 'Lcom/google/common/collect/ImmutableSet;':
+                if inter in ('net/minecraft/class_3852', 'net/minecraft/class_1299') and pd == 'Lcom/google/common/collect/ImmutableSet;':
+                    # EntityType's full ctor takes ImmutableSet<Block>; bigglobe builds custom
+                    # entity types with it (BigGlobeEntityTypes.register).
                     jt = 'com.google.common.collect.ImmutableSet'
                 else:
                     jt = java_type(pd, classes)
@@ -523,7 +525,8 @@ def main():
                 continue
             # MerchantOffer's full copy path has ten parameters, and the
             # dual-input provider factory has nine. Keep the usual cap elsewhere.
-            limit = {'net/minecraft/class_1914': 10, 'net/minecraft/class_3853$class_4164': 9, 'net/minecraft/class_8177': 14}.get(inter, 8)
+            limit = {'net/minecraft/class_1914': 10, 'net/minecraft/class_3853$class_4164': 9,
+                     'net/minecraft/class_8177': 14, 'net/minecraft/class_1299': 16}.get(inter, 8)
             if not 0 < len(jtypes) <= limit:
                 continue
             # Single-param (int)/(long) real ctors (e.g. ColorRGBA(int rgba), Weapon(int),

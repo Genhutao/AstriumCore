@@ -3033,6 +3033,19 @@ public final class ShadowGenerator {
     }
 
     /** TSV evidence: mapping had no field descriptor, bytecode did. */
+    /** True when the class is {@code net.minecraft.world.item.Item} or one of its subclasses. */
+    private static boolean isItemHierarchy(MappingSet set, ClassMapping c) {
+        ClassMapping cur = c;
+        int guard = 0;
+        while (cur != null && guard++ < 32) {
+            if ("net/minecraft/world/item/Item".equals(cur.canonicalName)) {
+                return true;
+            }
+            cur = cur.superName == null ? null : set.byPrimaryName(cur.superName);
+        }
+        return false;
+    }
+
     private static void writeFieldReport(Path file, MappingSet set, List<Integer> outNs, int limit) throws IOException {
         List<Integer> allNs = new ArrayList<Integer>();
         for (int ns = 0; ns < set.nsCount(); ns++) {
@@ -3581,6 +3594,21 @@ public final class ShadowGenerator {
                         // Native registry wrappers use the no-argument / pointer constructors.
                         sb.append(pad).append("        ShadowBlockItems.initialize(this, null);\n");
                     }
+                    // Item hierarchy: Item(Properties) and its subclasses derive descriptionId
+                    // from the Properties argument (BigGlobeItems.register validates
+                    // item.getDescriptionId() against Util.makeDescriptionId("item"/"block", id)).
+                    // Subclass ctors call super(shadowBytes) directly and never run
+                    // Item(Properties), so set field_8014 here for every Item subclass.
+                    if (isItemHierarchy(set, c)) {
+                        for (int pi = 0; pi < spec.paramTypes.length; ++pi) {
+                            if ("net.minecraft.class_1792.class_1793".equals(spec.paramTypes[pi])) {
+                                sb.append(pad).append("        setField_8014(this.field_8014 = "
+                                        + "net.minecraft.ShadowItemBehaviour.effectiveDescriptionId(arg")
+                                        .append(pi).append("));\n");
+                                break;
+                            }
+                        }
+                    }
                     sb.append(pad).append("    }\n\n");
                 }
             }
@@ -3824,9 +3852,17 @@ public final class ShadowGenerator {
                 // them null, so the first register() call NPE'd inside Map.put.
                 case "net/minecraft/class_1743.field_7898" -> "new java.util.HashMap()";
                 case "net/minecraft/class_1821.field_8912" -> "new java.util.HashMap()";
+                // VillagerType.BY_BIOME: real <clinit> fills it with the vanilla biome->type
+                // defaults; biomeswevegone passes BY_BIOME::put to setVillagerBiomes.
+                case "net/minecraft/class_3854.field_17078" -> "new java.util.HashMap()";
                 default -> "net/minecraft/class_7924".equals(targetName) && f.isStatic
                         ? registryKeyInitializer(type, f.primaryName())
-                        : codecFieldInitializer(type);
+                        : "net/minecraft/class_1972".equals(targetName) && f.isStatic
+                                ? biomeKeyInitializer(type, f.primaryName())
+                                : "net/minecraft/class_1740".equals(targetName) && f.isStatic
+                                        && "net.minecraft.class_1741".equals(type)
+                                        ? "new net.minecraft.class_1741(0, java.util.Map.of(), 0, null, 0.0F, 0.0F, null, null)"
+                                        : codecFieldInitializer(type);
             };
             if (isInterface) {
                 final String tagInit = tagKeyInitializer(c, f);
@@ -6363,6 +6399,18 @@ public final class ShadowGenerator {
      * the real <clinit>, so mods reading e.g. {@code Registries.BLOCK} got null. Seed each
      * ResourceKey from its real registry path; ROOT_REGISTRY_NAME is the one Identifier field.
      */
+    /**
+     * Biomes (class_1972) static ResourceKey<Biome> constants: the generated class never runs
+     * the real <clinit>, so Biomes.PLAINS and friends were null (critters passes them to its
+     * spawn config). Every vanilla entry is register(<lowercase field name>).
+     */
+    private static String biomeKeyInitializer(String type, String primaryName) {
+        if ("net.minecraft.class_5321".equals(type)) {
+            return "net.minecraft.ShadowRegistryKeys.biomeKey(\"" + primaryName + "\")";
+        }
+        return codecFieldInitializer(type);
+    }
+
     private static String registryKeyInitializer(String type, String primaryName) {
         if ("net.minecraft.class_5321".equals(type)) {
             return "net.minecraft.ShadowRegistryKeys.registryKey(\"" + primaryName + "\")";
@@ -6377,11 +6425,13 @@ public final class ShadowGenerator {
         if ("com.mojang.serialization.Codec".equals(type)) {
             // MapCodec-backed, not Codec.STRING. Vanilla builds most static CODECs with
             // RecordCodecBuilder.mapCodec(...).codec(), whose runtime class is
-            // MapCodec.MapCodecCodec; mods chain .fieldOf(...) on them and DFU casts the result back
-            // to MapCodecCodec. Seeding Codec.STRING produced a plain MapCodec and the cast threw
-            // ClassCastException (moderner-beta's BetaCaveCarverConfiguration.<clinit>).
-            // The field type stays Codec, so declarations and existing uses are unchanged.
-            return "com.mojang.serialization.MapCodec.unit(\"\").codec()";
+            // MapCodec.MapCodecCodec; moderner-beta casts CarverConfiguration.CODEC to
+            // MapCodec$MapCodecCodec and calls .codec().forGetter(...).
+            // NOTE: MapCodec.unit("").codec() is NOT a MapCodecCodec - MapCodec$10 (unit)
+            // overrides codec() to return the anonymous unit Codec (MapCodec$11), which is what
+            // threw "MapCodec$11 cannot be cast to MapCodec$MapCodecCodec". Wrap unit explicitly.
+            return "new com.mojang.serialization.MapCodec.MapCodecCodec("
+                    + "com.mojang.serialization.MapCodec.unit(\"\"))";
         }
         if ("com.mojang.serialization.MapCodec".equals(type)) {
             return "com.mojang.serialization.MapCodec.unit(\"\")";
