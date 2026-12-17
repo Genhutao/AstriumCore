@@ -372,7 +372,16 @@ bool fire_protects_entity(std::string_view name) {
 // ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
-inline uint32_t block_of(uint32_t state) { return mc_reg_block_of_state(state & 0xFFFFu); }
+inline uint32_t block_of(uint32_t state) {
+    const uint32_t s = state & 0xFFFFu;
+    // Runtime block states live above the generated state space; ask the runtime table first for
+    // those, then fall through to the frozen generated mapping.
+    const int32_t rt = mc_reg_runtime_block_of_state(s);
+    if (rt >= 0) {
+        return static_cast<uint32_t>(rt);
+    }
+    return mc_reg_block_of_state(s);
+}
 
 inline bool is_air_state(uint32_t s) { return s == 0u || s == g.air_state; }
 
@@ -1570,8 +1579,17 @@ void sample_visitor(void* vctx, int cx, int cz) {
 // ---------------------------------------------------------------------------
 bool find_block(const char* name, uint32_t* out) {
     const int32_t b = mc_reg_find_block(name);
-    if (b < 0) return false;
-    *out = static_cast<uint32_t>(b);
+    if (b >= 0) {
+        // Generated (vanilla) table wins: the frozen registry contract stays authoritative for
+        // every vanilla id, so vanilla behaviour is unchanged.
+        *out = static_cast<uint32_t>(b);
+        return true;
+    }
+    // Fall back to the runtime table so a block registered by a mod in the Java registry can be
+    // placed/queried by the world layer (docs/audits/2026-12-17-content-layer-diagnosis.md).
+    const int32_t rt = mc_reg_runtime_find_block(name);
+    if (rt < 0) return false;
+    *out = static_cast<uint32_t>(rt);
     return true;
 }
 

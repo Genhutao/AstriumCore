@@ -1295,6 +1295,59 @@ jint JNICALL mc_jni_worldSave(JNIEnv* env, jclass) {
 }
 
 // ---------------------------------------------------------------------------
+//  运行时方块表：Java 注册的模组方块 -> C++ 世界层
+//
+//  诊断见 docs/audits/2026-12-17-content-layer-diagnosis.md：生成表冻结 1166 个原版方块，
+//  模组方块进不了世界层。这里把 Java 侧登记过的方块写进运行时表
+//  （native/src/bridge/regstate_runtime.cpp），世界层查表时先查生成表、未命中再查运行时表。
+//
+//  返回分配的 block_index（> 0 成功，0 失败）；失败原因写进日志，不静默成功。
+jint JNICALL mc_jni_regRegisterRuntimeBlock(JNIEnv* env, jclass, jstring name, jint flags,
+                                            jint light_emit, jint light_filter) {
+    MC_JNI_GUARD_BEGIN
+    if (name == nullptr) {
+        return 0;
+    }
+    const char* utf = env->GetStringUTFChars(name, nullptr);
+    if (utf == nullptr) {
+        return 0;
+    }
+    const char* reason = nullptr;
+    const uint32_t index = mc_reg_runtime_register_block(
+            utf, static_cast<uint32_t>(flags), static_cast<uint32_t>(light_emit),
+            static_cast<uint32_t>(light_filter), &reason);
+    env->ReleaseStringUTFChars(name, utf);
+    if (index == 0u) {
+        std::fprintf(stderr, "[reg-runtime] register failed: %s\n",
+                     reason != nullptr ? reason : "unknown");
+        return 0;
+    }
+    return static_cast<jint>(index);
+    MC_JNI_GUARD_END(env, "mc_jni_regRegisterRuntimeBlock", 0)
+}
+
+// 已注册的运行时方块数。
+jint JNICALL mc_jni_regRuntimeBlockCount(JNIEnv*, jclass) {
+    return static_cast<jint>(mc_reg_runtime_block_count());
+}
+
+// 按完整 id 查运行时方块索引；未注册返回 -1。
+jint JNICALL mc_jni_regFindRuntimeBlock(JNIEnv* env, jclass, jstring name) {
+    MC_JNI_GUARD_BEGIN
+    if (name == nullptr) {
+        return -1;
+    }
+    const char* utf = env->GetStringUTFChars(name, nullptr);
+    if (utf == nullptr) {
+        return -1;
+    }
+    const int32_t index = mc_reg_runtime_find_block(utf);
+    env->ReleaseStringUTFChars(name, utf);
+    return static_cast<jint>(index);
+    MC_JNI_GUARD_END(env, "mc_jni_regFindRuntimeBlock", -1)
+}
+
+// ---------------------------------------------------------------------------
 //  P0 持久化：Java 直写 store 时的脏区块登记（World.save()/停服写回只写脏区块）
 //
 //  Java 的 Bukkit 方块直写有两条路径：
@@ -2519,6 +2572,13 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("drainWrites"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_storeDrainWrites)},
         // P0 持久化：Java World.save() -> 只写 store 脏区块（与停服写回同一路径）
         {const_cast<char*>("worldSave"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldSave)},
+        {const_cast<char*>("regRegisterRuntimeBlock"),
+         const_cast<char*>("(Ljava/lang/String;III)I"),
+         to_jni_fn(&mc_jni_regRegisterRuntimeBlock)},
+        {const_cast<char*>("regRuntimeBlockCount"), const_cast<char*>("()I"),
+         to_jni_fn(&mc_jni_regRuntimeBlockCount)},
+        {const_cast<char*>("regFindRuntimeBlock"), const_cast<char*>("(Ljava/lang/String;)I"),
+         to_jni_fn(&mc_jni_regFindRuntimeBlock)},
         // P17：世界时间 / 天气（宿主 tick 线程独占的 mc_worldtime 状态机）
         {const_cast<char*>("worldtimeSetDayTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetDayTime)},
         {const_cast<char*>("worldtimeSetFullTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetFullTime)},

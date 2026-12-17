@@ -56,6 +56,51 @@ const mc_reg_attrs* mc_reg_attrs_table(void);
  * 实现：regstate.cpp 读 mc_reg_gen_attrs() 的 hardness_bits 后 memcpy 还原 float。 */
 float       mc_reg_hardness(uint32_t block_index);
 
+/* ---------------------------------------------------------------------------
+ * 运行时方块表（模组在 Java 注册表登记的方块）
+ *
+ * 生成表 native/gen/block_registry.gen.cpp 把 kBlockCount=1166 冻结成编译期常量，
+ * mc_reg_* 是只读的 extern "C" 强定义。模组方块因此进不了世界层（/setblock 放不下、
+ * 客户端看不见）—— 诊断见 docs/audits/2026-12-17-content-layer-diagnosis.md。
+ *
+ * 本组接口补上运行时那一段，实现见 native/src/bridge/regstate_runtime.cpp。
+ * 索引空间：>= mc_reg_block_count() 且 < mc_reg_runtime_block_limit()（当前 2048，
+ * 由 worldplay.cpp 的 flammable[2048]/passable_extra[2048] 定长表决定）。
+ *
+ * 调用点约定：**先查生成表，未命中再查运行时表**，保证原版 id 行为逐字不变。
+ * --------------------------------------------------------------------------- */
+
+/* 运行时方块可用的 block_index 上界（不含）。 */
+uint32_t    mc_reg_runtime_block_limit(void);
+
+/* 已注册的运行时方块数。 */
+uint32_t    mc_reg_runtime_block_count(void);
+
+/* 注册一个运行时方块。name 必须是带命名空间的完整 id（"ns:path"）。
+ * 成功返回其 block_index（>= mc_reg_block_count()），失败返回 0 并在 out_reason
+ * 写入原因（可为 NULL）：空名、缺命名空间、重名、索引空间耗尽、光照越界。
+ * 失败是显式拒绝，不做静默截断 —— 截断会让方块「注册成功但行为错乱」。 */
+uint32_t    mc_reg_runtime_register_block(const char* name, uint32_t flags,
+                                          uint32_t light_emit, uint32_t light_filter,
+                                          const char** out_reason);
+
+/* 按完整 id 查运行时方块；未注册返回 -1。 */
+int32_t     mc_reg_runtime_find_block(const char* name);
+
+/* 运行时方块名；越界或属于生成表返回 NULL。 */
+const char* mc_reg_runtime_block_name(uint32_t block_index);
+
+uint32_t    mc_reg_runtime_flags(uint32_t block_index);
+uint32_t    mc_reg_runtime_light_emit(uint32_t block_index);
+uint32_t    mc_reg_runtime_light_filter(uint32_t block_index);
+uint32_t    mc_reg_runtime_default_state(uint32_t block_index);
+
+/* 运行时 state -> block_index；不是运行时 state 返回 -1。 */
+int32_t     mc_reg_runtime_block_of_state(uint32_t state_id);
+
+/* 清空运行时表（测试/重启用）。 */
+void        mc_reg_runtime_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

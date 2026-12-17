@@ -1,5 +1,7 @@
 package com.mcchajian.rt.mixin;
 
+import com.mcchajian.rt.NativeBridge;
+
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -2035,10 +2037,16 @@ public final class RealShadowRuntime {
             this.seq = seq;
         }
 
-        /** 世界层/客户端可用性边界（如实：C++ 静态表是原版数据，不含模组内容）。 */
+        /** 世界层/客户端可用性边界（如实反映该条目在世界层的真实状态）。 */
         public String worldBoundary() {
             if ("block".equals(kind)) {
-                return "java-registry-only: C++ block registry (1166 vanilla blocks) not dynamically extended; world placement not available";
+                final int index = runtimeBlockIndex(id);
+                if (index > 0) {
+                    return "world-layer-available: mirrored into the C++ runtime block table"
+                            + " (block_index=" + index + "); /setblock and the world layer resolve it";
+                }
+                return "java-registry-only: not mirrored into the C++ runtime block table"
+                        + " (rejected: duplicate name or index space exhausted); world placement not available";
             }
             if ("item".equals(kind)) {
                 return "java-registry-only: C++ item layer (1505 vanilla items) not dynamically extended; /give not available";
@@ -2111,11 +2119,60 @@ public final class RealShadowRuntime {
     private static void recordContent(final RegistryData data, final String id, final Object value) {
         final Map<String, ContentEntry> byId = CONTENT_BY_REGISTRY.computeIfAbsent(
                 data.registryId, k -> new ConcurrentHashMap<String, ContentEntry>());
-        final ContentEntry entry = new ContentEntry(data.registryId, contentKind(data.registryId),
+        final String kind = contentKind(data.registryId);
+        final ContentEntry entry = new ContentEntry(data.registryId, kind,
                 id, value, CONTENT_SEQ.incrementAndGet());
         if (byId.putIfAbsent(id, entry) == null) {
             CONTENT.add(entry);
+            if ("block".equals(kind)) {
+                mirrorBlockToWorldLayer(id);
+            }
         }
+    }
+
+    /** Java 方块 -> C++ 运行时方块表的结果：id -> 分配的 block_index（失败不登记）。 */
+    private static final Map<String, Integer> RUNTIME_BLOCK_INDEX =
+            new ConcurrentHashMap<String, Integer>();
+
+    /**
+     * 把 Java 注册表里的模组方块镜像进 C++ 运行时方块表，让世界层真的能放下它。
+     *
+     * <p>为什么需要：{@code native/gen/block_registry.gen.cpp} 把 1166 个原版方块冻结成编译期
+     * 常量，模组方块因此世界层不可用（/setblock 放不下、客户端看不见）。运行时表补上这一段，
+     * 见 docs/audits/2026-12-17-content-layer-diagnosis.md。
+     *
+     * <p>默认 flags 取 SOLID|DIGGABLE（不透明实心方块）—— 影子 Block 对象目前报不出真实属性，
+     * 与其按模组逐个猜，不如显式用一个明确默认值。注册失败（重名/索引耗尽）不抛异常：该方块
+     * 仍在 Java 注册表里，只是世界层不可用，边界文案会如实说明。
+     */
+    private static void mirrorBlockToWorldLayer(final String id) {
+        if (id == null || !id.contains(":")) {
+            return;  // 运行时表只接受带命名空间的完整 id
+        }
+        try {
+            final int flags = 0x2 | 0x4;  // MC_REG_FLAG_SOLID | MC_REG_FLAG_DIGGABLE
+            final int index = NativeBridge.regRegisterRuntimeBlock(id, flags, 0, 0);
+            if (index > 0) {
+                RUNTIME_BLOCK_INDEX.put(id, Integer.valueOf(index));
+            }
+        } catch (Throwable t) {
+            // 桥不可用（无 native / 早期启动阶段）时静默跳过：这不是错误，只是世界层不可用，
+            // worldBoundary() 会如实反映。
+        }
+    }
+
+    /** 该 id 是否已进入 C++ 运行时方块表；是则返回分配的 block_index，否则 -1。 */
+    public static int runtimeBlockIndex(final String id) {
+        if (id == null) {
+            return -1;
+        }
+        final Integer index = RUNTIME_BLOCK_INDEX.get(id);
+        return index == null ? -1 : index.intValue();
+    }
+
+    /** 已镜像进 C++ 运行时方块表的方块数（用于自检/日志）。 */
+    public static int runtimeBlockCount() {
+        return RUNTIME_BLOCK_INDEX.size();
     }
 
     /** 已登记的全部模组/运行时内容（按登记顺序）。 */

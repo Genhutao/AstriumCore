@@ -119,6 +119,27 @@ public final class NativeBridge {
     public static native int worldSave();
 
     // ==================================================================
+    // 运行时方块表：把 Java 注册表里登记的模组方块送进 C++ 世界层
+    //
+    // 背景：native/gen/block_registry.gen.cpp 冻结 1166 个原版方块，模组方块因此
+    // 世界层不可用（/setblock 放不下、客户端看不见）。诊断见
+    // docs/audits/2026-12-17-content-layer-diagnosis.md。
+    //
+    // 约定：**先查生成表、未命中再查运行时表**，原版 id 行为逐字不变。
+    // 返回值 0 表示注册失败（原因已写 stderr），不做静默成功。
+    // ==================================================================
+
+    /** 注册一个运行时方块；成功返回其 block_index（&gt;0），失败返回 0。 */
+    public static native int regRegisterRuntimeBlock(String name, int flags, int lightEmit,
+                                                     int lightFilter);
+
+    /** 已注册的运行时方块数。 */
+    public static native int regRuntimeBlockCount();
+
+    /** 按完整 id 查运行时方块索引；未注册返回 -1。 */
+    public static native int regFindRuntimeBlock(String name);
+
+    // ==================================================================
     // 第9轮（A-4）：C++ 实体池写接口（契约 docs/contracts/entity-pool-v1.md §2.2）
     //
     // 血量/死亡计算全部在 C++ 侧；Java 只在<b>低频写</b>时过桥（spawn/damage/setHealth/
