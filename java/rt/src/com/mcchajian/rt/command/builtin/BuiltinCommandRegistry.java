@@ -107,6 +107,8 @@ public final class BuiltinCommandRegistry {
             new SpectateCommand(),
             // ---- 第十四批：玩家属性（真实执行器：base/修饰符 + UpdateAttributes 0x81）----
             new AttributeCommand(),
+            // ---- 第十五批：空闲踢出（真实执行器：native 空闲计时 + Disconnect 0x20）----
+            new SetIdleTimeoutCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -230,8 +232,6 @@ public final class BuiltinCommandRegistry {
                 return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
             case "recipe":
                 return "缺完整玩家配方发现写路径（第四轮复核）：RecipeRegistry 已挂载（宿主实测 1470 条配方），但 RecipeBookWire 只对 minecraft:crafting_table 有已验证的 0x48 显示元数据（display id 284），其他配方无法真实下发；RecipeBook 无 undiscover 且无已验证的 Recipe Book Remove(0x49) 包编码；PlayerProgression 的 Session/book 为私有且需 bookSent 状态。只做单一配方或只改内存会造成客户端不同步，故不伪造 give/take";
-            case "setidletimeout":
-                return "空闲踢出未实现（无 idle 计时与玩家会话空闲跟踪；native 连接层只做 keepalive 存活，不暴露 idle 超时配置）";
             case "debug":
                 return "调试订阅命令未实现（/debug start|stop 等调试订阅未建；性能采样请用"
                         + "真实执行器 /timings、/perf、/jfr）";

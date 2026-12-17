@@ -777,10 +777,19 @@ struct OutboundFrame {
     bool already_encoded = false;
 };
 
+// 单调时钟毫秒（/setidletimeout 空闲计时用）。
+static inline std::int64_t steady_millis_now() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 struct PlaySlot {
     std::uintptr_t socket_handle = kInvalidSocketHandle;
     std::int32_t entity_id = 0;            // Join Game 的 entity_id（广播 Teleport 用）
     std::uint64_t conn_index = 0;          // 连接序号（仅日志/诊断用）
+    // /setidletimeout：最近一次"玩家动作"入站包时间（steady ms；0 = 未初始化）。
+    std::atomic<std::int64_t> last_action_ms{0};
     std::uint8_t uuid[16] = {};            // 离线 UUID（Player Info 用）
     std::string name;                      // 玩家名（注册后不再修改）
     std::int32_t gamemode = 1;             // 与 Join Game 一致：1 = creative
@@ -5385,6 +5394,8 @@ void register_play_player(std::uint64_t conn_index, const PlaySlotPtr& self,
                           const PlaySession& initial_session,
                           const PlayWorldSnapshot& initial_world, std::mutex& world_mutex,
                           const PlayWorldSnapshot& current_world) {
+    // /setidletimeout：从注册时刻开始计空闲（此前登录/配置阶段不算）。
+    self->last_action_ms.store(steady_millis_now(), std::memory_order_relaxed);
     std::vector<PlaySlotPtr> others;
     {
         // Register under the broadcast mutex so a change either reaches the new
@@ -15269,6 +15280,27 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
             "TEST INJECTION MCCHAJIAN_TEST_INJECT_CPP_EXCEPTION=1: forced C++ exception "
             "in play packet handler (move packet)");
     }
+    // /setidletimeout：记录"玩家动作"包的最后时间。排除后台/保活类包（与原版
+    // resetLastActionTime 只覆盖移动/交互/聊天/命令/容器等动作的语义一致），否则空闲玩家
+    // 会因 keepalive 回复而永不被踢。
+    if (runtime.slot) {
+        const std::int32_t pid = packet.id;
+        const bool background =
+            pid == mc::net::kPlayServerboundKeepAlive ||
+            pid == mc::net::kPlayServerboundPong ||
+            pid == mc::net::kPlayServerboundPingRequest ||
+            pid == mc::net::kPlayServerboundAcceptTeleportation ||
+            pid == mc::net::kPlayServerboundChunkBatchReceived ||
+            pid == mc::net::kPlayServerboundClientTickEnd ||
+            pid == mc::net::kPlayServerboundClientInformation ||
+            pid == mc::net::kPlayServerboundCommandSuggestion ||
+            pid == mc::net::kPlayServerboundCustomPayload ||
+            pid == 0x30; // Serverbound Resource Pack
+        if (!background) {
+            runtime.slot->last_action_ms.store(steady_millis_now(),
+                                               std::memory_order_relaxed);
+        }
+    }
     // Serverbound KeepAlive(0x1B)：i64 id。fix-recv-more（B9，判据 4）：**宽容** ——
     // 乱序/迟到/重复 id 都不再立刻断连（见 play_state.h kPlayKeepAliveMaxUnmatched）。
     if (packet.id == mc::net::kPlayServerboundKeepAlive) {
@@ -15805,6 +15837,19 @@ bool play_change_world_spawn(PlayWorldSpawn spawn) {
 // P-perf4-H4：在线 PLAY 连接数（公共只读入口；0 时发送方可跳过 Java 侧拷贝/组帧）。
 std::size_t play_slots_count() noexcept {
     return play_slot_count_fast();
+}
+
+// /setidletimeout：玩家空闲踢出阈值（分钟；0 = 关闭）；连接线程每 ≤200ms 读取一次。
+namespace {
+std::atomic<int> g_idle_timeout_minutes{0};
+} // namespace
+
+void set_idle_timeout_minutes(int minutes) noexcept {
+    g_idle_timeout_minutes.store(minutes > 0 ? minutes : 0, std::memory_order_relaxed);
+}
+
+int idle_timeout_minutes() noexcept {
+    return g_idle_timeout_minutes.load(std::memory_order_relaxed);
 }
 
 void managed_placement_enable(bool enabled, bool break_enabled) noexcept {
@@ -17140,6 +17185,31 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 log_net("play conn=%llu %s -> closing connection",
                         static_cast<unsigned long long>(index), keep_alive_why.c_str());
                 break;
+            }
+            // /setidletimeout：空闲超时踢出（原版 multiplayer.disconnect.idling）。
+            // 先发 Disconnect(0x20) 再关连接；清理段照常写回玩家数据。
+            const int idle_minutes = mc::net::idle_timeout_minutes();
+            if (idle_minutes > 0 && play_runtime.slot) {
+                const std::int64_t last_idle_ms =
+                    play_runtime.slot->last_action_ms.load(std::memory_order_relaxed);
+                const std::int64_t idle_now_ms = steady_millis_now();
+                const std::int64_t idle_limit_ms =
+                    static_cast<std::int64_t>(idle_minutes) * 60000LL;
+                if (last_idle_ms > 0 && idle_now_ms - last_idle_ms > idle_limit_ms) {
+                    out.clear();
+                    mc::net::append_play_disconnect_plain(
+                        out, "You have been idle for too long!");
+                    const bool idle_sent = send_out(out);
+                    close_reason = "idle timeout (player idle timeout reached)";
+                    log_net("play conn=%llu player idle for %lld ms (> %d minute(s)) -> "
+                            "Disconnect(0x%X) multiplayer.disconnect.idling sent=%d -> "
+                            "closing connection",
+                            static_cast<unsigned long long>(index),
+                            static_cast<long long>(idle_now_ms - last_idle_ms), idle_minutes,
+                            static_cast<unsigned>(mc::net::kPlayClientboundDisconnect),
+                            idle_sent ? 1 : 0);
+                    break;
+                }
             }
             // P0：首屏客户端状态包补发（JVM/Bootstrap 就绪晚于 PLAY 首屏时）。
             // 内部 1 s 节流；两个包都发过之后只剩一次 bool 判断（稳态零 JNI）。

@@ -275,6 +275,8 @@ inline constexpr std::int32_t kPlayClientboundTransfer = 0x7F;
 // （index 90 + BundleDelimiter 偏移 1）；同表交叉核对 RecipeBookAdd=0x48 / Remove=0x49 /
 // Settings=0x4A / SetPassengers=0x69 / Transfer=0x7F 均吻合。
 inline constexpr std::int32_t kPlayClientboundSetCamera = 0x5B;
+// ClientboundDisconnect（PLAY/common）：payload = Component NBT（纯文本 = 根 TAG_String + mUTF）。
+inline constexpr std::int32_t kPlayClientboundDisconnect = 0x20;
 inline constexpr std::int32_t kPlayClientboundSetDefaultSpawnPosition = 0x5F;
 inline constexpr std::int32_t kPlayClientboundSetExperience = 0x65;
 inline constexpr std::int32_t kPlayClientboundSetHealth = 0x66;
@@ -842,6 +844,12 @@ int play_save_world_metadata(mc_ws_leveldat_stats& stats,
 
 // 设置 Join Game 全局字段（宿主在 net start 之前调用；参数越界时内部 clamp）。
 void play_set_join_game_config(const PlayJoinGameConfig& config) noexcept;
+
+// /setidletimeout：玩家空闲踢出阈值（分钟；0 = 关闭）。连接线程每 ≤200ms 检查；
+// 空闲 = 超过阈值没有任何"玩家动作"入站包（keepalive/pong/ping/chunk-batch/client-info 等
+// 后台包不重置）；触发时发 Disconnect(0x20) "You have been idle for too long!" 并关闭连接。
+void set_idle_timeout_minutes(int minutes) noexcept;
+int idle_timeout_minutes() noexcept;
 // 读取当前配置（主要供自测/日志使用；连接线程也可安全调用）。
 PlayJoinGameConfig play_join_game_config() noexcept;
 
@@ -1371,6 +1379,9 @@ inline constexpr std::int32_t kPlayPoseCrouching = 5;
 // 与 run7/paper 抓包逐字节一致；非 creative 只发 base 值（不加不存在的加成）。
 void append_play_player_update_attributes(WriteBuffer& out, std::int32_t entity_id,
                                          bool creative);
+// 追加一帧 ClientboundDisconnect(0x20)：payload = 纯文本 Component NBT（根 TAG_String + mUTF，
+// 与 Java MessageWire.componentNbt(plain) 逐字节同构；用于 native 侧空闲踢出等无 Java 路径）。
+void append_play_disconnect_plain(WriteBuffer& out, const std::string& text);
 
 // ===========================================================================
 //  P0：Add Entity（0x01）—— 玩家实体生成（"多人可玩"的唯一阻塞项）

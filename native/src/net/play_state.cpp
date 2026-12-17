@@ -3933,6 +3933,15 @@ void append_play_system_chat(WriteBuffer& out, const std::string& text, bool ove
     packet_append(out, kPlayClientboundSystemChat, payload.data(), payload.size());
 }
 
+// ClientboundDisconnect(0x20) 纯文本组件帧：payload = 根 TAG_String（0x08 + u16 + mUTF），
+// 与 Java MessageWire.componentNbt(Component.literal(text)) 一致（无 System Chat 的 overlay bool）。
+void append_play_disconnect_plain(WriteBuffer& out, const std::string& text) {
+    WriteBuffer payload;
+    payload.append_u8(0x08U);
+    append_java_modified_utf(payload, text);
+    packet_append(out, kPlayClientboundDisconnect, payload.data(), payload.size());
+}
+
 // ===========================================================================
 //  0x3F Player Chat —— 玩家/插件聊天（Paper=ClientboundPlayerChatPacket）
 //

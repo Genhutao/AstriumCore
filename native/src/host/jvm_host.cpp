@@ -2048,6 +2048,11 @@ void JNICALL mc_jni_worldTickStep(JNIEnv*, jclass, jint ticks) {
     mcchajian::host::tickctl::step(static_cast<int>(ticks));
 }
 
+// /setidletimeout：玩家空闲踢出阈值（分钟；0 = 关闭）；连接线程周期检查。
+void JNICALL mc_jni_setIdleTimeoutMinutes(JNIEnv*, jclass, jint minutes) {
+    mc::net::set_idle_timeout_minutes(static_cast<int>(minutes));
+}
+
 #if defined(_MSC_VER)
 #pragma optimize("", off) // 恢复宿主 Debug 目标的默认 /Od（后续代码保持原行为）
 #endif
@@ -2780,6 +2785,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldTickSetRate"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_worldTickSetRate)},
         {const_cast<char*>("worldTickSprint"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldTickSprint)},
         {const_cast<char*>("worldTickStep"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldTickStep)},
+        // /setidletimeout 空闲踢出
+        {const_cast<char*>("setIdleTimeoutMinutes"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_setIdleTimeoutMinutes)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

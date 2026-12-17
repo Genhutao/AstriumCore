@@ -42,7 +42,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（76 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（77 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -79,10 +79,11 @@ public final class CommandExecutionSelfTest {
      * + 第十一批 1（/loot 战利品表真实求值 + give/spawn）
      * + 第十二批 1（/transfer 跨服转移：真实 Transfer 0x7F 包 + 断开）
      * + 13 旁观（/spectate 真实 Set Camera 0x5B）
-     * + 14 属性（/attribute 真实属性模型 + UpdateAttributes 0x81 + max_health 效果）。
+     * + 14 属性（/attribute 真实属性模型 + UpdateAttributes 0x81 + max_health 效果）
+     * + 15 空闲踢出（/setidletimeout native 空闲计时 + Disconnect 0x20）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 76;
+    private static final int EXPECTED_IMPLEMENTED = 77;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -1673,6 +1674,26 @@ public final class CommandExecutionSelfTest {
         check("attribute modifier key normalization (namespaced key string)",
                 "minecraft:add".equals(AttributeInstanceImpl.modifierKeyString(mods.get(0))),
                 AttributeInstanceImpl.modifierKeyString(mods.get(0)));
+
+        // ---------------- 13h 空闲踢出：/setidletimeout（独立 JVM 无 native 时诚实报不可用） ----------------
+        clear(allowed);
+        dispatch(allowed, "/setidletimeout");
+        check("setidletimeout.usage", allowed.last() != null
+                        && allowed.last().contains("Usage: /setidletimeout"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "setidletimeout.invalid non-int explicit",
+                "/setidletimeout abc", "Invalid minutes: abc");
+        expectContains(allowed, "setidletimeout.negative explicit",
+                "/setidletimeout -1", "Invalid minutes: -1");
+        expectContains(allowed, "setidletimeout.too large explicit",
+                "/setidletimeout 100001", "Invalid minutes: 100001");
+        clear(allowed);
+        dispatch(allowed, "/setidletimeout 5");
+        check("setidletimeout.unbound native explicit (not fake state)",
+                allowed.last() != null
+                        && allowed.last().contains("Idle timeout control is unavailable")
+                        && allowed.last().contains("not bound"),
+                String.valueOf(allowed.last()));
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);

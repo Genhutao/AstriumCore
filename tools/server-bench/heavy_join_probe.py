@@ -2627,6 +2627,73 @@ def run_slug(slug: str, args) -> dict:
               usable_commands > 0 if expects_usable_cmd else True,
               'usable=%d expected_usable=%s' % (usable_commands, expects_usable_cmd))
 
+        # ---- 4j. /setidletimeout: threshold replies + real 1-minute idle kick (fish) ----
+        idle = {'attempted': True}
+        r_it5 = run_cmd(bot, '/setidletimeout 5',
+                        'The player idle timeout is now 5 minute(s)', timeout=5.0)
+        r_it0 = run_cmd(bot, '/setidletimeout 0',
+                        'The player idle timeout is now disabled', timeout=5.0)
+        r_it_bad = run_cmd(bot, '/setidletimeout abc')
+        r_it_neg = run_cmd(bot, '/setidletimeout -1')
+        idle.update({'set5': r_it5['reply'][:160], 'set0': r_it0['reply'][:160],
+                     'bad': r_it_bad['reply'][:160], 'neg': r_it_neg['reply'][:160]})
+        idle['checks'] = {
+            'set5_reply': 'The player idle timeout is now 5 minute(s)' in r_it5['reply'],
+            'set0_reply': 'The player idle timeout is now disabled' in r_it0['reply'],
+            'invalid_rejected': 'Invalid minutes: abc' in r_it_bad['reply'],
+            'negative_rejected': 'Invalid minutes: -1' in r_it_neg['reply'],
+        }
+        idle['idle_kick'] = {'applicable': slug == 'fish-of-thieves'}
+        if slug == 'fish-of-thieves':
+            r_one = run_cmd(bot, '/setidletimeout 1',
+                            'The player idle timeout is now 1 minute(s)', timeout=5.0)
+            idle['set1'] = r_one['reply'][:160]
+            wait_deadline = time.monotonic() + 95
+            while time.monotonic() < wait_deadline and not bot.kicked and bot.is_alive():
+                time.sleep(0.25)
+            ik = idle['idle_kick']
+            ik['kicked'] = bool(bot.kicked)
+            ik['disconnect_reason'] = (bot.server_disconnect or '')[:200]
+            ik['reason_ok'] = 'You have been idle for too long!' in (bot.server_disconnect or '')
+            ik['waited_s'] = round(95 - (wait_deadline - time.monotonic()), 1)
+            try:
+                bot.close()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.6)
+            b_idle = None
+            for attempt in range(6):
+                cand = HeavyBot(port, 2, BOT_NAME, result, known_packs=known_packs)
+                cand.name = BOT_NAME
+                cand.start()
+                end = time.monotonic() + 15
+                while time.monotonic() < end:
+                    if cand.ready.is_set() or cand.error is not None or not cand.is_alive():
+                        break
+                    time.sleep(0.05)
+                if cand.error is None and cand.state == 'play' and cand.entity_id is not None:
+                    b_idle = cand
+                    break
+                try:
+                    cand.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.5)
+            ik['rejoin_ok'] = b_idle is not None
+            if b_idle is not None:
+                r_back0 = run_cmd(b_idle, '/setidletimeout 0',
+                                  'The player idle timeout is now disabled', timeout=5.0)
+                ik['rejoin_disable_reply'] = r_back0['reply'][:160]
+                bot = b_idle  # section 5 /stop uses the reconnected bot
+            else:
+                ik['rejoin_error'] = 'could not rejoin after idle kick'
+        result['evidence']['server_idle'] = idle
+        check('server.setidletimeout_command', all(idle['checks'].values()), idle)
+        ik_done = idle['idle_kick']
+        ik_ok = bool(ik_done.get('kicked') and ik_done.get('reason_ok')
+                     and ik_done.get('rejoin_ok'))
+        check('server.idle_kick', ik_ok if slug == 'fish-of-thieves' else True, ik_done)
+
         # ---- 5. clean shutdown via /stop (OP), fall back to job kill ----
         stop_reply = None
         if bot is not None and bot.state == 'play' and not bot.kicked:

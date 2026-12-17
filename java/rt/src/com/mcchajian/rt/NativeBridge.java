@@ -396,6 +396,13 @@ public final class NativeBridge {
     /** 冻结期间追加 {@code ticks} 个单步世界 tick。 */
     public static native void worldTickStep(int ticks);
 
+    // ==================================================================
+    //  /setidletimeout：玩家空闲踢出阈值（分钟；0 = 关闭）
+    // ==================================================================
+
+    /** 设置空闲踢出阈值（分钟；0 = 关闭）；负值由调用方拒绝，native 侧按 0 处理。 */
+    public static native void setIdleTimeoutMinutes(int minutes);
+
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 
