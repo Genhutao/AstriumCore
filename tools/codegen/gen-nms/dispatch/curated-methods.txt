@@ -1515,6 +1515,11 @@ net/minecraft/util/KeyDispatchDataCodec#codec:()Lcom/mojang/serialization/MapCod
 # Mods registering custom wood blocks (biomeswevegone BWGWood) call them directly.
 net/minecraft/world/level/block/Blocks#logProperties:(Lnet/minecraft/world/level/material/MapColor;Lnet/minecraft/world/level/material/MapColor;Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:net.minecraft.class_4970.class_2251 __p = net.minecraft.class_4970.class_2251.method_9637(); __p = __p.method_31710(arg1); __p = __p.method_51368(net.minecraft.class_2766.field_12651); __p = __p.method_9628(2.0F); __p = __p.method_9626(arg2); __p = __p.method_9634(); return __p;
 net/minecraft/world/level/block/Blocks#netherStemProperties:(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:net.minecraft.class_4970.class_2251 __p = net.minecraft.class_4970.class_2251.method_9637(); __p = __p.method_31710(arg0); __p = __p.method_51368(net.minecraft.class_2766.field_12651); __p = __p.method_9628(2.0F); __p = __p.method_9626(net.minecraft.class_2498.field_22151); return __p;
+# Remaining Blocks.*Properties factories used by mods that register custom blocks.
+# Bodies are the real builder chains from Blocks.java (1.21.11).
+net/minecraft/world/level/block/Blocks#buttonProperties:()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:net.minecraft.class_4970.class_2251 __p = net.minecraft.class_4970.class_2251.method_9637(); __p = __p.method_9628(0.5F); __p = __p.method_50012(net.minecraft.class_3619.field_15971); return __p;
+net/minecraft/world/level/block/Blocks#flowerPotProperties:()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:net.minecraft.class_4970.class_2251 __p = net.minecraft.class_4970.class_2251.method_9637(); __p = __p.method_9628(0.0F); __p = __p.method_50012(net.minecraft.class_3619.field_15971); return __p;
+net/minecraft/world/level/block/Blocks#leavesProperties:(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;	java_native	stmts:net.minecraft.class_4970.class_2251 __p = net.minecraft.class_4970.class_2251.method_9637(); __p = __p.method_31710(net.minecraft.class_3620.field_16004); __p = __p.method_9628(0.2F); __p = __p.method_9626(arg0); return __p;
 
 # WoodType.register(WoodType): real body is TYPES.put(w.name(), w); return w. Mods register custom
 # wood types during init (biomeswevegone BWGWood). The static TYPES map is lazily created here
@@ -1523,6 +1528,9 @@ net/minecraft/world/level/block/state/properties/WoodType#register:(Lnet/minecra
 # WoodType.name(): record component accessor; the value lives in the generated field slot but the
 # generated body dispatches to C++ which cannot return java.lang.String.
 net/minecraft/world/level/block/state/properties/WoodType#name:()Ljava/lang/String;	java_native	expr:this.comp_1299
+# WoodType record components: setType/name are read by mods building custom wood sets
+# (biomeswevegone BWGWoodSet). The values live in the generated slots.
+net/minecraft/world/level/block/state/properties/WoodType#setType:()Lnet/minecraft/world/level/block/state/properties/BlockSetType;	java_native	expr:this.comp_1300
 # BlockSetType record components: mods (biomeswevegone) read them while building custom wood sets.
 net/minecraft/world/level/block/state/properties/BlockSetType#doorClose:()Lnet/minecraft/sounds/SoundEvent;	java_native	expr:this.comp_1295
 net/minecraft/world/level/block/state/properties/BlockSetType#doorOpen:()Lnet/minecraft/sounds/SoundEvent;	java_native	expr:this.comp_1296

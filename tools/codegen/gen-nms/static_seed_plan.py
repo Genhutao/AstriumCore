@@ -62,6 +62,10 @@ TARGETS = {
     # so a mod registering custom wood blocks (biomeswevegone) passes null unless they are seeded.
     "net/minecraft/world/level/material/MapColor": ("shell", None),
     "net/minecraft/world/level/block/SoundType": ("shell", None),
+    # DecoratedPotPatterns.ITEM_TO_POT_TEXTURE: mods add their own sherd patterns to this map during
+    # init (fishofthieves FOTDecoratedPotPatterns.putItemsToPotTexture). The real field is a mutable
+    # Map populated by the vanilla <clinit>, which a shadow class never runs.
+    "net/minecraft/world/level/block/entity/DecoratedPotPatterns": ("map", "Ljava/util/Map;"),
 }
 
 # Registries.* (class_7924): static ResourceKey<Registry<T>> constants.  Real values are
