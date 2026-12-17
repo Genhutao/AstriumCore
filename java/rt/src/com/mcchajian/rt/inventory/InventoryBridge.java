@@ -634,6 +634,37 @@ public final class InventoryBridge {
     }
 
     // ==================================================================
+    // 锻造台：盔甲纹饰组件
+    // ==================================================================
+
+    /**
+     * 把 {@code minecraft:trim} 组件写进盔甲栈的磁盘组件（task-224 固定接口）。
+     *
+     * <p>锻造不改变物品 id，所以这是对现有栈的组件补丁，不是物品变换。返回的字节是完整的
+     * 替换用磁盘 payload（其余组件原样保留），由调用方原子地替换基座槽位的组件。
+     *
+     * @param baseId   基座物品 id（{@code minecraft:iron_chestplate}）
+     * @param payload  当前磁盘组件 payload（无组件传 null 或空数组）
+     * @param material {@code trim_material} 线缆表零基索引（0..10）
+     * @param pattern  {@code trim_pattern} 线缆表零基索引（0..17）
+     * @return 非空 = 新的磁盘组件补丁；空数组 = 同纹饰（无操作，不消耗）；{@code null} = 拒绝
+     */
+    public static byte[] smithingTrimPayload(final String baseId, final byte[] payload,
+                                            final int material, final int pattern) {
+        return SmithingTrim.smithingTrimPayload(baseId, payload, material, pattern);
+    }
+
+    /** {@code trim_material} 线缆表长度（11）。 */
+    public static int smithingTrimMaterialCount() {
+        return SmithingTrim.materialCount();
+    }
+
+    /** {@code trim_pattern} 线缆表长度（18）。 */
+    public static int smithingTrimPatternCount() {
+        return SmithingTrim.patternCount();
+    }
+
+    // ==================================================================
     // 放块：主手装备
     // ==================================================================
 
