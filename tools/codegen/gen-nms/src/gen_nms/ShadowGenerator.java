@@ -3792,6 +3792,20 @@ public final class ShadowGenerator {
                 case "net/minecraft/class_131.field_50023" -> "net.minecraft.ShadowLootFields.FUNCTION";
                 case "net/minecraft/class_8548.field_45858" -> "net.minecraft.ShadowLootFields.ALL_OF";
                 case "net/minecraft/class_5641.field_45835" -> "net.minecraft.ShadowLootFields.SEQUENCE";
+                // PlacementUtils static placement modifiers: the generated class declares the
+                // fields but never runs the real <clinit>, so they stayed null and mods that read
+                // them (biomeswevegone's PlacedFeaturesUtil -> List.of(...)) hit NPE. Seed each
+                // from the real initializer.
+                case "net/minecraft/class_6817.field_36078" -> "net.minecraft.class_5925.method_39638(net.minecraft.class_2902.class_2903.field_13197)";
+                case "net/minecraft/class_6817.field_55187" -> "net.minecraft.class_5925.method_39638(net.minecraft.class_2902.class_2903.field_13203)";
+                case "net/minecraft/class_6817.field_36079" -> "net.minecraft.class_5925.method_39638(net.minecraft.class_2902.class_2903.field_13195)";
+                case "net/minecraft/class_6817.field_36080" -> "net.minecraft.class_5925.method_39638(net.minecraft.class_2902.class_2903.field_13194)";
+                case "net/minecraft/class_6817.field_36081" -> "net.minecraft.class_5925.method_39638(net.minecraft.class_2902.class_2903.field_13200)";
+                case "net/minecraft/class_6817.field_36082" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33840(), net.minecraft.class_5843.method_33845())";
+                case "net/minecraft/class_6817.field_36083" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33846(10), net.minecraft.class_5843.method_33849(10))";
+                case "net/minecraft/class_6817.field_36084" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33846(8), net.minecraft.class_5843.method_33849(8))";
+                case "net/minecraft/class_6817.field_36085" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33846(4), net.minecraft.class_5843.method_33849(4))";
+                case "net/minecraft/class_6817.field_36086" -> "net.minecraft.class_6795.method_39634(net.minecraft.class_5843.method_33840(), net.minecraft.class_5843.method_33841(256))";
                 default -> codecFieldInitializer(type);
             };
             if (isInterface) {

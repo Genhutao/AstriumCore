@@ -482,7 +482,7 @@ def main():
                 continue
             # MerchantOffer's full copy path has ten parameters, and the
             # dual-input provider factory has nine. Keep the usual cap elsewhere.
-            limit = {'net/minecraft/class_1914': 10, 'net/minecraft/class_3853$class_4164': 9}.get(inter, 8)
+            limit = {'net/minecraft/class_1914': 10, 'net/minecraft/class_3853$class_4164': 9, 'net/minecraft/class_8177': 14}.get(inter, 8)
             if not 0 < len(jtypes) <= limit:
                 continue
             # Single-param (int)/(long) real ctors (e.g. ColorRGBA(int rgba), Weapon(int),
