@@ -124,6 +124,17 @@ int  mc_mobs_register_runtime_type(const char* name, float width, float height,
 // 先查原版 157 类型表，再查运行时模组类型表；未找到返回 nullptr。
 const struct mc_mob_type_def* mc_mobs_type_by_id(int32_t net_type);
 
+// ---- 存档持久化（世界根目录 mobs.dat，第 35 轮） --------------------------------------
+// mc_mobs_save：把当前全部存活 mob（原版 + 运行时模组类型；类型名/net_type/坐标/速度/
+//   朝向/血量/AI 小状态）原子写入 <world_dir>/mobs.dat（.tmp + 替换）。返回写入数量；
+//   无世界目录或 IO 失败返回 -1。0 只也会写文件（清掉旧存档）。
+// mc_mobs_load：在 mc_mobs_init 之后、模组初始化（运行时实体类型注册）之后调用；按类型名
+//   恢复（原版短名/完整 id + 运行时模组 ns:path），未知类型回退 net_type；重新占实体池槽并
+//   分配 wire id；血量夹在 [1, max_health]。返回恢复数量；无文件返回 0；损坏返回 -1。
+//   已恢复的 mob 由 acceptor 的 mob_net_tick 在玩家进服后以 Add Entity 同步。
+int mc_mobs_save(const char* world_dir);
+int mc_mobs_load(const char* world_dir);
+
 #ifdef __cplusplus
 }
 #endif

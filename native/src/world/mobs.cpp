@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -362,6 +364,30 @@ int try_natural_spawn(mc_chunk_store* store, const mc_mob_player& p, bool fast, 
     return 0;
 }
 
+// ---- 存档持久化辅助（mobs.dat；第 35 轮） ------------------------------------------
+// 文件格式（本机字节序；小端 x64/arm64）：magic "MCMOBS1\n" (8B) + u32 count +
+//   count 条记录：u16 name_len + name(utf8) + i32 net_type + f64 x,y,z,vx,vy,vz +
+//   f32 yaw,pitch + f64 health + i32 age_ticks, attack_cooldown + u8 on_ground。
+constexpr char kMobsFileMagic[8] = {'M', 'C', 'M', 'O', 'B', 'S', '1', '\n'};
+
+std::string mobs_dat_path(const char* world_dir) {
+    if (world_dir == nullptr || *world_dir == '\0') return {};
+    std::string dir(world_dir);
+    while (dir.size() > 1u && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+    return dir + "/mobs.dat";
+}
+
+template <typename T>
+bool mobs_write_raw(std::ofstream& out, const T& value) {
+    out.write(reinterpret_cast<const char*>(&value), sizeof(T));
+    return out.good();
+}
+
+template <typename T>
+bool mobs_read_raw(std::ifstream& in, T& value) {
+    in.read(reinterpret_cast<char*>(&value), sizeof(T));
+    return in.good();
+}
 }  // namespace
 
 extern "C" {
@@ -393,6 +419,201 @@ void mc_mobs_shutdown(void) {
     for (auto& m : g_mobs) m = Mob{};
     g_attacks.clear();
     g_store = nullptr;
+}
+
+int mc_mobs_save(const char* world_dir) {
+    const std::string path = mobs_dat_path(world_dir);
+    if (path.empty()) return -1;
+    std::vector<const Mob*> alive;
+    alive.reserve(static_cast<std::size_t>(g_count));
+    for (int i = 0; i < g_count; ++i) {
+        if (g_mobs[i].active && g_mobs[i].def != nullptr) alive.push_back(&g_mobs[i]);
+    }
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return -1;
+        out.write(kMobsFileMagic, sizeof(kMobsFileMagic));
+        const std::uint32_t count = static_cast<std::uint32_t>(alive.size());
+        if (!mobs_write_raw(out, count)) {
+            out.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp, rm_ec);
+            return -1;
+        }
+        for (const Mob* m : alive) {
+            const std::string name = (m->def->name != nullptr) ? std::string(m->def->name) : "";
+            const std::uint16_t name_len = static_cast<std::uint16_t>(
+                name.size() > 240u ? 240u : name.size());
+            if (!mobs_write_raw(out, name_len)) return -1;
+            out.write(name.data(), static_cast<std::streamsize>(name_len));
+            if (!out.good()) return -1;
+            const std::int32_t net_type = static_cast<std::int32_t>(m->def->id);
+            if (!mobs_write_raw(out, net_type)) return -1;
+            for (const double v : {m->x, m->y, m->z, m->vx, m->vy, m->vz, m->health}) {
+                if (!mobs_write_raw(out, v)) return -1;
+            }
+            for (const float v : {m->yaw, m->pitch}) {
+                if (!mobs_write_raw(out, v)) return -1;
+            }
+            for (const std::int32_t v : {m->age_ticks, m->attack_cooldown}) {
+                if (!mobs_write_raw(out, v)) return -1;
+            }
+            const std::uint8_t grounded = m->on_ground ? 1u : 0u;
+            if (!mobs_write_raw(out, grounded)) return -1;
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp, rm_ec);
+            return -1;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(path, rm_ec);
+        ec.clear();
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::error_code tmp_ec;
+            std::filesystem::remove(tmp, tmp_ec);
+            return -1;
+        }
+    }
+    log_mob("saved %zu mob(s) -> %s", alive.size(), path.c_str());
+    return static_cast<int>(alive.size());
+}
+
+int mc_mobs_load(const char* world_dir) {
+    const std::string path = mobs_dat_path(world_dir);
+    if (path.empty()) return 0;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return 0;  // 无存档：正常运行（首次启动）
+    char magic[8] = {0};
+    in.read(magic, sizeof(magic));
+    if (!in.good() || std::memcmp(magic, kMobsFileMagic, sizeof(kMobsFileMagic)) != 0) {
+        return -1;
+    }
+    std::uint32_t count = 0;
+    if (!mobs_read_raw(in, count)) return -1;
+    if (count > static_cast<std::uint32_t>(kMaxMobs) * 4u) return -1;  // 损坏防护
+    int restored = 0;
+    int skipped = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint16_t name_len = 0;
+        if (!mobs_read_raw(in, name_len) || name_len > 240u) break;
+        std::string name(static_cast<std::size_t>(name_len), '\0');
+        in.read(&name[0], static_cast<std::streamsize>(name_len));
+        if (!in.good()) break;
+        std::int32_t net_type = 0;
+        double x = 0.0, y = 0.0, z = 0.0, vx = 0.0, vy = 0.0, vz = 0.0, health = 0.0;
+        float yaw = 0.0f, pitch = 0.0f;
+        std::int32_t age_ticks = 0, attack_cooldown = 0;
+        std::uint8_t grounded = 0;
+        if (!mobs_read_raw(in, net_type)) break;
+        bool record_ok = true;
+        for (double* v : {&x, &y, &z, &vx, &vy, &vz, &health}) {
+            if (!mobs_read_raw(in, *v)) { record_ok = false; break; }
+        }
+        if (record_ok) {
+            for (float* v : {&yaw, &pitch}) {
+                if (!mobs_read_raw(in, *v)) { record_ok = false; break; }
+            }
+        }
+        if (record_ok) {
+            for (std::int32_t* v : {&age_ticks, &attack_cooldown}) {
+                if (!mobs_read_raw(in, *v)) { record_ok = false; break; }
+            }
+        }
+        if (record_ok && !mobs_read_raw(in, grounded)) record_ok = false;
+        if (!record_ok) break;
+        if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z)
+              && std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)
+              && std::isfinite(health) && std::isfinite(yaw) && std::isfinite(pitch))) {
+            ++skipped;
+            log_mob("load skip name=%s pos=(%.1f,%.1f,%.1f) reason=non-finite",
+                    name.c_str(), x, y, z);
+            continue;
+        }
+        const mc_mob_type_def* def = mc_mob_type_find(name.c_str());
+        if (def == nullptr) def = runtime_type_find(name.c_str());
+        if (def == nullptr) def = mc_mobs_type_by_id(net_type);
+        if (def == nullptr) {
+            ++skipped;
+            log_mob("load skip name=%s net=%d pos=(%.1f,%.1f,%.1f) reason=unknown-type",
+                    name.c_str(), static_cast<int>(net_type), x, y, z);
+            continue;
+        }
+        if (g_store == nullptr || g_count >= kMaxMobs) {
+            ++skipped;
+            log_mob("load skip name=%s pos=(%.1f,%.1f,%.1f) reason=%s", name.c_str(), x, y, z,
+                    g_store == nullptr ? "not-initialized" : "mob-capacity");
+            continue;
+        }
+        // 恢复前确保所在区块可用：生物可能游荡进 lazy chunk（不在启动预装 4×4 网格内，
+        // 运行期按需装载过）；启动时先按需从 region 装载该区块（失败则尝试世界生成），
+        // 仍不可用才跳过（避免无地形上下文落池后重力下坠/移除）。
+        {
+            const int rcx = static_cast<int>(std::floor(x)) >> 4;
+            const int rcz = static_cast<int>(std::floor(z)) >> 4;
+            if (!mc_store_has_chunk(g_store, rcx, rcz)) {
+                char chunk_err[160] = {0};
+                (void)mc_store_load_chunk(g_store, rcx, rcz, chunk_err, sizeof(chunk_err));
+            }
+            if (!mc_store_has_chunk(g_store, rcx, rcz)) {
+                ++skipped;
+                log_mob("load skip name=%s pos=(%.1f,%.1f,%.1f) reason=chunk-unavailable(%d,%d)",
+                        name.c_str(), x, y, z, rcx, rcz);
+                continue;
+            }
+        }
+        const double hp = std::max(1.0, std::min(static_cast<double>(def->max_health), health));
+        const int slot = mc_entity_spawn(1u, x, y, z, static_cast<double>(def->max_health));
+        if (slot < 0) {
+            ++skipped;
+            log_mob("load skip name=%s pos=(%.1f,%.1f,%.1f) reason=entity-pool-full",
+                    name.c_str(), x, y, z);
+            continue;
+        }
+        const std::uint32_t wire = mc_entity_id(slot);
+        if (wire == 0u) {
+            mc_entity_despawn(slot);
+            ++skipped;
+            log_mob("load skip name=%s pos=(%.1f,%.1f,%.1f) reason=wire-alloc-failed",
+                    name.c_str(), x, y, z);
+            continue;
+        }
+        Mob& m = g_mobs[g_count];
+        m = Mob{};
+        m.active = true;
+        m.wire_id = wire;
+        m.pool_slot = slot;
+        m.def = def;
+        m.x = x;
+        m.y = y;
+        m.z = z;
+        m.vx = vx;
+        m.vy = vy;
+        m.vz = vz;
+        m.yaw = yaw;
+        m.pitch = pitch;
+        m.health = hp;
+        m.age_ticks = std::max(0, age_ticks);
+        m.attack_cooldown = std::max(0, attack_cooldown);
+        m.on_ground = grounded != 0u;
+        g_mobs[g_count] = m;
+        ++g_count;
+        mc_entity_set_health(slot, hp);
+        ++restored;
+    }
+    if (skipped > 0) {
+        log_mob("load skipped %d mob(s) (unknown type / corrupt / capacity)", skipped);
+    }
+    log_mob("loaded %d mob(s) from %s", restored, path.c_str());
+    return restored;
 }
 
 void mc_mobs_set_spawn_fast(int enabled) {

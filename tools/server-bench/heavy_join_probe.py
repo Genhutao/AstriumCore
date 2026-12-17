@@ -931,6 +931,46 @@ def wait_text(bot, start: int, text: str | None = None, timeout: float = 4.0,
     return joined
 
 
+def _sign_extend_bits(value: int, bits: int) -> int:
+    return value - (1 << bits) if (value & (1 << (bits - 1))) else value
+
+
+def decode_block_updates(packets) -> list:
+    """Decode Block Update(0x08) and Section Blocks Update(0x52) into {pid,pos,state}."""
+    out = []
+    for pkt in packets:
+        pid, body = pkt[0], pkt[1] if len(pkt) > 1 else b''
+        if pid == 0x08 and len(body) > 8:
+            bx, by, bz = fp.unpack_block_pos(struct.unpack('>q', body[:8])[0])
+            st, _ = fp.read_vi(body, 8)
+            out.append({'pid': 0x08, 'pos': [bx, by, bz], 'state': st})
+        elif pid == 0x52 and len(body) > 9:
+            sec = struct.unpack('>q', body[:8])[0]
+            cnt, off = fp.read_vi(body, 8)
+            sx = _sign_extend_bits((sec >> 42) & 0x3FFFFF, 22)
+            sy = _sign_extend_bits(sec & 0xFFFFF, 20)
+            sz = _sign_extend_bits((sec >> 20) & 0x3FFFFF, 22)
+            for _ in range(min(cnt, 4096)):
+                if off >= len(body):
+                    break
+                v = 0
+                shift = 0
+                while off < len(body) and shift <= 63:
+                    c = body[off]
+                    off += 1
+                    v |= (c & 0x7F) << shift
+                    if not (c & 0x80):
+                        break
+                    shift += 7
+                local = v & 0xFFF
+                out.append({'pid': 0x52,
+                            'pos': [sx * 16 + ((local >> 8) & 15),
+                                    sy * 16 + (local & 15),
+                                    sz * 16 + ((local >> 4) & 15)],
+                            'state': v >> 12})
+    return out
+
+
 def parse_add_entity(body: bytes):
     """Add Entity (0x01): entity id VarInt, UUID 16 bytes, type VarInt, x/y/z doubles."""
     try:
@@ -1265,7 +1305,8 @@ def run_slug(slug: str, args) -> dict:
     # config/cache writes never escape build/heavy-join/<slug>.
     env = {k: v for k, v in os.environ.items()
            if k.upper() in ('SYSTEMROOT', 'PATH', 'JAVA_HOME', 'WINDIR', 'COMSPEC',
-                            'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE')}
+                            'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+                            'MCCHAJIAN_MOBS_DIAG')}
     env.update(ASTRIUM_LITE='1',
                MCCHAJIAN_SHADOW_CLASSES=str(shadow),
                MCCHAJIAN_SHADOW_DIR_INTERMEDIARY=str(inter),
@@ -1289,6 +1330,7 @@ def run_slug(slug: str, args) -> dict:
     data_state = {}
     recipe_state = {}
     place_state = {}
+    entity_state = {}
     result = {
         'probe_version': 'round2',
         'slug': slug,
@@ -2884,15 +2926,26 @@ def run_slug(slug: str, args) -> dict:
                 time.sleep(0.2)
                 st_place = len(bot.packets)
                 bot.use_item_on(0, -60, 0, 1, 101)  # floor (0,-60,0) face UP -> (0,-59,0)
-                time.sleep(0.6)
-                for pkt in bot.packets[st_place:]:
-                    if pkt[0] == 0x08 and len(pkt[1]) > 8:
-                        bx, by, bz = fp.unpack_block_pos(struct.unpack('>q', pkt[1][:8])[0])
-                        bstate, _ = fp.read_vi(pkt[1], 8)
-                        if (bx, by, bz) == (0, -59, 0):
-                            placed = {'x': bx, 'y': by, 'z': bz, 'state': bstate}
-                    if pkt[0] in (0x14, 0x12, 0x6A):
-                        consumed_sync += decode_inventory_sync([pkt])
+                # The server queues Block Update(0x08) on the tick flush (coalesced under
+                # ASTRIUM_LITE), so poll up to 2.5s instead of assuming a fixed 0.6s window.
+                seen_place = st_place
+                place_updates = []
+                place_deadline = time.monotonic() + 2.5
+                while time.monotonic() < place_deadline:
+                    time.sleep(0.1)
+                    new_pkts = bot.packets[seen_place:]
+                    for upd in decode_block_updates(new_pkts):
+                        if upd['pos'] == [0, -59, 0]:
+                            placed = {'x': 0, 'y': -59, 'z': 0, 'state': upd['state'],
+                                      'pid': upd['pid']}
+                            place_updates.append(upd)
+                    for pkt in new_pkts:
+                        if pkt[0] in (0x14, 0x12, 0x6A):
+                            consumed_sync += decode_inventory_sync([pkt])
+                    seen_place = len(bot.packets)
+                    if placed and consumed_sync:
+                        break
+                mb['place_updates'] = place_updates[:8]
             mb['placed'] = placed
             mb['consumed_sync'] = [w for w in consumed_sync if w['mod_id']][:6]
             consumed_ok = any(w['mod_id'] and w['item_id'] == block_item_id
@@ -2911,12 +2964,11 @@ def run_slug(slug: str, args) -> dict:
             broken = {}
             drops = []
             pickup_sync = []
+            for upd in decode_block_updates(bot.packets[st_brk:]):
+                if upd['pos'] == [0, -59, 0]:
+                    broken = {'x': 0, 'y': -59, 'z': 0, 'state': upd['state'],
+                              'pid': upd['pid']}
             for pkt in bot.packets[st_brk:]:
-                if pkt[0] == 0x08 and len(pkt[1]) > 8:
-                    bx, by, bz = fp.unpack_block_pos(struct.unpack('>q', pkt[1][:8])[0])
-                    bstate, _ = fp.read_vi(pkt[1], 8)
-                    if (bx, by, bz) == (0, -59, 0):
-                        broken = {'x': bx, 'y': by, 'z': bz, 'state': bstate}
                 if pkt[0] == 0x01:
                     ae = parse_add_entity(pkt[1])
                     if ae:
@@ -3425,6 +3477,38 @@ def run_slug(slug: str, args) -> dict:
                      and ik_done.get('rejoin_ok'))
         check('server.idle_kick', ik_ok if slug == 'fish-of-thieves' else True, ik_done)
 
+        # 4b-quattuor. Entity persistence: summon a zombie + up to two mod entities at
+        # ground level in loaded chunk (2,2), within 64 blocks of the player so they stay
+        # alive until shutdown (zombie/mod types never spawn naturally -> unambiguous on
+        # restart; wire ids are reallocated from mobs.dat, so match by type + position).
+        ep = {'attempted': True}
+        peers = []
+        persist_specs = [('minecraft:zombie', 38, 38)]
+        for i, ent in enumerate(((TARGETS.get(slug) or {}).get('entities') or [])[:2]):
+            persist_specs.append((ent, 41 + i * 3, 40 + i * 2))
+        for ent, sx, sz in persist_specs:
+            st_e = len(bot.packets)
+            r_e = run_cmd(bot, '/summon %s %d -59 %d' % (ent, sx, sz), 'Summoned new',
+                          timeout=6.0)
+            m_e = re.search(r'network entity id (\d+)', r_e['reply'])
+            nid = int(m_e.group(1)) if m_e else None
+            ae = wait_summon_add_entity(bot, st_e, nid, timeout=2.5)
+            peers.append({'entity': ent, 'network_id': nid,
+                          'net_type': ae['type'] if ae else None,
+                          'x': sx, 'y': -59, 'z': sz,
+                          'summoned': 'Summoned new' in r_e['reply'],
+                          'reply': r_e['reply'][:140], 'add': ae})
+            time.sleep(0.25)
+        ep['peers'] = peers
+        ep['checks'] = {
+            'summoned': all(p['summoned'] for p in peers),
+            'add_entity_types': all(p['net_type'] is not None for p in peers),
+        }
+        entity_state.update({'peers': peers})
+        result['evidence']['server_entity_summon'] = ep
+        check('server.entity_persist_summon',
+              ep['checks']['summoned'] and ep['checks']['add_entity_types'], ep)
+
         # ---- 5. clean shutdown via /stop (OP), fall back to job kill ----
         stop_reply = None
         if bot is not None and bot.state == 'play' and not bot.kicked:
@@ -3546,6 +3630,43 @@ def run_slug(slug: str, args) -> dict:
                             'take_0x49_ids': rr_ids,
                             'take_id_ok': rr_ids == [771],
                         }
+                    # Entity persistence: zombies + mod entities summoned before shutdown
+                    # must be restored from <world>/mobs.dat and replayed as Add Entity(0x01).
+                    if entity_state.get('peers'):
+                        persist_peers = entity_state['peers']
+                        deadline_e = time.monotonic() + 5.0
+                        adds = []
+                        matched = []
+                        while time.monotonic() < deadline_e:
+                            adds = [a for a in (parse_add_entity(p[1])
+                                                for p in bot3.packets
+                                                if p[0] == PID_PLAY_ADD_ENTITY) if a]
+                            matched = []
+                            for m in persist_peers:
+                                nt = m.get('net_type')
+                                hit = None
+                                if nt is not None:
+                                    for a in adds:
+                                        if (a['type'] == nt
+                                                and abs(a['x'] - m['x']) <= 8.0
+                                                and abs(a['z'] - m['z']) <= 8.0
+                                                and abs(a['y'] - m['y']) <= 6.0):
+                                            hit = a
+                                            break
+                                matched.append({'entity': m['entity'], 'net_type': nt,
+                                                'spawn': [m['x'], m['y'], m['z']],
+                                                'hit': hit})
+                            if matched and all(x['hit'] is not None for x in matched):
+                                break
+                            time.sleep(0.1)
+                        restart['entities'] = {
+                            'peers': [{'entity': m['entity'], 'net_type': m['net_type'],
+                                       'spawn': [m['x'], m['y'], m['z']]} for m in persist_peers],
+                            'add_entities_total': len(adds),
+                            'add_types': sorted({a['type'] for a in adds}),
+                            'matched': matched,
+                            'all_ok': bool(matched) and all(x['hit'] is not None for x in matched),
+                        }
                     # /place persistence: a template-placed rotated stair survives restart.
                     if place_state.get('persisted_pos'):
                         px, py, pz, ptok = place_state['persisted_pos']
@@ -3625,6 +3746,10 @@ def run_slug(slug: str, args) -> dict:
             check('server.place_persist',
                   bool(rpl and rpl.get('persisted')),
                   rpl if rpl else {'error': 'restart joined but no place check'})
+            re_ = restart.get('entities')
+            check('server.entity_persist',
+                  bool(re_ and re_.get('all_ok')),
+                  re_ if re_ else {'error': 'restart joined but no entity check'})
         else:
             check('server.fillbiome_persist', True,
                   {'note': 'restart not attempted for this target'})
@@ -3633,6 +3758,8 @@ def run_slug(slug: str, args) -> dict:
             check('server.recipe_persist', True,
                   {'note': 'restart not attempted for this target'})
             check('server.place_persist', True,
+                  {'note': 'restart not attempted for this target'})
+            check('server.entity_persist', True,
                   {'note': 'restart not attempted for this target'})
     except Exception as exc:  # noqa: BLE001
         result['error'] = repr(exc)

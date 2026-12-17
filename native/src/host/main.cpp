@@ -1401,6 +1401,25 @@ int run_legacy_world(const Options& opt, const mc_serverprops& props) {
 
 } // namespace
 
+// 第 35 轮：mobs.dat 世界根目录 —— 由 region 目录（<world>/region）取父目录；
+// 来源优先级：已挂载 store 的源目录 -> --store-attach -> --load-world -> --region-write-dir。
+static std::string mobs_world_dir_for(const Options& opt, const mc_chunk_store* store) {
+    std::string region;
+    if (store != nullptr) {
+        const char* src = mc_store_source_dir(store);
+        if (src != nullptr && src[0] != '\0') region = src;
+    }
+    if (region.empty()) region = opt.store_attach;
+    if (region.empty()) region = opt.load_world;
+    if (region.empty()) region = opt.region_write_dir;
+    while (region.size() > 1u && (region.back() == '/' || region.back() == '\\')) {
+        region.pop_back();
+    }
+    const std::size_t slash = region.find_last_of("/\\");
+    if (slash == std::string::npos) return std::string();
+    return region.substr(0, slash);
+}
+
 int main(int argc, char** argv) {
 
     // ---- 品牌横幅（第 17 轮：项目正式命名为 AstriumCore）--------------------
@@ -2640,6 +2659,22 @@ int main(int argc, char** argv) {
         }
         // 生物子系统：初始化（清空状态；/summon 与 tick 线程安全）。探针默认关闭。
         mc_mobs_init(mc_store_current());
+        // 生物持久化（第 35 轮）：从 <world>/mobs.dat 恢复上次会话存活生物（原版 + 运行时模组
+        // 类型；模组已在 Bootstrap.start 注册类型，先 init 再 load）。恢复的 mob 由
+        // mob_net_tick 在玩家进服后以 Add Entity 同步；mobs_probe 在恢复之后独立运行（临时场景）。
+        if (mc_store_current() != nullptr) {
+            const std::string mobs_dir = mobs_world_dir_for(opt, mc_store_current());
+            if (!mobs_dir.empty()) {
+                const int restored = mc_mobs_load(mobs_dir.c_str());
+                if (restored > 0) {
+                    std::printf("[mobs] 从存档恢复 %d 只生物 <- %s/mobs.dat\n", restored,
+                                mobs_dir.c_str());
+                } else if (restored < 0) {
+                    std::fprintf(stderr, "[mobs] mobs.dat 损坏/不可读（忽略，按空生物表启动）: %s/mobs.dat\n",
+                                 mobs_dir.c_str());
+                }
+            }
+        }
         if (host_env_on("MCCHAJIAN_MOBS_PROBE")) {
             (void)mc_mobs_probe_run(mc_store_current());
         }
@@ -3061,6 +3096,23 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[worldsave] region 写回失败 rc=%d dirty=%llu: %s\n",
                              ws_rc, static_cast<unsigned long long>(dirty_chunks),
                              ws_stats.error);
+            }
+        }
+    }
+    // 生物持久化（第 35 轮）：先写 mobs.dat（在 mc_mobs_shutdown 释放实体池槽之前；worldsave
+    // 之后同一收尾阶段）。空表也写文件以清掉旧存档。
+    {
+        const mc_chunk_store* mobs_store =
+            attached_store != nullptr ? attached_store : mc_store_current();
+        const std::string mobs_dir = mobs_world_dir_for(opt, mobs_store);
+        if (!mobs_dir.empty()) {
+            const int saved = mc_mobs_save(mobs_dir.c_str());
+            if (saved >= 0) {
+                std::printf("[mobs] 已写回 %d 只生物 -> %s/mobs.dat\n", saved,
+                            mobs_dir.c_str());
+            } else {
+                std::fprintf(stderr, "[mobs] mobs.dat 写回失败 -> %s/mobs.dat\n",
+                             mobs_dir.c_str());
             }
         }
     }
