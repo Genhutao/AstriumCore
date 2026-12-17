@@ -91,6 +91,10 @@ public final class BuiltinCommandRegistry {
             new JfrCommand(),
             new PerfCommand(),
             new TimingsCommand(),
+            // ---- 第八批：数据包函数（真实执行器：/function 加载执行 / /return 返回值 / /schedule 定时）----
+            new FunctionCommand(),
+            new ReturnCommand(),
+            new ScheduleCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -210,10 +214,6 @@ public final class BuiltinCommandRegistry {
                 return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
             case "fillbiome":
                 return "缺群系写回通道（第四轮复核）：McWorld.setBiome 三个重载均 UOE；native 只提供 mc_attrs_biome() 只读查询，没有改区块 biome 调色板并写回 region 的路径，故不伪造 /fillbiome";
-            case "function":
-            case "schedule":
-            case "return":
-                return "数据包函数/命令调度未实现：无 datapack function 加载/执行上下文（McScheduler 只服务插件任务，不能解析/执行 function 宏与命令队列），不伪造定时执行";
             case "attribute":
                 return "缺属性系统：本运行时无属性修饰符注册表（attribute 修饰符/基础值数据源），不伪造属性变更";
             case "data":

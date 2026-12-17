@@ -175,6 +175,21 @@ public final class ModLoader {
 
     // ------------------------------------------------------------------ 配置解析
 
+    /**
+     * 已发现模组的 jar 路径快照（只读；数据包函数/标签按需扫 jar 条目用）。
+     *
+     * <p>只返回带真实 jar 路径的元数据（{@link ModMetadata#jar}）；不触发加载、不修改状态。
+     */
+    public static java.util.List<java.nio.file.Path> loadedJarPaths() {
+        final java.util.List<java.nio.file.Path> out = new java.util.ArrayList<java.nio.file.Path>();
+        for (final ModMetadata meta : new java.util.ArrayList<ModMetadata>(ALL_MODS)) {
+            if (meta != null && meta.jar != null) {
+                out.add(meta.jar);
+            }
+        }
+        return out;
+    }
+
     /** 模组目录：系统属性优先，其次环境变量；都没有返回 null（= 未启用）。 */
     public static File resolveModsDir() {
         final String prop = System.getProperty(PROP_MODS_DIR);

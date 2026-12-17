@@ -40,7 +40,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（67 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（70 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -70,10 +70,11 @@ public final class CommandExecutionSelfTest {
      * （bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item）
      * + 第五批 2（playsound 真实 0x73 音效包 / ride 真实 0x69 乘客侧车）
      * + 第六批 2（stopsound 真实 0x75 停止音效包 / particle 真实 0x2E 粒子包）
-     * + 第七批 3（/jfr 真实 JFR 录制 / /perf 性能会话 / /timings tick 墙钟统计）。
+     * + 第七批 3（/jfr 真实 JFR 录制 / /perf 性能会话 / /timings tick 墙钟统计）
+     * + 第八批 3（/function 数据包函数执行 / /return 返回值 / /schedule 定时函数）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 67;
+    private static final int EXPECTED_IMPLEMENTED = 70;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -1199,6 +1200,169 @@ public final class CommandExecutionSelfTest {
             }
         }
 
+        // ---------------- 13c 数据包函数：/function /return /schedule + load/tick 标签 ----------------
+        final Path fnRoot;
+        try {
+            fnRoot = Files.createTempDirectory("mcchajian-fn-selftest");
+        } catch (final java.io.IOException ex) {
+            throw new IllegalStateException("cannot create function selftest temp dir", ex);
+        }
+        final String oldDatapacks = System.getProperty("mcchajian.datapacks.dir");
+        System.setProperty("mcchajian.datapacks.dir", fnRoot.toString());
+        CommandFunctions.resetForTest();
+        try {
+          try {
+            final Path pack = fnRoot.resolve("pack");
+            writeText(pack.resolve("data/r19test/function/hello.mcfunction"),
+                    "say r19test-hello\nsetblock 15 100 12 stone\n");
+            writeText(pack.resolve("data/r19test/function/returner.mcfunction"),
+                    "say r19test-before-return\nreturn 7\nsay r19test-after-return\n");
+            writeText(pack.resolve("data/r19test/function/nested.mcfunction"),
+                    "say r19test-nested-outer\nfunction r19test:hello\nsay r19test-nested-after\n");
+            writeText(pack.resolve("data/r19test/function/failer.mcfunction"), "return fail\n");
+            writeText(pack.resolve("data/r19test/function/chainer.mcfunction"),
+                    "return run function r19test:returner\n");
+            writeText(pack.resolve("data/r19test/function/macro.mcfunction"),
+                    "$say unsupported\n");
+            writeText(pack.resolve("data/r19test/function/scheduled.mcfunction"),
+                    "say r19test-scheduled-ran\n");
+            writeText(pack.resolve("data/r19test/function/on_load.mcfunction"),
+                    "say r19test-load-ran\n");
+            writeText(pack.resolve("data/r19test/function/on_tick.mcfunction"),
+                    "say r19test-tick-ran\n");
+            writeText(pack.resolve("data/minecraft/tags/function/load.json"),
+                    "{\"values\":[\"r19test:on_load\"]}\n");
+            writeText(pack.resolve("data/minecraft/tags/function/tick.json"),
+                    "{\"values\":[\"r19test:on_tick\"]}\n");
+
+            // /function：真实读取数据包并逐行分发；命令计数含嵌套子树。
+            clear(allowed);
+            dispatch(allowed, "/function r19test:hello");
+            check("function.hello executed (2 commands, 0 nested)",
+                    allowed.last() != null && allowed.last().equals(
+                            "Executed function r19test:hello (2 commands, 0 nested function calls)"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/function r19test:returner");
+            check("function.return stops after return 7 (2 commands, returned 7)",
+                    allowed.last() != null && allowed.last().equals(
+                            "Function r19test:returner returned 7 (2 commands, 0 nested function calls)"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/function r19test:nested");
+            check("function.nested counts child subtree (5 commands, 1 nested call)",
+                    allowed.last() != null && allowed.last().equals(
+                            "Executed function r19test:nested (5 commands, 1 nested function calls)"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/function r19test:failer");
+            check("function.return fail reported (1 command, returned fail)",
+                    allowed.last() != null && allowed.last().equals(
+                            "Function r19test:failer returned fail (1 commands, 0 nested function calls)"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/function r19test:chainer");
+            check("function.return run function passes child value through (3 commands, 1 nested)",
+                    allowed.last() != null && allowed.last().equals(
+                            "Function r19test:chainer returned 7 (3 commands, 1 nested function calls)"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "function.unknown explicit",
+                    "/function r19test:nope", "Unknown function: r19test:nope");
+            expectContains(allowed, "function.macro rejected explicitly",
+                    "/function r19test:macro", "macro arguments are not supported");
+            expectContains(allowed, "function.args rejected explicitly",
+                    "/function r19test:hello extra", "Function arguments are not supported");
+            expectContains(allowed, "return.outside function explicit",
+                    "/return 5", "You can only use /return inside a function.");
+            clear(allowed);
+            dispatch(allowed, "/return");
+            check("return.usage outside function",
+                    allowed.last() != null && allowed.last().contains("Usage: /return"),
+                    String.valueOf(allowed.last()));
+
+            // #minecraft:load（首个 tick 一次）与 #minecraft:tick（每 tick）。
+            CommandFunctions.resetForTest();
+            CommandFunctions.onTick(0L);
+            check("function.load tag ran once at first tick",
+                    CommandFunctions.loadTagRunCount() == 1,
+                    "load=" + CommandFunctions.loadTagRunCount());
+            check("function.tick tag ran at tick 0",
+                    CommandFunctions.tickTagRunCount() == 1,
+                    "tick=" + CommandFunctions.tickTagRunCount());
+            CommandFunctions.onTick(1L);
+            check("function.load tag not rerun; tick tag ran again",
+                    CommandFunctions.loadTagRunCount() == 1
+                            && CommandFunctions.tickTagRunCount() == 2,
+                    "load=" + CommandFunctions.loadTagRunCount()
+                            + " tick=" + CommandFunctions.tickTagRunCount());
+
+            // /schedule：真实登记 + onTick 到期执行 + clear。
+            CommandFunctions.resetForTest();
+            clear(allowed);
+            dispatch(allowed, "/schedule function r19test:scheduled 5t");
+            check("schedule.function acknowledged (5t at tick 5)",
+                    allowed.last() != null && allowed.last().contains(
+                            "Scheduled function r19test:scheduled to run in 5 ticks (replace; at tick 5)"),
+                    String.valueOf(allowed.last()));
+            check("schedule.pending==1", CommandFunctions.pendingCount() == 1,
+                    "pending=" + CommandFunctions.pendingCount());
+            CommandFunctions.onTick(4L);
+            check("schedule.not due at tick 4",
+                    CommandFunctions.pendingCount() == 1
+                            && CommandFunctions.lastScheduledRuns() == 0,
+                    "pending=" + CommandFunctions.pendingCount()
+                            + " runs=" + CommandFunctions.lastScheduledRuns());
+            CommandFunctions.onTick(5L);
+            check("schedule.fired at tick 5 (pending 0, runs 1)",
+                    CommandFunctions.pendingCount() == 0
+                            && CommandFunctions.lastScheduledRuns() == 1,
+                    "pending=" + CommandFunctions.pendingCount()
+                            + " runs=" + CommandFunctions.lastScheduledRuns());
+            expectContains(allowed, "schedule.unknown function explicit",
+                    "/schedule function r19test:nope 5t", "Unknown function: r19test:nope");
+            expectContains(allowed, "schedule.invalid time explicit",
+                    "/schedule function r19test:scheduled soon", "Invalid time: soon");
+            expectContains(allowed, "schedule.invalid mode explicit",
+                    "/schedule function r19test:scheduled 5t merge",
+                    "Invalid schedule mode: merge");
+            clear(allowed);
+            dispatch(allowed, "/schedule clear r19test:scheduled");
+            check("schedule.clear when none explicit",
+                    allowed.last() != null && allowed.last().contains(
+                            "No scheduled function for r19test:scheduled"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/schedule function r19test:scheduled 40t");
+            clear(allowed);
+            dispatch(allowed, "/schedule clear r19test:scheduled");
+            check("schedule.clear removes pending entry",
+                    allowed.last() != null && allowed.last().contains(
+                            "Cleared 1 scheduled function(s) for r19test:scheduled")
+                            && CommandFunctions.pendingCount() == 0,
+                    "reply=" + allowed.last() + " pending=" + CommandFunctions.pendingCount());
+          } catch (final java.io.IOException ioEx) {
+            check("function.io-exception", false, String.valueOf(ioEx));
+          }
+        } finally {
+            CommandFunctions.resetForTest();
+            if (oldDatapacks == null) {
+                System.clearProperty("mcchajian.datapacks.dir");
+            } else {
+                System.setProperty("mcchajian.datapacks.dir", oldDatapacks);
+            }
+            try (java.util.stream.Stream<Path> walk = Files.walk(fnRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (final java.io.IOException ignored) {
+                        // 清理尽力而为。
+                    }
+                });
+            } catch (final java.io.IOException ignored) {
+                // 同上。
+            }
+        }
+
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);
         final boolean said = CommandRegistry.dispatch(allowed, "/say selftest-broadcast");
@@ -1230,6 +1394,15 @@ public final class CommandExecutionSelfTest {
     }
 
     // ------------------------------------------------------------ 工具
+
+    /** 自测辅助：写一个 UTF-8 文本文件（自动建父目录）。 */
+    private static void writeText(final Path file, final String content) throws java.io.IOException {
+        final Path parent = file.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Files.writeString(file, content, java.nio.charset.StandardCharsets.UTF_8);
+    }
 
     /** 一个丢弃消息的 sender（性能基准用：不分配、不打印）。 */
     private static CommandSender sinkSender(final Server server) {

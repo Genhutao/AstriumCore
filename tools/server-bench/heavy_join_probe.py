@@ -656,6 +656,28 @@ def resolve_world(explicit: str | None):
                      % ', '.join(str(c) for c in cands))
 
 
+def write_probe_function_pack(world: Path) -> None:
+    """Stage a real datapack (world/datapacks/r19probe) for /function /return /schedule tests."""
+    pack = world / 'datapacks' / 'r19probe' / 'data'
+
+    def put(rel: str, text: str) -> None:
+        file = pack / rel
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding='utf8', newline='\n')
+
+    put('r19probe/function/hello.mcfunction',
+        'say r19-function-hello\nsetblock 15 100 12 stone\n')
+    put('r19probe/function/returner.mcfunction',
+        'say r19-before-return\nreturn 7\nsay r19-after-return-should-not-run\n')
+    put('r19probe/function/nested.mcfunction',
+        'say r19-nested-outer\nfunction r19probe:hello\nsay r19-nested-after\n')
+    put('r19probe/function/scheduled.mcfunction', 'say r19-scheduled-ran\n')
+    put('r19probe/function/on_load.mcfunction', 'setblock 0 100 0 gold_block\n')
+    put('r19probe/function/on_tick.mcfunction', 'setblock 1 100 0 gold_block\n')
+    put('minecraft/tags/function/load.json', '{"values":["r19probe:on_load"]}\n')
+    put('minecraft/tags/function/tick.json', '{"values":["r19probe:on_tick"]}\n')
+
+
 def stage_world(src: Path, world: Path):
     if world.exists():
         shutil.rmtree(world)
@@ -1090,6 +1112,7 @@ def run_slug(slug: str, args) -> dict:
     world_src = resolve_world(args.world_dir)
     world = out / 'world'
     stage_world(world_src, world)
+    write_probe_function_pack(world)
     print('[heavy-join] mods=%d jars closure=%s deps_cp=%d(+%d) world_src=%s'
           % (len(jars), sorted(rows[k]['mod'] for k in keys), dep_count, extra_count,
              world_src), flush=True)
@@ -1476,6 +1499,80 @@ def run_slug(slug: str, args) -> dict:
         check('server.jfr_recording',
               bool(diag['jfr']['started'] and diag['jfr']['stopped'] and diag_jfr_magic),
               'jfr=%s files=%s' % (diag['jfr'], diag['files']))
+
+        # 4b-ter. datapack functions: /function /return /schedule + #minecraft:load/tick tags.
+        # The probe stages world/datapacks/r19probe before host start (write_probe_function_pack).
+        fn = {}
+        r_hello = run_cmd(bot, '/function r19probe:hello', 'r19-function-hello', timeout=5.0)
+        fn['hello'] = {
+            'reply': r_hello['reply'][:400],
+            'ran_say': 'r19-function-hello' in r_hello['reply'],
+            'ran_setblock': any(bu[:3] == [15, 100, 12] for bu in r_hello['block_updates']),
+            'counts_ok': 'Executed function r19probe:hello (2 commands, 0 nested function calls)'
+                         in r_hello['reply'],
+        }
+        r_ret = run_cmd(bot, '/function r19probe:returner', 'returned 7', timeout=5.0)
+        fn['returner'] = {
+            'reply': r_ret['reply'][:400],
+            'before': 'r19-before-return' in r_ret['reply'],
+            'returned_7': 'returned 7' in r_ret['reply'],
+            'after_skipped': 'r19-after-return-should-not-run' not in r_ret['reply'],
+        }
+        r_nest = run_cmd(bot, '/function r19probe:nested', 'r19-nested-after', timeout=5.0)
+        fn['nested'] = {
+            'reply': r_nest['reply'][:400],
+            'outer': 'r19-nested-outer' in r_nest['reply'],
+            'child': 'r19-function-hello' in r_nest['reply'],
+            'after': 'r19-nested-after' in r_nest['reply'],
+            'counts_ok': 'Executed function r19probe:nested (5 commands, 1 nested function calls)'
+                         in r_nest['reply'],
+        }
+        r_ret_out = run_cmd(bot, '/return 5')
+        fn['return_outside'] = {'reply': r_ret_out['reply'][:240],
+                                'rejected': 'inside a function' in r_ret_out['reply']}
+        r_load = run_cmd(bot, '/execute if block 0 100 0 gold_block run say r19-load-observed',
+                         'r19-load-observed', timeout=5.0)
+        r_tick = run_cmd(bot, '/execute if block 1 100 0 gold_block run say r19-tick-observed',
+                         'r19-tick-observed', timeout=5.0)
+        fn['tags'] = {
+            'load_observed': 'r19-load-observed' in r_load['reply'],
+            'tick_observed': 'r19-tick-observed' in r_tick['reply'],
+            'load_reply': r_load['reply'][:240],
+            'tick_reply': r_tick['reply'][:240],
+        }
+        st_sched = len(bot.packets)
+        r_sched = run_cmd(bot, '/schedule function r19probe:scheduled 6t')
+        time.sleep(0.95)
+        sched_texts = texts_since(bot, st_sched)
+        r_sched2 = run_cmd(bot, '/schedule function r19probe:scheduled 40t')
+        r_clear = run_cmd(bot, '/schedule clear r19probe:scheduled')
+        fn['schedule'] = {
+            'sched_reply': r_sched['reply'][:280],
+            'ran': 'r19-scheduled-ran' in sched_texts,
+            'ran_texts_tail': sched_texts[-200:],
+            'resched_reply': r_sched2['reply'][:200],
+            'clear_reply': r_clear['reply'][:280],
+            'cleared': 'Cleared 1 scheduled function(s)' in r_clear['reply'],
+        }
+        result['evidence']['server_functions'] = fn
+        check('server.function_command',
+              bool(fn['hello']['ran_say'] and fn['hello']['ran_setblock']
+                   and fn['hello']['counts_ok']),
+              fn['hello'])
+        check('server.return_control',
+              bool(fn['returner']['before'] and fn['returner']['returned_7']
+                   and fn['returner']['after_skipped']
+                   and fn['return_outside']['rejected']
+                   and fn['nested']['outer'] and fn['nested']['child']
+                   and fn['nested']['after'] and fn['nested']['counts_ok']),
+              {'returner': fn['returner'], 'nested': fn['nested'],
+               'outside': fn['return_outside']})
+        check('server.schedule_command',
+              bool(fn['schedule']['ran'] and fn['schedule']['cleared']),
+              fn['schedule'])
+        check('server.function_load_tick_tags',
+              bool(fn['tags']['load_observed'] and fn['tags']['tick_observed']),
+              fn['tags'])
 
         # 4c. mod blocks: /setblock <modid>:<name>  (tri-state: usable / java_only / unknown)
         mod_blocks = []

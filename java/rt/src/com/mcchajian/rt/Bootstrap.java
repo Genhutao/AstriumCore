@@ -1139,6 +1139,8 @@ public final class Bootstrap {
         // 读 + 循环 0 次，零反射、零事件对象构造（满足"不要每 tick 全量遍历"）。
         com.mcchajian.rt.mod.FabricEventHooks.onTickStart(tick);
         com.mcchajian.rt.scheduler.McScheduler.instance().tick(tick);
+        // 数据包函数：/schedule 到期执行 + #minecraft:load（首个 tick 一次）/ #minecraft:tick。
+        com.mcchajian.rt.command.CommandFunctions.onTick(tick);
 
         // Forge：ServerTickEvent.START（每 tick 一次；无 TickEvent 订阅者时门面内部
         // 类型级检查直接返回，零事件对象构造 —— 满足"不要每 tick 无条件 post"）。
@@ -1288,6 +1290,7 @@ public final class Bootstrap {
         // 5s → 超时才 shutdownNow）。默认运行（从未用过调度器）时只清空空队列、不建线程。
         // 关闭路径：回收仍在运行的 JFR 录制（未落盘的录制丢弃；已落盘文件保留）。
         com.mcchajian.rt.command.JfrRecordings.stopAll();
+        com.mcchajian.rt.command.CommandFunctions.shutdown();
         com.mcchajian.rt.scheduler.McScheduler.instance().shutdown();
         if (!summaryPrinted) {
             printSummary();
