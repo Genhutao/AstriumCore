@@ -702,6 +702,12 @@ public final class InventoryBridge {
             if (stack == null || stack.isEmpty()) {
                 return 0;
             }
+            if (stack.isModItem()) {
+                // 模组方块物品：主手可放置的 state 来自运行时方块表（镜像时记录的 default state；
+                // 模组方块目前无属性，统一 default state）。
+                return com.mcchajian.rt.mixin.RealShadowRuntime
+                        .runtimeBlockDefaultState(stack.getModItemId());
+            }
             final Material type = stack.getType();
             if (type == null || type == Material.AIR) {
                 return 0;
@@ -733,6 +739,10 @@ public final class InventoryBridge {
             if (stack == null || stack.isEmpty()) {
                 return -1;
             }
+            if (stack.isModItem()) {
+                return com.mcchajian.rt.mixin.RealShadowRuntime
+                        .runtimeBlockIndex(stack.getModItemId());
+            }
             final Material type = stack.getType();
             if (type == null || type == Material.AIR || !BlockRegistry.hasTable()) {
                 return -1;
@@ -762,6 +772,13 @@ public final class InventoryBridge {
             final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
             if (stack == null || stack.isEmpty()) {
                 return "slot=" + held + " empty(空手)";
+            }
+            if (stack.isModItem()) {
+                final int state = com.mcchajian.rt.mixin.RealShadowRuntime
+                        .runtimeBlockDefaultState(stack.getModItemId());
+                return "slot=" + held + " mod:" + stack.getModItemId() + " x"
+                        + stack.getAmount() + (state > 0 ? " state=" + state
+                                : " non-block(不可放置)");
             }
             final Material type = stack.getType();
             final String base = "slot=" + held + " " + type + " x" + stack.getAmount();
@@ -952,13 +969,42 @@ public final class InventoryBridge {
         if (inventory == null) {
             return 0L;
         }
-        if (!BlockRegistry.hasTable() || !BlockRegistry.hasDefaultTable()) {
-            return 0L;
-        }
         synchronized (inventory) {
             final int held = inventory.getHeldItemSlot();
             final ItemStack stack = inventory.internalItem(held);
             if (stack == null || stack.isEmpty()) {
+                return 0L;
+            }
+            if (stack.isModItem()) {
+                // 模组方块物品：default state 来自运行时方块表（无属性；不适用原版放置规则表）。
+                // 语义与下方原版路径一致：未镜像的模组物品/非法 state -> 0（不扣物品）；
+                // 成功则扣 1（创造 instabuild 不扣）并打包 state/remaining/slot/itemId。
+                final String modId = stack.getModItemId();
+                final int modState = com.mcchajian.rt.mixin.RealShadowRuntime
+                        .runtimeBlockDefaultState(modId);
+                if (modState <= 0 || modState > 0xFFFF) {
+                    return 0L;
+                }
+                final int modItemId = stack.getModItemRuntimeId() > 0
+                        ? stack.getModItemRuntimeId() : ModItemRegistry.runtimeIdFor(modId);
+                final int modLeft;
+                if (instabuild) {
+                    modLeft = stack.getAmount();
+                } else {
+                    final int consumed = inventory.consumeMainHand(1);
+                    if (consumed < 0) {
+                        return 0L;
+                    }
+                    modLeft = consumed;
+                }
+                final int packedRemaining = Math.min(modLeft, PLACE_REMAINING_MASK);
+                final int packedItemId = (modItemId < 0) ? PLACE_ITEM_ID_UNKNOWN : modItemId;
+                return ((long) modState & 0xFFFFL)
+                        | (((long) packedRemaining & PLACE_REMAINING_MASK) << PLACE_REMAINING_SHIFT)
+                        | (((long) held & PLACE_SLOT_MASK) << PLACE_SLOT_SHIFT)
+                        | (((long) packedItemId & PLACE_ITEM_ID_MASK) << PLACE_ITEM_ID_SHIFT);
+            }
+            if (!BlockRegistry.hasTable() || !BlockRegistry.hasDefaultTable()) {
                 return 0L;
             }
             final Material type = stack.getType();
@@ -1095,6 +1141,28 @@ public final class InventoryBridge {
         final PlayerInventoryImpl inventory = inventoryOf(entityId);
         if (inventory == null || slot < 0 || slot >= InventoryLayout.SIZE) {
             return 0;
+        }
+        final String modId = com.mcchajian.rt.mixin.RealShadowRuntime.runtimeBlockIdOfState(state);
+        if (modId != null) {
+            // 模组方块放置失败退还：按运行时 item id 重建模组物品栈（精确逆操作）。
+            final int runtimeId = ModItemRegistry.runtimeIdFor(modId);
+            if (runtimeId <= 0) {
+                return 0;
+            }
+            synchronized (inventory) {
+                final ItemStack existing = inventory.internalItem(slot);
+                if (existing == null || existing.isEmpty()) {
+                    inventory.setInternalItem(slot, ItemStack.modItem(modId, runtimeId, 1));
+                    return 1;
+                }
+                if (existing.isModItem() && modId.equals(existing.getModItemId())) {
+                    existing.setAmount(existing.getAmount() + 1);
+                    return 1;
+                }
+                final HashMap<Integer, ItemStack> leftover =
+                        inventory.addItem(ItemStack.modItem(modId, runtimeId, 1));
+                return leftover.isEmpty() ? 1 : 0;
+            }
         }
         if (!BlockRegistry.hasTable()) {
             return 0;
@@ -1487,6 +1555,29 @@ public final class InventoryBridge {
         if (amount <= 0) {
             return 0L;
         }
+        final String modBlockId = com.mcchajian.rt.mixin.RealShadowRuntime
+                .runtimeBlockIdOfState(blockState);
+        if (modBlockId != null) {
+            // 模组方块破坏产物：按运行时 item id 构造模组物品栈放入背包（与掉落物实体同源）。
+            final int runtimeId = ModItemRegistry.runtimeIdFor(modBlockId);
+            if (runtimeId <= 0) {
+                return -1L;
+            }
+            final long packed;
+            synchronized (inventory) {
+                packed = inventory.addItemReportSlot(ItemStack.modItem(modBlockId, runtimeId, amount));
+            }
+            final int added = (int) (packed & 0xFFFFL);
+            final int slot = (int) ((packed >>> 16) & 0x3FL);
+            if (added < amount) {
+                System.out.println("[inventory] 背包已满: 破块掉落 mod:" + modBlockId + " x"
+                        + (amount - added) + " 未能放入");
+            }
+            return packed;
+        }
+        if (!BlockRegistry.hasTable()) {
+            return -1L;
+        }
         final Material material = BlockRegistry.materialOfState(blockState);
         if (material == null || material == Material.AIR) {
             return -1L;
@@ -1506,6 +1597,11 @@ public final class InventoryBridge {
 
     /** state → 方块名（掉落日志用）；注册表未挂载/越界返回 {@code ""}。 */
     public static String materialNameOfState(final int blockState) {
+        final String modBlockId = com.mcchajian.rt.mixin.RealShadowRuntime
+                .runtimeBlockIdOfState(blockState);
+        if (modBlockId != null) {
+            return modBlockId;
+        }
         if (!BlockRegistry.hasTable()) {
             return "";
         }
@@ -1522,6 +1618,11 @@ public final class InventoryBridge {
      *         （调用方据此**不生成**掉落物，绝不编造 item id）
      */
     public static int networkItemIdOfState(final int blockState) {
+        final String modBlockId = com.mcchajian.rt.mixin.RealShadowRuntime
+                .runtimeBlockIdOfState(blockState);
+        if (modBlockId != null) {
+            return ModItemRegistry.runtimeIdFor(modBlockId);
+        }
         if (!BlockRegistry.hasTable()) {
             return -1;
         }

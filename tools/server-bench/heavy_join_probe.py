@@ -196,6 +196,7 @@ TARGETS = {
         'archive': 'BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar',
         'blocks': ['fishofthieves:banana_leaves', 'fishofthieves:banana_shoots'],
         'items': ['fishofthieves:banana', 'fishofthieves:coconut'],
+        'hand_blocks': ['fishofthieves:coconut_door'],
         'entities': ['fishofthieves:pondie', 'fishofthieves:devilfish'],
         'commands': [],
         'command_expect': {},
@@ -1718,6 +1719,106 @@ def run_slug(slug: str, args) -> dict:
                                          else ('java_only_registered' if r['java_only']
                                                else classify_command(r['reply']))))
             mod_entities.append(r)
+
+        # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
+        # survival right-click (Use Item On) places the runtime block & consumes 1 item ->
+        # survival START/STOP destroy -> item drop/pickup restores the count in the wire sync.
+        hand_blocks = tgt.get('hand_blocks') or [
+            b for b in tgt['blocks'] if b in tgt['items']]
+        mb = {'applicable': bool(hand_blocks)}
+        hand_ok = False
+        break_ok = False
+        if hand_blocks:
+            block_id = hand_blocks[0]
+            r_gm = run_cmd(bot, '/gamemode survival')
+            mb['gamemode'] = r_gm['reply'][:180]
+            st_give = len(bot.packets)
+            r_give = run_cmd(bot, '/give %s %s 3' % (BOT_NAME, block_id), 'Gave 3')
+            mb['give'] = r_give['reply'][:220]
+            give_wire = decode_inventory_sync(bot.packets[st_give:])
+            give_hits = [w for w in give_wire if w['mod_id']]
+            mb['give_wire'] = give_hits[:4]
+            hotbar_slot = None
+            block_item_id = None
+            give_count = 3
+            if give_hits:
+                block_item_id = give_hits[0]['item_id']
+                give_count = give_hits[0]['count']
+                w0 = give_hits[0]
+                # 0x14 slot is the InventoryMenu slot (36..44 = hotbar 0..8); 0x6A is local.
+                hotbar_slot = (w0['slot'] - 36) if w0['pid'] == 0x14 else w0['slot']
+            mb['hotbar_slot'] = hotbar_slot
+            mb['block_item_id'] = block_item_id
+            mb['give_count'] = give_count
+            placed = {}
+            consumed_sync = []
+            if hotbar_slot is not None and 0 <= hotbar_slot <= 8:
+                bot.send(0x34, struct.pack('>h', hotbar_slot))
+                time.sleep(0.2)
+                st_place = len(bot.packets)
+                bot.use_item_on(0, -60, 0, 1, 101)  # floor (0,-60,0) face UP -> (0,-59,0)
+                time.sleep(0.6)
+                for pkt in bot.packets[st_place:]:
+                    if pkt[0] == 0x08 and len(pkt[1]) > 8:
+                        bx, by, bz = fp.unpack_block_pos(struct.unpack('>q', pkt[1][:8])[0])
+                        bstate, _ = fp.read_vi(pkt[1], 8)
+                        if (bx, by, bz) == (0, -59, 0):
+                            placed = {'x': bx, 'y': by, 'z': bz, 'state': bstate}
+                    if pkt[0] in (0x14, 0x12, 0x6A):
+                        consumed_sync += decode_inventory_sync([pkt])
+            mb['placed'] = placed
+            mb['consumed_sync'] = [w for w in consumed_sync if w['mod_id']][:6]
+            consumed_ok = any(w['mod_id'] and w['item_id'] == block_item_id
+                              and w['count'] == give_count - 1 for w in consumed_sync)
+            obs = run_cmd(bot, '/execute if block 0 -59 0 %s run say r21-hand-placed' % block_id,
+                          'r21-hand-placed', timeout=5.0)
+            mb['observe_placed'] = obs['reply'][:260]
+            hand_ok = bool(placed.get('state', 0) > 0 and 'r21-hand-placed' in obs['reply']
+                           and consumed_ok)
+            # Break in survival (START + STOP); drop may be picked up in the same tick.
+            st_brk = len(bot.packets)
+            bot.player_action(0, 0, -59, 0, 1, 102)
+            time.sleep(0.15)
+            bot.player_action(2, 0, -59, 0, 1, 103)
+            time.sleep(1.9)
+            broken = {}
+            drops = []
+            pickup_sync = []
+            for pkt in bot.packets[st_brk:]:
+                if pkt[0] == 0x08 and len(pkt[1]) > 8:
+                    bx, by, bz = fp.unpack_block_pos(struct.unpack('>q', pkt[1][:8])[0])
+                    bstate, _ = fp.read_vi(pkt[1], 8)
+                    if (bx, by, bz) == (0, -59, 0):
+                        broken = {'x': bx, 'y': by, 'z': bz, 'state': bstate}
+                if pkt[0] == 0x01:
+                    ae = parse_add_entity(pkt[1])
+                    if ae:
+                        drops.append(ae)
+                if pkt[0] in (0x14, 0x12, 0x6A):
+                    pickup_sync += decode_inventory_sync([pkt])
+            broken_obs = run_cmd(bot, '/execute if block 0 -59 0 minecraft:air run say r21-broken-air',
+                                 'r21-broken-air', timeout=5.0)
+            mb['broken'] = broken
+            mb['broken_observe'] = broken_obs['reply'][:240]
+            mb['dropped_entities'] = drops[:6]
+            mb['pickup_sync'] = [w for w in pickup_sync if w['mod_id']][:8]
+            picked_ok = any(w['mod_id'] and w['item_id'] == block_item_id
+                            and w['count'] == give_count for w in pickup_sync)
+            break_ok = bool(broken.get('state', -1) == 0
+                            and 'r21-broken-air' in broken_obs['reply'] and picked_ok)
+            r_gm2 = run_cmd(bot, '/gamemode creative')
+            mb['gamemode_restore'] = r_gm2['reply'][:180]
+        result['evidence']['mod_block_hand_loop'] = mb
+        check('server.mod_block_hand_placement',
+              hand_ok if hand_blocks else True,
+              {k: mb.get(k) for k in ('hotbar_slot', 'block_item_id', 'placed',
+                                      'consumed_sync', 'observe_placed', 'give',
+                                      'hotbar_slot', 'give_wire')})
+        check('server.mod_block_break_drop_pickup',
+              break_ok if hand_blocks else True,
+              {k: mb.get(k) for k in ('broken', 'broken_observe', 'dropped_entities',
+                                      'pickup_sync')})
+
         # 4f. mod commands (real command bridge: tree/help + execute)
         mod_commands = []
         cmd_expect = tgt.get('command_expect', {})
@@ -1799,6 +1900,15 @@ def run_slug(slug: str, args) -> dict:
                             if it.get('wire_ok')}
             reconnect_info['attempted'] = True
             # Disconnect: native writes the playerdata .dat on leave.
+            # Pre-disconnect inventory counts (a later round may have changed stack counts, e.g.
+            # the mod-block hand loop gives +3 and picks the dropped item back up).
+            pre_counts = {}
+            for pkt in bot.packets:
+                if pkt[0] == 0x12:
+                    for w in decode_inventory_sync([pkt]):
+                        if w['mod_id'] and w['count'] > 0:
+                            pre_counts[w['item_id']] = w['count']
+            reconnect_info['pre_counts'] = pre_counts
             saves_before = read_log(host_log).count('save uuid')
             try:
                 bot.close()
@@ -1910,7 +2020,8 @@ def run_slug(slug: str, args) -> dict:
                 matched = {}
                 for mid, give_id in expected_ids.items():
                     hit = reloaded.get(give_id) if give_id is not None else None
-                    matched[mid] = bool(hit and hit['count'] == 1)
+                    want = pre_counts.get(give_id, 1) if give_id is not None else 1
+                    matched[mid] = bool(hit and hit['count'] == want)
                 reconnect_info['reload_matched'] = matched
                 reconnect_info['reload_ok'] = bool(expected_ids) and all(matched.values())
         result['evidence']['mod_item_wire'] = item_wire

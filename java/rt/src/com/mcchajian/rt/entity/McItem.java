@@ -1289,6 +1289,35 @@ public class McItem implements Item {
             if (itemId <= 0 || count <= 0) {
                 return 0;
             }
+            if (com.mcchajian.rt.inventory.ModItemRegistry.isRuntimeId(itemId)) {
+                // 模组物品拾取：按运行时 item id 重建模组物品栈（无组件；组件 patch 忽略）。
+                final String modId = com.mcchajian.rt.inventory.ModItemRegistry.nameOf(itemId);
+                if (modId == null) {
+                    return 0;
+                }
+                final ItemStack modStack = ItemStack.modItem(modId, itemId, count);
+                final com.mcchajian.rt.inventory.PlayerInventoryImpl inventory =
+                        com.mcchajian.rt.inventory.InventoryBridge.inventoryOf(playerEntityId);
+                if (inventory == null) {
+                    com.mcchajian.rt.inventory.InventoryBridge.tracePickupRoute(
+                            playerEntityId, itemId, count, -2, org.bukkit.Material.AIR);
+                    return -2;
+                }
+                final java.util.HashMap<Integer, ItemStack> modLeftover =
+                        inventory.addItem(modStack);
+                int modRemaining = 0;
+                if (modLeftover != null) {
+                    for (final ItemStack rest : modLeftover.values()) {
+                        if (rest != null) {
+                            modRemaining += rest.getAmount();
+                        }
+                    }
+                }
+                final int modPlaced = Math.max(0, count - modRemaining);
+                com.mcchajian.rt.inventory.InventoryBridge.tracePickupRoute(
+                        playerEntityId, itemId, count, modPlaced, org.bukkit.Material.AIR);
+                return modPlaced;
+            }
             final org.bukkit.Material material = materialOfItemId(itemId);
             if (material == null || material == org.bukkit.Material.AIR) {
                 return 0;

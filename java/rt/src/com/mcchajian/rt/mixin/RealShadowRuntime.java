@@ -2185,6 +2185,12 @@ public final class RealShadowRuntime {
     /** Java 方块 -> C++ 运行时方块表的结果：id -> 分配的 block_index（失败不登记）。 */
     private static final Map<String, Integer> RUNTIME_BLOCK_INDEX =
             new ConcurrentHashMap<String, Integer>();
+    /** 运行时方块 id -> default state id（15-bit 线缆空间 29671..32767；供手持放置/破坏/掉落用）。 */
+    private static final Map<String, Integer> RUNTIME_BLOCK_STATE =
+            new ConcurrentHashMap<String, Integer>();
+    /** 运行时方块 state id -> 模组方块 id（反向：破坏掉落/放置失败退还/state 名称用）。 */
+    private static final Map<Integer, String> RUNTIME_BLOCK_BY_STATE =
+            new ConcurrentHashMap<Integer, String>();
 
     /**
      * 把 Java 注册表里的模组方块镜像进 C++ 运行时方块表，让世界层真的能放下它。
@@ -2206,6 +2212,15 @@ public final class RealShadowRuntime {
             final int index = NativeBridge.regRegisterRuntimeBlock(id, flags, 0, 0);
             if (index > 0) {
                 RUNTIME_BLOCK_INDEX.put(id, Integer.valueOf(index));
+                try {
+                    final int state = NativeBridge.regRuntimeDefaultState(index);
+                    if (state > 0) {
+                        RUNTIME_BLOCK_STATE.put(id, Integer.valueOf(state));
+                        RUNTIME_BLOCK_BY_STATE.put(Integer.valueOf(state), id);
+                    }
+                } catch (Throwable ignored) {
+                    // 旧宿主未绑定状态查询：仅缺少 state 映射，worldBoundary 仍如实反映。
+                }
             }
         } catch (Throwable t) {
             // 桥不可用（无 native / 早期启动阶段）时静默跳过：这不是错误，只是世界层不可用，
@@ -2285,6 +2300,31 @@ public final class RealShadowRuntime {
     /** 已镜像进 C++ 运行时方块表的方块数（用于自检/日志）。 */
     public static int runtimeBlockCount() {
         return RUNTIME_BLOCK_INDEX.size();
+    }
+
+    /** 模组方块的 default state（运行时方块表，29671..32767）；未镜像/未知返回 0。 */
+    public static int runtimeBlockDefaultState(final String id) {
+        if (id == null) {
+            return 0;
+        }
+        final Integer state = RUNTIME_BLOCK_STATE.get(id);
+        if (state != null) {
+            return state.intValue();
+        }
+        final Integer index = RUNTIME_BLOCK_INDEX.get(id);
+        if (index == null || index.intValue() <= 0) {
+            return 0;
+        }
+        try {
+            return NativeBridge.regRuntimeDefaultState(index.intValue());
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** 运行时方块 state -> 模组方块 id；不是运行时 state 返回 null。 */
+    public static String runtimeBlockIdOfState(final int state) {
+        return RUNTIME_BLOCK_BY_STATE.get(Integer.valueOf(state));
     }
 
     /** Java 实体类型 -> C++ 运行时生物类型表：id -> 分配的 network entity_type id（失败不登记）。 */
