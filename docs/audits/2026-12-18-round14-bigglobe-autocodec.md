@@ -36,9 +36,37 @@
 `@Accessor` 混入），不引入通用的字段初始化器；新增任何静态初始化前先确认目标类没有被 `@Inject("<clinit>")`
 混入（`[mod] mixin transform net/minecraft/<cls> <- …` 日志 + `@Inject(method="<clinit>")`）。
 
-## 结果（r12s）
+## 进服与运行时验证（big-globe）
 
-- 全量干净屏幕：`initialized=94 failed=1`，`strict root-init=18/19`，`mixin-targets=254`。
+`heavy_join_probe.py` 新增 `big-globe` 目标（archive + `bigglobe:charred_door` /
+`bigglobe:ashen_netherrack` 方块、`bigglobe:charred_door` / `bigglobe:ball_of_string` 物品）。
+首次运行 `JOIN_OK`，但命令桥失败（`/mod-content` 未注册、物品识别 0/2），逐项定位并修复：
+
+1. `ResourceOrTagKeyArgument.resourceOrTagKey` 是 dispatch stub（`BigGlobeLocateCommand` 建树时调用）
+   → 规则 `new class_7066(arg0)`；顺带补 `ResourceKeyArgument.key`、`ResourceArgument.resource`、
+   `ResourceOrTagArgument.resourceOrTag`。
+2. `EntityArgument.players()`（`BigGlobe` 的 `RespawnCommand`）→ 4 个工厂规则
+   `entity/entities/player/players` → `new class_2186(single, playersOnly)`；顺带
+   `EntityAnchorArgument.anchor()`、`IdentifierArgument.id()`。
+
+复测：`command-bridge status=fired ... commands=5
+labels=bigglobe:locate,bigglobe:respawn,bigglobe:evaluate,bigglobe:dumpRegistries,mod-content`；
+`verdict.bridge_ok=true`；`/mod-content` 输出含 bigglobe 的 106 个方块、1 个 block_entity_type、
+1 个 command_argument_type、实体类型等；`mod_blocks_visible` 2/2、`mod_blocks_recognized` 2/2、
+`mod_items_recognized` 2/2、`mod_entities_recognized` PASS、`mod_content_command_works` PASS、
+`mod_commands_registered` PASS；`/setblock 12 100 11 bigglobe:charred_door` → `Changed the block`。
+
+**仍存在的真实缺口（世界层物品）**：`/give HeavyProbe bigglobe:charred_door` 返回
+`The give target 'bigglobe:charred_door' is registered by mod in the Java registry ...` →
+`mod_items_visible` 0/2（`java_only=2`）。宿主世界层的物品栈只认原生 1166 方块/物品表，
+尚未把模组物品（`BuiltInRegistries.ITEM` 的 mod 命名空间项）桥接进 `/give`/背包/容器；
+与 `artifacts` 等现有模组一致（`content_state=java_only`），属于后续世界层工作项，不是本轮
+big-globe 初始化/注册的阻塞。
+
+## 结果（r12u / 与 r12s 相同）
+
+- 全量干净屏幕（r12s 与 r12u 一致）：`initialized=94 failed=1`，`strict root-init=18/19`，
+  `mixin-targets=254`。
   - ok：**big-globe**, roadweaver, cc-tweaked, moderner-beta, streams-reflowing,
     farmers-delight-refabricated, friends-and-foes, the-graveyard-fabric, roguelikedungeons,
     biomes-o-plenty, oh-the-biomes-weve-gone, decocraft, artifacts, frostiful,
@@ -48,7 +76,10 @@
 - 基线（r12n）：`initialized=93 failed=2`，`strict 17/19`。本轮把 `big-globe` 13 个真实阻塞点
   （AutoCodec keys → 枚举 getSerializedName → 接口混入 lambda VerifyError → 环境接口 →
   SpawnPlacements 静态表）全部推进并实测通过。
-- 回归：见提交信息与探针日志（heavy_join bigglobe/artifacts、redstone round3、fluids round2）。
+- 回归（r12u）：`heavy_join_probe --slug artifacts` → `JOIN_OK`；`redstone_round3_probe` 44/44 PASS；
+  `fluids_round2_probe` 12/12 PASS；`heavy_join_probe --slug big-globe` → `JOIN_OK`，
+  `verdict.bridge_ok=true`，5 条命令注册（含 `/mod-content` 与 bigglobe 的 locate/respawn/
+  evaluate/dumpRegistries）。
 
 ## 复现
 
