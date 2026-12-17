@@ -43,7 +43,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（80 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（81 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -83,10 +83,11 @@ public final class CommandExecutionSelfTest {
      * + 14 属性（/attribute 真实属性模型 + UpdateAttributes 0x81 + max_health 效果）
      * + 15 空闲踢出（/setidletimeout native 空闲计时 + Disconnect 0x20）
      * + 16 调试/发布（/debug 真实 tick 分析器；/publish 专用服已托管端口语义）
-     * + 17 群系填充（/fillbiome 量化 cell 覆盖 + 区块重发 + biomes.dat 持久化）。
+     * + 17 群系填充（/fillbiome 量化 cell 覆盖 + 区块重发 + biomes.dat 持久化）
+     * + 18 NBT 数据（/data：命令存储全量 + 玩家实体 NBT 只读子集）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 80;
+    private static final int EXPECTED_IMPLEMENTED = 81;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -1809,6 +1810,153 @@ public final class CommandExecutionSelfTest {
                         && FillBiomeCommand.quantize(16) == 16,
                 "q(15)=" + FillBiomeCommand.quantize(15) + " q(-49)="
                         + FillBiomeCommand.quantize(-49));
+
+        // ---------------- 13j NBT 数据：/data（命令存储全量 + 玩家实体只读子集边界） ----------------
+        final Path storageTmp;
+        try {
+            storageTmp = Files.createTempDirectory("mcchajian-data-selftest");
+        } catch (final java.io.IOException ex) {
+            throw new IllegalStateException("cannot create data selftest temp dir", ex);
+        }
+        final String oldStorageDir = System.getProperty("mcchajian.storage.dir");
+        System.setProperty("mcchajian.storage.dir", storageTmp.toString());
+        CommandStorage.resetForTest();
+        try {
+            clear(allowed);
+            dispatch(allowed, "/data");
+            check("data.usage", allowed.last() != null
+                            && allowed.last().contains("Usage: /data"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "data.unknown action explicit", "/data bogus storage x",
+                    "Unknown data action: bogus");
+            expectContains(allowed, "data.unknown target explicit", "/data get bogus x",
+                    "Unknown data target: bogus");
+            expectContains(allowed, "data.get entity not found explicit",
+                    "/data get entity Nobody Health", "No entity was found: Nobody");
+            expectContains(allowed, "data.block get explicit unsupported",
+                    "/data get block 0 100 0", "Block-entity NBT access is not implemented");
+            expectContains(allowed, "data.block merge explicit unsupported",
+                    "/data merge block 0 100 0 {a:1}",
+                    "Block-entity NBT access is not implemented");
+            expectContains(allowed, "data.storage empty query",
+                    "/data get storage probe:test",
+                    "Storage probe:test has the following contents: {}");
+            expectContains(allowed, "data.storage merge",
+                    "/data merge storage probe:test {a:1,b:\"x:y\",c:[1,2,3],d:{x:1.5d}}",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage get all (SNBT)",
+                    "/data get storage probe:test",
+                    "Storage probe:test has the following contents:"
+                            + " {a:1,b:\"x:y\",c:[1,2,3],d:{x:1.5d}}");
+            expectContains(allowed, "data.storage get path",
+                    "/data get storage probe:test a",
+                    "Storage probe:test has the following contents: 1");
+            expectContains(allowed, "data.storage get path+scale",
+                    "/data get storage probe:test a 10",
+                    "a in storage probe:test after scale factor of 10.00 is 10");
+            expectContains(allowed, "data.storage get string quoted",
+                    "/data get storage probe:test b",
+                    "Storage probe:test has the following contents: \"x:y\"");
+            expectContains(allowed, "data.storage get missing path",
+                    "/data get storage probe:test nope", "Can't get nope; tag doesn't exist");
+            expectContains(allowed, "data.storage scale non-numeric",
+                    "/data get storage probe:test b 10",
+                    "Can't get b; only numeric tags are allowed");
+            expectContains(allowed, "data.storage merge unchanged",
+                    "/data merge storage probe:test {a:1}",
+                    "Nothing changed. The specified properties already have these values");
+            expectContains(allowed, "data.storage modify append",
+                    "/data modify storage probe:test c append value 4",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage c after append",
+                    "/data get storage probe:test c",
+                    "Storage probe:test has the following contents: [1,2,3,4]");
+            expectContains(allowed, "data.storage modify insert",
+                    "/data modify storage probe:test c insert 1 value 99",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage c after insert",
+                    "/data get storage probe:test c",
+                    "Storage probe:test has the following contents: [1,99,2,3,4]");
+            expectContains(allowed, "data.storage modify prepend",
+                    "/data modify storage probe:test c prepend value 0",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage c after prepend",
+                    "/data get storage probe:test c",
+                    "Storage probe:test has the following contents: [0,1,99,2,3,4]");
+            expectContains(allowed, "data.storage modify set index",
+                    "/data modify storage probe:test c[1] set value 11",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage c after set index",
+                    "/data get storage probe:test c",
+                    "Storage probe:test has the following contents: [0,11,99,2,3,4]");
+            expectContains(allowed, "data.storage modify merge op",
+                    "/data modify storage probe:test d merge value {y:2.5d}",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage d after merge op",
+                    "/data get storage probe:test d",
+                    "Storage probe:test has the following contents: {x:1.5d,y:2.5d}");
+            expectContains(allowed, "data.storage modify from storage path",
+                    "/data modify storage probe:test e set from storage probe:test a",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage e after from",
+                    "/data get storage probe:test e",
+                    "Storage probe:test has the following contents: 1");
+            expectContains(allowed, "data.storage remove index",
+                    "/data remove storage probe:test c[2]", "Modified storage probe:test");
+            expectContains(allowed, "data.storage c after remove",
+                    "/data get storage probe:test c",
+                    "Storage probe:test has the following contents: [0,11,2,3,4]");
+            expectContains(allowed, "data.storage remove missing",
+                    "/data remove storage probe:test nope", "Can't get nope; tag doesn't exist");
+            expectContains(allowed, "data.storage list type mismatch",
+                    "/data modify storage probe:test c append value \"str\"",
+                    "List element type mismatch");
+            expectContains(allowed, "data.storage invalid nbt",
+                    "/data merge storage probe:test [1,2]",
+                    "Invalid NBT: Expected a compound tag, got list");
+            expectContains(allowed, "data.storage string source explicit unsupported",
+                    "/data modify storage probe:test a set string abc",
+                    "The 'string' source of /data modify is not implemented");
+            expectContains(allowed, "data.storage modify set scalar",
+                    "/data modify storage probe:test a set value 5",
+                    "Modified storage probe:test");
+            expectContains(allowed, "data.storage a=5",
+                    "/data get storage probe:test a",
+                    "Storage probe:test has the following contents: 5");
+            final Path storeFile = storageTmp.resolve("data").resolve("command_storage_probe.dat");
+            final boolean storeOk;
+            try {
+                storeOk = Files.isRegularFile(storeFile) && Files.size(storeFile) > 0L;
+            } catch (final java.io.IOException ioEx) {
+                check("data.storage persisted file written", false, String.valueOf(ioEx));
+                throw ioEx;
+            }
+            check("data.storage persisted file written", storeOk, "file=" + storeFile);
+            CommandStorage.resetForTest();
+            expectContains(allowed, "data.storage reloaded from disk (c list)",
+                    "/data get storage probe:test c",
+                    "Storage probe:test has the following contents: [0,11,2,3,4]");
+        } catch (final java.io.IOException ioEx) {
+            check("data.io-exception", false, String.valueOf(ioEx));
+        } finally {
+            if (oldStorageDir == null) {
+                System.clearProperty("mcchajian.storage.dir");
+            } else {
+                System.setProperty("mcchajian.storage.dir", oldStorageDir);
+            }
+            CommandStorage.resetForTest();
+            try (java.util.stream.Stream<Path> walk = Files.walk(storageTmp)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (final java.io.IOException ignored) {
+                        // 清理尽力而为
+                    }
+                });
+            } catch (final java.io.IOException ignored) {
+                // 同上
+            }
+        }
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
         clear(allowed);

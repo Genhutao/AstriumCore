@@ -1209,6 +1209,7 @@ def run_slug(slug: str, args) -> dict:
     hp = HostProc(cmd, out, env, host_log, limit=not args.no_limit)
 
     fill_state = {}
+    data_state = {}
     result = {
         'probe_version': 'round2',
         'slug': slug,
@@ -2313,6 +2314,191 @@ def run_slug(slug: str, args) -> dict:
         result['evidence']['server_fillbiome'] = fb
         check('server.fillbiome_command', all(fb['checks'].values()), fb)
 
+        # 4b-quaterdecies. /data: command storage (SNBT + NBT paths + persistence) and
+        # player entity NBT subset; vanilla errors for player modification / block NBT.
+        da = {'attempted': True}
+        r_da_usage = run_cmd(bot, '/data')
+        r_da_badact = run_cmd(bot, '/data bogus storage x')
+        r_da_badtgt = run_cmd(bot, '/data get bogus x')
+        r_da_block = run_cmd(bot, '/data get block 0 100 0')
+        r_da_block_m = run_cmd(bot, '/data merge block 0 100 0 {a:1}')
+        r_da_empty = run_cmd(bot, '/data get storage probe:test',
+                             'Storage probe:test has the following contents: {}', timeout=5.0)
+        r_da_merge = run_cmd(bot,
+                             '/data merge storage probe:test {a:1,b:"x:y",c:[1,2,3],d:{x:1.5d}}',
+                             'Modified storage probe:test', timeout=5.0)
+        r_da_all = run_cmd(bot, '/data get storage probe:test',
+                           'Storage probe:test has the following contents: {a:1,b:"x:y",c:[1,2,3],d:{x:1.5d}}',
+                           timeout=5.0)
+        r_da_a = run_cmd(bot, '/data get storage probe:test a',
+                         'Storage probe:test has the following contents: 1', timeout=5.0)
+        r_da_a10 = run_cmd(bot, '/data get storage probe:test a 10',
+                           'a in storage probe:test after scale factor of 10.00 is 10',
+                           timeout=5.0)
+        r_da_b = run_cmd(bot, '/data get storage probe:test b',
+                         'Storage probe:test has the following contents: "x:y"', timeout=5.0)
+        r_da_missing = run_cmd(bot, '/data get storage probe:test nope')
+        r_da_nonnum = run_cmd(bot, '/data get storage probe:test b 10')
+        r_da_unchanged = run_cmd(bot, '/data merge storage probe:test {a:1}')
+        r_da_append = run_cmd(bot, '/data modify storage probe:test c append value 4',
+                              'Modified storage probe:test', timeout=5.0)
+        r_da_c1 = run_cmd(bot, '/data get storage probe:test c',
+                          'Storage probe:test has the following contents: [1,2,3,4]', timeout=5.0)
+        r_da_insert = run_cmd(bot, '/data modify storage probe:test c insert 1 value 99',
+                              'Modified storage probe:test', timeout=5.0)
+        r_da_c2 = run_cmd(bot, '/data get storage probe:test c',
+                          'Storage probe:test has the following contents: [1,99,2,3,4]',
+                          timeout=5.0)
+        r_da_prepend = run_cmd(bot, '/data modify storage probe:test c prepend value 0',
+                               'Modified storage probe:test', timeout=5.0)
+        r_da_c3 = run_cmd(bot, '/data get storage probe:test c',
+                          'Storage probe:test has the following contents: [0,1,99,2,3,4]',
+                          timeout=5.0)
+        r_da_setidx = run_cmd(bot, '/data modify storage probe:test c[1] set value 11',
+                              'Modified storage probe:test', timeout=5.0)
+        r_da_c4 = run_cmd(bot, '/data get storage probe:test c',
+                          'Storage probe:test has the following contents: [0,11,99,2,3,4]',
+                          timeout=5.0)
+        r_da_mergeop = run_cmd(bot, '/data modify storage probe:test d merge value {y:2.5d}',
+                               'Modified storage probe:test', timeout=5.0)
+        r_da_d = run_cmd(bot, '/data get storage probe:test d',
+                         'Storage probe:test has the following contents: {x:1.5d,y:2.5d}',
+                         timeout=5.0)
+        r_da_from = run_cmd(bot,
+                            '/data modify storage probe:test e set from storage probe:test a',
+                            'Modified storage probe:test', timeout=5.0)
+        r_da_e = run_cmd(bot, '/data get storage probe:test e',
+                         'Storage probe:test has the following contents: 1', timeout=5.0)
+        r_da_remove = run_cmd(bot, '/data remove storage probe:test c[2]',
+                              'Modified storage probe:test', timeout=5.0)
+        r_da_c5 = run_cmd(bot, '/data get storage probe:test c',
+                          'Storage probe:test has the following contents: [0,11,2,3,4]',
+                          timeout=5.0)
+        r_da_rmmiss = run_cmd(bot, '/data remove storage probe:test nope')
+        r_da_mismatch = run_cmd(bot, '/data modify storage probe:test c append value "str"')
+        r_da_badnbt = run_cmd(bot, '/data merge storage probe:test [1,2]')
+        r_da_string = run_cmd(bot, '/data modify storage probe:test a set string abc')
+        r_da_seta = run_cmd(bot, '/data modify storage probe:test a set value 5',
+                            'Modified storage probe:test', timeout=5.0)
+        r_da_a5 = run_cmd(bot, '/data get storage probe:test a',
+                          'Storage probe:test has the following contents: 5', timeout=5.0)
+        # player entity NBT subset (real state; Health is 10.0f after the attribute clamp).
+        r_da_ehealth = run_cmd(bot, '/data get entity HeavyProbe Health',
+                               'HeavyProbe has the following entity data: 10.0f', timeout=5.0)
+        pos_expected = '[%sd,%sd,%sd]' % (bot.pos[0], bot.pos[1], bot.pos[2])
+        r_da_epos = run_cmd(bot, '/data get entity HeavyProbe Pos',
+                            'HeavyProbe has the following entity data: ' + pos_expected,
+                            timeout=5.0)
+        r_da_epos0 = run_cmd(bot, '/data get entity HeavyProbe Pos[0]',
+                             'HeavyProbe has the following entity data: %sd' % bot.pos[0],
+                             timeout=5.0)
+        r_da_epos0s = run_cmd(bot, '/data get entity HeavyProbe Pos[0] 2',
+                              'Pos[0] on HeavyProbe after scale factor of 2.00 is 1',
+                              timeout=5.0)
+        r_da_ehealths = run_cmd(bot, '/data get entity HeavyProbe Health 10',
+                                'Health on HeavyProbe after scale factor of 10.00 is 100',
+                                timeout=5.0)
+        r_da_edim = run_cmd(bot, '/data get entity HeavyProbe Dimension',
+                            'HeavyProbe has the following entity data: "minecraft:overworld"',
+                            timeout=5.0)
+        r_da_eall = run_cmd(bot, '/data get entity HeavyProbe',
+                            'HeavyProbe has the following entity data: {', timeout=5.0)
+        r_da_emiss = run_cmd(bot, '/data get entity HeavyProbe NoSuch')
+        r_da_enone = run_cmd(bot, '/data get entity Nobody Health')
+        r_da_emerge = run_cmd(bot, '/data merge entity HeavyProbe {Health:20.0f}')
+        r_da_emod = run_cmd(bot, '/data modify entity HeavyProbe Health set value 20.0f')
+        r_da_erm = run_cmd(bot, '/data remove entity HeavyProbe Health')
+        da.update({
+            'usage': r_da_usage['reply'][:120], 'bad_action': r_da_badact['reply'][:120],
+            'bad_target': r_da_badtgt['reply'][:120], 'block': r_da_block['reply'][:160],
+            'block_merge': r_da_block_m['reply'][:160],
+            'empty': r_da_empty['reply'][:160], 'merge': r_da_merge['reply'][:120],
+            'all': r_da_all['reply'][:240], 'a': r_da_a['reply'][:160],
+            'a_scale': r_da_a10['reply'][:160], 'b': r_da_b['reply'][:160],
+            'missing': r_da_missing['reply'][:160], 'non_numeric': r_da_nonnum['reply'][:160],
+            'unchanged': r_da_unchanged['reply'][:160],
+            'append': r_da_append['reply'][:120], 'c1': r_da_c1['reply'][:160],
+            'insert': r_da_insert['reply'][:120], 'c2': r_da_c2['reply'][:160],
+            'prepend': r_da_prepend['reply'][:120], 'c3': r_da_c3['reply'][:160],
+            'set_index': r_da_setidx['reply'][:120], 'c4': r_da_c4['reply'][:160],
+            'merge_op': r_da_mergeop['reply'][:120], 'd': r_da_d['reply'][:160],
+            'from': r_da_from['reply'][:120], 'e': r_da_e['reply'][:160],
+            'remove': r_da_remove['reply'][:120], 'c5': r_da_c5['reply'][:160],
+            'remove_missing': r_da_rmmiss['reply'][:160],
+            'mismatch': r_da_mismatch['reply'][:160], 'bad_nbt': r_da_badnbt['reply'][:160],
+            'string_source': r_da_string['reply'][:160], 'set_a': r_da_seta['reply'][:120],
+            'a5': r_da_a5['reply'][:160],
+            'e_health': r_da_ehealth['reply'][:160], 'e_pos': r_da_epos['reply'][:160],
+            'e_pos0': r_da_epos0['reply'][:160], 'e_pos0_scale': r_da_epos0s['reply'][:200],
+            'e_health_scale': r_da_ehealths['reply'][:200],
+            'e_dimension': r_da_edim['reply'][:160], 'e_all': r_da_eall['reply'][:400],
+            'e_missing': r_da_emiss['reply'][:160], 'e_none': r_da_enone['reply'][:160],
+            'e_merge': r_da_emerge['reply'][:160], 'e_modify': r_da_emod['reply'][:160],
+            'e_remove': r_da_erm['reply'][:160],
+            'pos_expected': pos_expected,
+        })
+        da['checks'] = {
+            'usage': 'Usage: /data' in r_da_usage['reply'],
+            'unknown_action': 'Unknown data action: bogus' in r_da_badact['reply'],
+            'unknown_target': 'Unknown data target: bogus' in r_da_badtgt['reply'],
+            'block_get_unsupported': 'Block-entity NBT access is not implemented' in r_da_block['reply'],
+            'block_merge_unsupported': 'Block-entity NBT access is not implemented' in r_da_block_m['reply'],
+            'empty_storage': 'Storage probe:test has the following contents: {}' in r_da_empty['reply'],
+            'merge_reply': 'Modified storage probe:test' in r_da_merge['reply'],
+            'get_all_snbt': ('Storage probe:test has the following contents:'
+                             ' {a:1,b:"x:y",c:[1,2,3],d:{x:1.5d}}') in r_da_all['reply'],
+            'get_path': 'Storage probe:test has the following contents: 1' in r_da_a['reply'],
+            'get_path_scale': 'a in storage probe:test after scale factor of 10.00 is 10'
+                              in r_da_a10['reply'],
+            'get_string_quoted': 'Storage probe:test has the following contents: "x:y"'
+                                 in r_da_b['reply'],
+            'missing_path': "Can't get nope; tag doesn't exist" in r_da_missing['reply'],
+            'numeric_only': "Can't get b; only numeric tags are allowed" in r_da_nonnum['reply'],
+            'merge_unchanged': 'Nothing changed. The specified properties already have these values'
+                               in r_da_unchanged['reply'],
+            'append': 'Storage probe:test has the following contents: [1,2,3,4]' in r_da_c1['reply'],
+            'insert': 'Storage probe:test has the following contents: [1,99,2,3,4]' in r_da_c2['reply'],
+            'prepend': 'Storage probe:test has the following contents: [0,1,99,2,3,4]' in r_da_c3['reply'],
+            'set_index': 'Storage probe:test has the following contents: [0,11,99,2,3,4]'
+                         in r_da_c4['reply'],
+            'merge_op': 'Storage probe:test has the following contents: {x:1.5d,y:2.5d}'
+                        in r_da_d['reply'],
+            'from_storage': 'Storage probe:test has the following contents: 1' in r_da_e['reply'],
+            'remove_index': 'Storage probe:test has the following contents: [0,11,2,3,4]'
+                            in r_da_c5['reply'],
+            'remove_missing': "Can't get nope; tag doesn't exist" in r_da_rmmiss['reply'],
+            'list_type_mismatch': 'List element type mismatch' in r_da_mismatch['reply'],
+            'invalid_nbt': 'Invalid NBT: Expected a compound tag, got list' in r_da_badnbt['reply'],
+            'string_source_unsupported': "The 'string' source of /data modify is not implemented"
+                                         in r_da_string['reply'],
+            'set_scalar': 'Storage probe:test has the following contents: 5' in r_da_a5['reply'],
+            'entity_health': 'HeavyProbe has the following entity data: 10.0f' in r_da_ehealth['reply'],
+            'entity_pos': ('HeavyProbe has the following entity data: ' + pos_expected)
+                          in r_da_epos['reply'],
+            'entity_pos0': ('HeavyProbe has the following entity data: %sd' % bot.pos[0])
+                           in r_da_epos0['reply'],
+            'entity_pos0_scale': 'Pos[0] on HeavyProbe after scale factor of 2.00 is 1'
+                                 in r_da_epos0s['reply'],
+            'entity_health_scale': 'Health on HeavyProbe after scale factor of 10.00 is 100'
+                                   in r_da_ehealths['reply'],
+            'entity_dimension': 'HeavyProbe has the following entity data: "minecraft:overworld"'
+                                in r_da_edim['reply'],
+            'entity_whole': ('HeavyProbe has the following entity data: {' in r_da_eall['reply']
+                             and 'Health:10.0f' in r_da_eall['reply']
+                             and 'Pos:' in r_da_eall['reply']
+                             and 'Rotation:[' in r_da_eall['reply']
+                             and 'UUID:[I;' in r_da_eall['reply']
+                             and 'Dimension:"minecraft:overworld"' in r_da_eall['reply']),
+            'entity_missing_path': "Can't get NoSuch; tag doesn't exist" in r_da_emiss['reply'],
+            'entity_not_found': 'No entity was found: Nobody' in r_da_enone['reply'],
+            'entity_merge_readonly': 'Unable to modify player data' in r_da_emerge['reply'],
+            'entity_modify_readonly': 'Unable to modify player data' in r_da_emod['reply'],
+            'entity_remove_readonly': 'Unable to modify player data' in r_da_erm['reply'],
+        }
+        data_state.update({'a_expected': '5', 'c_expected': '[0,11,2,3,4]'})
+        result['evidence']['server_data'] = da
+        check('server.data_command', all(da['checks'].values()), da)
+
         # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
         # survival right-click (Use Item On) places the runtime block & consumes 1 item ->
         # survival START/STOP destroy -> item drop/pickup restores the count in the wire sync.
@@ -2971,6 +3157,21 @@ def run_slug(slug: str, args) -> dict:
                     time.sleep(0.8)
                     # /fillbiome persistence: restarted host's join chunks carry the
                     # overrides loaded from <world>/biomes.dat.
+                    # /data storage persistence: storage reloaded from world/data.
+                    if data_state.get('a_expected'):
+                        r_da_r1 = run_cmd(bot3, '/data get storage probe:test a', timeout=5.0)
+                        r_da_r2 = run_cmd(bot3, '/data get storage probe:test c', timeout=5.0)
+                        store_file = world / 'data' / 'command_storage_probe.dat'
+                        restart['data'] = {
+                            'a_ok': ('Storage probe:test has the following contents: '
+                                     + data_state['a_expected']) in r_da_r1['reply'],
+                            'c_ok': ('Storage probe:test has the following contents: '
+                                     + data_state['c_expected']) in r_da_r2['reply'],
+                            'file_exists': store_file.is_file(),
+                            'file_bytes': store_file.stat().st_size if store_file.is_file() else 0,
+                            'a_reply': r_da_r1['reply'][:160],
+                            'c_reply': r_da_r2['reply'][:160],
+                        }
                     if fill_state.get('desert_id') is not None:
                         r00 = decode_chunk_biomes(bot3.packets, 0, 0)
                         r10 = decode_chunk_biomes(bot3.packets, 1, 0)
@@ -3025,8 +3226,14 @@ def run_slug(slug: str, args) -> dict:
             check('server.fillbiome_persist',
                   bool(rb and rb.get('desert_ok') and rb.get('taiga_ok')),
                   rb if rb else {'error': 'restart joined but no biome chunk decode'})
+            rd = restart.get('data')
+            check('server.data_persist',
+                  bool(rd and rd.get('a_ok') and rd.get('c_ok') and rd.get('file_exists')),
+                  rd if rd else {'error': 'restart joined but no storage check'})
         else:
             check('server.fillbiome_persist', True,
+                  {'note': 'restart not attempted for this target'})
+            check('server.data_persist', True,
                   {'note': 'restart not attempted for this target'})
     except Exception as exc:  # noqa: BLE001
         result['error'] = repr(exc)

@@ -114,6 +114,8 @@ public final class BuiltinCommandRegistry {
             new PublishCommand(),
             // ---- 第十七批：群系填充（真实覆盖 + 区块重发 + biomes.dat 持久化）----
             new FillBiomeCommand(),
+            // ---- 第十八批：NBT 数据（/data：命令存储全量 + 玩家实体 NBT 只读子集）----
+            new DataCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -229,8 +231,6 @@ public final class BuiltinCommandRegistry {
      */
     private static String missingReason(final String name) {
         switch (name) {
-            case "data":
-                return "缺实体/方块实体 NBT 读写数据源（第四轮复核）：McWorld/Block 没有暴露方块实体 NBT 视图（容器/告示牌等仅 native 侧解析，Java 无 BlockEntity 对象），McEntity.getPersistentDataContainer 为 UOE，无通用 NBT 路径；/tag 仅做实体标签，/item 仅槽位，不冒充 NBT get/merge/modify";
             case "place":
                 return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
             case "recipe":
