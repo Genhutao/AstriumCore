@@ -470,8 +470,11 @@ void Planner::take_smithing_result(Click click) noexcept {
         const auto trim = match_trim(top_[kTemplate].stack.item_id,
                                      top_[kBase].stack.item_id,
                                      top_[kAddition].stack.item_id);
-        valid = trim.matched() && output.stack.item_id == top_[kBase].stack.item_id &&
-                output.stack.components != top_[kBase].stack.components;
+        // Components 是粗分类（prototype/known/unknown），底材和加过 trim 的产物都是
+        // known；真正的差别在组件集合本身，用 component_identity 判断。
+        const bool changed = output.stack.components != top_[kBase].stack.components ||
+                             output.stack.component_identity != top_[kBase].stack.component_identity;
+        valid = trim.matched() && output.stack.item_id == top_[kBase].stack.item_id && changed;
     }
     if (!valid || output.stack.count != 1 || top_[kBase].stack.count != 1) {
         rejection_ = Rejection::invalid_snapshot;
@@ -480,7 +483,9 @@ void Planner::take_smithing_result(Click click) noexcept {
     for (int i = 0; i <= kResult; ++i) {
         const auto& stack = top_[i].stack;
         if (stack.empty() || stack.count > stack.max_count || stack.count > 99 ||
-            !known(stack) || !may_take(top(i), stack)) return;
+            !known(stack) || !may_take(top(i), stack)) {
+            return;
+        }
     }
     if (click.type == ClickType::quick_move) move_range(output, snapshot_.top_count, menu_size(snapshot_), true);
     else if (click.type == ClickType::pickup) pickup(top(kResult), click.button);
