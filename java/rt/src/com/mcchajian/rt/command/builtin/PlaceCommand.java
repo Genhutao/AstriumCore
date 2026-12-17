@@ -7,14 +7,24 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ThreadLocalRandom;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -86,12 +96,14 @@ public final class PlaceCommand implements BuiltinCommand {
     @Override
     public String usage() {
         return "/place <template <id> [pos] [rotation] [mirror] [integrity] [seed] [strict]"
-                + "|feature <id> [pos]|jigsaw <pool> <target> <max_depth> [pos]|structure <id> [pos]>";
+                + "|jigsaw <pool> <target> <max_depth> [pos]|structure <id> [pos]"
+                + "|feature <id> [pos]>";
     }
 
     @Override
     public String description() {
-        return "结构模板放置（数据包 + 模组 jar 模板；rotation/mirror/integrity/strict 真实写入世界）";
+        return "结构放置（template：数据包+模组 jar 模板；jigsaw/structure：模组 jar 模板池与"
+                + "拼图结构 JSON 真实装配；feature 明确未实现）";
     }
 
     // ==================================================================
@@ -113,14 +125,44 @@ public final class PlaceCommand implements BuiltinCommand {
         final int y;
         final int z;
         final int state;
-        final boolean hasNbt;
+        final Nbt.CompoundTag nbt;
 
-        BlockEntry(final int x, final int y, final int z, final int state, final boolean hasNbt) {
+        BlockEntry(final int x, final int y, final int z, final int state,
+                   final Nbt.CompoundTag nbt) {
             this.x = x;
             this.y = y;
             this.z = z;
             this.state = state;
-            this.hasNbt = hasNbt;
+            this.nbt = nbt;
+        }
+    }
+
+    /** 模板里的 minecraft:jigsaw 方块（第 37 轮拼图装配）。 */
+    private static final class Jigsaw {
+        final int x;
+        final int y;
+        final int z;
+        final int front;   // DIR_*
+        final int top;     // DIR_*
+        final String pool;
+        final String target;
+        final String name;
+        final String finalState;
+        final String joint;
+
+        Jigsaw(final int x, final int y, final int z, final int front, final int top,
+               final String pool, final String target, final String name,
+               final String finalState, final String joint) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.front = front;
+            this.top = top;
+            this.pool = pool;
+            this.target = target;
+            this.name = name;
+            this.finalState = finalState;
+            this.joint = joint;
         }
     }
 
@@ -131,6 +173,7 @@ public final class PlaceCommand implements BuiltinCommand {
         int sz;
         final List<PaletteEntry> palette = new ArrayList<PaletteEntry>();
         final List<BlockEntry> blocks = new ArrayList<BlockEntry>();
+        final List<Jigsaw> jigsaws = new ArrayList<Jigsaw>();
         int entities;
     }
 
@@ -487,10 +530,46 @@ public final class PlaceCommand implements BuiltinCommand {
                     throw new IllegalArgumentException("template has too many blocks (max "
                             + MAX_BLOCKS + ")");
                 }
-                t.blocks.add(new BlockEntry(x, y, z, state, bc.get("nbt") != null));
+                final Nbt.Tag nbtTag = bc.get("nbt");
+                final Nbt.CompoundTag blockNbt =
+                        (nbtTag instanceof Nbt.CompoundTag) ? (Nbt.CompoundTag) nbtTag : null;
+                t.blocks.add(new BlockEntry(x, y, z, state, blockNbt));
             }
         }
+        // 拼图方块目录（第 37 轮）：minecraft:jigsaw 的 palette orientation 决定 front/top，
+        // block entity NBT 提供 pool/target/name/final_state/joint。
+        for (final BlockEntry b : t.blocks) {
+            final PaletteEntry pe = t.palette.get(b.state);
+            if (pe == null || b.nbt == null) {
+                continue;
+            }
+            if (!"minecraft:jigsaw".equals(pe.name) && !"jigsaw".equals(pe.name)) {
+                continue;
+            }
+            final String orient = pe.props.getOrDefault("orientation", "north_up");
+            final String[] parts = orient.toLowerCase(Locale.ROOT).split("_", 2);
+            final int front = parts.length > 0 ? dirOf(parts[0]) : -1;
+            final int top = parts.length > 1 ? dirOf(parts[1]) : -1;
+            if (front < 0 || top < 0) {
+                continue;
+            }
+            t.jigsaws.add(new Jigsaw(b.x, b.y, b.z, front, top,
+                    templateNbtStr(b.nbt, "pool", "minecraft:empty"),
+                    templateNbtStr(b.nbt, "target", "minecraft:empty"),
+                    templateNbtStr(b.nbt, "name", "minecraft:empty"),
+                    templateNbtStr(b.nbt, "final_state", "minecraft:air"),
+                    templateNbtStr(b.nbt, "joint", "aligned")));
+        }
         return t;
+    }
+
+    private static String templateNbtStr(final Nbt.CompoundTag nbt, final String key,
+                                         final String fallback) {
+        final Nbt.Tag tag = nbt.get(key);
+        if (tag instanceof Nbt.StringTag) {
+            return ((Nbt.StringTag) tag).value();
+        }
+        return fallback;
     }
 
     // ==================================================================
@@ -912,7 +991,7 @@ public final class PlaceCommand implements BuiltinCommand {
             try {
                 if (((McBlock) block).setBlockState(state, false)) {
                     placed++;
-                    if (b.hasNbt) {
+                    if (b.nbt != null) {
                         nbtIgnored++;
                     }
                 } else {
@@ -972,6 +1051,899 @@ public final class PlaceCommand implements BuiltinCommand {
         return true;
     }
 
+
+    // ==================================================================
+    //  jigsaw / structure（第 37 轮）：模板池 + 拼图装配
+    // ==================================================================
+
+    private static final int DIR_NORTH = 0;
+    private static final int DIR_EAST = 1;
+    private static final int DIR_SOUTH = 2;
+    private static final int DIR_WEST = 3;
+    private static final int DIR_UP = 4;
+    private static final int DIR_DOWN = 5;
+    private static final int MAX_PIECES = 48;
+    private static final int MAX_ASSEMBLY_BLOCKS = 20000;
+
+    private static int dirOf(final String name) {
+        switch (name) {
+            case "north": return DIR_NORTH;
+            case "east": return DIR_EAST;
+            case "south": return DIR_SOUTH;
+            case "west": return DIR_WEST;
+            case "up": return DIR_UP;
+            case "down": return DIR_DOWN;
+            default: return -1;
+        }
+    }
+
+    private static int oppositeDir(final int dir) {
+        switch (dir) {
+            case DIR_NORTH: return DIR_SOUTH;
+            case DIR_SOUTH: return DIR_NORTH;
+            case DIR_EAST: return DIR_WEST;
+            case DIR_WEST: return DIR_EAST;
+            case DIR_UP: return DIR_DOWN;
+            case DIR_DOWN: return DIR_UP;
+            default: return -1;
+        }
+    }
+
+    private static int[] dirVec(final int dir) {
+        switch (dir) {
+            case DIR_NORTH: return new int[] {0, 0, -1};
+            case DIR_EAST: return new int[] {1, 0, 0};
+            case DIR_SOUTH: return new int[] {0, 0, 1};
+            case DIR_WEST: return new int[] {-1, 0, 0};
+            case DIR_UP: return new int[] {0, 1, 0};
+            case DIR_DOWN: return new int[] {0, -1, 0};
+            default: return new int[] {0, 0, 0};
+        }
+    }
+
+    /** 方向随旋转的变换（与 transformPos 的坐标旋转一致：cw90 时 north→east）。 */
+    private static int rotateDir(final int dir, final int rotation) {
+        if (dir == DIR_UP || dir == DIR_DOWN) {
+            return dir;
+        }
+        switch (rotation) {
+            case ROT_CW90: return (dir + 1) % 4;
+            case ROT_180: return (dir + 2) % 4;
+            case ROT_CCW90: return (dir + 3) % 4;
+            default: return dir;
+        }
+    }
+
+    private static String rotationName(final int rotation) {
+        switch (rotation) {
+            case ROT_CW90: return "clockwise_90";
+            case ROT_180: return "180";
+            case ROT_CCW90: return "counterclockwise_90";
+            default: return "none";
+        }
+    }
+
+    // ---------------------------------------------------------------- 世界生成 JSON 索引
+
+    /** mod jar worldgen JSON 索引：kind|id -> {jar, entry}（template_pool / structure）。 */
+    private static Map<String, String[]> modWorldgenIndex;
+
+    private static synchronized Map<String, String[]> modWorldgen() {
+        if (modWorldgenIndex != null) {
+            return modWorldgenIndex;
+        }
+        final Map<String, String[]> out = new TreeMap<String, String[]>();
+        try {
+            for (final Path jar : ModLoader.loadedJarPaths()) {
+                if (jar == null || !Files.isRegularFile(jar)) {
+                    continue;
+                }
+                try (ZipFile zf = new ZipFile(jar.toFile())) {
+                    final java.util.Enumeration<? extends ZipEntry> en = zf.entries();
+                    while (en.hasMoreElements()) {
+                        final ZipEntry ze = en.nextElement();
+                        final String n = ze.getName();
+                        if (ze.isDirectory() || !n.endsWith(".json") || !n.startsWith("data/")) {
+                            continue;
+                        }
+                        final String rest = n.substring("data/".length());
+                        final int slash = rest.indexOf('/');
+                        if (slash <= 0) {
+                            continue;
+                        }
+                        final String ns = rest.substring(0, slash);
+                        final String tail = rest.substring(slash + 1);
+                        String kind = null;
+                        String path = null;
+                        if (tail.startsWith("worldgen/template_pool/")) {
+                            kind = "template_pool";
+                            path = tail.substring("worldgen/template_pool/".length());
+                        } else if (tail.startsWith("worldgen/structure/")) {
+                            kind = "structure";
+                            path = tail.substring("worldgen/structure/".length());
+                        }
+                        if (kind == null || path.length() <= 5) {
+                            continue;
+                        }
+                        final String key = kind + "|" + ns + ":"
+                                + path.substring(0, path.length() - 5);
+                        if (!out.containsKey(key)) {
+                            out.put(key, new String[] {jar.toString(), n});
+                        }
+                    }
+                } catch (final IOException ignored) {
+                    // 单个 jar 不可读：跳过
+                }
+            }
+        } catch (final RuntimeException ignored) {
+            // 独立 JVM 无模组
+        }
+        modWorldgenIndex = Collections.unmodifiableMap(out);
+        return modWorldgenIndex;
+    }
+
+    private static Path datapackWorldgenFile(final Path world, final String ns, final String kind,
+                                             final String path) {
+        final Path dp = world.resolve("datapacks");
+        if (!Files.isDirectory(dp)) {
+            return null;
+        }
+        try (java.util.stream.Stream<Path> packs = Files.list(dp)) {
+            for (final Path pack : (Iterable<Path>) packs::iterator) {
+                if (!Files.isDirectory(pack)) {
+                    continue;
+                }
+                final Path f = pack.resolve("data").resolve(ns).resolve("worldgen").resolve(kind)
+                        .resolve(path + ".json");
+                if (Files.isRegularFile(f)) {
+                    return f;
+                }
+            }
+        } catch (final IOException ignored) {
+            // 数据包目录不可读
+        }
+        return null;
+    }
+
+    /** 读取 worldgen JSON 文本（世界数据包 + 已加载模组 jar）；不存在返回 null。 */
+    private static String findWorldgenJson(final String kind, final String id) {
+        final int colon = id.indexOf(':');
+        if (colon <= 0) {
+            return null;
+        }
+        final String ns = id.substring(0, colon);
+        final String path = id.substring(colon + 1);
+        final Path world = worldDir();
+        if (world != null) {
+            final Path file = datapackWorldgenFile(world, ns, kind, path);
+            if (file != null) {
+                try {
+                    return Files.readString(file, StandardCharsets.UTF_8);
+                } catch (final IOException ignored) {
+                    // 回退模组 jar
+                }
+            }
+        }
+        final String[] ref = modWorldgen().get(kind + "|" + id);
+        if (ref != null) {
+            try (ZipFile zf = new ZipFile(ref[0])) {
+                final ZipEntry ze = zf.getEntry(ref[1]);
+                if (ze != null) {
+                    try (InputStream in = zf.getInputStream(ze)) {
+                        return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                    }
+                }
+            } catch (final IOException ignored) {
+                // 报不存在
+            }
+        }
+        return null;
+    }
+
+    /** kind（template_pool / structure）的全部 id（数据包 + 模组 jar），供补全。 */
+    private static List<String> worldgenIds(final String kind) {
+        final java.util.TreeSet<String> ids = new java.util.TreeSet<String>();
+        for (final Map.Entry<String, String[]> e : modWorldgen().entrySet()) {
+            if (e.getKey().startsWith(kind + "|")) {
+                ids.add(e.getKey().substring(kind.length() + 1));
+            }
+        }
+        final Path world = worldDir();
+        if (world != null) {
+            final Path dp = world.resolve("datapacks");
+            if (Files.isDirectory(dp)) {
+                try (java.util.stream.Stream<Path> packs = Files.list(dp)) {
+                    for (final Path pack : (Iterable<Path>) packs::iterator) {
+                        if (!Files.isDirectory(pack)) {
+                            continue;
+                        }
+                        final Path data = pack.resolve("data");
+                        if (!Files.isDirectory(data)) {
+                            continue;
+                        }
+                        try (java.util.stream.Stream<Path> nss = Files.list(data)) {
+                            for (final Path nsDir : (Iterable<Path>) nss::iterator) {
+                                final Path root = nsDir.resolve("worldgen").resolve(kind);
+                                if (!Files.isDirectory(root)) {
+                                    continue;
+                                }
+                                try (java.util.stream.Stream<Path> files = Files.walk(root)) {
+                                    for (final Path f : (Iterable<Path>) files::iterator) {
+                                        if (!f.getFileName().toString().endsWith(".json")) {
+                                            continue;
+                                        }
+                                        final String rel = root.relativize(f).toString()
+                                                .replace('\\', '/');
+                                        ids.add(nsDir.getFileName() + ":"
+                                                + rel.substring(0, rel.length() - 5));
+                                    }
+                                } catch (final IOException ignored) {
+                                    // 跳过
+                                }
+                            }
+                        } catch (final IOException ignored) {
+                            // 跳过
+                        }
+                    }
+                } catch (final IOException ignored) {
+                    // 跳过
+                }
+            }
+        }
+        return new ArrayList<String>(ids);
+    }
+
+    // ---------------------------------------------------------------- 池 / 元素
+
+    private static final class PoolElement {
+        int weight = 1;
+        String type = "";
+        String location;
+    }
+
+    private static final class Pool {
+        final List<PoolElement> elements = new ArrayList<PoolElement>();
+        String fallback = "minecraft:empty";
+    }
+
+    private static boolean supportedElement(final PoolElement e) {
+        return "minecraft:single_pool_element".equals(e.type)
+                || "minecraft:legacy_single_pool_element".equals(e.type);
+    }
+
+    private static Pool loadPool(final String id) {
+        final String text = findWorldgenJson("template_pool", id);
+        if (text == null) {
+            return null;
+        }
+        try {
+            final JsonObject root = JsonParser.parseString(text).getAsJsonObject();
+            final Pool p = new Pool();
+            final JsonElement fb = root.get("fallback");
+            if (fb != null && fb.isJsonPrimitive()) {
+                p.fallback = fb.getAsString();
+            }
+            final JsonElement els = root.get("elements");
+            if (els != null && els.isJsonArray()) {
+                for (final JsonElement el : els.getAsJsonArray()) {
+                    if (!el.isJsonObject()) {
+                        continue;
+                    }
+                    final JsonObject eo = el.getAsJsonObject();
+                    int weight = 1;
+                    if (eo.has("weight") && eo.get("weight").isJsonPrimitive()) {
+                        weight = eo.get("weight").getAsInt();
+                    }
+                    if (weight <= 0) {
+                        continue;
+                    }
+                    final JsonElement elem = eo.get("element");
+                    if (elem == null || !elem.isJsonObject()) {
+                        continue;
+                    }
+                    final JsonObject inner = elem.getAsJsonObject();
+                    final PoolElement pe = new PoolElement();
+                    pe.weight = weight;
+                    if (inner.has("element_type") && inner.get("element_type").isJsonPrimitive()) {
+                        pe.type = inner.get("element_type").getAsString();
+                    }
+                    if (inner.has("location") && inner.get("location").isJsonPrimitive()) {
+                        pe.location = inner.get("location").getAsString();
+                    }
+                    p.elements.add(pe);
+                }
+            }
+            return p;
+        } catch (final RuntimeException ex) {
+            return null;
+        }
+    }
+
+    /** 池 + fallback 链（最多 8 层）；只有可用（single_pool_element 且带 location）元素才算非空。 */
+    private static Pool resolvePool(final String rawId) {
+        String id = normalizeId(rawId);
+        if (id == null) {
+            return null;
+        }
+        final Set<String> seen = new HashSet<String>();
+        for (int depth = 0; depth < 8; depth++) {
+            if (id == null || "minecraft:empty".equals(id) || !seen.add(id)) {
+                return null;
+            }
+            final Pool p = loadPool(id);
+            if (p == null) {
+                return null;
+            }
+            for (final PoolElement e : p.elements) {
+                if (supportedElement(e) && e.location != null && !e.location.isEmpty()) {
+                    return p;
+                }
+            }
+            id = normalizeId(p.fallback);
+        }
+        return null;
+    }
+
+    /** 加权候选表（权重重复，上限 32 份/元素、总数 64，防异常权重爆炸）。 */
+    private static List<PoolElement> weightedCandidates(final Pool pool, final int maxCount) {
+        final List<PoolElement> out = new ArrayList<PoolElement>();
+        for (final PoolElement e : pool.elements) {
+            if (!supportedElement(e) || e.location == null || e.location.isEmpty()) {
+                continue;
+            }
+            final int reps = Math.min(Math.max(e.weight, 1), 32);
+            for (int i = 0; i < reps && out.size() < maxCount; i++) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    private static boolean airLikeName(final String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.startsWith("minecraft:")) {
+            n = n.substring("minecraft:".length());
+        }
+        return "air".equals(n) || "cave_air".equals(n) || "void_air".equals(n)
+                || "structure_void".equals(n);
+    }
+
+    private static int countSolidBlocks(final Template t) {
+        int n = 0;
+        for (final BlockEntry b : t.blocks) {
+            final PaletteEntry pe = t.palette.get(b.state);
+            if (pe == null) {
+                continue;
+            }
+            if ("minecraft:jigsaw".equals(pe.name) || "jigsaw".equals(pe.name)) {
+                final String fs = (b.nbt != null)
+                        ? templateNbtStr(b.nbt, "final_state", "minecraft:air") : "minecraft:air";
+                if (!airLikeName(fs)) {
+                    n++;
+                }
+                continue;
+            }
+            if (!airLikeName(pe.name)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static String piecePositionError(final World world, final int ox, final int oy,
+                                             final int oz, final int sx, final int sy,
+                                             final int sz) {
+        String err = BlockStates.positionError(world, ox, oy, oz);
+        if (err != null) {
+            return err;
+        }
+        err = BlockStates.positionError(world, ox + sx - 1, oy + sy - 1, oz + sz - 1);
+        if (err != null) {
+            return err;
+        }
+        final int c0x = ox >> 4;
+        final int c1x = (ox + sx - 1) >> 4;
+        final int c0z = oz >> 4;
+        final int c1z = (oz + sz - 1) >> 4;
+        for (int cz = c0z; cz <= c1z; cz++) {
+            for (int cx = c0x; cx <= c1x; cx++) {
+                final String e2 = BlockStates.positionError(world, cx << 4,
+                        Math.max(-64, Math.min(319, oy)), cz << 4);
+                if (e2 != null) {
+                    return e2;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 取 palette 在指定 rotation 下的真实 state；失败返回 -1。 */
+    private static int resolvePieceState(final PaletteEntry pe, final int rotation) {
+        final String token = paletteToken(pe, rotation, MIRROR_NONE);
+        try {
+            return BlockStates.resolve(token).state;
+        } catch (final BlockStates.BlockStateException exactFailed) {
+            if (!pe.props.isEmpty() && !token.equals(pe.name)) {
+                try {
+                    return BlockStates.resolve(pe.name).state;
+                } catch (final BlockStates.BlockStateException ignored) {
+                    return -1;
+                }
+            }
+            return -1;
+        }
+    }
+
+    private static final class Assembly {
+        String error; // null=ok; no-pool / no-start / failed
+        int pieces;
+        int blocks;
+        int skippedOutside;
+        int skippedUnsupported;
+        int skippedUnknown;
+        boolean capped;
+        boolean airSkipped;
+        final List<String> notes = new ArrayList<String>();
+    }
+
+    private static final class PieceTask {
+        final Template t;
+        final int ox;
+        final int oy;
+        final int oz;
+        final int rot;
+        final int depth;
+
+        PieceTask(final Template t, final int ox, final int oy, final int oz, final int rot,
+                  final int depth) {
+            this.t = t;
+            this.ox = ox;
+            this.oy = oy;
+            this.oz = oz;
+            this.rot = rot;
+            this.depth = depth;
+        }
+    }
+
+    /**
+     * 放置一个拼图片：实体块真实写入；空气 cell 跳过（不挖空）；jigsaw 块按其 NBT final_state
+     * 替换（默认 air → 跳过；非 air 如 gold_block/ladder 写入）。返回写入是否无异常。
+     */
+    private static boolean placePiece(final World world, final Template t, final int ox,
+                                      final int oy, final int oz, final int rot,
+                                      final Assembly a, final String label) {
+        final int[] stateCache = new int[t.palette.size()];
+        Arrays.fill(stateCache, -1);
+        for (final BlockEntry b : t.blocks) {
+            final PaletteEntry pe = t.palette.get(b.state);
+            if (pe == null) {
+                continue;
+            }
+            final int[] lp = transformPos(t, b.x, b.y, b.z, rot, MIRROR_NONE);
+            final int wx = ox + lp[0];
+            final int wy = oy + lp[1];
+            final int wz = oz + lp[2];
+            final int state;
+            if ("minecraft:jigsaw".equals(pe.name) || "jigsaw".equals(pe.name)) {
+                final String fs = (b.nbt != null)
+                        ? templateNbtStr(b.nbt, "final_state", "minecraft:air") : "minecraft:air";
+                if (airLikeName(fs)) {
+                    a.airSkipped = true;
+                    continue;
+                }
+                try {
+                    state = BlockStates.resolve(fs.toLowerCase(Locale.ROOT)).state;
+                } catch (final BlockStates.BlockStateException ex) {
+                    a.skippedUnknown++;
+                    continue;
+                }
+            } else {
+                if (airLikeName(pe.name)) {
+                    a.airSkipped = true;
+                    continue;
+                }
+                if (stateCache[b.state] == -1) {
+                    stateCache[b.state] = resolvePieceState(pe, rot);
+                }
+                state = stateCache[b.state];
+                if (state < 0) {
+                    a.skippedUnknown++;
+                    continue;
+                }
+            }
+            final Block block = world.getBlockAt(wx, wy, wz);
+            if (!(block instanceof McBlock)) {
+                continue;
+            }
+            try {
+                if (((McBlock) block).setBlockState(state, false)) {
+                    a.blocks++;
+                }
+            } catch (final RuntimeException ignored) {
+                // 单个方块写入被拒绝：跳过（继续其余方块）
+            }
+        }
+        if (a.notes.size() < 12) {
+            a.notes.add(label + "@" + ox + "," + oy + "," + oz + " rot=" + rotationName(rot));
+        }
+        return true;
+    }
+
+    private static Template loadElementTemplate(final PoolElement element, final Assembly a) {
+        if (element == null || element.location == null) {
+            return null;
+        }
+        final String loc = normalizeId(element.location);
+        if (loc == null) {
+            a.skippedUnsupported++;
+            return null;
+        }
+        final TemplateSource src = findTemplate(loc);
+        if (src == null) {
+            a.skippedUnsupported++;
+            return null;
+        }
+        try {
+            return parseTemplate(loc, src.bytes);
+        } catch (final IllegalArgumentException ex) {
+            a.skippedUnsupported++;
+            return null;
+        }
+    }
+
+    /**
+     * 拼图装配核心。返回 {@link Assembly}：error=null 成功；no-pool（池不存在）；no-start
+     * （start 模板里没有名为 target 的 jigsaw）；failed。start 旋转固定 none（确定性；原版随机），
+     * 子片旋转取首个满足 canAttach 的朝向；子片 bbox 必须完全在已装载区域；上限 48 片 / 20000 块。
+     */
+    private static Assembly assemble(final World world, final String poolId, final String target,
+                                     final int maxDepth, final int givenX, final int givenY,
+                                     final int givenZ) {
+        final Assembly a = new Assembly();
+        final Pool startPool = resolvePool(poolId);
+        if (startPool == null) {
+            a.error = (findWorldgenJson("template_pool", poolId) == null) ? "no-pool" : "failed";
+            return a;
+        }
+        final java.util.Random rnd = ThreadLocalRandom.current();
+        final List<PoolElement> startCands = weightedCandidates(startPool, 64);
+        Collections.shuffle(startCands, rnd);
+        Template startTpl = null;
+        PoolElement startEl = null;
+        for (final PoolElement e : startCands) {
+            final Template t = loadElementTemplate(e, a);
+            if (t != null) {
+                startTpl = t;
+                startEl = e;
+                break;
+            }
+        }
+        if (startTpl == null) {
+            a.error = "failed";
+            return a;
+        }
+        int ox = givenX;
+        int oy = givenY;
+        int oz = givenZ;
+        if (target != null && !"minecraft:empty".equals(target)) {
+            Jigsaw anchor = null;
+            for (final Jigsaw j : startTpl.jigsaws) {
+                if (target.equals(j.name)) {
+                    anchor = j;
+                    break;
+                }
+            }
+            if (anchor == null) {
+                a.error = "no-start";
+                return a;
+            }
+            // start 旋转 none：锚点 jigsaw 世界坐标 = origin + local；令其等于命令 pos。
+            ox -= anchor.x;
+            oy -= anchor.y;
+            oz -= anchor.z;
+        }
+        final int[] ssize = transformedSize(startTpl, ROT_NONE, MIRROR_NONE);
+        final String startErr = piecePositionError(world, ox, oy, oz, ssize[0], ssize[1], ssize[2]);
+        if (startErr != null) {
+            a.error = "failed";
+            a.skippedOutside++;
+            return a;
+        }
+        placePiece(world, startTpl, ox, oy, oz, ROT_NONE, a,
+                startEl.location != null ? startEl.location : startTpl.id);
+        a.pieces = 1;
+        final ArrayDeque<PieceTask> queue = new ArrayDeque<PieceTask>();
+        queue.add(new PieceTask(startTpl, ox, oy, oz, ROT_NONE, 0));
+        while (!queue.isEmpty()) {
+            final PieceTask cur = queue.poll();
+            if (cur.depth >= maxDepth) {
+                continue;
+            }
+            for (final Jigsaw pj : cur.t.jigsaws) {
+                if (a.pieces >= MAX_PIECES || a.blocks >= MAX_ASSEMBLY_BLOCKS) {
+                    a.capped = true;
+                    break;
+                }
+                if (pj.pool == null || pj.pool.isEmpty() || "minecraft:empty".equals(pj.pool)) {
+                    continue;
+                }
+                final int pFront = rotateDir(pj.front, cur.rot);
+                final int pTop = rotateDir(pj.top, cur.rot);
+                final int[] pLocal = transformPos(cur.t, pj.x, pj.y, pj.z, cur.rot, MIRROR_NONE);
+                final int pwx = cur.ox + pLocal[0];
+                final int pwy = cur.oy + pLocal[1];
+                final int pwz = cur.oz + pLocal[2];
+                final Pool childPool = resolvePool(pj.pool);
+                if (childPool == null) {
+                    a.skippedUnsupported++;
+                    continue;
+                }
+                final List<PoolElement> cands = weightedCandidates(childPool, 64);
+                Collections.shuffle(cands, rnd);
+                boolean attached = false;
+                final int[] frontVec = dirVec(pFront);
+                for (final PoolElement ce : cands) {
+                    if (a.pieces >= MAX_PIECES || a.blocks >= MAX_ASSEMBLY_BLOCKS) {
+                        a.capped = true;
+                        break;
+                    }
+                    final Template childTpl = loadElementTemplate(ce, a);
+                    if (childTpl == null) {
+                        continue;
+                    }
+                    if (a.blocks + countSolidBlocks(childTpl) > MAX_ASSEMBLY_BLOCKS) {
+                        a.capped = true;
+                        continue;
+                    }
+                    for (final int crot : new int[] {ROT_NONE, ROT_CW90, ROT_180, ROT_CCW90}) {
+                        Jigsaw match = null;
+                        int[] matchLocal = null;
+                        for (final Jigsaw cj : childTpl.jigsaws) {
+                            if (!pj.target.equals(cj.name)) {
+                                continue;
+                            }
+                            final int cFront = rotateDir(cj.front, crot);
+                            final int cTop = rotateDir(cj.top, crot);
+                            if (cFront != oppositeDir(pFront)) {
+                                continue;
+                            }
+                            if (!"rollable".equals(pj.joint) && cTop != pTop) {
+                                continue;
+                            }
+                            match = cj;
+                            matchLocal = transformPos(childTpl, cj.x, cj.y, cj.z, crot,
+                                    MIRROR_NONE);
+                            break;
+                        }
+                        if (match == null) {
+                            continue;
+                        }
+                        final int tx = pwx + frontVec[0];
+                        final int ty = pwy + frontVec[1];
+                        final int tz = pwz + frontVec[2];
+                        final int cox = tx - matchLocal[0];
+                        final int coy = ty - matchLocal[1];
+                        final int coz = tz - matchLocal[2];
+                        final int[] csize = transformedSize(childTpl, crot, MIRROR_NONE);
+                        if (piecePositionError(world, cox, coy, coz, csize[0], csize[1],
+                                csize[2]) != null) {
+                            a.skippedOutside++;
+                            continue;
+                        }
+                        placePiece(world, childTpl, cox, coy, coz, crot, a,
+                                ce.location != null ? ce.location : childTpl.id);
+                        a.pieces++;
+                        if (cur.depth + 1 < maxDepth) {
+                            queue.add(new PieceTask(childTpl, cox, coy, coz, crot, cur.depth + 1));
+                        }
+                        attached = true;
+                        break;
+                    }
+                    if (attached) {
+                        break;
+                    }
+                }
+            }
+        }
+        a.error = null;
+        return a;
+    }
+
+    private static String assemblyNote(final Assembly a) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append("(pieces=").append(a.pieces).append(", blocks=").append(a.blocks);
+        if (a.skippedOutside > 0) {
+            sb.append(", skipped_outside=").append(a.skippedOutside);
+        }
+        if (a.skippedUnsupported > 0) {
+            sb.append(", unsupported_elements=").append(a.skippedUnsupported);
+        }
+        if (a.skippedUnknown > 0) {
+            sb.append(", skipped_unknown=").append(a.skippedUnknown);
+        }
+        if (a.airSkipped) {
+            sb.append(", air_cells_not_carved=true");
+        }
+        if (a.capped) {
+            sb.append(", capped=true");
+        }
+        if (!a.notes.isEmpty()) {
+            sb.append("; ");
+            final int n = Math.min(a.notes.size(), 10);
+            for (int i = 0; i < n; i++) {
+                if (i > 0) {
+                    sb.append("; ");
+                }
+                sb.append(i).append('=').append(a.notes.get(i));
+            }
+            if (a.notes.size() > n) {
+                sb.append("; ...");
+            }
+        }
+        return sb.append(')').toString();
+    }
+
+    // ---------------------------------------------------------------- pos 参数
+
+    /**
+     * 解析可选 pos（3 token，相对 ~ 仅玩家）；省略时用玩家所在方块 / 世界出生点；控制台省略且无
+     * 世界抛 {@link IllegalArgumentException}（消息即回执）。args.length 必须等于 index 或 index+3。
+     */
+    private static int[] resolvePos(final CommandSender sender, final String[] args,
+                                    final int index) {
+        if (args.length == index) {
+            if (sender instanceof Player) {
+                final Location loc = ((Player) sender).getLocation();
+                return new int[] {(int) Math.floor(loc.getX()), (int) Math.floor(loc.getY()),
+                        (int) Math.floor(loc.getZ())};
+            }
+            final World w = CommandSupport.world(sender);
+            if (w == null) {
+                throw new IllegalArgumentException("No world is available.");
+            }
+            try {
+                final Location spawn = w.getSpawnLocation();
+                return new int[] {(int) Math.floor(spawn.getX()), (int) Math.floor(spawn.getY()),
+                        (int) Math.floor(spawn.getZ())};
+            } catch (final RuntimeException ex) {
+                throw new IllegalArgumentException("A position is required (no source position"
+                        + " is available for this sender).");
+            }
+        }
+        final Integer x = parseCoord(sender, args[index], 0);
+        final Integer y = parseCoord(sender, args[index + 1], 1);
+        final Integer z = parseCoord(sender, args[index + 2], 2);
+        if (x == null || y == null || z == null) {
+            if (!(sender instanceof Player) && args[index] != null && args[index].startsWith("~")) {
+                throw new IllegalArgumentException("Relative coordinates (~) require a player"
+                        + " sender (console has no position): " + args[index]);
+            }
+            throw new IllegalArgumentException("Invalid position: " + args[index] + " "
+                    + args[index + 1] + " " + args[index + 2]);
+        }
+        return new int[] {x.intValue(), y.intValue(), z.intValue()};
+    }
+
+    // ---------------------------------------------------------------- jigsaw / structure 分支
+
+    /** {@code /place jigsaw <pool> <target> <max_depth> [pos]}。 */
+    private boolean jigsaw(final CommandSender sender, final String[] args) {
+        if (args.length != 4 && args.length != 7) {
+            return CommandSupport.usage(sender, this);
+        }
+        final String poolId = normalizeId(args[1]);
+        if (poolId == null) {
+            return CommandSupport.error(sender, "There is no template pool with type \""
+                    + args[1] + "\"");
+        }
+        final String target = normalizeId(args[2]);
+        if (target == null) {
+            return CommandSupport.error(sender, "Invalid target: " + args[2]);
+        }
+        final Integer depth = CommandSupport.parseInt(args[3]);
+        if (depth == null || depth.intValue() < 0 || depth.intValue() > 8) {
+            return CommandSupport.error(sender, "Invalid max depth: " + args[3]
+                    + " (expected integer 0..8)");
+        }
+        final int[] pos;
+        try {
+            pos = resolvePos(sender, args, 4);
+        } catch (final IllegalArgumentException ex) {
+            return CommandSupport.error(sender, ex.getMessage());
+        }
+        final World world = CommandSupport.world(sender);
+        if (world == null) {
+            return CommandSupport.error(sender, "No world is available.");
+        }
+        final Assembly a = assemble(world, poolId, target, depth.intValue(), pos[0], pos[1],
+                pos[2]);
+        if ("no-pool".equals(a.error)) {
+            return CommandSupport.error(sender, "There is no template pool with type \""
+                    + poolId + "\"");
+        }
+        if (a.error != null) {
+            String extra = "";
+            if ("no-start".equals(a.error)) {
+                extra = " (no starting jigsaw named \"" + target + "\" in the start element)";
+            } else if (a.skippedOutside > 0) {
+                extra = " (start piece is outside loaded chunks / world bounds)";
+            }
+            return CommandSupport.error(sender, "Failed to generate jigsaw" + extra);
+        }
+        CommandSupport.send(sender, "Generated jigsaw at " + pos[0] + ", " + pos[1] + ", "
+                + pos[2]);
+        CommandSupport.send(sender, assemblyNote(a));
+        return true;
+    }
+
+    /** {@code /place structure <id> [pos]}（仅 jigsaw 结构：start_pool + size + 可选 start_jigsaw_name）。 */
+    private boolean structure(final CommandSender sender, final String[] args) {
+        if (args.length != 2 && args.length != 5) {
+            return CommandSupport.usage(sender, this);
+        }
+        final String id = normalizeId(args[1]);
+        if (id == null) {
+            return CommandSupport.error(sender, "There is no structure with type \"" + args[1]
+                    + "\"");
+        }
+        final String text = findWorldgenJson("structure", id);
+        if (text == null) {
+            return CommandSupport.error(sender, "There is no structure with type \"" + id + "\"");
+        }
+        final JsonObject root;
+        try {
+            root = JsonParser.parseString(text).getAsJsonObject();
+        } catch (final RuntimeException ex) {
+            return CommandSupport.error(sender, "Failed to place structure");
+        }
+        final String type = root.has("type") && root.get("type").isJsonPrimitive()
+                ? root.get("type").getAsString() : "unknown";
+        final String poolRaw = root.has("start_pool") && root.get("start_pool").isJsonPrimitive()
+                ? root.get("start_pool").getAsString() : "";
+        if (poolRaw.isEmpty()) {
+            return CommandSupport.error(sender, "Structure \"" + id + "\" (type \"" + type
+                    + "\") has no start_pool: /place structure only implements jigsaw structures"
+                    + " assembled from worldgen/template_pool + templates; vanilla feature/terrain"
+                    + " structure generation is not implemented by this runtime.");
+        }
+        final String poolId = normalizeId(poolRaw);
+        if (poolId == null || findWorldgenJson("template_pool", poolId) == null) {
+            return CommandSupport.error(sender, "There is no template pool with type \""
+                    + poolRaw + "\"");
+        }
+        int size = 1;
+        if (root.has("size") && root.get("size").isJsonPrimitive()) {
+            try {
+                size = root.get("size").getAsInt();
+            } catch (final RuntimeException ignored) {
+                size = 1;
+            }
+        }
+        size = Math.max(0, Math.min(8, size));
+        String startName = null;
+        if (root.has("start_jigsaw_name") && root.get("start_jigsaw_name").isJsonPrimitive()) {
+            startName = normalizeId(root.get("start_jigsaw_name").getAsString());
+        }
+        final int[] pos;
+        try {
+            pos = resolvePos(sender, args, 2);
+        } catch (final IllegalArgumentException ex) {
+            return CommandSupport.error(sender, ex.getMessage());
+        }
+        final World world = CommandSupport.world(sender);
+        if (world == null) {
+            return CommandSupport.error(sender, "No world is available.");
+        }
+        final Assembly a = assemble(world, poolId, startName, size, pos[0], pos[1], pos[2]);
+        if (a.error != null) {
+            return CommandSupport.error(sender, "Failed to place structure");
+        }
+        CommandSupport.send(sender, "Generated structure \"" + id + "\" at " + pos[0] + ", "
+                + pos[1] + ", " + pos[2]);
+        CommandSupport.send(sender, assemblyNote(a));
+        return true;
+    }
+
     @Override
     public boolean execute(final CommandSender sender, final String label, final String[] args) {
         if (args == null || args.length < 1) {
@@ -983,18 +1955,13 @@ public final class PlaceCommand implements BuiltinCommand {
             case "feature":
                 return CommandSupport.error(sender, "Feature placement is not implemented by this"
                         + " runtime: there is no configured-feature registry or vanilla feature"
-                        + " source; only /place template is implemented (world datapacks and"
-                        + " mod-jar structure templates).");
+                        + " source; /place template (datapacks + mod-jar templates), /place"
+                        + " jigsaw (mod-jar template pools) and /place structure (jigsaw"
+                        + " structure JSON) are implemented.");
             case "jigsaw":
-                return CommandSupport.error(sender, "Jigsaw placement is not implemented by this"
-                        + " runtime: there is no template-pool/jigsaw registry; only /place"
-                        + " template is implemented (world datapacks and mod-jar structure"
-                        + " templates).");
+                return jigsaw(sender, args);
             case "structure":
-                return CommandSupport.error(sender, "Structure placement is not implemented by"
-                        + " this runtime: there is no structure-start/template-pool registry;"
-                        + " only /place template is implemented (world datapacks and mod-jar"
-                        + " structure templates).");
+                return structure(sender, args);
             default:
                 return CommandSupport.error(sender, "Unknown place action: " + args[0]
                         + " (expected feature, jigsaw, structure, or template).");
@@ -1006,10 +1973,20 @@ public final class PlaceCommand implements BuiltinCommand {
         if (args == null || args.length <= 1) {
             return List.of("feature", "jigsaw", "structure", "template");
         }
-        if (args.length == 2 && "template".equalsIgnoreCase(args[0])) {
+        if (args.length == 2 && ("template".equalsIgnoreCase(args[0])
+                || "structure".equalsIgnoreCase(args[0])
+                || "jigsaw".equalsIgnoreCase(args[0]))) {
             final String prefix = args[1] == null ? "" : args[1].toLowerCase(Locale.ROOT);
+            final List<String> ids;
+            if ("structure".equalsIgnoreCase(args[0])) {
+                ids = worldgenIds("structure");
+            } else if ("jigsaw".equalsIgnoreCase(args[0])) {
+                ids = worldgenIds("template_pool");
+            } else {
+                ids = templateIds();
+            }
             final List<String> out = new ArrayList<String>();
-            for (final String id : templateIds()) {
+            for (final String id : ids) {
                 if (id.startsWith(prefix)) {
                     out.add(id);
                     if (out.size() >= 60) {
@@ -1018,6 +1995,9 @@ public final class PlaceCommand implements BuiltinCommand {
                 }
             }
             return out;
+        }
+        if (args.length == 4 && "jigsaw".equalsIgnoreCase(args[0])) {
+            return List.of("0", "1", "2", "3");
         }
         if (args.length == 6 && "template".equalsIgnoreCase(args[0])) {
             return List.of("none", "clockwise_90", "180", "counterclockwise_90");

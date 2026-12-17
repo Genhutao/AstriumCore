@@ -701,6 +701,35 @@ def write_place_template_pack(world: Path) -> None:
         base64.b64decode(PLACE_TEST_B64))
     (pack / 'data' / 'r19place' / 'structure' / 'place_bad.nbt').write_bytes(
         base64.b64decode(PLACE_BAD_B64))
+    # Round 37 jigsaw fixtures (r19place:jig_*): 4 small templates + 4 template pools +
+    # 2 jigsaw structure JSONs (anchored with start_jigsaw_name / plain origin).
+    struct_dir = pack / 'data' / 'r19place' / 'structure'
+    for name, const in (('jig_start', 'JIG_START_B64'), ('jig_start_east', 'JIG_START_EAST_B64'),
+                        ('jig_child', 'JIG_CHILD_B64'), ('jig_child_east', 'JIG_CHILD_EAST_B64')):
+        (struct_dir / (name + '.nbt')).write_bytes(base64.b64decode(globals()[const]))
+    pool_dir = pack / 'data' / 'r19place' / 'worldgen' / 'template_pool'
+    pool_dir.mkdir(parents=True, exist_ok=True)
+
+    def pool(name, location):
+        pool_dir.joinpath(name + '.json').write_text(
+            '{"name":"r19place:%s","fallback":"minecraft:empty","elements":[{"weight":1,'
+            '"element":{"element_type":"minecraft:single_pool_element","location":"r19place:%s",'
+            '"processors":"minecraft:empty","projection":"rigid"}}]}\n' % (name, location),
+            encoding='utf8', newline='\n')
+
+    pool('jig_start_pool', 'jig_start')
+    pool('jig_start_east_pool', 'jig_start_east')
+    pool('jig_child_pool', 'jig_child')
+    pool('jig_child_east_pool', 'jig_child_east')
+    wgen_struct = pack / 'data' / 'r19place' / 'worldgen' / 'structure'
+    wgen_struct.mkdir(parents=True, exist_ok=True)
+    wgen_struct.joinpath('jig_struct.json').write_text(
+        '{"type":"minecraft:jigsaw","start_pool":"r19place:jig_start_pool","size":1,'
+        '"start_jigsaw_name":"r19place:start","biomes":"#minecraft:is_overworld"}\n',
+        encoding='utf8', newline='\n')
+    wgen_struct.joinpath('jig_struct_plain.json').write_text(
+        '{"type":"minecraft:jigsaw","start_pool":"r19place:jig_start_pool","size":1,'
+        '"biomes":"#minecraft:is_overworld"}\n', encoding='utf8', newline='\n')
 
 
 def write_probe_function_pack(world: Path, mod_item: str | None = None) -> None:
@@ -1013,6 +1042,10 @@ VANILLA_ENTITY_TYPE_COUNT = 157
 PLACE_TEST_B64 = ('H4sIAAAAAAACCp2QQW/CMAyFX9oAbThMm/g1XLhwRpy4IlMZFlGSKvYB7dePbioIFgk0Sz5Y/p5fXhxQw4r/4hLA0EXfNSYdtazK7jLaCnZFJ8bbyQduEu11LhoDY1jMbotIx60o+SQObp1ix0k9S4XxnhofDhiFmPQTV+37vbaNhwehpbMXmDP+ZWeZRPuk410bm6P0geoaZRdliHytEqPLLeWf4Z4xGcY8MEWGKfDXy7zg9YwpMkyJfC7zQi7zxCvHVBzU97/tfh8yXZLShpP4GICPBb4B7wc3/mICAAA=')
 # r19place:place_bad — size [2,1,1]; palette stone + minecraft:no_such_block; 2 blocks.
 PLACE_BAD_B64 = ('H4sIAAAAAAACCm2NwQrCMBBEp6ZqUw+CF//FixfPHr2WNawYbJPSXS9+vUmgiuDCwO7OY6YFLGrxLzYAshZJVZbFeqSeVbnN7wb1mQbGdvCB3UQ3PYjGwJiN/dcIsZOnu3fXPrpHKliVRUqOhRmjzG2fMViKknI5fpnqD1MlpuGgXj2X3GRuTqR04Ul8DMDuiDeEma5g3QAAAA==')
+JIG_START_B64 = ('H4sIAAAAAAACCm2QTU/DMAyG3Y+NtJUYmpD2OzjChQtnxIlr5XZem5HGVWKExK8n2WgrUCNZSvL643ldAhSQe/1NGQBMkcYo4GZEQyJUxm8F+SsOBLtBW2odnuTJC1uCSbhbhLPuPH6VUL45HsmJJq+gYqfJCopmC8qyk77+HGGuPyz1R40D22PdGG4/AuD2cvGRIy8gG9lPpPPJYONDb7o8/uYkKzlJCZltJMwemQ0c3MPjaLCliF63vTbHOgoKtoKuI4HdnIEi2Pah0kbq2/k/tHahYXXSFk19HXS/eOrY/BpSsDmztgLKsTHYGPpPnK4QpyuukhXnKuxYx42XV7F6QcF3cj6uHfbP8AMifRSe8wEAAA==')
+JIG_START_EAST_B64 = ('H4sIAAAAAAACCm2QTUvEMBCGpx+7pl1wZRG8+Cc86sWLZ/HktUzb2TZrminJiOCvN9m1LUoDA0ne+XjeKQEKyL3+pgwApkhjFHA1oiERKuO3gvwVB4L9oC01Do/y5IUtwSTcLMJJdx6/SijfHI/kRJNXsGOnyQqKZgvKspO++hxhrr9b6luNA9u2qg03HwFwe774yJEXkI3sJ9L5ZLDxoTedH39zkpWcpITM1hJmj8wG7t3D42iwoYheNb02bUXopYqqgq2g60hgP6ehCDZ9KLcR/Xr+D/1d6Lo7aoumuky7XYx1bH5dKdicWFsB5dgYrA39x05XsNMVa8mKfRUWrePay4u4e0HBd3I+7h4Oz/ADkPe0JPgBAAA=')
+JIG_CHILD_B64 = ('H4sIAAAAAAACCo1Ry07DMBDcvFrHFQL1wndwpBcunBEnrtE23aZbHNuyt0Lw9SQpaYMUJCxZ9mpm7NlZDVBCHvmLMgAYd9qfJSw9GhIh3ZcK8hdsCW5btlQH3MsmirMEI3B3BY7cRPzQoF+D8xSEKSpYucBkBYWdBRXdSQ7VycNFf3/VU0sBza7aGle/dwYXwyX2PooSMu/i6PSyMihi9zYNxW9O+g9O8kNJJpz0D0464SQaMruVrgfvnJmGQ62XTwULwdCQzCC5HeIMD4/eYE0bFMH60OW0Z4umOv9wc5UhBwXF0bEVWKLhxtJuro1kplXVBc/9GPQZXD2j4BuF2M8C1k/wDc6UE2kIAgAA')
+JIG_CHILD_EAST_B64 = ('H4sIAAAAAAACCpVRQU7DMBCcNEmTuEIgJB7CkV64cEacuEbbsA0ujm3ZixC8niRVmhL1gqWVLM/semZWARWyqH84BTDVaqgKhSfDIqyG5xLZM3WM605bbgLtZRvFWcYE3MzAQbeRvhTUS3Ceg2iOJTYuaLZCop1FwRSl/vQ4td/N7Ya8jvXOuOajV7ceL3EQkVdIvYuTzNNJkcd+MI/S/3KSCxwsOKt/cJIzTqKQ2p30Drxz5jwZ7rx8l1gLhZblApLZMctw/+ANNbwlEWre+5D22pKpjz9czW2kQ4n84LQVFGR0a/ltKRGT3YWNsk9dDztQR3DzREKvHOKwCNw+4hcNZ5tMBQIAAA==')
 PLACE_PALETTE = ['minecraft:stone', 'minecraft:oak_stairs[facing=north]',
                  'minecraft:oak_log[axis=x]', 'minecraft:oak_stairs[facing=east]']
 PLACE_BLOCKS = [(0, 0, 0, 0), (1, 0, 0, 1), (2, 0, 0, 2), (0, 1, 0, 0), (1, 1, 0, 0),
@@ -2759,9 +2792,10 @@ def run_slug(slug: str, args) -> dict:
         r_pu = run_cmd(bot, '/place', 'Usage: /place', timeout=6.0)
         r_pb = run_cmd(bot, '/place bogus', timeout=6.0)
         r_pf = run_cmd(bot, '/place feature minecraft:oak', timeout=6.0)
-        r_pj = run_cmd(bot, '/place jigsaw minecraft:village/plains/houses minecraft:empty 1',
-                       timeout=6.0)
-        r_ps = run_cmd(bot, '/place structure minecraft:village_plains', timeout=6.0)
+        r_pj = run_cmd(bot, '/place jigsaw r19place:nope minecraft:empty 1 2 100 2',
+                       'There is no template pool', timeout=6.0)
+        r_ps = run_cmd(bot, '/place structure r19place:nope 2 100 2',
+                       'There is no structure', timeout=6.0)
         r_pt = run_cmd(bot, '/place template r19place:nope 2 100 2', timeout=6.0)
         r_pnl = run_cmd(bot, '/place template r19place:place_test 2000 100 2000', timeout=6.0)
         r_prot = run_cmd(bot, '/place template r19place:place_test 2 100 2 bad', timeout=6.0)
@@ -2852,6 +2886,106 @@ def run_slug(slug: str, args) -> dict:
                       and 'Loaded template "fishofthieves:guardian_fruit_tree_1" at 2, 100, 20'
                       in r_mod['reply'])
 
+        # ---- Round 37: /place jigsaw + /place structure (real jigsaw assembly).
+        # Datapack r19place jig_* fixtures form deterministic 2-piece chains:
+        #   jig_start (jigsaw north_up at (1,0,0), final gold_block; diamond at (2,0,0))
+        #   -> jig_child (jigsaw south_up at (1,0,2), final air; emerald at (1,0,1))
+        #   -> jig_child_east (jigsaw east_up at (2,0,1); rotated cw90: lapis at (1,0,0)).
+        jg = {'attempted': True}
+        r_jns = run_cmd(bot, '/place jigsaw r19place:jig_start_pool r19place:nope 1 42 100 2',
+                        'Failed to generate jigsaw', timeout=8.0)
+        r_j0 = run_cmd(bot, '/place jigsaw r19place:jig_start_pool r19place:start 0 42 100 10',
+                       'Generated jigsaw at 42, 100, 10', timeout=12.0)
+        time.sleep(0.25)
+        r_j1 = run_cmd(bot, '/place jigsaw r19place:jig_start_pool r19place:start 1 46 100 10',
+                       'Generated jigsaw at 46, 100, 10', timeout=12.0)
+        time.sleep(0.25)
+        r_je = run_cmd(bot, '/place jigsaw r19place:jig_start_east_pool r19place:start 1 50 100 10',
+                       'Generated jigsaw at 50, 100, 10', timeout=12.0)
+        time.sleep(0.25)
+        r_sa = run_cmd(bot, '/place structure r19place:jig_struct 42 100 20',
+                       'Generated structure', timeout=12.0)
+        time.sleep(0.25)
+        r_sp = run_cmd(bot, '/place structure r19place:jig_struct_plain 46 100 20',
+                       'Generated structure', timeout=12.0)
+        time.sleep(0.25)
+        jg_checks = {
+            'no_start_failed': ('Failed to generate jigsaw' in r_jns['reply']
+                                and 'no starting jigsaw' in r_jns['reply']),
+            'deep0_reply': 'Generated jigsaw at 42, 100, 10' in r_j0['reply'],
+            'deep0_gold_final': ifblock(42, 100, 10, 'minecraft:gold_block', 'r37-j0-gold'),
+            'deep0_diamond': ifblock(43, 100, 10, 'minecraft:diamond_block', 'r37-j0-dia'),
+            'deep0_stone': ifblock(41, 100, 10, 'minecraft:stone', 'r37-j0-st'),
+            'deep0_child_absent': ifblock(42, 100, 8, 'minecraft:air', 'r37-j0-air'),
+            'deep0_pieces1': 'pieces=1,' in r_j0['reply'],
+            'deep1_reply': 'Generated jigsaw at 46, 100, 10' in r_j1['reply'],
+            'deep1_gold': ifblock(46, 100, 10, 'minecraft:gold_block', 'r37-j1-gold'),
+            'deep1_diamond': ifblock(47, 100, 10, 'minecraft:diamond_block', 'r37-j1-dia'),
+            'deep1_emerald': ifblock(46, 100, 8, 'minecraft:emerald_block', 'r37-j1-em'),
+            'deep1_child_stones': (ifblock(45, 100, 7, 'minecraft:stone', 'r37-j1-s1')
+                                   and ifblock(47, 100, 7, 'minecraft:stone', 'r37-j1-s2')
+                                   and ifblock(46, 101, 7, 'minecraft:stone', 'r37-j1-s3')),
+            'deep1_pieces2': 'pieces=2,' in r_j1['reply'],
+            'east_reply': 'Generated jigsaw at 50, 100, 10' in r_je['reply'],
+            'east_gold': ifblock(50, 100, 10, 'minecraft:gold_block', 'r37-je-gold'),
+            'east_lapis_rotated': ifblock(51, 100, 7, 'minecraft:lapis_block', 'r37-je-lap'),
+            'east_child_stones': (ifblock(51, 100, 8, 'minecraft:stone', 'r37-je-s1')
+                                  and ifblock(51, 100, 9, 'minecraft:stone', 'r37-je-s2')
+                                  and ifblock(51, 101, 7, 'minecraft:stone', 'r37-je-s3')),
+            'east_unrotated_absent': ifblock(52, 100, 7, 'minecraft:air', 'r37-je-air'),
+            'struct_reply': ('Generated structure "r19place:jig_struct" at 42, 100, 20'
+                             in r_sa['reply']),
+            'struct_anchor_gold': ifblock(42, 100, 20, 'minecraft:gold_block', 'r37-sa-gold'),
+            'struct_anchor_diamond': ifblock(43, 100, 20, 'minecraft:diamond_block', 'r37-sa-dia'),
+            'struct_child_emerald': ifblock(42, 100, 18, 'minecraft:emerald_block', 'r37-sa-em'),
+            'struct_child_stones': (ifblock(41, 100, 17, 'minecraft:stone', 'r37-sa-s1')
+                                    and ifblock(43, 100, 17, 'minecraft:stone', 'r37-sa-s2')),
+            'plain_reply': ('Generated structure "r19place:jig_struct_plain" at 46, 100, 20'
+                            in r_sp['reply']),
+            'plain_gold': ifblock(47, 100, 20, 'minecraft:gold_block', 'r37-sp-gold'),
+            'plain_diamond': ifblock(48, 100, 20, 'minecraft:diamond_block', 'r37-sp-dia'),
+            'plain_child_emerald': ifblock(47, 100, 18, 'minecraft:emerald_block', 'r37-sp-em'),
+        }
+        # Real mod-jar jigsaw data (the-graveyard-fabric): altar structure (single piece,
+        # 625 solid blocks, no jigsaw) and a small crypt (1,447 solid blocks, target jigsaw
+        # 'graveyard:small_crypt' anchored at pos, final_state ladder). Heavy crypt start
+        # room (6,949 solid blocks) / depth-6 crypt are not run here (command-time budget).
+        gy = {'applicable': slug == 'the-graveyard-fabric'}
+        if slug == 'the-graveyard-fabric':
+            r_alt = run_cmd(bot, '/place structure graveyard:altar 10 100 44',
+                            'Generated structure', timeout=15.0)
+            time.sleep(0.35)
+            r_sc = run_cmd(bot, '/place jigsaw graveyard:large_walled_graveyard/small_crypt_pool'
+                           ' graveyard:small_crypt 1 30 100 44',
+                           'Generated jigsaw at 30, 100, 44', timeout=15.0)
+            time.sleep(0.35)
+            gy.update({'altar_reply': r_alt['reply'][:300],
+                       'small_crypt_reply': r_sc['reply'][:300]})
+            gy['checks'] = {
+                'altar_reply': ('Generated structure "graveyard:altar" at 10, 100, 44'
+                                in r_alt['reply']),
+                'altar_tg_deepslate': ifblock(10, 100, 45, 'graveyard:tg_deepslate', 'r37-alt-1'),
+                'altar_cobbled_deepslate': ifblock(10, 100, 44, 'minecraft:cobbled_deepslate',
+                                                   'r37-alt-2'),
+                'altar_polished_slab': ifblock(11, 107, 46, 'minecraft:polished_deepslate_slab',
+                                               'r37-alt-3'),
+                'altar_dark_iron_trapdoor': ifblock(11, 104, 46, 'graveyard:dark_iron_trapdoor',
+                                                    'r37-alt-4'),
+                'altar_deepslate_bricks': ifblock(12, 101, 50, 'minecraft:deepslate_bricks',
+                                                  'r37-alt-5'),
+                'altar_pieces1': 'pieces=1,' in r_alt['reply'],
+                'small_crypt_reply': 'Generated jigsaw at 30, 100, 44' in r_sc['reply'],
+                'small_crypt_ladder_final': ifblock(30, 100, 44, 'minecraft:ladder', 'r37-sc-1'),
+                'small_crypt_stone': ifblock(29, 99, 39, 'minecraft:stone', 'r37-sc-2'),
+                'small_crypt_bricks': ifblock(29, 91, 39, 'minecraft:deepslate_bricks', 'r37-sc-3'),
+                'small_crypt_basalt': ifblock(30, 90, 41, 'minecraft:basalt', 'r37-sc-4'),
+                'small_crypt_pieces1': 'pieces=1,' in r_sc['reply'],
+            }
+        else:
+            gy['checks'] = {'na': True}
+        jg['checks'] = jg_checks
+        jg['graveyard'] = gy
+        pl['jigsaw_structure'] = jg
         pl.update({
             'usage': r_pu['reply'][:120], 'unknown_action': r_pb['reply'][:120],
             'feature': r_pf['reply'][:160], 'jigsaw': r_pj['reply'][:160],
@@ -2873,9 +3007,13 @@ def run_slug(slug: str, args) -> dict:
             'usage': 'Usage: /place' in r_pu['reply'],
             'unknown_action': 'Unknown place action: bogus' in r_pb['reply'],
             'feature_not_implemented': 'Feature placement is not implemented' in r_pf['reply'],
-            'jigsaw_not_implemented': 'Jigsaw placement is not implemented' in r_pj['reply'],
-            'structure_not_implemented': 'Structure placement is not implemented'
-                                         in r_ps['reply'],
+            'jigsaw_unknown_pool': ('There is no template pool with type "r19place:nope"'
+                                    in r_pj['reply']),
+            'structure_unknown': ('There is no structure with type "r19place:nope"'
+                                  in r_ps['reply']),
+            'jigsaw_structure_all_ok': all(jg_checks.values()),
+            'graveyard_real_structures': (all(gy['checks'].values())
+                                          if gy['checks'] else True),
             'unknown_template': 'There is no template with id "r19place:nope"'
                                 in r_pt['reply'],
             'not_loaded': 'That position is not loaded' in r_pnl['reply'],

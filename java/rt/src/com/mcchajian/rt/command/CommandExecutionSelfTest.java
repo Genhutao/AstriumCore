@@ -2081,12 +2081,12 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "recipe.@e selector explicit",
                 "/recipe give @e minecraft:melon", "Unsupported player selector @e");
 
-        // ---------------- 13l 结构模板放置：/place（template 真实；feature/jigsaw/structure 明确未实现） ----------------
+        // ---------------- 13l 结构放置：/place（template + jigsaw + structure 真实；feature 明确未实现） ----------------
         final PlaceCommand placeCmd = new PlaceCommand();
         check("place.usage exact", ("/place <template <id> [pos] [rotation] [mirror]"
-                        + " [integrity] [seed] [strict]|feature <id> [pos]|jigsaw <pool> <target>"
-                        + " <max_depth> [pos]|structure <id> [pos]>").equals(placeCmd.usage()),
-                placeCmd.usage());
+                        + " [integrity] [seed] [strict]|jigsaw <pool> <target> <max_depth>"
+                        + " [pos]|structure <id> [pos]|feature <id> [pos]>")
+                        .equals(placeCmd.usage()), placeCmd.usage());
         check("place.name/permission", "place".equals(placeCmd.name())
                         && "minecraft.command.place".equals(placeCmd.permission()),
                 placeCmd.name() + "/" + placeCmd.permission());
@@ -2098,11 +2098,28 @@ public final class CommandExecutionSelfTest {
                 "Unknown place action: bogus");
         expectContains(allowed, "place.feature not implemented",
                 "/place feature minecraft:oak", "Feature placement is not implemented");
-        expectContains(allowed, "place.jigsaw not implemented",
-                "/place jigsaw a b 1", "Jigsaw placement is not implemented");
-        expectContains(allowed, "place.structure not implemented",
-                "/place structure minecraft:village_plains",
-                "Structure placement is not implemented");
+        // 第 37 轮：jigsaw/structure 真实实现；独立 JVM 无世界/无模组时先报参数/世界错误。
+        expectContains(allowed, "place.jigsaw omitted pos no world",
+                "/place jigsaw a b 1", "No world is available.");
+        expectContains(allowed, "place.jigsaw explicit pos no world",
+                "/place jigsaw r19place:jig_start_pool r19place:start 1 0 0 0",
+                "No world is available.");
+        expectContains(allowed, "place.jigsaw invalid depth",
+                "/place jigsaw a b abc", "Invalid max depth: abc (expected integer 0..8)");
+        expectContains(allowed, "place.jigsaw depth out of range",
+                "/place jigsaw a b 9 0 0 0", "Invalid max depth: 9 (expected integer 0..8)");
+        expectContains(allowed, "place.jigsaw incomplete",
+                "/place jigsaw a b", "Usage: /place");
+        expectContains(allowed, "place.jigsaw too many args",
+                "/place jigsaw a b 1 0 0 0 extra", "Usage: /place");
+        expectContains(allowed, "place.jigsaw bad pos",
+                "/place jigsaw a b 1 x 0 0", "Invalid position: x 0 0");
+        expectContains(allowed, "place.structure unknown",
+                "/place structure r19place:nope", "There is no structure with type");
+        expectContains(allowed, "place.structure incomplete",
+                "/place structure", "Usage: /place");
+        expectContains(allowed, "place.structure bad arity",
+                "/place structure r19place:x 0 0", "Usage: /place");
         expectContains(allowed, "place.template incomplete", "/place template",
                 "Usage: /place");
         expectContains(allowed, "place.template no world",
