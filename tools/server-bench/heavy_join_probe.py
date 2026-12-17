@@ -32,6 +32,7 @@ Usage (repo root):
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -863,6 +864,89 @@ def parse_add_entity(body: bytes):
         return None
 
 
+# ---- mod item runtime ids (protocol 774 slots) -------------------------------------
+# Vanilla item registry ids are 1..1504; mod items get runtime ids starting at 1505
+# (Java ModItemRegistry, deterministic sorted order of the mod item ids).
+MOD_ITEM_ID_FLOOR = 1505
+
+
+def _read_vi(data: bytes, off: int):
+    result = 0
+    shift = 0
+    while off < len(data):
+        byte = data[off]
+        off += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, off
+        shift += 7
+        if shift > 35:
+            break
+    raise ValueError('bad varint')
+
+
+def decode_inventory_sync(packets, max_slots: int = 64):
+    """Decode slot/item ids from inventory sync frames (simple stacks only).
+
+    * 0x14 Set Container Slot: windowId VarInt, stateId VarInt, slot u16, ItemStack
+    * 0x6A Set Player Inventory: slot VarInt, ItemStack
+    * 0x12 Container Set Content: windowId, stateId, count VarInt, ItemStack x count, carried
+    ItemStack (count>0) = count VarInt, itemId VarInt, addedCount VarInt, removedCount VarInt.
+    A frame whose component count is non-zero aborts that frame (components are not decoded).
+    """
+    out = []
+    for pid, body, _rid in packets:
+        try:
+            if pid == 0x14:
+                _wid, off = _read_vi(body, 0)
+                _state, off = _read_vi(body, off)
+                if off + 2 > len(body):
+                    continue
+                slot = struct.unpack_from('>H', body, off)[0]
+                off += 2
+                count, off = _read_vi(body, off)
+                item_id = 0
+                added = 0
+                if count > 0:
+                    item_id, off = _read_vi(body, off)
+                    added, off = _read_vi(body, off)
+                out.append({'pid': 0x14, 'slot': slot, 'count': count,
+                            'item_id': item_id, 'added': added,
+                            'mod_id': item_id >= MOD_ITEM_ID_FLOOR})
+            elif pid == 0x6A:
+                slot, off = _read_vi(body, 0)
+                count, off = _read_vi(body, off)
+                item_id = 0
+                added = 0
+                if count > 0:
+                    item_id, off = _read_vi(body, off)
+                    added, off = _read_vi(body, off)
+                out.append({'pid': 0x6A, 'slot': slot, 'count': count,
+                            'item_id': item_id, 'added': added,
+                            'mod_id': item_id >= MOD_ITEM_ID_FLOOR})
+            elif pid == 0x12:
+                _wid, off = _read_vi(body, 0)
+                _state, off = _read_vi(body, off)
+                n, off = _read_vi(body, off)
+                for slot in range(min(n, max_slots)):
+                    count, off = _read_vi(body, off)
+                    item_id = 0
+                    added = 0
+                    if count > 0:
+                        item_id, off = _read_vi(body, off)
+                        added, off = _read_vi(body, off)
+                        if added != 0:
+                            break  # component payload not decoded; stop this frame
+                        _removed, off = _read_vi(body, off)
+                    if count > 0:
+                        out.append({'pid': 0x12, 'slot': slot, 'count': count,
+                                    'item_id': item_id, 'added': added,
+                                    'mod_id': item_id >= MOD_ITEM_ID_FLOOR})
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
 def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0):
     start = len(bot.packets)
     t0 = time.monotonic()
@@ -1138,6 +1222,7 @@ def run_slug(slug: str, args) -> dict:
 
         # ---- 2. offline login -> config -> PLAY (retry while "server starting") ----
         known_packs = args.known_packs
+        bot_for_wire = None
         deadline = time.monotonic() + args.startup_timeout
         last_err = None
         attempts = 0
@@ -1159,6 +1244,7 @@ def run_slug(slug: str, args) -> dict:
                   and cand.entity_id is not None)
             if ok:
                 bot = cand
+                bot_for_wire = cand
                 startup['joined_s'] = round(time.monotonic() - t_start, 2)
                 break
             last_err = cand.error or ('state=%s ready=%s' % (cand.state, cand.ready.is_set()))
@@ -1356,6 +1442,7 @@ def run_slug(slug: str, args) -> dict:
         # 4d. mod items: /give <bot> <modid>:<name>
         mod_items = []
         for iid in tgt['items']:
+            st_wire = len(bot.packets)
             r = run_cmd(bot, '/give %s %s' % (BOT_NAME, iid))
             r['id'] = iid
             r['usable'] = ('Gave ' in r['reply'] and 'Unknown item' not in r['reply'])
@@ -1363,6 +1450,13 @@ def run_slug(slug: str, args) -> dict:
             r['state'] = classify_content_entry(r['reply'], 'item')
             r['java_only'] = (r['state'] == 'java_only')
             r['gave'] = r['usable']  # round1 alias
+            wire = decode_inventory_sync(bot.packets[st_wire:])
+            mod_hits = [w for w in wire if w['mod_id']]
+            r['wire'] = wire
+            r['wire_item_id'] = mod_hits[0]['item_id'] if mod_hits else None
+            r['wire_slot'] = mod_hits[0]['slot'] if mod_hits else None
+            r['wire_ok'] = bool(mod_hits and mod_hits[0]['item_id'] >= MOD_ITEM_ID_FLOOR
+                                and mod_hits[0]['count'] == 1)
             r['classification'] = ('gave' if r['usable']
                                    else ('unknown_item' if r['unknown']
                                          else ('java_only_registered' if r['java_only']
@@ -1462,6 +1556,135 @@ def run_slug(slug: str, args) -> dict:
             kind_filter = mod_content['sections'][0]['kind']
             mod_content['kind_filter'] = run_mod_content(bot, kind_filter)
         result['evidence']['mod_content'] = mod_content
+
+        # 4h. mod items: wire sync + disk playerdata + reconnect reload.
+        # Only meaningful when the target registers items.
+        item_wire = {'given': len(mod_items), 'wire_ok': 0, 'ids': {}}
+        reconnect_info = {'attempted': False, 'connected': False,
+                          'disk_has_mod_items': False, 'reload_ok': False}
+        if mod_items:
+            item_wire['wire_ok'] = sum(1 for it in mod_items if it.get('wire_ok'))
+            item_wire['ids'] = {it['id']: it.get('wire_item_id') for it in mod_items}
+            expected_ids = {it['id']: it.get('wire_item_id') for it in mod_items
+                            if it.get('wire_ok')}
+            reconnect_info['attempted'] = True
+            # Disconnect: native writes the playerdata .dat on leave.
+            saves_before = read_log(host_log).count('save uuid')
+            try:
+                bot.close()
+            except Exception:  # noqa: BLE001
+                pass
+            saved = False
+            for _ in range(50):
+                if read_log(host_log).count('save uuid') > saves_before:
+                    saved = True
+                    break
+                time.sleep(0.15)
+            reconnect_info['saved'] = saved
+            # Disk: gzip NBT playerdata must contain the mod item ids. The save log line is
+            # emitted before the file is fully flushed/renamed, so poll briefly.
+            disk_ids = {}
+            dat_dir = world / 'playerdata'
+            dat_files = []
+            disk_debug = []
+            for _ in range(40):
+                dat_files = sorted(dat_dir.glob('*.dat')) if dat_dir.is_dir() else []
+                disk_ids = {}
+                for dat in dat_files:
+                    try:
+                        raw = dat.read_bytes()
+                        try:
+                            data = gzip.decompress(raw)
+                        except Exception as gz_err:  # noqa: BLE001
+                            data = raw
+                            if len(disk_debug) < 4:
+                                disk_debug.append({'iter': _, 'name': dat.name,
+                                                   'raw': len(raw), 'gz_err': repr(gz_err)})
+                        if len(disk_debug) < 4 and not disk_ids:
+                            disk_debug.append({'iter': _, 'name': dat.name, 'raw': len(raw),
+                                               'data': len(data),
+                                               'has': {mid: (mid.encode('utf-8') in data)
+                                                       for mid in expected_ids}})
+                        for mid in expected_ids:
+                            if mid.encode('utf-8') in data:
+                                disk_ids[mid] = True
+                    except Exception as read_err:  # noqa: BLE001
+                        if len(disk_debug) < 4:
+                            disk_debug.append({'iter': _, 'name': dat.name,
+                                               'read_err': repr(read_err)})
+                        continue
+                if expected_ids and all(disk_ids.get(mid) for mid in expected_ids):
+                    break
+                time.sleep(0.15)
+            reconnect_info['dat_files'] = [d.name for d in dat_files]
+            reconnect_info['disk_dir'] = str(dat_dir)
+            reconnect_info['disk_debug'] = disk_debug
+            reconnect_info['disk_ids'] = disk_ids
+            reconnect_info['disk_has_mod_items'] = bool(expected_ids) and all(
+                disk_ids.get(mid) for mid in expected_ids)
+            # Reconnect as the same player and read the join 0x12 content frame.
+            bot2 = None
+            attempts = []
+            for attempt in range(4):
+                cand = HeavyBot(port, 2, BOT_NAME, result, known_packs=known_packs)
+                cand.name = BOT_NAME
+                cand.start()
+                end = time.monotonic() + 12
+                while time.monotonic() < end:
+                    if cand.ready.is_set() or cand.error is not None or not cand.is_alive():
+                        break
+                    time.sleep(0.05)
+                att = {'attempt': attempt, 'state': cand.state, 'ready': cand.ready.is_set(),
+                       'entity_id': cand.entity_id, 'error': cand.error,
+                       'alive': cand.is_alive(), 'packets': len(cand.packets),
+                       'pids': ['0x%02X' % p for p in cand.play_pids[:12]]}
+                attempts.append(att)
+                if cand.error is None and cand.state == 'play' and cand.entity_id is not None:
+                    bot2 = cand
+                    break
+                reconnect_info['last_error'] = cand.error or ('state=%s' % cand.state)
+                try:
+                    cand.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.5)
+            reconnect_info['attempts'] = attempts
+            if bot2 is not None:
+                bot = bot2
+                reconnect_info['connected'] = True
+                reconnect_info['entity_id'] = bot.entity_id
+                # Initial join packets arrive over ~1s after Sync Position (the 0x12 content
+                # frame is sent in the initial sequence); poll for it before decoding.
+                for _ in range(60):
+                    if any(p[0] == 0x12 for p in bot.packets):
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.3)
+                raw_frames = []
+                for pid_f, body_f, _rid_f in bot.packets:
+                    if pid_f in (0x12, 0x14, 0x6A):
+                        raw_frames.append({'pid': '0x%02X' % pid_f,
+                                           'len': len(body_f),
+                                           'hex': body_f[:160].hex()})
+                reconnect_info['raw_inventory_frames'] = raw_frames[:8]
+                reload_wire = decode_inventory_sync(bot.packets)
+                reconnect_info['reload_all'] = [
+                    {'pid': w['pid'], 'slot': w['slot'], 'count': w['count'],
+                     'item_id': w['item_id'], 'added': w['added']}
+                    for w in reload_wire if w['count'] > 0]
+                mod_reload = [w for w in reload_wire if w['mod_id']]
+                reloaded = {w['item_id']: w for w in mod_reload}
+                reconnect_info['reload_items'] = [
+                    {'slot': w['slot'], 'item_id': w['item_id'], 'count': w['count']}
+                    for w in mod_reload]
+                matched = {}
+                for mid, give_id in expected_ids.items():
+                    hit = reloaded.get(give_id) if give_id is not None else None
+                    matched[mid] = bool(hit and hit['count'] == 1)
+                reconnect_info['reload_matched'] = matched
+                reconnect_info['reload_ok'] = bool(expected_ids) and all(matched.values())
+        result['evidence']['mod_item_wire'] = item_wire
+        result['evidence']['mod_item_reconnect'] = reconnect_info
 
         content = {
             'mod_blocks': mod_blocks,
@@ -1584,6 +1807,19 @@ def run_slug(slug: str, args) -> dict:
               'recognized=%d/%d (usable=%d java_only=%d unknown=%d)' % (
                   recognized_items, len(mod_items), usable_items, java_items,
                   len(mod_items) - recognized_items))
+        check('content.mod_items_wire_synced',
+              item_wire['wire_ok'] == len(mod_items) if mod_items else True,
+              'wire_ok=%d/%d ids=%s' % (item_wire['wire_ok'], len(mod_items),
+                                        item_wire['ids']))
+        check('content.mod_items_disk_persisted',
+              reconnect_info['disk_has_mod_items'] if mod_items else True,
+              'disk=%s dat_files=%s' % (
+                  reconnect_info.get('disk_ids'), reconnect_info.get('dat_files')))
+        check('content.mod_items_reload_visible',
+              reconnect_info['reload_ok'] if mod_items else True,
+              'connected=%s reload=%s matched=%s' % (
+                  reconnect_info.get('connected'), reconnect_info.get('reload_items'),
+                  reconnect_info.get('reload_matched')))
         check('content.mod_entities_recognized',
               recognized_entities == len(mod_entities) if mod_entities else True,
               'recognized=%d/%d (usable=%d java_only=%d unknown=%d)' % (
@@ -1792,8 +2028,9 @@ def run_slug(slug: str, args) -> dict:
     result['startup'] = startup
 
     # ---- 8. write evidence ----
+    wire_src = bot_for_wire if bot_for_wire is not None else bot
     wire = [{'state': s, 'pid': '0x%02X' % p, 'bytes': n} for s, p, n in
-            (bot.wire if bot is not None else [])]
+            (wire_src.wire if wire_src is not None else [])]
     (out / 'wire.json').write_text(json.dumps(wire, indent=1), encoding='utf8')
     (out / 'result.json').write_text(json.dumps(result, indent=2, ensure_ascii=False),
                                      encoding='utf8')

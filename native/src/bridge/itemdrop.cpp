@@ -455,6 +455,8 @@ bool java_call_report(jmethodID method, const char* what) {
 
 /* state → 是否实心 直查表的初始化标记（单线程启动期填一次；幂等）。 */
 std::atomic<bool> g_solid_table_ready{false};
+// 已写入实心表的运行时方块数（模组方块可能在实心表首次构建之后才注册；增量补齐）。
+std::atomic<std::uint32_t> g_solid_runtime_done{0};
 
 /* 等待 --store-attach 完成（宿主启动期即装载；自测线程在装载完成前不跑物理）。
  * 超时返回 false（调用方据此如实标 store=none，不伪造地面）。 */
@@ -835,7 +837,30 @@ void mc_itemdrop_ensure_init(void) {
                 mcchajian::bridge::hot::g_itemdrop_solid_by_state[st] = 1u;
             }
         }
+        g_solid_runtime_done.store(0u, std::memory_order_release);
         g_solid_table_ready.store(true, std::memory_order_release);
+    }
+    /* 运行时模组方块（regstate_runtime）：state 在 29671..32767（15-bit 线缆空间）内，按 flags
+     * 的 SOLID 位写入实心表；模组方块可能在实心表首次构建（宿主启动）之后才注册，故增量补齐
+     * 新注册的方块（每个方块只写一次；state < cap 恒成立由注册端保证）。 */
+    {
+        const std::uint32_t rt_count = mc_reg_runtime_block_count();
+        std::uint32_t rt_done = g_solid_runtime_done.load(std::memory_order_acquire);
+        if (rt_done < rt_count) {
+            const std::uint32_t base = mc_reg_block_count();
+            const std::uint32_t cap = mcchajian::bridge::hot::kItemDropSolidStateCap;
+            for (std::uint32_t i = rt_done; i < rt_count; ++i) {
+                const std::uint32_t bi = base + i;
+                if ((mc_reg_runtime_flags(bi) & MC_REG_FLAG_SOLID) == 0u) {
+                    continue;
+                }
+                const std::uint32_t st = mc_reg_runtime_default_state(bi);
+                if (st > 0u && st < cap) {
+                    mcchajian::bridge::hot::g_itemdrop_solid_by_state[st] = 1u;
+                }
+            }
+            g_solid_runtime_done.store(rt_count, std::memory_order_release);
+        }
     }
 
     /* ---- opt-in：性能基线 + 自测（默认 0 输出 / 0 线程）----

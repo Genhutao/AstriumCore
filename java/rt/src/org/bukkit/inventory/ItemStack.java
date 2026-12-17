@@ -63,10 +63,14 @@ public class ItemStack implements Cloneable,
         io.papermc.paper.persistence.PersistentDataViewHolder,
         io.papermc.paper.datacomponent.DataComponentHolder {
 
-    /** 物品类型；真实存储。 */
+    /** 物品类型；真实存储。模组物品（{@link #isModItem()}）以 {@link Material#AIR} 作占位。 */
     private Material type;
     /** 数量；真实存储。 */
     private int amount;
+    /** 模组物品 id（{@code ns:path}）；非 null 时本栈表示一个 Java 注册表登记的模组物品。 */
+    private String modItemId;
+    /** 模组物品的运行时 item registry id（协议 774 槽位编码用；{@code >= 1505}）。 */
+    private int modRuntimeId;
     /**
      * 物品 meta（DataComponent 存储）；{@code null} = 没有任何组件（等价于空补丁）。
      * <b>不变量</b>：非 null 时 {@link ItemMetaImpl#isEmpty()} 恒为 false。
@@ -114,6 +118,47 @@ public class ItemStack implements Cloneable,
     }
 
     /**
+     * 构造一个模组物品栈（Java 注册表 {@code minecraft:item} 登记的 {@code ns:path} 物品）。
+     *
+     * <p>模组物品没有 Bukkit {@link Material} 常量：{@link #getType()} 返回占位的
+     * {@link Material#AIR}，真实身份由 {@link #isModItem()}/{@link #getModItemId()} 给出；
+     * {@link #isEmpty()}、{@link #isSimilar(ItemStack)}、{@link #getMaxStackSize()} 均按模组物品
+     * 语义分支。协议 774 槽位用 {@code runtimeId}（{@link com.mcchajian.rt.inventory.ModItemRegistry}）
+     * 编码，磁盘存档按 {@code ns:path} 保存。
+     *
+     * @param modItemId  模组物品 id（必须是已归一化的 {@code ns:path}，非 {@code minecraft:} 命名空间）
+     * @param runtimeId  运行时 item registry id（{@code >= 1505}）
+     * @param amount     数量
+     */
+    public static ItemStack modItem(final String modItemId, final int runtimeId, final int amount) {
+        if (modItemId == null || modItemId.isEmpty()) {
+            throw new IllegalArgumentException("modItemId is empty");
+        }
+        if (runtimeId <= 0) {
+            throw new IllegalArgumentException("invalid mod item runtime id: " + runtimeId);
+        }
+        final ItemStack stack = new ItemStack(Material.AIR, amount);
+        stack.modItemId = modItemId;
+        stack.modRuntimeId = runtimeId;
+        return stack;
+    }
+
+    /** 是否为模组物品栈（{@link #getModItemId()} 非 null）。 */
+    public boolean isModItem() {
+        return modItemId != null;
+    }
+
+    /** 模组物品 id（{@code ns:path}）；普通原版物品返回 null。 */
+    public String getModItemId() {
+        return modItemId;
+    }
+
+    /** 模组物品的运行时 item registry id；普通原版物品返回 0。 */
+    public int getModItemRuntimeId() {
+        return modRuntimeId;
+    }
+
+    /**
      * 复制构造器（深拷贝：meta 也复制）。
      *
      * @throws IllegalArgumentException {@code stack} 为 null
@@ -124,6 +169,8 @@ public class ItemStack implements Cloneable,
         }
         this.type = stack.type;
         this.amount = stack.amount;
+        this.modItemId = stack.modItemId;
+        this.modRuntimeId = stack.modRuntimeId;
         this.meta = (stack.meta == null) ? null : stack.meta.copy();
         this.componentPatchCache = stack.componentPatchCache;
     }
@@ -171,15 +218,20 @@ public class ItemStack implements Cloneable,
 
     public void setType(final Material type) {
         this.type = type;
+        // 改类型即脱离模组物品身份（模组物品没有 Material 等价物）。
+        this.modItemId = null;
+        this.modRuntimeId = 0;
     }
 
     /** 返回改了类型的副本（类型相同则返回自身，与 Paper 语义一致）。 */
     public ItemStack withType(final Material type) {
-        if (this.type == type) {
+        if (this.type == type && modItemId == null) {
             return this;
         }
         final ItemStack copy = clone();
         copy.type = type;
+        copy.modItemId = null;
+        copy.modRuntimeId = 0;
         return copy;
     }
 
@@ -215,6 +267,9 @@ public class ItemStack implements Cloneable,
         if (meta != null && meta.runtimeHasComponent(1)) {
             return (Integer) meta.runtimeDataComponent(1);
         }
+        if (modItemId != null) {
+            return 64;  // 模组物品原型：默认 64（无组件原型表）
+        }
         final Material t = type;
         if (t == null) {
             return 64;
@@ -235,18 +290,24 @@ public class ItemStack implements Cloneable,
 
     // ---------------------------------------------------------------- 核心语义
 
-    /** 空物品：AIR 或数量 <= 0（与 Paper 语义一致）。 */
+    /** 空物品：AIR 或数量 <= 0（与 Paper 语义一致）；模组物品以模组身份 + 数量判定。 */
     public boolean isEmpty() {
+        if (modItemId != null) {
+            return amount <= 0;
+        }
         return type == null || type == Material.AIR || amount <= 0;
     }
 
-    /** 同类型且同 meta 视为相似（忽略数量）。 */
+    /** 同类型且同 meta 视为相似（忽略数量）；模组物品按模组 id 比较。 */
     public boolean isSimilar(final ItemStack other) {
         if (other == this) {
             return true;
         }
         if (other == null) {
             return false;
+        }
+        if (modItemId != null || other.modItemId != null) {
+            return modItemId != null && modItemId.equals(other.modItemId) && metaEquals(other);
         }
         return type == other.type && metaEquals(other);
     }
@@ -292,10 +353,11 @@ public class ItemStack implements Cloneable,
     /** 形如 {@code ItemStack{DIAMOND x64}}（有 meta 时追加组件摘要）。 */
     @Override
     public String toString() {
+        final String name = modItemId != null ? "mod:" + modItemId : String.valueOf(type);
         if (meta == null) {
-            return "ItemStack{" + type + " x" + amount + "}";
+            return "ItemStack{" + name + " x" + amount + "}";
         }
-        return "ItemStack{" + type + " x" + amount + " meta=" + meta.getAsString() + "}";
+        return "ItemStack{" + name + " x" + amount + " meta=" + meta.getAsString() + "}";
     }
 
     // ---------------------------------------------------------------- 数量变换（Paper API）
@@ -550,6 +612,9 @@ public class ItemStack implements Cloneable,
         final Map<String, Object> result = new java.util.LinkedHashMap<>();
         result.put("v", Integer.valueOf(1));
         result.put("type", type == null ? null : type.name());
+        if (modItemId != null) {
+            result.put("mod_item", modItemId);
+        }
         result.put("amount", Integer.valueOf(amount));
         final int damage = damage();
         result.put("durability", Short.valueOf((short) damage));
@@ -564,6 +629,17 @@ public class ItemStack implements Cloneable,
     public static ItemStack deserialize(final Map<String, Object> args) {
         if (args == null) {
             throw new IllegalArgumentException("Cannot deserialize null map");
+        }
+        final Object modArg = args.get("mod_item");
+        final Object modAmountArg = args.get("amount");
+        final int modAmount = (modAmountArg instanceof Number) ? ((Number) modAmountArg).intValue() : 1;
+        if (modArg instanceof String) {
+            final String modId = com.mcchajian.rt.inventory.ModItemRegistry.normalizeId((String) modArg);
+            final int runtimeId = com.mcchajian.rt.inventory.ModItemRegistry.runtimeIdOrAllocate(modId);
+            if (modId == null || runtimeId <= 0) {
+                throw new IllegalArgumentException("Unknown mod item in ItemStack map: " + modArg);
+            }
+            return modItem(modId, runtimeId, modAmount);
         }
         final Object typeName = args.get("type");
         if (!(typeName instanceof String)) {

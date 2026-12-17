@@ -447,6 +447,22 @@ public final class PlayerRegistry {
                 // Native keeps the original bytes. Java can still display the legacy projection.
             }
         }
+        // Mod items have no legacy Material projection. Native playerdata stores prototype
+        // items without a payload marker (3-field rows), so a mod row arrives here with
+        // marker "0": rebuild the prototype mod stack from its namespaced id. If the mod item
+        // is not registered in this session it stays an opaque (unprojected) slot, exactly like
+        // an unknown vanilla payload — never silently turned into a vanilla item.
+        if (com.mcchajian.rt.inventory.ModItemRegistry.isModNamespace(id)) {
+            try {
+                final ItemStack decoded = ContainerStackCodec.decodeDiskStack(
+                        id, count, PROTOTYPE_PAYLOAD);
+                if (inventory.setLoadedItem(slot, decoded)) {
+                    return true;
+                }
+            } catch (final IllegalArgumentException unsupportedModItem) {
+                // fall through to the opaque origin (keeps the original id on disk)
+            }
+        }
         return inventory.setLoadedOpaqueItem(slot, id, Material.matchMaterial(id), count);
     }
 

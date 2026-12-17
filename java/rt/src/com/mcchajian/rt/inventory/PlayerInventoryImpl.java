@@ -147,7 +147,8 @@ public final class PlayerInventoryImpl implements PlayerInventory {
 
     /** Installs an exclusively owned stack decoded from disk, including its components. */
     public synchronized boolean setLoadedItem(final int index, final ItemStack item) {
-        if (index < 0 || index >= slots.length || isEmpty(item) || !canProject(item.getType())) {
+        if (index < 0 || index >= slots.length || isEmpty(item)
+                || (!item.isModItem() && !canProject(item.getType()))) {
             return false;
         }
         replaceInternalItem(index, item);
@@ -193,6 +194,10 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         }
         if (isEmpty(item)) {
             return null;
+        }
+        if (item.isModItem()) {
+            // Mod items persist by namespaced id with the prototype payload marker ("1").
+            return new SavedItem(item.getModItemId(), item.getAmount(), new byte[0]);
         }
         final Material material = item.getType();
         if (!canProject(material)) {
@@ -899,7 +904,8 @@ public final class PlayerInventoryImpl implements PlayerInventory {
                 text.append(',');
             }
             if (used < 8) {
-                text.append(s).append(':').append(item.getType())
+                text.append(s).append(':').append(item.isModItem()
+                                ? item.getModItemId() : String.valueOf(item.getType()))
                         .append('x').append(item.getAmount());
             }
             used++;

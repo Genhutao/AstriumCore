@@ -20,6 +20,15 @@
 //
 //  state 空间：原版 state 占 0..29670。运行时方块的 state 从 kRuntimeStateBase 起，
 //  每个方块分配一个 state（无属性方块），保证 mc_store_get/set 的 uint32 state 可区分。
+//
+//  **为什么上限是 32768（15-bit）**：1.21.11 区块包（chunk_packet.cpp 的 15-bit 直接调色板）
+//  与原版区块磁盘格式的 block state 都是 15-bit 全局 id（原版 29671 个 state < 32768，正是
+//  为此）。运行时 state 若 >= 32768，`/setblock` 放进区块后该区块无法编码 —— 首次进服
+//  （区块尚未含模组方块）可能成功，但**重连/区块重载会 chunk encode failed 直接被断开**
+//  （第 17 轮实测：state 0x9C91=40081 -> exceeds 15-bit wire limit）。因此运行时 state 必须
+//  落在原版之后的剩余 15-bit 空间：29671..32767，共 3097 个（不可再扩，除非协议/磁盘改用
+//  间接调色板或 registry sync 改变客户端 state 空间）。超出即明确拒绝注册（方块留在
+//  Java 注册表，世界层如实返回 java-registry-only，不静默截断）。
 // ============================================================================
 #include "mcchajian/registry/api.h"
 
@@ -40,9 +49,12 @@ namespace {
 // 与 worldplay.cpp 的 flammable/passable_extra 尺寸一致；改这里必须同步改那里。
 // 8192 而不是 2048：decocraft 单个模组就注册 3527 个方块，882 个空位（2048-1166）不够。
 constexpr uint32_t kBlockIndexLimit = 8192u;
-// 运行时 state 起点：紧接生成表 state 空间之后。用常量而非运行时读取，
-// 因为 state 空间本身也是冻结契约（docs/contracts/registry-v1.md）。
-constexpr uint32_t kRuntimeStateBase = 40000u;
+// 运行时 state 起点：紧接原版生成表 state 空间（0..29670）之后；上界 = 15-bit 线缆/磁盘
+// 上限 32768（见文件头说明）。运行时可用 state 数 = 32768 - 29671 = 3097。
+constexpr uint32_t kRuntimeStateBase = 29671u;
+constexpr uint32_t kRuntimeStateLimit = 32768u;
+static_assert(kRuntimeStateLimit <= 0x8000u, "block state wire/disk ids are 15-bit");
+static_assert(kRuntimeStateBase + 1u < kRuntimeStateLimit, "need runtime state space");
 
 struct RuntimeBlock {
     std::string name;   // 完整 id，含命名空间，如 "biomeswevegone:baobab_planks"
@@ -108,6 +120,11 @@ uint32_t mc_reg_runtime_register_block(const char* name, uint32_t flags,
     if (index >= kBlockIndexLimit) {
         // 明确拒绝而不是静默截断：worldplay 的定长表装不下会让行为错乱。
         return fail("runtime block index space exhausted (limit 8192)");
+    }
+    // state 必须 < 32768：否则区块包无法编码（重连/区块重载会断线）。见文件头说明。
+    if (kRuntimeStateBase + static_cast<uint32_t>(g_blocks.size()) >= kRuntimeStateLimit) {
+        return fail("runtime block state space exhausted (29671..32767 = 3097 states within"
+                    " the 15-bit block-state wire/disk limit; block stays java-registry-only)");
     }
     RuntimeBlock block;
     block.name = name;

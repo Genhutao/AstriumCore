@@ -118,6 +118,22 @@ public final class ContainerStackCodec {
         final String path = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
         final Prototype prototype = Prototypes.BY_PATH.get(path);
         if (prototype == null) {
+            // Mod item: namespaced id outside minecraft, prototype-only (no component support).
+            final String modId = ModItemRegistry.normalizeId(id);
+            if (modId != null && !modId.startsWith("minecraft:") && path.indexOf(':') >= 0) {
+                final int runtimeId = ModItemRegistry.runtimeIdFor(modId);
+                if (runtimeId <= 0) {
+                    throw new IllegalArgumentException("Unknown mod item: " + id);
+                }
+                if (payload.length != 0) {
+                    throw new IllegalArgumentException("Mod item components are not supported: " + id);
+                }
+                if (count > 64) {
+                    throw new IllegalArgumentException("Container stack count exceeds its maximum");
+                }
+                return new Encoded(runtimeId, 64,
+                        traits(0, 64, false, false, false, false), new byte[] {0, 0});
+            }
             throw new IllegalArgumentException("Unknown or empty container item: " + id);
         }
         if (payload.length != 0) {
@@ -135,6 +151,23 @@ public final class ContainerStackCodec {
      * @throws IllegalArgumentException malformed, unsupported or lossy item data
      */
     public static ItemStack decodeDiskStack(final String id, final int count, final byte[] payload) {
+        // Mod item disk stacks: namespaced id outside minecraft, prototype-only (empty payload or
+        // the empty wire patch); real components for mod items are not modelled yet.
+        final String modId = ModItemRegistry.normalizeId(id);
+        if (modId != null && !modId.startsWith("minecraft:")) {
+            final int runtimeId = ModItemRegistry.runtimeIdFor(modId);
+            if (runtimeId <= 0) {
+                throw new IllegalArgumentException("Unknown mod item: " + id);
+            }
+            final byte[] p = payload == null ? NO_PAYLOAD : payload;
+            if (p.length != 0 && !(p.length == 2 && p[0] == 0 && p[1] == 0)) {
+                throw new IllegalArgumentException("Mod item components are not supported: " + id);
+            }
+            if (count <= 0 || count > 64) {
+                throw new IllegalArgumentException("Invalid mod item count for " + id + ": " + count);
+            }
+            return ItemStack.modItem(modId, runtimeId, count);
+        }
         final Encoded original = encode(id, count, payload);
         final ItemStack result = new ItemStack(Material.valueOf(vanillaPath(id).toUpperCase(Locale.ROOT)), count);
         try {
@@ -162,6 +195,13 @@ public final class ContainerStackCodec {
      * @throws IllegalArgumentException malformed, unsupported or lossy item data
      */
     public static byte[] encodeDiskStack(final ItemStack stack) {
+        if (stack != null && stack.isModItem()) {
+            // Mod item: prototype-only disk stack (empty payload = marker "1").
+            if (stack.getAmount() <= 0) {
+                throw invalid("invalid mod item stack amount");
+            }
+            return NO_PAYLOAD;
+        }
         if (stack == null || stack.getType() == null || stack.getAmount() <= 0
                 || !(stack.getItemMeta() instanceof ItemMetaImpl meta)) {
             throw invalid("invalid stack or unsupported item metadata");

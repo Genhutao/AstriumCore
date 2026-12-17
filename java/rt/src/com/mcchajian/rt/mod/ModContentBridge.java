@@ -444,6 +444,12 @@ public final class ModContentBridge {
                             && RealShadowRuntime.runtimeBlockIndex(modId) > 0) {
                         return original.execute(sender, commandLabel, args);
                     }
+                    // 物品：模组物品按运行时 item id 真实进 41 槽背包并随 774 槽位包下发；
+                    // 放行给原版 /give 执行器（GiveCommand 走 ModItemRegistry）。
+                    if ("give".equals(kind)
+                            && com.mcchajian.rt.inventory.ModItemRegistry.runtimeIdFor(modId) > 0) {
+                        return original.execute(sender, commandLabel, args);
+                    }
                     final String verb = "setblock".equals(kind) ? "place"
                             : ("give".equals(kind) ? "give" : "summon");
                     RealShadowRuntime.commandSendText(sender,

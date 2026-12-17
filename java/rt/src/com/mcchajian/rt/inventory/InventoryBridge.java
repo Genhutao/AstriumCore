@@ -357,6 +357,12 @@ public final class InventoryBridge {
     }
 
     private static String storedPrototypeId(final int id) {
+        if (ModItemRegistry.isRuntimeId(id)) {
+            final String modId = ModItemRegistry.nameOf(id);
+            if (modId != null) {
+                return modId;
+            }
+        }
         ensureItemTables();
         if (id <= 0 || id >= itemMaterials.length || itemMaterials[id] == null) return null;
         return itemMaterials[id].getKey().toString();
@@ -1324,6 +1330,12 @@ public final class InventoryBridge {
             final ItemStack stack = inventory.internalItem(slot);
             if (stack == null || stack.isEmpty()) {
                 return 0;
+            }
+            if (stack.isModItem()) {
+                final int runtimeId = stack.getModItemRuntimeId() > 0
+                        ? stack.getModItemRuntimeId()
+                        : ModItemRegistry.runtimeIdFor(stack.getModItemId());
+                return runtimeId > 0 ? runtimeId : -1;
             }
             final Material type = stack.getType();
             if (type == null || type == Material.AIR) {

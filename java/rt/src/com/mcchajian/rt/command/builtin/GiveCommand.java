@@ -9,6 +9,8 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
+import com.mcchajian.rt.inventory.ModItemRegistry;
+
 /**
  * {@code /give <player> <item> [count]} —— 往玩家<b>真实 41 槽背包</b>里加物品。
  *
@@ -63,14 +65,26 @@ public final class GiveCommand implements BuiltinCommand {
         if (target == null) {
             return CommandSupport.error(sender, "Player not found: " + args[0]);
         }
-        final Material material;
-        try {
-            material = Material.matchMaterial(args[1]);
-        } catch (IllegalArgumentException ex) {
-            return CommandSupport.error(sender, "Unknown item: " + args[1]);
-        }
-        if (material == null) {
-            return CommandSupport.error(sender, "Unknown item: " + args[1]);
+        // 模组物品（ns:path，非 minecraft 命名空间）走 Java 注册表 + 运行时 item id；
+        // 其余照旧解析原版 Material。
+        final String modItemId = ModItemRegistry.isModNamespace(args[1])
+                ? ModItemRegistry.normalizeId(args[1]) : null;
+        Material material = null;
+        int modRuntimeId = -1;
+        if (modItemId != null) {
+            modRuntimeId = ModItemRegistry.runtimeIdFor(modItemId);
+            if (modRuntimeId <= 0) {
+                return CommandSupport.error(sender, "Unknown item: " + args[1]);
+            }
+        } else {
+            try {
+                material = Material.matchMaterial(args[1]);
+            } catch (IllegalArgumentException ex) {
+                material = null;
+            }
+            if (material == null) {
+                return CommandSupport.error(sender, "Unknown item: " + args[1]);
+            }
         }
         int count = 1;
         if (args.length == 3) {
@@ -81,9 +95,13 @@ public final class GiveCommand implements BuiltinCommand {
             }
             count = parsed.intValue();
         }
+        final String displayName = modItemId != null ? modItemId : itemName(material);
+        final ItemStack stack = modItemId != null
+                ? ItemStack.modItem(modItemId, modRuntimeId, count)
+                : new ItemStack(material, count);
         // Inventory 接口是生成壳（addItem(ItemStack[]) 数组形参，非 varargs 源签名）。
         final Map<Integer, ItemStack> leftover = target.getInventory()
-                .addItem(new ItemStack[] {new ItemStack(material, count)});
+                .addItem(new ItemStack[] {stack});
         int remaining = 0;
         for (final ItemStack rest : leftover.values()) {
             remaining += rest.getAmount();
@@ -91,10 +109,10 @@ public final class GiveCommand implements BuiltinCommand {
         final int added = count - remaining;
         if (added <= 0) {
             return CommandSupport.error(sender, "Inventory is full: could not give "
-                    + count + " " + itemName(material) + " to " + target.getName() + ".");
+                    + count + " " + displayName + " to " + target.getName() + ".");
         }
         final StringBuilder message = new StringBuilder("Gave ")
-                .append(added).append(' ').append(itemName(material))
+                .append(added).append(' ').append(displayName)
                 .append(" to ").append(target.getName());
         if (remaining > 0) {
             message.append(" (").append(remaining).append(" did not fit; inventory full)");

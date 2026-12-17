@@ -2074,10 +2074,19 @@ public final class RealShadowRuntime {
                             + " (block_index=" + index + "); /setblock and the world layer resolve it";
                 }
                 return "java-registry-only: not mirrored into the C++ runtime block table"
-                        + " (rejected: duplicate name or index space exhausted); world placement not available";
+                        + " (rejected: duplicate name, block index space exhausted, or runtime block"
+                        + " state space 29671..32767 = 3097 exhausted (15-bit block-state wire/disk"
+                        + " limit)); world placement not available";
             }
             if ("item".equals(kind)) {
-                return "java-registry-only: C++ item layer (1505 vanilla items) not dynamically extended; /give not available";
+                final int runtimeId = com.mcchajian.rt.inventory.ModItemRegistry.runtimeIdFor(id);
+                if (runtimeId > 0) {
+                    return "world-layer-available: /give places it into the real 41-slot inventory;"
+                            + " 774 slot packets carry runtime item id " + runtimeId
+                            + " (client static item registry is core-pack-bound; container transactions"
+                            + " and held-item use on mod items remain boundary)";
+                }
+                return "java-registry-only: no runtime item id available for /give";
             }
             if ("entity_type".equals(kind)) {
                 return "java-registry-only: C++ mob/entity pool (vanilla mob types) not dynamically extended; /summon not available";
