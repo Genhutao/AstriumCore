@@ -24,6 +24,8 @@ public final class MixinInfo {
     private final List<AccessorSpec> accessors;
     /** {@code @Overwrite} methods: the mixin body replaces the target body. */
     private final List<OverwriteSpec> overwrites;
+    /** Interfaces the mixin class implements; real Mixin adds them to the target. */
+    private final List<String> interfaces;
     /** {@code @Unique} fields merged into the target (referenced by @Overwrite/@Inject bodies). */
     private final List<UniqueMember> uniqueFields;
     /** {@code @Unique} methods merged into the target. */
@@ -64,7 +66,7 @@ public final class MixinInfo {
               boolean tolerant) {
         this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, accessors,
                 new ArrayList<OverwriteSpec>(), new ArrayList<UniqueMember>(),
-                new ArrayList<UniqueMember>(), mixinInterface, tolerant);
+                new ArrayList<UniqueMember>(), new ArrayList<String>(), mixinInterface, tolerant);
     }
 
     MixinInfo(String mixinFqn,
@@ -77,6 +79,7 @@ public final class MixinInfo {
               List<OverwriteSpec> overwrites,
               List<UniqueMember> uniqueFields,
               List<UniqueMember> uniqueMethods,
+              List<String> interfaces,
               boolean mixinInterface,
               boolean tolerant) {
         this.mixinFqn = mixinFqn;
@@ -88,6 +91,7 @@ public final class MixinInfo {
         this.shadows = Collections.unmodifiableList(new ArrayList<ShadowMember>(shadows));
         this.accessors = Collections.unmodifiableList(new ArrayList<AccessorSpec>(accessors));
         this.overwrites = Collections.unmodifiableList(new ArrayList<OverwriteSpec>(overwrites));
+        this.interfaces = Collections.unmodifiableList(new ArrayList<String>(interfaces));
         this.uniqueFields = Collections.unmodifiableList(new ArrayList<UniqueMember>(uniqueFields));
         this.uniqueMethods = Collections.unmodifiableList(new ArrayList<UniqueMember>(uniqueMethods));
         this.mixinInterface = mixinInterface;
@@ -102,6 +106,11 @@ public final class MixinInfo {
     /** {@code @Accessor}/{@code @Invoker} declarations, in source order. */
     public List<AccessorSpec> accessors() {
         return accessors;
+    }
+
+    /** Interfaces the mixin class implements (added to the target by the transformer). */
+    public List<String> interfaces() {
+        return interfaces;
     }
 
     /** {@code @Unique} fields to merge into the target. */

@@ -123,6 +123,7 @@ public final class MixinScanner {
         private Collector classMixin;
         private boolean spongeMixin;
         private boolean classInterface;
+        private final List<String> classInterfaces = new ArrayList<String>();
         private MixinInfo result;
 
         Scan(String mixinFqn, String sourceEntry, int defaultRequire) {
@@ -136,6 +137,16 @@ public final class MixinScanner {
         public void visit(int version, int access, String name, String signature, String superName,
                           String[] interfaces) {
             classInterface = (access & Opcodes.ACC_INTERFACE) != 0;
+            // Real Mixin: every interface the mixin class implements is added to the target, so
+            // `target instanceof ThatInterface` holds (Fabric GameRuleMixin -> RuleCategoryExtensions
+            // is cast by GameRuleBuilder.build). Record them; MixinTransformer adds the edges.
+            if (interfaces != null) {
+                for (String iface : interfaces) {
+                    if (iface != null && !iface.isEmpty()) {
+                        classInterfaces.add(iface);
+                    }
+                }
+            }
             super.visit(version, access, name, signature, superName, interfaces);
         }
 
@@ -372,7 +383,8 @@ public final class MixinScanner {
                         + " declares no target class (@Mixin value/targets is empty)");
             }
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
-                    accessors, overwrites, uniqueFields, uniqueMethods, classInterface, spongeMixin);
+                    accessors, overwrites, uniqueFields, uniqueMethods, classInterfaces,
+                    classInterface, spongeMixin);
         }
 
         // -------------------------------------------------------------- builders

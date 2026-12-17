@@ -56,7 +56,27 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     private volatile Map<String, Class<?>> fireTypes = Map.of();
     private volatile RegistryEventBridge registryHooks;
     private volatile ClassLoader trackedMods;
+    /**
+     * The mod class loader. The mod loader chain has THIS loader as its ancestor
+     * (ModClassLoader -> FabricApi -> FabricLoaderApi -> ShadowClassLoader), so a mod type that is
+     * genuinely absent would bounce mods -> us -> mods -> ... forever. This guard makes the nested
+     * call fall straight through to the parent instead of recursing.
+     */
+    private volatile ClassLoader modLoader;
+    private final ThreadLocal<Boolean> inModLookup = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private Class<?> trackedLoaderApi;
+
+    /** Records the mod class loader used to resolve non-shadow (mod) types. */
+    public void bindModLoader(final ClassLoader mods) {
+        if (mods != null) {
+            this.modLoader = mods;
+        }
+    }
+
+    /** The mod class loader bound via {@link #bindModLoader}, or null. */
+    public ClassLoader modLoader() {
+        return modLoader;
+    }
 
     public boolean needsTrackedHooks() {
         return realIntermediaryTree() && source.has("net/minecraft/ShadowTrackedData")
@@ -199,6 +219,21 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                 if (resolve) resolveClass(fabric);
                 return fabric;
             }
+            // Mod types (mixin classes, mod-private field types) are not in the shadow tree. Real
+            // Mixin adds a mixin's interfaces to its target, and the target then links against
+            // mod-private types, so the shadow loader must be able to resolve them.
+            final ClassLoader shadowMods = modLoader;
+            if (shadowMods != null && shadowMods != this && !inModLookup.get()
+                    && !isPlatformClass(name)) {
+                inModLookup.set(Boolean.TRUE);
+                try {
+                    return Class.forName(name, false, shadowMods);
+                } catch (ClassNotFoundException notAModType) {
+                    // fall through to the parent, which reports the real failure
+                } finally {
+                    inModLookup.set(Boolean.FALSE);
+                }
+            }
             return super.loadClass(name, resolve);
         }
         synchronized (getClassLoadingLock(name)) {
@@ -211,6 +246,15 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             }
             return loaded;
         }
+    }
+
+    /** True for JDK/Mixin/ASM types that the parent loader must own (never a mod type). */
+    private static boolean isPlatformClass(final String name) {
+        return name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("jdk.")
+                || name.startsWith("sun.") || name.startsWith("net.minecraft.")
+                || name.startsWith("com.mojang.") || name.startsWith("it.unimi.")
+                || name.startsWith("org.objectweb.") || name.startsWith("org.spongepowered.")
+                || name.startsWith("com.mcchajian.");
     }
 
     @Override

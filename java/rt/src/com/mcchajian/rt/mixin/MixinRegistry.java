@@ -236,10 +236,13 @@ public final class MixinRegistry implements Closeable {
             // @Overwrite/@Unique bodies are transplanted from the mixin class itself, so the
             // binder must keep the bytes for those mixins (it used to keep them only for the
             // spawn-group weaver, which made every @Overwrite a "no bytes recorded" skip).
+            // Interface mixins need their bytes too: the target gains the interface edge and the
+            // mixin's own implementation of the interface's abstract methods is copied across.
             final boolean needsBytes = SpawnGroupWeaver.candidate(info, bytes)
                     || !info.overwrites().isEmpty()
                     || !info.uniqueFields().isEmpty()
-                    || !info.uniqueMethods().isEmpty();
+                    || !info.uniqueMethods().isEmpty()
+                    || !info.interfaces().isEmpty();
             list.add(new MixinApplication(mixinFqn, target, info, needsBytes ? bytes : null));
         }
         mixins.add(info);

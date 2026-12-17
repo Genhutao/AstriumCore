@@ -988,6 +988,15 @@ public final class ModLoader {
         // before that first defineClass; never create a second copy for the shadow namespace.
         final ShadowNamespace.Kind inter = ShadowNamespace.Kind.INTERMEDIARY;
         final ModMixinBinder binderInter = BINDERS.get(inter);
+        // The shadow loader must resolve mod types: a mixin's interfaces are added to its target and
+        // the target then links against mod-private types. Bind once, before any define.
+        if (binderInter != null) {
+            try {
+                binderInter.shadowLoader().bindModLoader(sharedLoader(shared, inter));
+            } catch (IOException e) {
+                throw new ModException("Fabric mod class loader binding failed: " + e, e);
+            }
+        }
         // Registry sync is independent of the content/fire module. The concrete registry
         // is a preload target, so bind its real child-loader interface before finishRegistration.
         if (binderInter != null && binderInter.shadowLoader().needsRegistryHooks()) {
