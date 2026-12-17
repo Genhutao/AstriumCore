@@ -99,6 +99,8 @@ public final class BuiltinCommandRegistry {
             new TickCommand(),
             // ---- 第十批：世界数据包运行期管理（真实执行器：函数/标签查找实时启停）----
             new DatapackCommand(),
+            // ---- 第十一批：战利品表（真实执行器：真实求值 + give 入包 / spawn 掉落物）----
+            new LootCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -220,8 +222,6 @@ public final class BuiltinCommandRegistry {
                 return "缺属性系统：本运行时无属性修饰符注册表（attribute 修饰符/基础值数据源），不伪造属性变更";
             case "data":
                 return "缺实体/方块实体 NBT 读写数据源（第四轮复核）：McWorld/Block 没有暴露方块实体 NBT 视图（容器/告示牌等仅 native 侧解析，Java 无 BlockEntity 对象），McEntity.getPersistentDataContainer 为 UOE，无通用 NBT 路径；/tag 仅做实体标签，/item 仅槽位，不冒充 NBT get/merge/modify";
-            case "loot":
-                return "loot 命令未实现（无 loot table 解析/上下文数据源；/give 与 /item 为直接物品路径）";
             case "place":
                 return "place 命令未实现（无结构/模板放置数据源；/clone 只复制已装载方块）";
             case "recipe":

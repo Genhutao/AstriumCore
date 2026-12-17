@@ -657,8 +657,8 @@ def resolve_world(explicit: str | None):
                      % ', '.join(str(c) for c in cands))
 
 
-def write_probe_function_pack(world: Path) -> None:
-    """Stage a real datapack (world/datapacks/r19probe) for /function /return /schedule tests."""
+def write_probe_function_pack(world: Path, mod_item: str | None = None) -> None:
+    """Stage a real datapack (world/datapacks/r19probe) for /function //datapack /loot tests."""
     pack = world / 'datapacks' / 'r19probe' / 'data'
 
     def put(rel: str, text: str) -> None:
@@ -680,6 +680,14 @@ def write_probe_function_pack(world: Path) -> None:
     (world / 'datapacks' / 'r19probe' / 'pack.mcmeta').write_text(
         '{"pack":{"pack_format":71,"description":"r19 probe datapack"}}\n',
         encoding='utf8', newline='\n')
+    # loot tables: vanilla items (diamond x2) and a mod item (fishofthieves:banana).
+    put('r19probe/loot_table/loot_test.json',
+        '{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond",'
+        '"functions":[{"function":"minecraft:set_count","count":2}]}]}]}\n')
+    if mod_item:
+        put('r19probe/loot_table/loot_mod.json',
+            '{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",'
+            '"name":"%s"}]}]}\n' % mod_item)
 
 
 def stage_world(src: Path, world: Path):
@@ -1116,7 +1124,8 @@ def run_slug(slug: str, args) -> dict:
     world_src = resolve_world(args.world_dir)
     world = out / 'world'
     stage_world(world_src, world)
-    write_probe_function_pack(world)
+    first_mod_item = (TARGETS.get(slug) or {}).get('items') or []
+    write_probe_function_pack(world, first_mod_item[0] if first_mod_item else None)
     print('[heavy-join] mods=%d jars closure=%s deps_cp=%d(+%d) world_src=%s'
           % (len(jars), sorted(rows[k]['mod'] for k in keys), dep_count, extra_count,
              world_src), flush=True)
@@ -1424,7 +1433,9 @@ def run_slug(slug: str, args) -> dict:
         baseline['give_vanilla'] = run_cmd(bot, '/give %s stone 1' % BOT_NAME,
                                            'Gave 1 stone to')
         st_sum = len(bot.packets)
-        baseline['summon_vanilla'] = run_cmd(bot, '/summon zombie 20 100 16',
+        # Far away (2000,100,2000): heavy/slow runs must not let the baseline hostile mob
+        # reach and kill the probe player during later checks.
+        baseline['summon_vanilla'] = run_cmd(bot, '/summon zombie 2000 100 2000',
                                              'Summoned new')
         m_id = re.search(r'network entity id (\d+)', baseline['summon_vanilla']['reply'])
         baseline['summon_vanilla']['network_id'] = int(m_id.group(1)) if m_id else None
@@ -1760,6 +1771,58 @@ def run_slug(slug: str, args) -> dict:
                                                else classify_command(r['reply']))))
             mod_entities.append(r)
 
+        # 4b-sexies. /loot: real loot-table evaluation -> give (vanilla + mod item) / spawn
+        # (item entity via World.dropItemNaturally) / insert honest-unsupported / unknown table.
+        lt = {}
+        dia_id = fp.item_id('DIAMOND')
+        st_loot = len(bot.packets)
+        r_lg = run_cmd(bot, '/loot give %s r19probe:loot_test' % BOT_NAME,
+                       'loot table r19probe:loot_test', timeout=5.0)
+        time.sleep(0.3)
+        loot_wire = decode_inventory_sync(bot.packets[st_loot:])
+        dia_hits = [w for w in loot_wire if w['item_id'] == dia_id]
+        lt['give_vanilla'] = {'reply': r_lg['reply'][:280], 'wire': dia_hits[:4]}
+        mod_first = tgt['items'][0] if tgt['items'] else None
+        lt['mod_item'] = mod_first
+        lmod_wire = []
+        r_lm = {'reply': ''}
+        if mod_first:
+            st_lmod = len(bot.packets)
+            r_lm = run_cmd(bot, '/loot give %s r19probe:loot_mod' % BOT_NAME,
+                           'loot table r19probe:loot_mod', timeout=5.0)
+            time.sleep(0.3)
+            lmod_wire = [w for w in decode_inventory_sync(bot.packets[st_lmod:])
+                         if w['mod_id'] and w['count'] >= 2]
+        lt['give_mod'] = {'reply': r_lm['reply'][:280], 'wire': lmod_wire[:4]}
+        st_sp = len(bot.packets)
+        r_sp = run_cmd(bot, '/loot spawn 2 -59 1 r19probe:loot_test',
+                       'Dropped 1 item stack', timeout=5.0)
+        time.sleep(0.9)
+        sp_adds = []
+        for pkt in bot.packets[st_sp:]:
+            if pkt[0] == 0x01:
+                ae = parse_add_entity(pkt[1])
+                if ae:
+                    sp_adds.append(ae)
+        lt['spawn'] = {'reply': r_sp['reply'][:280], 'add_entities': sp_adds[:4]}
+        r_ins = run_cmd(bot, '/loot insert 2 -59 1 r19probe:loot_test')
+        lt['insert'] = r_ins['reply'][:220]
+        r_unk = run_cmd(bot, '/loot give %s r19probe:nope' % BOT_NAME)
+        lt['unknown'] = r_unk['reply'][:200]
+        lt['checks'] = {
+            'give_reply': ('Gave 1 item stack(s) (2 item(s)) from loot table r19probe:loot_test'
+                           in r_lg['reply']),
+            'give_diamond_x2': any(w['count'] == 2 for w in dia_hits),
+            'give_mod_reply': (not mod_first) or ('loot table r19probe:loot_mod' in r_lm['reply']),
+            'give_mod_item_merged': (not mod_first) or bool(lmod_wire),
+            'spawn_reply': 'Dropped 1 item stack(s) from loot table r19probe:loot_test' in r_sp['reply'],
+            'spawn_item_entity': bool(sp_adds),
+            'insert_unsupported': 'Loot insert is not implemented' in r_ins['reply'],
+            'unknown_rejected': 'Unknown loot table: r19probe:nope' in r_unk['reply'],
+        }
+        result['evidence']['server_loot'] = lt
+        check('server.loot_command', all(lt['checks'].values()), lt)
+
         # 4e-bis. mod block item hand loop: /give mod block item (3) -> select hotbar ->
         # survival right-click (Use Item On) places the runtime block & consumes 1 item ->
         # survival START/STOP destroy -> item drop/pickup restores the count in the wire sync.
@@ -1944,10 +2007,11 @@ def run_slug(slug: str, args) -> dict:
             # the mod-block hand loop gives +3 and picks the dropped item back up).
             pre_counts = {}
             for pkt in bot.packets:
-                if pkt[0] == 0x12:
+                if pkt[0] in (0x12, 0x14, 0x6A):
                     for w in decode_inventory_sync([pkt]):
                         if w['mod_id'] and w['count'] > 0:
-                            pre_counts[w['item_id']] = w['count']
+                            pre_counts[w['item_id']] = max(
+                                pre_counts.get(w['item_id'], 0), w['count'])
             reconnect_info['pre_counts'] = pre_counts
             saves_before = read_log(host_log).count('save uuid')
             try:

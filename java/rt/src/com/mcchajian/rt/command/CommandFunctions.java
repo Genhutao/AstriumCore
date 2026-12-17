@@ -245,6 +245,16 @@ public final class CommandFunctions {
         return null;
     }
 
+    /** 读取启用数据包/模组 jar 中的资源文本（/datapack 启停真实生效）；不存在返回 null。 */
+    public static String readResourceText(final String ns, final String relativePath) {
+        return readResource(ns, relativePath);
+    }
+
+    /** 当前启用的世界数据包目录快照（/datapack 启停与顺序生效；副本）。 */
+    public static List<Path> worldDatapackDirs() {
+        return new ArrayList<Path>(datapackDirs());
+    }
+
     /** 读取函数内容（{@code <ns>:<path>}）；不存在返回 null。 */
     static String readFunction(final String rawId) {
         final String id = normalizeId(rawId);

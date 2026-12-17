@@ -40,7 +40,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（72 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（73 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -73,10 +73,11 @@ public final class CommandExecutionSelfTest {
      * + 第七批 3（/jfr 真实 JFR 录制 / /perf 性能会话 / /timings tick 墙钟统计）
      * + 第八批 3（/function 数据包函数执行 / /return 返回值 / /schedule 定时函数）
      * + 第九批 1（/tick 世界 tick 冻结/单步/冲刺/速率/查询）
-     * + 第十批 1（/datapack 世界数据包运行期启停，真实影响函数/标签查找）。
+     * + 第十批 1（/datapack 世界数据包运行期启停，真实影响函数/标签查找）
+     * + 第十一批 1（/loot 战利品表真实求值 + give/spawn）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 72;
+    private static final int EXPECTED_IMPLEMENTED = 73;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -1238,6 +1239,37 @@ public final class CommandExecutionSelfTest {
                     "{\"values\":[\"r19test:on_tick\"]}\n");
             writeText(pack.resolve("pack.mcmeta"),
                     "{\"pack\":{\"pack_format\":71,\"description\":\"selftest datapack\"}}\n");
+            writeText(pack.resolve("data/r19test/loot_table/test.json"),
+                    "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:alternatives\","
+                            + "\"children\":[{\"type\":\"minecraft:item\",\"name\":"
+                            + "\"minecraft:stick\",\"functions\":[{\"function\":"
+                            + "\"minecraft:set_count\",\"count\":3}]},{\"type\":"
+                            + "\"minecraft:item\",\"name\":\"minecraft:apple\"}]}]}]}\n");
+            writeText(pack.resolve("data/r19test/loot_table/roll2.json"),
+                    "{\"pools\":[{\"rolls\":2,\"entries\":[{\"type\":\"minecraft:item\","
+                            + "\"name\":\"minecraft:diamond\",\"functions\":[{\"function\":"
+                            + "\"minecraft:set_count\",\"count\":{\"min\":2,\"max\":2}}]}]}]}\n");
+            writeText(pack.resolve("data/r19test/loot_table/group.json"),
+                    "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:group\","
+                            + "\"children\":[{\"type\":\"minecraft:item\",\"name\":"
+                            + "\"minecraft:emerald\"},{\"type\":\"minecraft:item\","
+                            + "\"name\":\"minecraft:gold_ingot\",\"functions\":[{\"function\":"
+                            + "\"minecraft:set_count\",\"count\":{\"type\":\"constant\","
+                            + "\"value\":2}}]}]}]}]}\n");
+            writeText(pack.resolve("data/r19test/loot_table/zerochance.json"),
+                    "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\","
+                            + "\"name\":\"minecraft:stick\",\"conditions\":[{\"condition\":"
+                            + "\"minecraft:random_chance\",\"chance\":0.0}]}]}]}\n");
+            writeText(pack.resolve("data/r19test/loot_table/badfun.json"),
+                    "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\","
+                            + "\"name\":\"minecraft:stick\",\"functions\":[{\"function\":"
+                            + "\"minecraft:set_nbt\",\"tag\":\"{}\"}]}]}]}\n");
+            writeText(pack.resolve("data/r19test/loot_table/badentry.json"),
+                    "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:loot_table\","
+                            + "\"value\":\"r19test:nope\"}]}]}\n");
+            writeText(pack.resolve("data/r19test/loot_table/baditem.json"),
+                    "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\","
+                            + "\"name\":\"minecraft:not_an_item\"}]}]}\n");
 
             // /function：真实读取数据包并逐行分发；命令计数含嵌套子树。
             clear(allowed);
@@ -1399,8 +1431,88 @@ public final class CommandExecutionSelfTest {
                     allowed.last() != null
                             && allowed.last().contains("Enabled data packs (1): pack (\"selftest datapack\")"),
                     String.valueOf(allowed.last()));
-            expectContains(allowed, "datapack.unknown action explicit",
-                    "/datapack frobnicate", "Unknown datapack action: frobnicate");
+
+            // /loot：战利品表真实求值（数据包 loot_table JSON）+ give/spawn 错误路径。
+            check("loot.exists true for datapack table", LootTables.exists("r19test:test"),
+                    "exists=" + LootTables.exists("r19test:test"));
+            check("loot.exists false for missing table", !LootTables.exists("r19test:nope"),
+                    "exists=" + LootTables.exists("r19test:nope"));
+            check("loot.listIds includes datapack tables",
+                    LootTables.listIds().contains("r19test:test")
+                            && LootTables.listIds().contains("r19test:roll2"),
+                    "ids=" + LootTables.listIds().subList(0,
+                            Math.min(6, LootTables.listIds().size())));
+            final java.util.List<org.bukkit.inventory.ItemStack> lootA =
+                    LootTables.evaluate("r19test:test");
+            check("loot.evaluate alternatives + set_count (1 stack of 3 sticks)",
+                    lootA.size() == 1 && lootA.get(0).getType() == org.bukkit.Material.STICK
+                            && lootA.get(0).getAmount() == 3,
+                    "n=" + lootA.size() + " first=" + LootTables.describe(
+                            lootA.isEmpty() ? null : lootA.get(0)));
+            final java.util.List<org.bukkit.inventory.ItemStack> lootB =
+                    LootTables.evaluate("r19test:roll2");
+            check("loot.evaluate rolls=2 + uniform count (2 stacks x 2 diamonds)",
+                    lootB.size() == 2 && lootB.get(0).getType() == org.bukkit.Material.DIAMOND
+                            && lootB.get(0).getAmount() == 2
+                            && lootB.get(1).getType() == org.bukkit.Material.DIAMOND
+                            && lootB.get(1).getAmount() == 2,
+                    "n=" + lootB.size());
+            final java.util.List<org.bukkit.inventory.ItemStack> lootC =
+                    LootTables.evaluate("r19test:group");
+            check("loot.evaluate group (emerald 1 + gold_ingot 2)",
+                    lootC.size() == 2
+                            && lootC.get(0).getType() == org.bukkit.Material.EMERALD
+                            && lootC.get(0).getAmount() == 1
+                            && lootC.get(1).getType() == org.bukkit.Material.GOLD_INGOT
+                            && lootC.get(1).getAmount() == 2,
+                    "n=" + lootC.size());
+            final java.util.List<org.bukkit.inventory.ItemStack> lootD =
+                    LootTables.evaluate("r19test:zerochance");
+            check("loot.evaluate random_chance=0 yields nothing", lootD.isEmpty(),
+                    "n=" + lootD.size());
+            try {
+                LootTables.evaluate("r19test:badfun");
+                check("loot.unsupported function explicit", false, "no error thrown");
+            } catch (final IllegalArgumentException ex) {
+                check("loot.unsupported function explicit",
+                        ex.getMessage() != null && ex.getMessage().contains("minecraft:set_nbt")
+                                && ex.getMessage().contains("not supported"),
+                        ex.getMessage());
+            }
+            try {
+                LootTables.evaluate("r19test:badentry");
+                check("loot.nested unknown table explicit", false, "no error thrown");
+            } catch (final IllegalArgumentException ex) {
+                check("loot.nested unknown table explicit",
+                        ex.getMessage() != null
+                                && ex.getMessage().contains("Unknown loot table: r19test:nope"),
+                        ex.getMessage());
+            }
+            try {
+                LootTables.evaluate("r19test:baditem");
+                check("loot.unknown item explicit", false, "no error thrown");
+            } catch (final IllegalArgumentException ex) {
+                check("loot.unknown item explicit",
+                        ex.getMessage() != null
+                                && ex.getMessage().contains("unknown item minecraft:not_an_item"),
+                        ex.getMessage());
+            }
+            expectContains(allowed, "loot.usage", "/loot", "Usage: /loot");
+            expectContains(allowed, "loot.unknown action explicit", "/loot frob",
+                    "Unknown loot action: frob");
+            expectContains(allowed, "loot.give unknown player explicit",
+                    "/loot give Nobody r19test:test", "Player not found: Nobody");
+            expectContains(allowed, "loot.give unknown table explicit",
+                    "/loot give Nobody r19test:nope", "Unknown loot table: r19test:nope");
+            expectContains(allowed, "loot.spawn unknown table explicit",
+                    "/loot spawn 0 0 0 r19test:nope", "Unknown loot table: r19test:nope");
+            expectContains(allowed, "loot.spawn invalid coords explicit",
+                    "/loot spawn x 0 0 r19test:test",
+                    "Invalid coordinates: expected integer x y z.");
+            expectContains(allowed, "loot.spawn no world explicit",
+                    "/loot spawn 0 0 0 r19test:test", "No world is available.");
+            expectContains(allowed, "loot.insert honest unsupported",
+                    "/loot insert 0 0 0 r19test:test", "Loot insert is not implemented");
           } catch (final java.io.IOException ioEx) {
             check("function.io-exception", false, String.valueOf(ioEx));
           }

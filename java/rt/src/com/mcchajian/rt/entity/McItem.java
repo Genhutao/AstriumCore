@@ -424,11 +424,26 @@ public class McItem implements Item {
         if (location == null) {
             throw new IllegalArgumentException("dropItem 需要 Location（无位置就没有实体）");
         }
-        final org.bukkit.Material material = stack.getType();
-        final int itemId = ItemRegistryIds.idOf(material);
-        if (itemId <= 0) {
-            throw new IllegalArgumentException("Material 无网络物品 id（无法编码进 Item 实体）: "
-                    + material);
+        final int itemId;
+        if (stack.isModItem()) {
+            // 模组物品：网络 item id 取运行时 id（与 /give、背包同步、拾取同一来源）。
+            final int runtimeId = stack.getModItemRuntimeId() > 0
+                    ? stack.getModItemRuntimeId()
+                    : com.mcchajian.rt.inventory.ModItemRegistry.runtimeIdFor(
+                            stack.getModItemId());
+            if (runtimeId <= 0) {
+                throw new IllegalArgumentException(
+                        "模组物品无运行时 item id（无法编码进 Item 实体）: "
+                                + stack.getModItemId());
+            }
+            itemId = runtimeId;
+        } else {
+            final org.bukkit.Material material = stack.getType();
+            itemId = ItemRegistryIds.idOf(material);
+            if (itemId <= 0) {
+                throw new IllegalArgumentException("Material 无网络物品 id（无法编码进 Item 实体）: "
+                        + material);
+            }
         }
         final int count = Math.max(1, stack.getAmount());
         // 先在**认领槽之前**编码组件补丁。编码失败（超 NBT_STRIDE / 组件不支持）时

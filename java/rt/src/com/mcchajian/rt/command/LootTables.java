@@ -1,0 +1,560 @@
+package com.mcchajian.rt.command;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+import org.bukkit.Material;
+import org.bukkit.inventory.ItemStack;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
+import com.mcchajian.rt.inventory.ModItemRegistry;
+import com.mcchajian.rt.mod.ModLoader;
+
+/**
+ * 战利品表（loot table）真实求值器 —— 供 {@code /loot give|spawn} 使用。
+ *
+ * <p><b>数据源</b>：启用的世界数据包（{@code /datapack enable|disable} 真实生效）与已加载模组 jar：
+ * {@code data/<ns>/loot_table/<path>.json}（1.21 布局；兼容旧 {@code loot_tables/}）。
+ *
+ * <p><b>真实求值语义（支持子集）</b>：
+ * <ul>
+ *   <li>{@code pools}：每池 {@code rolls}（整数 / {@code {min,max}} / {@code {type:"constant"|"uniform"}}）、
+ *       {@code entries}、可选池级/条目级 {@code conditions}（支持 {@code minecraft:random_chance}）；</li>
+ *   <li>条目类型：{@code minecraft:item}（{@code name} + 权重 {@code weight}）、{@code minecraft:empty}、
+ *       {@code minecraft:alternatives}（首个产出非空子条目）、{@code minecraft:group}（全部子条目）、
+ *       {@code minecraft:loot_table}（嵌套表，深度 ≤8 防环）；</li>
+ *   <li>物品函数：{@code minecraft:set_count}（常量/均匀区间、{@code add} 语义）；</li>
+ *   <li>物品解析：{@code minecraft:*} → 原版 {@link Material}；模组命名空间 → 运行时模组物品
+ *       （{@link ModItemRegistry#runtimeIdFor}，已注册才可用）；数量超堆叠上限自动拆栈。</li>
+ * </ul>
+ *
+ * <p><b>不支持的字段明确报错（不静默忽略）</b>：其它条件/函数/条目类型、非零 {@code bonus_rolls}、
+ * 非零 {@code quality}、未知条目名等 → 抛 {@link IllegalArgumentException} 并带原因；调用方原样回报。
+ * 不使用战利品上下文（无 luck/击杀者/附魔/抢夺加成），随机源为进程内 {@link ThreadLocalRandom}。
+ */
+public final class LootTables {
+
+    private static final int MAX_DEPTH = 8;
+    private static final int MAX_ITEMS = 512;
+
+    private LootTables() {
+    }
+
+    /** 求值结果 + 展示用数量（物品栈列表；每栈数量 ≤ 堆叠上限）。 */
+    public static List<ItemStack> evaluate(final String rawTableId) {
+        final String id = CommandFunctions.normalizeId(rawTableId);
+        if (id == null) {
+            throw new IllegalArgumentException("Invalid loot table id: " + rawTableId);
+        }
+        final List<ItemStack> out = new ArrayList<ItemStack>();
+        evaluateTable(id, ThreadLocalRandom.current(), out, new HashSet<String>(), 0);
+        return out;
+    }
+
+    /** 表是否存在（启用数据包或模组 jar 中可读到 JSON）。 */
+    public static boolean exists(final String rawTableId) {
+        return readTableText(rawTableId) != null;
+    }
+
+    /** 读取 loot table JSON 文本；不存在返回 null。 */
+    static String readTableText(final String rawTableId) {
+        final String id = CommandFunctions.normalizeId(rawTableId);
+        if (id == null) {
+            return null;
+        }
+        final int colon = id.indexOf(':');
+        final String ns = id.substring(0, colon);
+        final String path = id.substring(colon + 1);
+        String text = CommandFunctions.readResourceText(ns, "loot_table/" + path + ".json");
+        if (text == null) {
+            text = CommandFunctions.readResourceText(ns, "loot_tables/" + path + ".json");
+        }
+        return text;
+    }
+
+    /** 列出可用 loot table id（启用数据包目录 + 模组 jar；按名排序，最多 200 条供补全）。 */
+    public static List<String> listIds() {
+        final Set<String> ids = new java.util.TreeSet<String>();
+        for (final Path pack : CommandFunctions.worldDatapackDirs()) {
+            final Path data = pack.resolve("data");
+            if (!Files.isDirectory(data)) {
+                continue;
+            }
+            try (Stream<Path> namespaces = Files.list(data)) {
+                for (final Path nsDir : (Iterable<Path>) namespaces::iterator) {
+                    if (!Files.isDirectory(nsDir)) {
+                        continue;
+                    }
+                    final String ns = nsDir.getFileName().toString();
+                    for (final String dir : new String[] {"loot_table", "loot_tables"}) {
+                        final Path root = nsDir.resolve(dir);
+                        if (!Files.isDirectory(root)) {
+                            continue;
+                        }
+                        try (Stream<Path> walk = Files.walk(root, 8)) {
+                            for (final Path file : (Iterable<Path>) walk::iterator) {
+                                if (Files.isRegularFile(file)
+                                        && file.getFileName().toString().endsWith(".json")) {
+                                    final String rel = root.relativize(file).toString()
+                                            .replace('\\', '/');
+                                    ids.add(ns + ":" + rel.substring(0, rel.length() - 5));
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+                // 目录不可读：跳过该包。
+            }
+        }
+        for (final Path jar : ModLoader.loadedJarPaths()) {
+            if (jar == null || !Files.isRegularFile(jar)) {
+                continue;
+            }
+            try (ZipFile zip = new ZipFile(jar.toFile())) {
+                final java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    final String name = entries.nextElement().getName();
+                    if (!name.startsWith("data/") || !name.endsWith(".json")) {
+                        continue;
+                    }
+                    int slash = name.indexOf('/', 5);
+                    if (slash < 0) {
+                        continue;
+                    }
+                    final String ns = name.substring(5, slash);
+                    final String rest = name.substring(slash + 1);
+                    for (final String dir : new String[] {"loot_table/", "loot_tables/"}) {
+                        if (rest.startsWith(dir)) {
+                            ids.add(ns + ":" + rest.substring(dir.length(),
+                                    rest.length() - 5));
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+                // 坏 jar 跳过。
+            }
+        }
+        final List<String> out = new ArrayList<String>(ids);
+        if (out.size() > 200) {
+            return out.subList(0, 200);
+        }
+        return out;
+    }
+
+    // ==================================================================
+    //  求值
+    // ==================================================================
+
+    private static void evaluateTable(final String id, final java.util.Random rng,
+                                      final List<ItemStack> out, final Set<String> visiting,
+                                      final int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("Loot table nesting too deep (>" + MAX_DEPTH
+                    + ") at " + id);
+        }
+        if (!visiting.add(id)) {
+            throw new IllegalArgumentException("Loot table cycle detected at " + id);
+        }
+        try {
+            final String text = readTableText(id);
+            if (text == null) {
+                throw new IllegalArgumentException("Unknown loot table: " + id);
+            }
+            final JsonElement parsed;
+            try {
+                parsed = JsonParser.parseString(text);
+            } catch (RuntimeException ex) {
+                throw new IllegalArgumentException("Invalid JSON in loot table " + id + ": "
+                        + ex.getMessage());
+            }
+            if (!parsed.isJsonObject()) {
+                throw new IllegalArgumentException("Loot table " + id + " must be a JSON object");
+            }
+            final JsonObject root = parsed.getAsJsonObject();
+            final JsonArray pools = array(root, "pools", id);
+            if (pools == null) {
+                throw new IllegalArgumentException("Loot table " + id + " has no pools");
+            }
+            if (!conditionsPass(root, id, rng)) {
+                return;
+            }
+            for (final JsonElement poolEl : pools) {
+                if (!poolEl.isJsonObject()) {
+                    throw new IllegalArgumentException("Loot table " + id + ": pool is not an object");
+                }
+                final JsonObject pool = poolEl.getAsJsonObject();
+                evaluatePool(pool, id, rng, out, visiting, depth);
+            }
+        } finally {
+            visiting.remove(id);
+        }
+    }
+
+    private static void evaluatePool(final JsonObject pool, final String tableId,
+                                     final java.util.Random rng, final List<ItemStack> out,
+                                     final Set<String> visiting, final int depth) {
+        if (!conditionsPass(pool, tableId, rng)) {
+            return;
+        }
+        final int rolls = numberProvider(pool.get("rolls"), 1, tableId, "rolls");
+        final JsonElement bonus = pool.get("bonus_rolls");
+        if (bonus != null && !bonus.isJsonNull()) {
+            final double b = number(bonus, tableId, "bonus_rolls");
+            if (b != 0.0d) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": bonus_rolls=" + b + " is not supported (luck/bonus context absent)");
+            }
+        }
+        final JsonArray entries = array(pool, "entries", tableId);
+        if (entries == null || entries.size() == 0) {
+            throw new IllegalArgumentException("Loot table " + tableId + ": pool has no entries");
+        }
+        int totalWeight = 0;
+        final int[] weights = new int[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            final JsonElement el = entries.get(i);
+            if (!el.isJsonObject()) {
+                throw new IllegalArgumentException("Loot table " + tableId + ": entry is not an object");
+            }
+            final JsonObject entry = el.getAsJsonObject();
+            final JsonElement quality = entry.get("quality");
+            if (quality != null && !quality.isJsonNull() && number(quality, tableId, "quality") != 0.0d) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": non-zero entry quality is not supported");
+            }
+            int w = 1;
+            final JsonElement wEl = entry.get("weight");
+            if (wEl != null && !wEl.isJsonNull()) {
+                w = (int) number(wEl, tableId, "weight");
+            }
+            if (w < 0) {
+                throw new IllegalArgumentException("Loot table " + tableId + ": negative weight");
+            }
+            weights[i] = w;
+            totalWeight += w;
+        }
+        if (totalWeight <= 0) {
+            return;
+        }
+        for (int r = 0; r < rolls; r++) {
+            int pick = rng.nextInt(totalWeight);
+            int chosen = 0;
+            for (int i = 0; i < weights.length; i++) {
+                pick -= weights[i];
+                if (pick < 0) {
+                    chosen = i;
+                    break;
+                }
+            }
+            final List<ItemStack> produced = new ArrayList<ItemStack>();
+            evaluateEntry(entries.get(chosen).getAsJsonObject(), tableId, rng, produced,
+                    visiting, depth);
+            for (final ItemStack stack : produced) {
+                if (out.size() >= MAX_ITEMS) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + " produced more than " + MAX_ITEMS + " item stacks");
+                }
+                out.add(stack);
+            }
+        }
+    }
+
+    private static void evaluateEntry(final JsonObject entry, final String tableId,
+                                      final java.util.Random rng, final List<ItemStack> out,
+                                      final Set<String> visiting, final int depth) {
+        if (!conditionsPass(entry, tableId, rng)) {
+            return;
+        }
+        final String type = string(entry, "type", tableId);
+        if (type == null) {
+            throw new IllegalArgumentException("Loot table " + tableId + ": entry has no type");
+        }
+        switch (type) {
+            case "minecraft:item": {
+                final String name = string(entry, "name", tableId);
+                if (name == null) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": minecraft:item entry has no name");
+                }
+                int count = 1;
+                final JsonArray functions = array(entry, "functions", tableId);
+                if (functions != null) {
+                    for (final JsonElement fnEl : functions) {
+                        if (!fnEl.isJsonObject()) {
+                            throw new IllegalArgumentException("Loot table " + tableId
+                                    + ": function is not an object");
+                        }
+                        final JsonObject fn = fnEl.getAsJsonObject();
+                        String fnName = string(fn, "function", tableId);
+                        if (fnName == null) {
+                            fnName = string(fn, "name", tableId);
+                        }
+                        if ("minecraft:set_count".equals(fnName)) {
+                            final JsonElement addEl = fn.get("add");
+                            final boolean add = addEl != null && !addEl.isJsonNull()
+                                    && addEl.getAsBoolean();
+                            final int value = numberProvider(fn.get("count"), 1, tableId,
+                                    "set_count.count");
+                            count = add ? count + value : value;
+                        } else {
+                            throw new IllegalArgumentException("Loot table " + tableId
+                                    + ": loot function " + fnName + " is not supported");
+                        }
+                    }
+                }
+                if (count <= 0) {
+                    return;
+                }
+                final ItemStack base = resolveItem(name, tableId);
+                final int max = base.getMaxStackSize() > 0 ? base.getMaxStackSize() : 64;
+                int remaining = count;
+                while (remaining > 0) {
+                    final int part = Math.min(remaining, max);
+                    final ItemStack stack = base.clone();
+                    stack.setAmount(part);
+                    out.add(stack);
+                    remaining -= part;
+                }
+                return;
+            }
+            case "minecraft:empty":
+                return;
+            case "minecraft:alternatives": {
+                final JsonArray children = array(entry, "children", tableId);
+                if (children == null) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": alternatives entry has no children");
+                }
+                for (final JsonElement childEl : children) {
+                    if (!childEl.isJsonObject()) {
+                        throw new IllegalArgumentException("Loot table " + tableId
+                                + ": alternative child is not an object");
+                    }
+                    final List<ItemStack> produced = new ArrayList<ItemStack>();
+                    evaluateEntry(childEl.getAsJsonObject(), tableId, rng, produced, visiting,
+                            depth);
+                    if (!produced.isEmpty()) {
+                        out.addAll(produced);
+                        return;
+                    }
+                }
+                return;
+            }
+            case "minecraft:group": {
+                final JsonArray children = array(entry, "children", tableId);
+                if (children == null) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": group entry has no children");
+                }
+                for (final JsonElement childEl : children) {
+                    if (!childEl.isJsonObject()) {
+                        throw new IllegalArgumentException("Loot table " + tableId
+                                + ": group child is not an object");
+                    }
+                    evaluateEntry(childEl.getAsJsonObject(), tableId, rng, out, visiting, depth);
+                }
+                return;
+            }
+            case "minecraft:loot_table": {
+                String nested = string(entry, "value", tableId);
+                if (nested == null) {
+                    nested = string(entry, "name", tableId);
+                }
+                if (nested == null) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": nested loot_table entry has no value");
+                }
+                final String normalized = CommandFunctions.normalizeId(nested);
+                if (normalized == null) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": invalid nested loot table id " + nested);
+                }
+                evaluateTable(normalized, rng, out, visiting, depth + 1);
+                return;
+            }
+            default:
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": loot entry type " + type + " is not supported");
+        }
+    }
+
+    private static ItemStack resolveItem(final String name, final String tableId) {
+        if (ModItemRegistry.isModNamespace(name)) {
+            final String normalized = ModItemRegistry.normalizeId(name);
+            if (normalized == null) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": invalid item name " + name);
+            }
+            final int runtimeId = ModItemRegistry.runtimeIdFor(normalized);
+            if (runtimeId <= 0) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": unknown mod item " + name + " (not registered by any loaded mod)");
+            }
+            return ItemStack.modItem(normalized, runtimeId, 1);
+        }
+        final Material material;
+        try {
+            material = Material.matchMaterial(name);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Loot table " + tableId
+                    + ": unknown item " + name);
+        }
+        if (material == null || material == Material.AIR) {
+            throw new IllegalArgumentException("Loot table " + tableId
+                    + ": unknown item " + name);
+        }
+        return new ItemStack(material, 1);
+    }
+
+    // ==================================================================
+    //  JSON 辅助
+    // ==================================================================
+
+    private static boolean conditionsPass(final JsonObject holder, final String tableId,
+                                          final java.util.Random rng) {
+        final JsonArray conditions = array(holder, "conditions", tableId);
+        if (conditions == null) {
+            return true;
+        }
+        for (final JsonElement el : conditions) {
+            if (!el.isJsonObject()) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": condition is not an object");
+            }
+            final JsonObject cond = el.getAsJsonObject();
+            String type = string(cond, "type", tableId);
+            if (type == null) {
+                type = string(cond, "condition", tableId);
+            }
+            if ("minecraft:random_chance".equals(type)) {
+                final JsonElement chanceEl = cond.get("chance");
+                if (chanceEl == null || chanceEl.isJsonNull()) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": random_chance condition has no chance");
+                }
+                final double chance = number(chanceEl, tableId, "chance");
+                if (rng.nextDouble() >= chance) {
+                    return false;
+                }
+            } else {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": condition type " + type + " is not supported");
+            }
+        }
+        return true;
+    }
+
+    private static JsonArray array(final JsonObject obj, final String key, final String tableId) {
+        final JsonElement el = obj.get(key);
+        if (el == null || el.isJsonNull()) {
+            return null;
+        }
+        if (!el.isJsonArray()) {
+            throw new IllegalArgumentException("Loot table " + tableId + ": field " + key
+                    + " must be an array");
+        }
+        return el.getAsJsonArray();
+    }
+
+    private static String string(final JsonObject obj, final String key, final String tableId) {
+        final JsonElement el = obj.get(key);
+        if (el == null || el.isJsonNull()) {
+            return null;
+        }
+        if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()) {
+            throw new IllegalArgumentException("Loot table " + tableId + ": field " + key
+                    + " must be a string");
+        }
+        return el.getAsString();
+    }
+
+    private static double number(final JsonElement el, final String tableId, final String what) {
+        if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
+            throw new IllegalArgumentException("Loot table " + tableId + ": " + what
+                    + " must be a number");
+        }
+        return el.getAsDouble();
+    }
+
+    /**
+     * 数量提供器：整数 / {min,max} / {type:"constant",value} / {type:"uniform",min,max}。
+     * 缺省返回 {@code fallback}。
+     */
+    private static int numberProvider(final JsonElement el, final int fallback,
+                                      final String tableId, final String what) {
+        if (el == null || el.isJsonNull()) {
+            return fallback;
+        }
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
+            return integral(el.getAsDouble(), tableId, what);
+        }
+        if (!el.isJsonObject()) {
+            throw new IllegalArgumentException("Loot table " + tableId + ": " + what
+                    + " must be a number or object");
+        }
+        final JsonObject obj = el.getAsJsonObject();
+        final String type = string(obj, "type", tableId);
+        if (type == null || "minecraft:uniform".equals(type) || "uniform".equals(type)) {
+            final JsonElement minEl = obj.get("min");
+            final JsonElement maxEl = obj.get("max");
+            if (minEl == null || maxEl == null) {
+                throw new IllegalArgumentException("Loot table " + tableId + ": " + what
+                        + " uniform provider needs min and max");
+            }
+            final int min = integral(number(minEl, tableId, what + ".min"), tableId, what);
+            final int max = integral(number(maxEl, tableId, what + ".max"), tableId, what);
+            if (max < min) {
+                throw new IllegalArgumentException("Loot table " + tableId + ": " + what
+                        + " has max < min");
+            }
+            return min + ThreadLocalRandom.current().nextInt(max - min + 1);
+        }
+        if ("minecraft:constant".equals(type) || "constant".equals(type)) {
+            final JsonElement valueEl = obj.get("value");
+            if (valueEl == null) {
+                throw new IllegalArgumentException("Loot table " + tableId + ": " + what
+                        + " constant provider needs value");
+            }
+            return integral(number(valueEl, tableId, what + ".value"), tableId, what);
+        }
+        throw new IllegalArgumentException("Loot table " + tableId + ": " + what
+                + " provider type " + type + " is not supported");
+    }
+
+    private static int integral(final double value, final String tableId, final String what) {
+        if (Double.isNaN(value) || Double.isInfinite(value)
+                || value != Math.rint(value) || value < -2147483648.0d
+                || value > 2147483647.0d) {
+            throw new IllegalArgumentException("Loot table " + tableId + ": " + what
+                    + " must be an integer");
+        }
+        return (int) value;
+    }
+
+    /** 展示用：物品栈名称（mod: id 或 material 小写名）。 */
+    public static String describe(final ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return "empty";
+        }
+        if (stack.isModItem()) {
+            return stack.getModItemId() + " x" + stack.getAmount();
+        }
+        return stack.getType().name().toLowerCase(Locale.ROOT) + " x" + stack.getAmount();
+    }
+}
