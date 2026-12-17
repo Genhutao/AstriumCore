@@ -12331,6 +12331,53 @@ bool sync_stonecutter(PlayRuntime& runtime, const mc::net::PlayWindowClick* clic
 
 void broadcast_menu_level_event(mc::containers::Position pos, int event_id, int data);
 
+// 调用 Java 侧 InventoryBridge.smithingTrimPayload 写入 trim 组件。
+// 返回 false = 无法编码（JVM 未就绪/方法缺失/异常），调用方不给预览。
+// 返回 true 且 out 为空 = 同纹饰（无操作）。
+bool smithing_trim_payload(const char* base_id, const std::vector<std::uint8_t>& payload,
+                           int material, int pattern, std::vector<std::uint8_t>& out) {
+    if (!inventory_jni_ensure()) return false;
+    auto& jni = inventory_jni();
+    if (!jni.cls) return false;
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (!env) return false;
+    struct Detach {
+        InventoryJni& jni;
+        bool attached;
+        ~Detach() { inventory_detach(jni, attached); }
+    } detach{jni, attached};
+    if (env->PushLocalFrame(8) < 0) return false;
+    const auto method = env->GetStaticMethodID(jni.cls, "smithingTrimPayload",
+            "(Ljava/lang/String;[BII)[B");
+    if (!method) { env->PopLocalFrame(nullptr); return false; }
+    const auto base = env->NewStringUTF(base_id);
+    if (!base) { env->PopLocalFrame(nullptr); return false; }
+    jbyteArray in = nullptr;
+    if (!payload.empty()) {
+        in = env->NewByteArray(static_cast<jsize>(payload.size()));
+        if (!in) { env->PopLocalFrame(nullptr); return false; }
+        env->SetByteArrayRegion(in, 0, static_cast<jsize>(payload.size()),
+                                reinterpret_cast<const jbyte*>(payload.data()));
+    }
+    const auto result = static_cast<jbyteArray>(env->CallStaticObjectMethod(
+            jni.cls, method, base, in, static_cast<jint>(material), static_cast<jint>(pattern)));
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+        return false;
+    }
+    if (!result) { env->PopLocalFrame(nullptr); return false; }  // null = 拒绝
+    const auto size = env->GetArrayLength(result);
+    out.resize(static_cast<std::size_t>(size));
+    if (size > 0) {
+        env->GetByteArrayRegion(result, 0, size, reinterpret_cast<jbyte*>(out.data()));
+    }
+    env->PopLocalFrame(nullptr);
+    return true;
+}
+
 bool smithing_view(const SmithingWindow& table, StoredWindow& view) {
     using namespace mc::smithing;
     auto& slots = view.storage.slots;
@@ -12348,6 +12395,23 @@ bool smithing_view(const SmithingWindow& table, StoredWindow& view) {
         slots[kResult].id = output;
         slots[kResult].count = 1;
         slots[kResult].payload = slots[kBase].payload;
+    } else if (slots[kTemplate].count == 1 && slots[kBase].count == 1 &&
+               slots[kAddition].count == 1) {
+        // 盔甲纹饰：产物是同一件盔甲加上 trim 组件，所以预览 = 底材补丁 + 组件写入。
+        // 组件编码只在 Java 侧（ContainerStackCodec 的无损往返），这里通过
+        // InventoryBridge.smithingTrimPayload 拿到替换补丁；拒绝则不留预览。
+        const auto trim = mc::smithing::match_trim(id(kTemplate), id(kBase), id(kAddition));
+        if (trim.matched()) {
+            std::vector<std::uint8_t> patched;
+            if (!smithing_trim_payload(slots[kBase].id.c_str(), slots[kBase].payload,
+                                       trim.material, trim.pattern, patched)) {
+                return true;  // 无预览；点击结果槽会被规划器拒绝，不会静默替换
+            }
+            if (patched.empty()) return true;  // 同纹饰：无操作，不消耗
+            slots[kResult].id = slots[kBase].id;
+            slots[kResult].count = 1;
+            slots[kResult].payload = std::move(patched);
+        }
     }
     return encode_stored_window(view);
 }

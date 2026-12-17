@@ -145,7 +145,7 @@ bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept 
     if (crafting_result(address)) return false;
     if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) return false;
     if (snapshot_.menu == MenuKind::smithing && address.owner == Owner::top &&
-        !mc::smithing::may_place(address.index, stack.item_id)) return false;
+        !mc::smithing::trim_may_place(address.index, stack.item_id)) return false;
     if (address.owner == Owner::top && snapshot_.menu == MenuKind::brewing && !rules_.may_place)
         return false;  // Only the server adapter has the registered bottle/ingredient table.
     if (address.owner == Owner::top && snapshot_.menu == MenuKind::furnace) {
@@ -458,9 +458,22 @@ void Planner::take_smithing_result(Click click) noexcept {
     if (output.stack.empty()) return;
     const auto* recipe = match(top_[kTemplate].stack.item_id, top_[kBase].stack.item_id,
                                top_[kAddition].stack.item_id);
-    if (!recipe || recipe->operation != Operation::transform || recipe->output != output.stack.item_id ||
-        output.stack.count != 1 || top_[kBase].stack.count != 1 ||
-        output.stack.components != top_[kBase].stack.components) {
+    bool valid = false;
+    if (recipe && recipe->operation == Operation::transform) {
+        // 合金升级：产物是另一个物品 id，且继承底材的显式组件补丁。
+        valid = recipe->output == output.stack.item_id &&
+                output.stack.components == top_[kBase].stack.components;
+    } else {
+        // 盔甲纹饰：产物与底材同 id，但必须带上了新的组件补丁（否则就是同纹饰的
+        // 无操作，Java 侧会返回空补丁且不产生预览）。pattern/material 的合法性由
+        // 预览时 match_trim 与 Java 组件写入共同保证；这里只校验产物形状。
+        const auto trim = match_trim(top_[kTemplate].stack.item_id,
+                                     top_[kBase].stack.item_id,
+                                     top_[kAddition].stack.item_id);
+        valid = trim.matched() && output.stack.item_id == top_[kBase].stack.item_id &&
+                output.stack.components != top_[kBase].stack.components;
+    }
+    if (!valid || output.stack.count != 1 || top_[kBase].stack.count != 1) {
         rejection_ = Rejection::invalid_snapshot;
         return;
     }

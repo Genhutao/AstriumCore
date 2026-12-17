@@ -404,6 +404,9 @@ struct RecipeFields {
     bool has_single = false;
     char template_item[kItemCap] = {};
     bool has_template = false;
+    // smithing_trim: the single trim-pattern registry id ("minecraft:bolt").
+    char trim_pattern[kItemCap] = {};
+    bool has_trim_pattern = false;
     char base_item[kItemCap] = {};
     bool has_base = false;
     char addition_item[kItemCap] = {};
@@ -655,11 +658,14 @@ bool parse_fields(Scanner& scanner, RecipeFields& fields) {
             if (!scanner.read_string(fields.type, sizeof(fields.type))) return false;
         } else if (std::strcmp(key, "pattern") == 0) {
             // shaped 的 pattern 是字符串数组；smithing_trim 的 pattern 是单个
-            // trim pattern id 字符串（本解析器不消费该字段），按值整体跳过。
+            // trim pattern 注册表 id（"minecraft:bolt"），smithing 索引需要它。
             if (scanner.peek_is('[')) {
                 if (!parse_pattern(scanner, fields)) return false;
-            } else if (!scanner.skip_value(1)) {
-                return false;
+            } else {
+                if (!scanner.read_string(fields.trim_pattern, sizeof(fields.trim_pattern))) {
+                    return false;
+                }
+                fields.has_trim_pattern = true;
             }
         } else if (std::strcmp(key, "key") == 0) {
             if (!parse_key_map(scanner, fields)) return false;
@@ -807,7 +813,17 @@ int build_recipe(const RecipeFields& fields, mc_recipe* recipe, char* unsupporte
         if (ok) copy_result(fields, recipe);
     } else if (type_is(fields.type, "smithing_trim")) {
         // 官方 JSON 无 result（产物由模板/底材派生）：收录，result 留空。
+        // pattern id 存在第 4 个原料槽（槽 0..2 是 template/base/addition），
+        // 记录 ABI 不变（ingredients 本来就有 9 槽）。
         ok = fill_smithing(fields, recipe);
+        if (ok) {
+            if (!fields.has_trim_pattern || fields.trim_pattern[0] == '\0') {
+                ok = false;
+            } else {
+                copy_truncated(recipe->ingredients[3], sizeof(recipe->ingredients[3]),
+                               fields.trim_pattern);
+            }
+        }
     } else if (type_is(fields.type, "crafting_transmute")) {
         ok = fill_transmute(fields, recipe) && fields.has_result;
         if (ok) copy_result(fields, recipe);

@@ -34,7 +34,7 @@ def registry(name):
 
 
 def upgrades(jar):
-    """Only transforms are published; trims are deliberately not executable here."""
+    """Netherite upgrades from the vanilla jar (trims are checked separately)."""
     rows = {}
     with ZipFile(jar) as z:
         for path in sorted(z.namelist()):
@@ -307,23 +307,38 @@ def play(bot, rows, expected, crafts, report):
     template, ingot, sentry, gold, iron = expected[37:42]
     first, result = crafts[0]
     # ItemCombinerMenu routes rejected shift-clicks to the opposite player section.
-    for item, slot in ((sentry, 0), (iron, 1), (gold, 2)):
+    # `iron` (iron_sword) is still invalid on every slot: it is neither a trim template,
+    # nor trimmable armour, nor a trim material.
+    for item, slot in ((iron, 0), (iron, 1), (iron, 2)):
         m.reject(item, slot)
-        src = m.slots.index(item, 31)
-        m.click(src, mode=1).expect()
-        assert m.slots[src] == EMPTY and item in m.slots[4:31], (item, m.slots)
+    # The sentry armour-trim template and the gold ingot (a trim material) ARE legal smithing
+    # ingredients now: the template belongs in slot 0, the material in slot 2. The server must
+    # accept each on its own slot and still refuse the mismatched slot.
+    for item, good_slot, bad_slot in ((sentry, 0, 1), (gold, 2, 0)):
+        # Pick the ingredient up from the player inventory (slots 4..39).
+        src_slot = m.slots.index(item, 4)
+        m.click(src_slot).expect(cursor=item)
+        assert m.slots[src_slot] == EMPTY, (item, m.slots)
+        # The mismatched table slot must refuse it: nothing moves, the cursor keeps the item.
+        before = m.slots.copy()
+        m.click(bad_slot).expect(cursor=item)
+        assert m.slots == before, ('accepted wrong slot', item, bad_slot, m.slots)
+        # The matching slot accepts it.
+        table_slot = {0: 'template', 2: 'addition'}[good_slot]
+        m.click(good_slot).expect(**{table_slot: item})
+        assert m.slots[good_slot] == item, ('trim ingredient refused', item, good_slot, m.slots)
+        # Take it back out so the upgrade flow below starts from an empty table.
+        m.click(good_slot).expect(cursor=item)
+        m.click(src_slot).expect()
+        assert m.slots[src_slot] == item and m.slots[good_slot] == EMPTY, (item, m.slots)
     m.click(m.slots.index(first), mode=1).expect(base=first)
     m.click(m.slots.index(ingot), mode=1).expect(base=first, addition=ingot)
-    m.reject(sentry, 0)
     m.click(3, mode=1).expect(base=first, addition=ingot)
     m.click(2, mode=1).expect(base=first)
     m.click(m.slots.index(template), mode=1).expect(template, first)
-    m.reject(gold, 2)
     m.click(3).expect(template, first)
     m.click(m.slots.index(ingot), mode=1).expect(template, first, ingot, result)
-    m.reject(gold, 3)
     m.click(1, mode=1).expect(template, addition=ingot)
-    m.reject(iron, 1)
     m.click(m.slots.index(first), mode=1).expect(template, first, ingot, result)
     m.close()  # An untaken preview is not a fourth item to refund.
     bot.container_close(m.window)
