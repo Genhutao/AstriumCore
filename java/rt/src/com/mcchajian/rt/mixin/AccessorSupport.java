@@ -114,17 +114,30 @@ public final class AccessorSupport {
     public static void applyToTarget(ClassNode target, List<MixinApplication> applications) {
         for (MixinApplication application : applications) {
             MixinInfo info = application.info();
+            boolean needsInterfaceLink = false;
             for (MixinInfo.AccessorSpec spec : info.accessors()) {
                 try {
                     Resolved resolved = resolve(target, application, spec);
                     spec.resolved(resolved);
                     addToTarget(target, application, spec, resolved);
+                    // A static accessor is invoked as `invokestatic <mixin interface>.name(...)`,
+                    // so the target must implement the mixin interface or the caller keeps
+                    // hitting the interface's AssertionError stub.
+                    if (spec.isStatic()) {
+                        needsInterfaceLink = true;
+                    }
                 } catch (UnsupportedMixinFeatureException e) {
                     if (!info.tolerant()) {
                         throw e;
                     }
                     note("accessor skipped " + application.mixinFqn() + "#" + spec.methodName()
                             + spec.methodDesc() + " -> " + target.name + ": " + e.getMessage());
+                }
+            }
+            if (needsInterfaceLink) {
+                String iface = application.mixinFqn().replace('.', '/');
+                if (!target.interfaces.contains(iface)) {
+                    target.interfaces.add(iface);
                 }
             }
         }
@@ -228,6 +241,24 @@ public final class AccessorSupport {
             method.tryCatchBlocks.clear();
             method.localVariables = null;
             int slot = 0;
+            if ("<init>".equals(r.memberName)) {
+                // Static factory for a constructor: the caller writes
+                // `invokestatic <interface>.create(...)` and expects the constructed instance, so
+                // the interface body must allocate, construct, and return it.
+                method.instructions.add(new TypeInsnNode(Opcodes.NEW, r.ownerInternal));
+                method.instructions.add(new InsnNode(Opcodes.DUP));
+                for (Type arg : Type.getArgumentTypes(method.desc)) {
+                    method.instructions.add(new VarInsnNode(loadOpcode(arg), slot));
+                    slot += arg.getSize();
+                }
+                method.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, r.ownerInternal,
+                        r.memberName, r.memberDesc, false));
+                method.instructions.add(new InsnNode(Opcodes.ARETURN));
+                method.maxLocals = slot;
+                method.maxStack = Math.max(slot + 2, 2);
+                changed = true;
+                continue;
+            }
             for (Type arg : Type.getArgumentTypes(method.desc)) {
                 method.instructions.add(new VarInsnNode(loadOpcode(arg), slot));
                 slot += arg.getSize();
@@ -343,11 +374,38 @@ public final class AccessorSupport {
         Type[] args = mt.getArgumentTypes();
         Type ret = mt.getReturnType();
         if (spec.isInvoker()) {
+            // @Invoker("<init>") names a constructor. A constructor's descriptor ends in V while
+            // the mixin method returns the constructed type (e.g. (MapCodec)FoliagePlacerType vs
+            // (MapCodec)V), so a verbatim descriptor match can never succeed. Compare argument
+            // types for <init> and let the target's own descriptor drive the emitted call.
+            final boolean constructorInvoker = "<init>".equals(spec.memberName());
+            final String wantedArgs = constructorInvoker
+                    ? mt.getDescriptor().substring(0, mt.getDescriptor().indexOf(')') + 1)
+                    : null;
             for (MethodNode m : target.methods) {
-                if (!m.name.equals(spec.memberName()) || !m.desc.equals(spec.methodDesc())) {
+                if (!m.name.equals(spec.memberName())) {
+                    continue;
+                }
+                if (constructorInvoker) {
+                    if (!m.desc.endsWith(")V")
+                            || !m.desc.substring(0, m.desc.indexOf(')') + 1).equals(wantedArgs)) {
+                        continue;
+                    }
+                } else if (!m.desc.equals(spec.methodDesc())) {
                     continue;
                 }
                 boolean targetStatic = (m.access & Opcodes.ACC_STATIC) != 0;
+                if (constructorInvoker) {
+                    // A static @Invoker on <init> is a factory method: the mixin method allocates
+                    // and constructs, so "static mixin vs instance constructor" is expected, not an
+                    // error. isStatic stays TRUE because the mixin method itself is static -
+                    // rewriteMixinBodies only rewrites static accessors, and a static interface
+                    // method can only be satisfied by rewriting the interface's own body. The
+                    // constructor is identified by memberName == "<init>" in the emitters.
+                    int locals = argSlotCount(args);
+                    return new Resolved(target.name, m.name, m.desc, true, true, false,
+                            locals, Math.max(locals + 1, ret.getSize()));
+                }
                 if (targetStatic != spec.isStatic()) {
                     throw new UnsupportedMixinFeatureException("@Invoker", location,
                             "static mismatch: mixin method is "
@@ -437,11 +495,74 @@ public final class AccessorSupport {
 
     // ------------------------------------------------------------------ bodies
 
+    /**
+     * Rewrites the static accessor methods declared by an accessor mixin interface so they call the
+     * resolved target member instead of the {@code throw new AssertionError()} stub.
+     *
+     * <p>A caller of a static interface method compiles to
+     * {@code invokestatic <interface>.name(desc)}, which binds to the interface's own bytecode. The
+     * target-side transplant in {@link #applyToTarget} therefore cannot satisfy it - the stub keeps
+     * running. This walks the interface's static accessors, resolves each against the target class
+     * node, and replaces the body.</p>
+     *
+     * @return number of rewritten methods
+     */
+    public static int rewriteStaticAccessorBodies(ClassNode ifaceNode, ClassNode target,
+                                                  List<MixinApplication> applications) {
+        int rewritten = 0;
+        for (MixinApplication application : applications) {
+            for (MixinInfo.AccessorSpec spec : application.info().accessors()) {
+                if (!spec.isStatic()) {
+                    continue;
+                }
+                MethodNode method = null;
+                for (MethodNode m : ifaceNode.methods) {
+                    if (m.name.equals(spec.methodName()) && m.desc.equals(spec.methodDesc())) {
+                        method = m;
+                        break;
+                    }
+                }
+                if (method == null) {
+                    continue;
+                }
+                try {
+                    Resolved resolved = resolve(target, application, spec);
+                    method.instructions.clear();
+                    method.tryCatchBlocks.clear();
+                    method.localVariables = null;
+                    method.instructions.add(bodyFor(resolved, spec));
+                    method.maxLocals = resolved.maxLocals;
+                    method.maxStack = resolved.maxStack;
+                    ++rewritten;
+                } catch (UnsupportedMixinFeatureException e) {
+                    note("static accessor body skipped " + application.mixinFqn() + "#"
+                            + spec.methodName() + spec.methodDesc() + ": " + e.getMessage());
+                }
+            }
+        }
+        return rewritten;
+    }
+
     private static InsnList bodyFor(Resolved r, MixinInfo.AccessorSpec spec) {
         InsnList code = new InsnList();
         Type[] args = Type.getArgumentTypes(spec.methodDesc());
         Type ret = Type.getReturnType(spec.methodDesc());
         if (r.isInvoker) {
+            if ("<init>".equals(r.memberName)) {
+                // Factory form: new owner(arg0, arg1, ...). The mixin method is static and returns
+                // the constructed type; the constructor descriptor itself ends in V.
+                code.add(new TypeInsnNode(Opcodes.NEW, r.ownerInternal));
+                code.add(new InsnNode(Opcodes.DUP));
+                int slot = 0;
+                for (Type a : args) {
+                    code.add(new VarInsnNode(loadOpcode(a), slot));
+                    slot += a.getSize();
+                }
+                code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, r.ownerInternal, r.memberName,
+                        r.memberDesc, false));
+                code.add(new InsnNode(Opcodes.ARETURN));
+                return code;
+            }
             if (!r.isStatic) {
                 code.add(new VarInsnNode(Opcodes.ALOAD, 0));
             }

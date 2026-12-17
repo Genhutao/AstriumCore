@@ -6326,7 +6326,13 @@ public final class ShadowGenerator {
     /** Real initializer expression for static codec constants (null = keep default). */
     private static String codecFieldInitializer(String type) {
         if ("com.mojang.serialization.Codec".equals(type)) {
-            return "com.mojang.serialization.Codec.STRING";
+            // MapCodec-backed, not Codec.STRING. Vanilla builds most static CODECs with
+            // RecordCodecBuilder.mapCodec(...).codec(), whose runtime class is
+            // MapCodec.MapCodecCodec; mods chain .fieldOf(...) on them and DFU casts the result back
+            // to MapCodecCodec. Seeding Codec.STRING produced a plain MapCodec and the cast threw
+            // ClassCastException (moderner-beta's BetaCaveCarverConfiguration.<clinit>).
+            // The field type stays Codec, so declarations and existing uses are unchanged.
+            return "com.mojang.serialization.MapCodec.unit(\"\").codec()";
         }
         if ("com.mojang.serialization.MapCodec".equals(type)) {
             return "com.mojang.serialization.MapCodec.unit(\"\")";
