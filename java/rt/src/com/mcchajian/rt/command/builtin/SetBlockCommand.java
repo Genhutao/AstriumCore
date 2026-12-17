@@ -113,7 +113,9 @@ public final class SetBlockCommand implements BuiltinCommand {
         }
         if ("destroy".equals(mode) && !BlockStates.isAir(oldState)) {
             try {
-                BlockStates.dropBlock(world, x, y, z, oldState);
+                // 掉落查表按“被替换的旧方块”id（oldState 反查；模组方块走运行时 state→id 表）。
+                BlockStates.dropBlock(world, x, y, z, oldState,
+                        BlockStates.blockIdOfState(oldState));
             } catch (BlockStates.BlockStateException ex) {
                 CommandSupport.send(sender, "Changed the block at " + x + ", " + y + ", " + z
                         + " (previous block was not dropped: " + ex.getMessage() + ")");

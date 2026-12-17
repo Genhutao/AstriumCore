@@ -216,7 +216,8 @@ public final class FillCommand implements BuiltinCommand {
                     filled++;
                     if (mode == Mode.DESTROY && !dropsStopped && !BlockStates.isAir(oldState)) {
                         try {
-                            if (BlockStates.dropBlock(world, x, y, z, oldState)) {
+                            if (BlockStates.dropBlock(world, x, y, z, oldState,
+                                    BlockStates.blockIdOfState(oldState))) {
                                 drops++;
                             }
                         } catch (BlockStates.BlockStateException ex) {

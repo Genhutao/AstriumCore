@@ -730,6 +730,20 @@ def write_probe_function_pack(world: Path, mod_item: str | None = None) -> None:
     put('r19probe/loot_table/loot_test.json',
         '{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond",'
         '"functions":[{"function":"minecraft:set_count","count":2}]}]}]}\n')
+    # Block loot table override (round 36): diamond_block -> diamond x2 + emerald (2 pools)
+    # so /loot give yields 2 stacks / 3 items and /setblock ... destroy spawns >=2 item
+    # entities (own-item fallback would spawn 1 diamond_block).
+    put('minecraft/loot_table/blocks/diamond_block.json',
+        '{"type":"minecraft:block","pools":['
+        '{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond",'
+        '"functions":[{"function":"minecraft:set_count","count":2}]}]},'
+        '{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}\n')
+    # minecraft:block entry test table (round 36): two block entries -> their item forms
+    # (emerald_block + gold_block), exercising the block-entry resolver in /loot.
+    put('r19probe/loot_table/blocks/block_entry_test.json',
+        '{"type":"minecraft:block","pools":['
+        '{"rolls":1,"entries":[{"type":"minecraft:block","name":"minecraft:emerald_block"}]},'
+        '{"rolls":1,"entries":[{"type":"minecraft:block","name":"minecraft:gold_block"}]}]}\n')
     if mod_item:
         put('r19probe/loot_table/loot_mod.json',
             '{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",'
@@ -3476,6 +3490,152 @@ def run_slug(slug: str, args) -> dict:
         ik_ok = bool(ik_done.get('kicked') and ik_done.get('reason_ok')
                      and ik_done.get('rejoin_ok'))
         check('server.idle_kick', ik_ok if slug == 'fish-of-thieves' else True, ik_done)
+
+        # 4b-sexies-ter. Real block loot tables (round 36; after the hand loop so the
+        # inventory changes from /give + /loot give cannot perturb the hotbar-slot heuristic).
+        # diamond_block + mod jar block tables (fish coconut_sapling / big-globe
+        # budding_quartz / potted_charred_sapling) drive /loot give and /setblock destroy.
+        lb = {'attempted': True}
+        emerald_id = fp.item_id('EMERALD')
+        st_lb = len(bot.packets)
+        r_lb_give = run_cmd(bot, '/loot give %s minecraft:blocks/diamond_block' % BOT_NAME,
+                            'from loot table minecraft:blocks/diamond_block', timeout=5.0)
+        time.sleep(0.35)
+        lb_wire = decode_inventory_sync(bot.packets[st_lb:])
+        em_hits = [w for w in lb_wire if w['item_id'] == emerald_id]
+        r_set = run_cmd(bot, '/setblock 33 100 3 minecraft:diamond_block',
+                        'Changed the block at 33, 100, 3', timeout=5.0)
+        time.sleep(0.25)
+        st_des = len(bot.packets)
+        r_des = run_cmd(bot, '/setblock 33 100 3 minecraft:air destroy',
+                        'Changed the block at 33, 100, 3', timeout=5.0)
+        time.sleep(1.1)
+        des_adds = []
+        for pkt in bot.packets[st_des:]:
+            if pkt[0] == 0x01:
+                ae = parse_add_entity(pkt[1])
+                if (ae and ae['type'] == 71 and abs(ae['x'] - 33.5) <= 2.5
+                        and abs(ae['z'] - 3.5) <= 2.5 and abs(ae['y'] - 100.5) <= 2.5):
+                    des_adds.append(ae)
+        r_air = run_cmd(bot, '/execute if block 33 100 3 minecraft:air run say r36-destroyed-air',
+                        'r36-destroyed-air', timeout=5.0)
+        # minecraft:block entries: block id -> its item form (emerald_block + gold_block).
+        st_be = len(bot.packets)
+        r_be = run_cmd(bot, '/loot give %s r19probe:blocks/block_entry_test' % BOT_NAME,
+                       'from loot table r19probe:blocks/block_entry_test', timeout=5.0)
+        time.sleep(0.35)
+        be_wire = decode_inventory_sync(bot.packets[st_be:])
+        emb_ids = [w for w in be_wire if w['item_id'] == fp.item_id('EMERALD_BLOCK')]
+        gold_ids = [w for w in be_wire if w['item_id'] == fp.item_id('GOLD_BLOCK')]
+        lb.update({
+            'block_entry_reply': r_be['reply'][:240],
+            'block_entry_emerald_block': emb_ids[:3],
+            'block_entry_gold_block': gold_ids[:3],
+            'give_reply': r_lb_give['reply'][:260], 'emerald_wire': em_hits[:4],
+            'set_reply': r_set['reply'][:160], 'destroy_reply': r_des['reply'][:200],
+            'destroy_add_entities': des_adds[:6],
+            'destroy_air': 'r36-destroyed-air' in r_air['reply'],
+        })
+        lb['checks'] = {
+            'give_reply': ('Gave 2 item stack(s) (3 item(s)) from loot table '
+                           'minecraft:blocks/diamond_block' in r_lb_give['reply']),
+            'give_emerald': bool(em_hits),
+            'destroy_set': 'Changed the block at 33, 100, 3' in r_set['reply'],
+            'destroy_reply': 'Changed the block at 33, 100, 3' in r_des['reply'],
+            'destroy_two_stacks': len(des_adds) >= 2,
+            'destroy_air': 'r36-destroyed-air' in r_air['reply'],
+            'block_entry_reply': ('Gave 2 item stack(s) (2 item(s)) from loot table '
+                                  'r19probe:blocks/block_entry_test' in r_be['reply']),
+            'block_entry_items': bool(emb_ids) and bool(gold_ids),
+        }
+
+        # Mod jar block tables: minecraft:block entries resolve to runtime mod items.
+        mod_block_table = {'applicable': slug in ('fish-of-thieves', 'big-globe')}
+        if slug == 'fish-of-thieves':
+            st_g = len(bot.packets)
+            r_g = run_cmd(bot, '/give %s fishofthieves:coconut 1' % BOT_NAME, 'Gave 1',
+                          timeout=5.0)
+            time.sleep(0.35)
+            g_wire = decode_inventory_sync(bot.packets[st_g:])
+            coconut_id = next((w['item_id'] for w in g_wire if w['mod_id']), None)
+            st_l = len(bot.packets)
+            r_l = run_cmd(bot, '/loot give %s fishofthieves:blocks/coconut_sapling' % BOT_NAME,
+                          'from loot table fishofthieves:blocks/coconut_sapling', timeout=5.0)
+            time.sleep(0.35)
+            l_wire = decode_inventory_sync(bot.packets[st_l:])
+            hit = [w for w in l_wire if w['mod_id'] and w['item_id'] == coconut_id]
+            mod_block_table.update({
+                'table': 'fishofthieves:blocks/coconut_sapling',
+                'expected_item': 'fishofthieves:coconut',
+                'coconut_id': coconut_id, 'give_reply': r_l['reply'][:240], 'hits': hit[:4],
+                'give_probe_reply': r_g['reply'][:120],
+            })
+            mod_block_table['checks'] = {
+                'coconut_id': coconut_id is not None,
+                'loot_reply': ('from loot table fishofthieves:blocks/coconut_sapling'
+                               in r_l['reply']),
+                'loot_dropped_coconut': bool(hit),
+            }
+        elif slug == 'big-globe':
+            st_g = len(bot.packets)
+            r_g = run_cmd(bot, '/give %s bigglobe:rough_quartz 1' % BOT_NAME, 'Gave 1',
+                          timeout=5.0)
+            time.sleep(0.35)
+            g_wire = decode_inventory_sync(bot.packets[st_g:])
+            rq_id = next((w['item_id'] for w in g_wire if w['mod_id']), None)
+            st_l = len(bot.packets)
+            r_l = run_cmd(bot, '/loot give %s bigglobe:blocks/budding_quartz' % BOT_NAME,
+                          'from loot table bigglobe:blocks/budding_quartz', timeout=5.0)
+            time.sleep(0.35)
+            l_wire = decode_inventory_sync(bot.packets[st_l:])
+            hit = [w for w in l_wire if w['mod_id'] and w['item_id'] == rq_id]
+            r_ps = run_cmd(bot, '/setblock 34 100 3 bigglobe:potted_charred_sapling',
+                           'Changed the block at 34, 100, 3', timeout=5.0)
+            time.sleep(0.25)
+            r_pp = run_cmd(bot, '/execute if block 34 100 3 bigglobe:potted_charred_sapling'
+                           ' run say r36-potted-present', 'r36-potted-present', timeout=5.0)
+            st_pd = len(bot.packets)
+            r_pd = run_cmd(bot, '/setblock 34 100 3 minecraft:air destroy',
+                           'Changed the block at 34, 100, 3', timeout=5.0)
+            time.sleep(1.1)
+            pd_adds = []
+            pd_all = []
+            for pkt in bot.packets[st_pd:]:
+                if pkt[0] == 0x01:
+                    ae = parse_add_entity(pkt[1])
+                    if ae:
+                        pd_all.append(ae)
+                        if (ae['type'] == 71 and abs(ae['x'] - 34.5) <= 2.5
+                                and abs(ae['z'] - 3.5) <= 2.5 and abs(ae['y'] - 100.5) <= 2.5):
+                            pd_adds.append(ae)
+            mod_block_table.update({
+                'table': 'bigglobe:blocks/budding_quartz',
+                'expected_item': 'bigglobe:rough_quartz',
+                'rough_quartz_id': rq_id, 'give_reply': r_l['reply'][:240], 'hits': hit[:4],
+                'potted_set_reply': r_ps['reply'][:200],
+                'potted_destroy_reply': r_pd['reply'][:200],
+                'potted_add_entities': pd_adds[:6],
+                'potted_present_reply': r_pp['reply'][:140],
+                'potted_all_add_entities': pd_all[:8],
+            })
+            mod_block_table['checks'] = {
+                'rough_quartz_id': rq_id is not None,
+                'loot_reply': ('from loot table bigglobe:blocks/budding_quartz'
+                               in r_l['reply']),
+                'loot_dropped_rough_quartz': bool(hit),
+                'potted_set': 'Changed the block at 34, 100, 3' in r_ps['reply'],
+                'potted_present': 'r36-potted-present' in r_pp['reply'],
+                'potted_destroy_two_stacks': len(pd_adds) >= 2,
+            }
+        else:
+            mod_block_table['checks'] = {'na': True}
+        lb['mod_block_table'] = mod_block_table
+        result['evidence']['server_loot_block_tables'] = lb
+        check('server.loot_block_tables', all(lb['checks'].values()), lb)
+        check('server.loot_mod_block_tables',
+              all(mod_block_table['checks'].values()) if mod_block_table.get('checks') else True,
+              mod_block_table)
+
 
         # 4b-quattuor. Entity persistence: summon a zombie + up to two mod entities at
         # ground level in loaded chunk (2,2), within 64 blocks of the player so they stay

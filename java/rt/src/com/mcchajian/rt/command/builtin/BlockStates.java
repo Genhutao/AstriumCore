@@ -485,6 +485,16 @@ public final class BlockStates {
         if (state == 0) {
             return true;
         }
+        // 运行时模组方块 state（>= 原版状态空间）在 BlockRegistry 里越界会被 materialOfState
+        // 归成 Material.AIR；先查运行时 state→id 表避免把模组方块误判为空气（否则
+        // /setblock ... destroy 会跳过模组方块的掉落）。
+        try {
+            if (com.mcchajian.rt.mixin.RealShadowRuntime.runtimeBlockIdForState(state) != null) {
+                return false;
+            }
+        } catch (final RuntimeException | LinkageError ignored) {
+            // 运行时映射不可用：继续原版判定
+        }
         if (!registryAvailable()) {
             return false;
         }
@@ -556,8 +566,85 @@ public final class BlockStates {
      * @return true 已生成掉落物；false 该方块无掉落物
      * @throws BlockStateException 掉落物表已满 / 侧车未挂载（明确失败，不静默丢物品）
      */
+    /**
+     * 方块 state → 方块 id（仅原版可反查：{@code minecraft:<material>}）；模组方块无 Java
+     * 侧反向名称表返回 null（破坏掉落回退自身物品）。
+     */
+    public static String blockIdOfState(final int state) {
+        try {
+            final String modId = com.mcchajian.rt.mixin.RealShadowRuntime
+                    .runtimeBlockIdForState(state);
+            if (modId != null && !modId.isEmpty()) {
+                return modId;
+            }
+        } catch (final RuntimeException | LinkageError ignored) {
+            // 运行时映射不可用：继续原版路径
+        }
+        try {
+            final Material material = BlockRegistry.materialOfState(state);
+            if (material != null && material.isBlock()) {
+                final org.bukkit.NamespacedKey key = material.getKey();
+                if (key != null) {
+                    return key.toString();
+                }
+            }
+        } catch (final RuntimeException | LinkageError ignored) {
+            // 注册表不可用：回退自身物品路径
+        }
+        return null;
+    }
+
+    /**
+     * 真实战利品表掉落：先按方块 id（{@code data/<ns>/loot_table/blocks/<path>.json}，数据包 +
+     * 模组 jar）求值并逐栈生成真实掉落物；表不存在或含不支持字段时回退到
+     * {@link #dropBlock(World, int, int, int, int)}（方块自身物品，不静默丢掉落）。
+     */
+    public static boolean dropBlock(final World world, final int x, final int y, final int z,
+                                    final int oldState, final String blockId) {
+        if (blockId != null && !blockId.isEmpty()) {
+            final String id = blockId.indexOf(':') >= 0 ? blockId : "minecraft:" + blockId;
+            try {
+                final java.util.List<org.bukkit.inventory.ItemStack> loot =
+                        com.mcchajian.rt.command.LootTables.evaluateBlock(id);
+                if (loot != null) {
+                    int spawned = 0;
+                    for (final org.bukkit.inventory.ItemStack stack : loot) {
+                        if (stack == null || stack.isEmpty()) {
+                            continue;
+                        }
+                        world.dropItemNaturally(
+                                new Location(world, x + 0.5d, y + 0.5d, z + 0.5d), stack);
+                        spawned++;
+                    }
+                    return spawned > 0;
+                }
+            } catch (final RuntimeException | LinkageError ignored) {
+                // 表存在但含不支持字段（如 block_state_property/table_bonus）：回退自身物品。
+            }
+        }
+        return dropBlock(world, x, y, z, oldState);
+    }
+
     public static boolean dropBlock(final World world, final int x, final int y, final int z,
                                     final int oldState) {
+        // 运行时模组方块：无表/表不支持时的自身物品回退（同名模组物品；无物品则不产出）。
+        try {
+            final String modId = com.mcchajian.rt.mixin.RealShadowRuntime
+                    .runtimeBlockIdForState(oldState);
+            if (modId != null && !modId.isEmpty()) {
+                final int runtimeItem = com.mcchajian.rt.inventory.ModItemRegistry
+                        .runtimeIdFor(modId);
+                if (runtimeItem > 0) {
+                    world.dropItemNaturally(
+                            new Location(world, x + 0.5d, y + 0.5d, z + 0.5d),
+                            org.bukkit.inventory.ItemStack.modItem(modId, runtimeItem, 1));
+                    return true;
+                }
+                return false;
+            }
+        } catch (final RuntimeException | LinkageError ignored) {
+            // 运行时映射/物品表不可用：继续原版路径
+        }
         final Material material;
         try {
             material = BlockRegistry.materialOfState(oldState);

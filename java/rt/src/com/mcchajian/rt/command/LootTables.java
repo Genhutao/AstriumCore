@@ -66,6 +66,30 @@ public final class LootTables {
         return out;
     }
 
+    /**
+     * 方块破坏掉落：按真实方块战利品表 {@code data/<ns>/loot_table/blocks/<path>.json}
+     * （世界数据包 + 模组 jar）求值。
+     *
+     * @return 掉落物品栈；表不存在返回 {@code null}（调用方回退到方块自身物品）；
+     *         表存在但含不支持字段/求值失败时抛 {@link IllegalArgumentException}
+     */
+    public static List<ItemStack> evaluateBlock(final String rawBlockId) {
+        final String block = CommandFunctions.normalizeId(rawBlockId);
+        if (block == null) {
+            return null;
+        }
+        final int colon = block.indexOf(':');
+        if (colon <= 0) {
+            return null;
+        }
+        final String tableId = block.substring(0, colon + 1) + "blocks/"
+                + block.substring(colon + 1);
+        if (!exists(tableId)) {
+            return null;
+        }
+        return evaluate(tableId);
+    }
+
     /** 表是否存在（启用数据包或模组 jar 中可读到 JSON）。 */
     public static boolean exists(final String rawTableId) {
         return readTableText(rawTableId) != null;
@@ -292,45 +316,22 @@ public final class LootTables {
                     throw new IllegalArgumentException("Loot table " + tableId
                             + ": minecraft:item entry has no name");
                 }
-                int count = 1;
-                final JsonArray functions = array(entry, "functions", tableId);
-                if (functions != null) {
-                    for (final JsonElement fnEl : functions) {
-                        if (!fnEl.isJsonObject()) {
-                            throw new IllegalArgumentException("Loot table " + tableId
-                                    + ": function is not an object");
-                        }
-                        final JsonObject fn = fnEl.getAsJsonObject();
-                        String fnName = string(fn, "function", tableId);
-                        if (fnName == null) {
-                            fnName = string(fn, "name", tableId);
-                        }
-                        if ("minecraft:set_count".equals(fnName)) {
-                            final JsonElement addEl = fn.get("add");
-                            final boolean add = addEl != null && !addEl.isJsonNull()
-                                    && addEl.getAsBoolean();
-                            final int value = numberProvider(fn.get("count"), 1, tableId,
-                                    "set_count.count");
-                            count = add ? count + value : value;
-                        } else {
-                            throw new IllegalArgumentException("Loot table " + tableId
-                                    + ": loot function " + fnName + " is not supported");
-                        }
-                    }
+                emitItemEntry(entry, resolveItem(name, tableId), tableId, out);
+                return;
+            }
+            case "minecraft:block": {
+                // 真实方块表条目：方块 id → 其物品形态（模组命名空间 → 运行时模组物品）；
+                // 无物品形态的方块（空气/技术方块）不产出。数量/函数与 minecraft:item 同语义。
+                final String name = string(entry, "name", tableId);
+                if (name == null) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": minecraft:block entry has no name");
                 }
-                if (count <= 0) {
+                final ItemStack base = resolveBlockItem(name, tableId);
+                if (base == null) {
                     return;
                 }
-                final ItemStack base = resolveItem(name, tableId);
-                final int max = base.getMaxStackSize() > 0 ? base.getMaxStackSize() : 64;
-                int remaining = count;
-                while (remaining > 0) {
-                    final int part = Math.min(remaining, max);
-                    final ItemStack stack = base.clone();
-                    stack.setAmount(part);
-                    out.add(stack);
-                    remaining -= part;
-                }
+                emitItemEntry(entry, base, tableId, out);
                 return;
             }
             case "minecraft:empty":
@@ -394,6 +395,94 @@ public final class LootTables {
         }
     }
 
+    /**
+     * 单条目（item/block）的产出：先按 functions 计算数量（set_count / limit_count；
+     * explosion_decay、apply_bonus、copy_name、copy_components、copy_state 在无爆炸/工具附魔/
+     * 方块实体上下文下为 no-op），再按最大堆叠拆栈。其它函数仍明确报错。
+     */
+    private static void emitItemEntry(final JsonObject entry, final ItemStack base,
+                                      final String tableId, final List<ItemStack> out) {
+        int count = 1;
+        final JsonArray functions = array(entry, "functions", tableId);
+        if (functions != null) {
+            for (final JsonElement fnEl : functions) {
+                if (!fnEl.isJsonObject()) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": function is not an object");
+                }
+                final JsonObject fn = fnEl.getAsJsonObject();
+                String fnName = string(fn, "function", tableId);
+                if (fnName == null) {
+                    fnName = string(fn, "name", tableId);
+                }
+                if ("minecraft:set_count".equals(fnName)) {
+                    final JsonElement addEl = fn.get("add");
+                    final boolean add = addEl != null && !addEl.isJsonNull()
+                            && addEl.getAsBoolean();
+                    final int value = numberProvider(fn.get("count"), 1, tableId,
+                            "set_count.count");
+                    count = add ? count + value : value;
+                } else if ("minecraft:limit_count".equals(fnName)) {
+                    final int limit = numberProvider(fn.get("limit"), count, tableId,
+                            "limit_count.limit");
+                    if (count > limit) {
+                        count = limit;
+                    }
+                } else if ("minecraft:explosion_decay".equals(fnName)
+                        || "minecraft:apply_bonus".equals(fnName)
+                        || "minecraft:copy_name".equals(fnName)
+                        || "minecraft:copy_components".equals(fnName)
+                        || "minecraft:copy_state".equals(fnName)) {
+                    // 无爆炸/工具附魔/方块实体上下文：/loot 与 setblock destroy 语义下等价 no-op
+                    //（copy_components / copy_state 的组件与方块状态数据不随物品携带，见审计边界）。
+                } else {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": loot function " + fnName + " is not supported");
+                }
+            }
+        }
+        if (count <= 0) {
+            return;
+        }
+        final int max = base.getMaxStackSize() > 0 ? base.getMaxStackSize() : 64;
+        int remaining = count;
+        while (remaining > 0) {
+            final int part = Math.min(remaining, max);
+            final ItemStack stack = base.clone();
+            stack.setAmount(part);
+            out.add(stack);
+            remaining -= part;
+        }
+    }
+
+    /**
+     * 方块 id → 其物品形态：模组命名空间走运行时模组物品（与方块同名；未注册物品返回
+     * null = 无产出）；原版走 {@link Material#matchMaterial}。无物品形态的方块返回 null。
+     */
+    private static ItemStack resolveBlockItem(final String name, final String tableId) {
+        if (ModItemRegistry.isModNamespace(name)) {
+            final String normalized = ModItemRegistry.normalizeId(name);
+            if (normalized == null) {
+                return null;
+            }
+            final int runtimeId = ModItemRegistry.runtimeIdFor(normalized);
+            if (runtimeId <= 0) {
+                return null;
+            }
+            return ItemStack.modItem(normalized, runtimeId, 1);
+        }
+        final Material material;
+        try {
+            material = Material.matchMaterial(name);
+        } catch (final IllegalArgumentException ex) {
+            return null;
+        }
+        if (material == null || material == Material.AIR) {
+            return null;
+        }
+        return new ItemStack(material, 1);
+    }
+
     private static ItemStack resolveItem(final String name, final String tableId) {
         if (ModItemRegistry.isModNamespace(name)) {
             final String normalized = ModItemRegistry.normalizeId(name);
@@ -437,27 +526,86 @@ public final class LootTables {
                 throw new IllegalArgumentException("Loot table " + tableId
                         + ": condition is not an object");
             }
-            final JsonObject cond = el.getAsJsonObject();
-            String type = string(cond, "type", tableId);
-            if (type == null) {
-                type = string(cond, "condition", tableId);
-            }
-            if ("minecraft:random_chance".equals(type)) {
-                final JsonElement chanceEl = cond.get("chance");
-                if (chanceEl == null || chanceEl.isJsonNull()) {
-                    throw new IllegalArgumentException("Loot table " + tableId
-                            + ": random_chance condition has no chance");
-                }
-                final double chance = number(chanceEl, tableId, "chance");
-                if (rng.nextDouble() >= chance) {
-                    return false;
-                }
-            } else {
-                throw new IllegalArgumentException("Loot table " + tableId
-                        + ": condition type " + type + " is not supported");
+            if (!conditionPass(el.getAsJsonObject(), tableId, rng)) {
+                return false;
             }
         }
         return true;
+    }
+
+    /**
+     * 单条件求值。支持的子集：
+     * <ul>
+     *   <li>{@code minecraft:random_chance}（rng）</li>
+     *   <li>{@code minecraft:survives_explosion}：无爆炸上下文 → 恒真</li>
+     *   <li>{@code minecraft:match_tool}：无工具上下文 → 空谓词视为通过，任何约束
+     *       （items/enchantments/predicates…）不匹配（如精准采集/时运分支 → false，
+     *       由 {@code alternatives} 走普通掉落分支）</li>
+     *   <li>{@code minecraft:inverted} / {@code minecraft:any_of} / {@code minecraft:all_of}</li>
+     * </ul>
+     * 其它条件（block_state_property / table_bonus / 模组自定义…）明确报不支持。
+     */
+    private static boolean conditionPass(final JsonObject cond, final String tableId,
+                                         final java.util.Random rng) {
+        String type = string(cond, "type", tableId);
+        if (type == null) {
+            type = string(cond, "condition", tableId);
+        }
+        if (type == null) {
+            throw new IllegalArgumentException("Loot table " + tableId
+                    + ": condition has no type");
+        }
+        if ("minecraft:random_chance".equals(type)) {
+            final JsonElement chanceEl = cond.get("chance");
+            if (chanceEl == null || chanceEl.isJsonNull()) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": random_chance condition has no chance");
+            }
+            final double chance = number(chanceEl, tableId, "chance");
+            return rng.nextDouble() < chance;
+        }
+        if ("minecraft:survives_explosion".equals(type)) {
+            return true;
+        }
+        if ("minecraft:match_tool".equals(type)) {
+            final JsonElement pred = cond.get("predicate");
+            if (pred == null || pred.isJsonNull() || !pred.isJsonObject()) {
+                return false;
+            }
+            return pred.getAsJsonObject().size() == 0;
+        }
+        if ("minecraft:inverted".equals(type)) {
+            final JsonElement term = cond.get("term");
+            if (term == null || !term.isJsonObject()) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": inverted condition needs a term object");
+            }
+            return !conditionPass(term.getAsJsonObject(), tableId, rng);
+        }
+        if ("minecraft:any_of".equals(type) || "minecraft:all_of".equals(type)) {
+            final JsonArray terms = array(cond, "terms", tableId);
+            if (terms == null) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": " + type + " condition needs terms");
+            }
+            final boolean any = "minecraft:any_of".equals(type);
+            for (final JsonElement term : terms) {
+                if (!term.isJsonObject()) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": condition term is not an object");
+                }
+                final boolean pass = conditionPass(term.getAsJsonObject(), tableId, rng);
+                if (any && pass) {
+                    return true;
+                }
+                if (!any && !pass) {
+                    return false;
+                }
+            }
+            return !any;
+        }
+        throw new IllegalArgumentException("Loot table " + tableId
+                + ": condition type " + type + " is not supported");
     }
 
     private static JsonArray array(final JsonObject obj, final String key, final String tableId) {

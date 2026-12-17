@@ -2193,6 +2193,15 @@ public final class RealShadowRuntime {
             new ConcurrentHashMap<Integer, String>();
 
     /**
+     * 运行时模组方块 state id → 模组方块 id（无则 null）；供 /setblock|/fill destroy 的
+     * 真实方块战利品表查找（第 36 轮）与 state 名称回查。
+     */
+    public static String runtimeBlockIdForState(final int state) {
+        final String id = RUNTIME_BLOCK_BY_STATE.get(Integer.valueOf(state));
+        return id;
+    }
+
+    /**
      * 把 Java 注册表里的模组方块镜像进 C++ 运行时方块表，让世界层真的能放下它。
      *
      * <p>为什么需要：{@code native/gen/block_registry.gen.cpp} 把 1166 个原版方块冻结成编译期
