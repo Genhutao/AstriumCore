@@ -80,6 +80,10 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
      * interface referenced the very shadow class being transformed).
      */
     public byte[] rawClassBytes(final String internalName) {
+        final byte[] generated = com.mcchajian.rt.mod.FabricAsmCompat.generatedClass(internalName);
+        if (generated != null) {
+            return generated;
+        }
         final byte[] shadow = source.readClass(internalName);
         if (shadow != null) {
             return shadow;
@@ -284,7 +288,13 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
                 String internalName = name.replace('.', '/');
-        byte[] bytes = source.readClass(internalName);
+        // Fabric-ASM 生成的类（ClassTinkerers.define -> clazzes map，如枚举扩展的常量子类）：
+        // 由影子加载器直接提供，不在影子树目录里。
+        byte[] bytes = com.mcchajian.rt.mod.FabricAsmCompat.generatedClass(internalName);
+        final boolean fabricAsmGenerated = bytes != null;
+        if (bytes == null) {
+            bytes = source.readClass(internalName);
+        }
         if (bytes == null) {
             throw new ClassNotFoundException(name + " is not present in " + source.description());
         }
@@ -303,6 +313,10 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         final byte[] widenedFields = RealShadowSemantics.widenFields(bytes);
         if (widenedFields != bytes) {
             bytes = widenedFields;
+        }
+        // Fabric-ASM transformation（例如枚举扩展：改写 <clinit>/$values()/$VALUES 并注入新常量）。
+        if (!fabricAsmGenerated) {
+            bytes = com.mcchajian.rt.mod.FabricAsmCompat.applyShadowHooks(internalName, bytes, this);
         }
         // 真实 Java 值语义（strict 与 init-safe 都启用；不是占位桩）：Identifier/Component/
         // Registry/ResourceKey 等值类方法按 decompiled 1.21.11 语义改写为真实实现。

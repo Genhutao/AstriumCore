@@ -2560,3 +2560,22 @@ net/minecraft/commands/arguments/EntityArgument#player:()Lnet/minecraft/commands
 net/minecraft/commands/arguments/EntityArgument#players:()Lnet/minecraft/commands/arguments/EntityArgument;	java_native	expr:new net.minecraft.class_2186(false, true)
 net/minecraft/commands/arguments/EntityAnchorArgument#anchor:()Lnet/minecraft/commands/arguments/EntityAnchorArgument;	java_native	expr:new net.minecraft.class_2183()
 net/minecraft/commands/arguments/IdentifierArgument#id:()Lnet/minecraft/commands/arguments/IdentifierArgument;	java_native	expr:new net.minecraft.class_2232()
+net/minecraft/nbt/CompoundTag#putIntArray:(Ljava/lang/String;[I)V	java_native	stmts:net.minecraft.ShadowNbt.putIntArray(arg0, arg1, this);
+net/minecraft/nbt/CompoundTag#getBooleanOr:(Ljava/lang/String;Z)Z	java_native	expr:net.minecraft.ShadowNbt.getBooleanOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getByteOr:(Ljava/lang/String;B)B	java_native	expr:net.minecraft.ShadowNbt.getByteOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getShortOr:(Ljava/lang/String;S)S	java_native	expr:net.minecraft.ShadowNbt.getShortOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getIntOr:(Ljava/lang/String;I)I	java_native	expr:net.minecraft.ShadowNbt.getIntOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getLongOr:(Ljava/lang/String;J)J	java_native	expr:net.minecraft.ShadowNbt.getLongOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getFloatOr:(Ljava/lang/String;F)F	java_native	expr:net.minecraft.ShadowNbt.getFloatOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getDoubleOr:(Ljava/lang/String;D)D	java_native	expr:net.minecraft.ShadowNbt.getDoubleOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getStringOr:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;	java_native	expr:net.minecraft.ShadowNbt.getStringOr(arg0, arg1, this)
+net/minecraft/nbt/CompoundTag#getCompoundOrEmpty:(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;	java_native	expr:net.minecraft.ShadowNbt.getCompoundOrEmpty(arg0, this)
+net/minecraft/nbt/CompoundTag#entrySet:()Ljava/util/Set;	java_native	expr:net.minecraft.ShadowNbt.entrySet(this)
+net/minecraft/nbt/CompoundTag#forEach:(Ljava/util/function/BiConsumer;)V	java_native	stmts:net.minecraft.ShadowNbt.forEach(arg0, this);
+net/minecraft/nbt/CompoundTag#remove:(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;	java_native	expr:(net.minecraft.class_2520) net.minecraft.ShadowNbt.remove(arg0, this)
+net/minecraft/world/item/component/CustomData#isEmpty:()Z	java_native	expr:net.minecraft.ShadowCustomData.isEmpty(this)
+net/minecraft/world/item/component/CustomData#update:(Ljava/util/function/Consumer;)Lnet/minecraft/world/item/component/CustomData;	java_native	expr:net.minecraft.ShadowCustomData.update(this, arg0)
+net/minecraft/world/item/component/CustomData#update:(Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/item/ItemStack;Ljava/util/function/Consumer;)V	java_native	stmts:net.minecraft.ShadowCustomData.updateStatic(arg0, arg1, arg2);
+net/minecraft/world/item/component/CustomData#set:(Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/nbt/CompoundTag;)V	java_native	stmts:net.minecraft.ShadowCustomData.setStatic(arg0, arg1, arg2);
+net/minecraft/world/item/component/CustomData#copyTag:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:net.minecraft.ShadowCustomData.copyTag(this)
+net/minecraft/world/item/component/CustomData#matchedBy:(Lnet/minecraft/nbt/CompoundTag;)Z	java_native	expr:net.minecraft.ShadowCustomData.matchedBy(this, arg0)

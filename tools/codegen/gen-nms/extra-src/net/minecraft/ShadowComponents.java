@@ -220,6 +220,16 @@ public final class ShadowComponents {
             m.setField_49656(m.field_49656 = false);
         }
     }
+    /**
+     * DataComponentGetter.getOrDefault(type, default): real vanilla semantics is
+     * {@code T value = get(type); return value != null ? value : defaultValue;}.
+     * (The generated default delegated to the component map's getOrDefault, which recursed.)
+     */
+    static Object getOrDefault(class_9322 getter, class_9331 type, Object defaultValue) {
+        final Object value = getter.method_58694(type);
+        return value != null ? value : defaultValue;
+    }
+
     static Object get(class_9335 m, class_9331 k) {
         Optional<?> opt = (Optional<?>)m.field_49655.get(k);
         return opt == null ? m.field_49654.method_58694(k) : opt.orElse(null);

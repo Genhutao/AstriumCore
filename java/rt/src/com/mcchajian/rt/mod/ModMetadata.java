@@ -41,6 +41,8 @@ final class ModMetadata {
     final List<String> entrypointsServer = new ArrayList<String>();
     /** Fabric {@code entrypoints.client}（服务端不执行，仅记录）。 */
     final List<String> entrypointsClient = new ArrayList<String>();
+    /** Fabric-ASM {@code mm_kilt:early_risers}（Runnable；需在任何模组入口点之前执行）。 */
+    final List<String> entrypointsEarlyRisers = new ArrayList<String>();
 
     /** 元数据里声明的 mixin 配置 entry（Fabric mixins / Forge [[mixins]]）。 */
     final List<String> mixinConfigs = new ArrayList<String>();

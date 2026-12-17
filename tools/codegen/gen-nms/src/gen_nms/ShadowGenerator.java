@@ -787,7 +787,7 @@ public final class ShadowGenerator {
                     // constant name (vanilla passes "none"/"beard_thin"/... to the enum ctor).
                     // The generated body would otherwise be a dispatch stub whose String return
                     // cannot cross the ABI (big-globe: TerrainAdjustment#getSerializedName).
-                    javaRule = enumSerializedNameRule(c, m, params, ret, sourceNs);
+                    javaRule = enumSerializedNameRule(c, m, params, ret, set, sourceNs);
                 }
                 boolean curated = handler != null;
                 boolean javaNative = javaRule != null;
@@ -894,7 +894,7 @@ public final class ShadowGenerator {
      * ordinal shell) so the real enum identity and constant names are preserved.
      */
     private static String enumSerializedNameRule(ClassMapping c, MethodMapping m,
-            List<String> params, String ret, int ns) {
+            List<String> params, String ret, MappingSet set, int ns) {
         if (c == null || !c.isEnum() || c.isInterface() || m.isStatic) {
             return null;
         }
@@ -905,6 +905,13 @@ public final class ShadowGenerator {
             return null;
         }
         StringBuilder body = new StringBuilder();
+        // Dynamically appended enum constants (Fabric-ASM enum extensions) carry their serialized
+        // name in the ctor-populated id/name field; real vanilla enums return that field too.
+        final String nameField = enumNameFieldSource(c, set, ns);
+        if (nameField != null) {
+            body.append("if (this.").append(nameField).append(" != null) return this.")
+                    .append(nameField).append("; ");
+        }
         for (FieldMapping f : c.enumConstantOrder) {
             String named = f.primaryName();
             String src = f.name(ns);
@@ -917,6 +924,145 @@ public final class ShadowGenerator {
         }
         body.append("return \"\";");
         return "stmts:" + body;
+    }
+
+    /** Source field name of an enum shell's String id/name field ({@code id}/{@code name}/{@code serializedName}), or null. */
+    private static String enumNameFieldSource(ClassMapping c, MappingSet set, int ns) {
+        if (c == null) {
+            return null;
+        }
+        for (FieldMapping f : c.fields) {
+            if (f.isStatic || (f.access >= 0 && (f.access & ClassFileIndex.ACC_ENUM) != 0)) {
+                continue;
+            }
+            final String type = set.fieldTypeText(f, ns);
+            final String primary = f.primaryName();
+            if ("java.lang.String".equals(type)
+                    && ("id".equals(primary) || "name".equals(primary) || "serializedName".equals(primary))) {
+                final String src = f.name(ns);
+                if (src != null && isValidIdent(src)) {
+                    return sanitizeIdent(src);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isSafeEnumParamType(String type) {
+        return "java.lang.String".equals(type) || "int".equals(type) || "long".equals(type)
+                || "float".equals(type) || "double".equals(type) || "boolean".equals(type)
+                || "byte".equals(type) || "short".equals(type) || "char".equals(type);
+    }
+
+    private static String enumDefaultLiteral(String type) {
+        return switch (type) {
+            case "java.lang.String" -> "\"\"";
+            case "int" -> "0";
+            case "long" -> "0L";
+            case "float" -> "0.0F";
+            case "double" -> "0.0D";
+            case "boolean" -> "false";
+            case "byte" -> "(byte) 0";
+            case "short" -> "(short) 0";
+            case "char" -> "(char) 0";
+            default -> "null";
+        };
+    }
+
+    /** Constructor/constant-argument plan for a real enum shell (single safe constructor). */
+    private static final class EnumShellPlan {
+        final List<String> paramTypes;
+        final String assignField;
+        final int nameParam;
+
+        EnumShellPlan(List<String> paramTypes, String assignField, int nameParam) {
+            this.paramTypes = paramTypes;
+            this.assignField = assignField;
+            this.nameParam = nameParam;
+        }
+
+        String argumentsFor(String namedConstant) {
+            if (paramTypes.isEmpty()) {
+                return "";
+            }
+            final StringBuilder sb = new StringBuilder("(");
+            for (int i = 0; i < paramTypes.size(); i++) {
+                if (i > 0) {
+                    sb.append(", ");
+                }
+                if (i == nameParam) {
+                    final String serialized = namedConstant == null ? ""
+                            : namedConstant.toLowerCase(java.util.Locale.ROOT);
+                    sb.append(javaStringLiteral(serialized));
+                } else {
+                    sb.append(enumDefaultLiteral(paramTypes.get(i)));
+                }
+            }
+            return sb.append(')').toString();
+        }
+
+        String constructorSource(String simpleName) {
+            final StringBuilder sb = new StringBuilder("private ").append(simpleName).append('(');
+            for (int i = 0; i < paramTypes.size(); i++) {
+                if (i > 0) {
+                    sb.append(", ");
+                }
+                sb.append(paramTypes.get(i)).append(" a").append(i);
+            }
+            sb.append(") {");
+            if (assignField != null && nameParam >= 0) {
+                sb.append(" this.").append(assignField).append(" = a").append(nameParam).append(';');
+            }
+            return sb.append(" }").toString();
+        }
+    }
+
+    private static EnumShellPlan enumShellCtorPlan(ClassMapping c, MappingSet set, int ns) {
+        final List<String> all = ENUM_CTORS.get(c.canonicalName);
+        final List<String> descs = new ArrayList<String>();
+        if (all != null) {
+            for (String d : all) {
+                // Only the real enum constructors carry the javac-synthesized
+                // (String name, int ordinal) prefix; enum shells may also carry a synthetic
+                // no-arg / helper constructor in the class file, which is ignored here.
+                if (d != null && d.startsWith("(Ljava/lang/String;I")) {
+                    descs.add(d);
+                }
+            }
+        }
+        if (descs.size() != 1) {
+            return null;
+        }
+        final String desc = descs.get(0);
+        final String[] parts = MappingSet.splitMethodDesc(set.remapDesc(desc, 0, ns));
+        // parts[0] is the return type; parts[1] = synthetic name, parts[2] = synthetic ordinal.
+        if (parts.length < 3) {
+            return null;
+        }
+        final List<String> jparams = new ArrayList<String>();
+        for (int i = 3; i < parts.length; i++) {
+            final String type = MappingSet.descToSource(parts[i]);
+            if (type == null || !isSafeEnumParamType(type)) {
+                return null;
+            }
+            jparams.add(type);
+        }
+        final String assignField = enumNameFieldSource(c, set, ns);
+        int nameParam = -1;
+        if (assignField != null) {
+            int stringParams = 0;
+            int index = -1;
+            for (int i = 0; i < jparams.size(); i++) {
+                if ("java.lang.String".equals(jparams.get(i))) {
+                    stringParams++;
+                    index = i;
+                }
+            }
+            if (stringParams == 1) {
+                nameParam = index;
+            }
+        }
+        return new EnumShellPlan(jparams, assignField, nameParam);
     }
 
     /**
@@ -1917,6 +2063,9 @@ public final class ShadowGenerator {
 
     /** constructor plan keyed by emitted intermediary slash class name (nested uses '$'). */
     private static Map<String, List<CtorSpec>> CTOR_PLAN = Collections.emptyMap();
+
+    /** Real enum constructor descriptors from the classfile index (canonicalName -> descriptors). */
+    private static final Map<String, List<String>> ENUM_CTORS = new HashMap<String, List<String>>();
 
     /**
      * Load the TSV produced by tools/codegen/gen-nms/ctor_plan.py. Each line:
@@ -2963,6 +3112,17 @@ public final class ShadowGenerator {
             c.access = info.access;
             c.isInterface = info.isInterface();
             c.isEnum = info.isEnum();
+            if (info.isEnum()) {
+                final List<String> realEnumCtors = new ArrayList<String>();
+                for (Map.Entry<String, Integer> ctorEntry : info.constructors.entrySet()) {
+                    final Integer ctorAccess = ctorEntry.getValue();
+                    if (ctorAccess != null
+                            && (ctorAccess.intValue() & ClassFileIndex.ACC_SYNTHETIC) == 0) {
+                        realEnumCtors.add(ctorEntry.getKey());
+                    }
+                }
+                ENUM_CTORS.put(c.canonicalName, realEnumCtors);
+            }
             c.deprecated = c.deprecated || info.deprecated;
             if (!info.typeParameters.isEmpty()) {
                 c.typeParameters.clear();
@@ -3274,6 +3434,8 @@ public final class ShadowGenerator {
             boolean operations = emitHierarchy && "net/minecraft/class_1322$class_1323".equals(targetName);
             boolean mobCategories = emitHierarchy && "net/minecraft/class_1311".equals(targetName)
                     && "net/minecraft/world/entity/MobCategory".equals(c.canonicalName);
+            final EnumShellPlan enumPlan = (operations || mobCategories) ? null
+                    : enumShellCtorPlan(c, set, ns);
             for (int i = 0; i < enumConstants.size(); i++) {
                 if (i > 0) {
                     sb.append(", ");
@@ -3305,6 +3467,9 @@ public final class ShadowGenerator {
                         default -> throw new IllegalStateException("unexpected MobCategory field: " + enumConstants.get(i).name(ns));
                     });
                 }
+                if (enumPlan != null) {
+                    sb.append(enumPlan.argumentsFor(enumConstants.get(i).primaryName()));
+                }
                 stats.fields++;
             }
             sb.append(";\n\n");
@@ -3316,6 +3481,11 @@ public final class ShadowGenerator {
                 sb.append(pad).append("        field_6304 = name; field_6297 = max; field_6298 = friendly; field_6295 = persistent;\n");
                 sb.append(pad).append("        field_24461 = 32; field_24462 = distance;\n");
                 sb.append(pad).append("    }\n");
+            }
+            if (enumPlan != null) {
+                // 真实枚举构造器（去掉 javac 合成的 name/ordinal 前缀）：Fabric-ASM 枚举扩展生成的
+                // 常量子类会调用 super(name, ordinal, args...)，且枚举常量用真实参数构造。
+                sb.append(pad).append("    ").append(enumPlan.constructorSource(simple)).append('\n');
             }
             sb.append(pad).append("    /**\n");
             sb.append(pad).append("     * Restore an enum constant from its ordinal (the dispatch ABI\n");
@@ -3894,6 +4064,9 @@ public final class ShadowGenerator {
                 // VillagerType.BY_BIOME: real <clinit> fills it with the vanilla biome->type
                 // defaults; biomeswevegone passes BY_BIOME::put to setVillagerBiomes.
                 case "net/minecraft/class_3854.field_17078" -> "new java.util.HashMap()";
+                // CustomData.EMPTY: real <clinit> = new CustomData(new CompoundTag()); mods pass it
+                // as the default to ItemStack.getOrDefault / CustomData.update (fish-of-thieves).
+                case "net/minecraft/class_9279.field_49302" -> "net.minecraft.ShadowCustomData.empty()";
                 // SpawnPlacements.DATA_BY_TYPE: real <clinit> builds the entity->spawn-data map;
                 // big-globe's BigGlobeMod.onInitialize does restrictions.putIfAbsent(...) through
                 // its SpawnRestriction_BackingMapAccess mixin (NPE'd on the null field).

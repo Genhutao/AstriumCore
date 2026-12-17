@@ -428,6 +428,8 @@ final class ModDiscoverer {
                 target = meta.entrypointsServer;
             } else if (kind.equals("client")) {
                 target = meta.entrypointsClient;
+            } else if (kind.equals("mm_kilt:early_risers") || kind.equals("fabric-asm:early_risers")) {
+                target = meta.entrypointsEarlyRisers;
             } else {
                 meta.notes.add("忽略未知 entrypoints 分组 '" + kind + "'");
                 continue;

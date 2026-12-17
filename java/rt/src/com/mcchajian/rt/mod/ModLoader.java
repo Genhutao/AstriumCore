@@ -460,6 +460,17 @@ public final class ModLoader {
                 System.out.println(PREFIX + "ERROR pre-init seeds failed: " + describe(t));
             }
         }
+        // Fabric-ASM / mm_kilt：hookUp ClassTinkerers 并执行 mm_kilt:early_risers —— 必须在任何
+        // 模组入口点之前（fish-of-thieves 的枚举扩展要在枚举类被加载前登记；EarlyRisers 只调用
+        // ClassTinkerers.enumBuilder(...).addEnumSubclass(...).build()，不触碰游戏类）。
+        try {
+            FabricAsmCompat.prepare(sharedPrimaryLoader);
+            if (FabricAsmCompat.available()) {
+                runFabricAsmEarlyRisers();
+            }
+        } catch (Throwable t) {
+            System.out.println(PREFIX + "ERROR fabric-asm early-risers failed: " + describe(t));
+        }
         // ---- 阶段 A：构造（Forge 家族只构造；Fabric 入口点在这里执行，保持原有顺序/输出）----
         for (String id : ORDER) {
             if (FAILURES.containsKey(id)) {
@@ -1395,6 +1406,38 @@ public final class ModLoader {
     }
 
     // ------------------------------------------------------------------ Fabric entrypoints
+
+    /**
+     * 执行 Fabric-ASM {@code mm_kilt:early_risers} 入口（Runnable），随后把登记的
+     * {@code EnumAdder} 转成实际的枚举变换器 / struct fixer（见 {@link FabricAsmCompat}）。
+     */
+    private static void runFabricAsmEarlyRisers() {
+        for (String id : ORDER) {
+            if (FAILURES.containsKey(id)) {
+                continue;
+            }
+            final LoadedMod loadedMod = LOADED.get(id);
+            if (loadedMod == null || loadedMod.meta.entrypointsEarlyRisers.isEmpty()) {
+                continue;
+            }
+            for (String className : loadedMod.meta.entrypointsEarlyRisers) {
+                try {
+                    final Class<?> type = Class.forName(className, true, loadedMod.classLoader);
+                    final Object instance = type.getDeclaredConstructor().newInstance();
+                    if (instance instanceof Runnable runnable) {
+                        runnable.run();
+                    } else {
+                        final Method run = type.getMethod("run");
+                        run.invoke(instance);
+                    }
+                    System.out.println(PREFIX + "early-riser id=" + id + " class=" + className);
+                } catch (Throwable t) {
+                    failMod(id, "early riser " + className + " 失败: " + describe(t));
+                }
+            }
+        }
+        FabricAsmCompat.finishEarlyRisers(sharedPrimaryLoader);
+    }
 
     private static void initializeFabric(final LoadedMod loadedMod) {
         final ModMetadata meta = loadedMod.meta;

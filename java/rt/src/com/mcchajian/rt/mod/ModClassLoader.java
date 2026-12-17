@@ -45,6 +45,27 @@ final class ModClassLoader extends URLClassLoader {
     }
 
     /**
+     * Fabric-ASM 的 {@code EnumSubclasser} 用 {@code EnumSubclasser.class.getResourceAsStream(
+     * "<structClass>.class")} 读取 {@code addEnumSubclass} 传入的 struct 类；structClass 是斜杠
+     * 内部名（如 {@code com/stevekung/.../TropicalIslandGrassColorModifier}），而
+     * {@code Class.getResourceAsStream} 会把它解析成相对 EnumSubclasser 包
+     * （{@code xyz/bluspring/fork/mm/}）的资源名。这里在该路径缺失时剥离该前缀回退到模组 jar
+     * 里的真实类资源（其它资源不受影响）。
+     */
+    @Override
+    public java.net.URL findResource(final String name) {
+        final java.net.URL direct = super.findResource(name);
+        if (direct != null || name == null) {
+            return direct;
+        }
+        final String asmPrefix = "xyz/bluspring/fork/mm/";
+        if (name.startsWith(asmPrefix)) {
+            return super.findResource(name.substring(asmPrefix.length()));
+        }
+        return null;
+    }
+
+    /**
      * 真实 Fabric API 模块 jar（fabric-api-*.jar 的嵌套模块）优先于旧的合成 API 面。
      *
      * <p>父链里的 {@code FabricApiClassLoader} 会按需合成 {@code net.fabricmc.fabric.api.*}
@@ -131,7 +152,11 @@ final class ModClassLoader extends URLClassLoader {
                 // MixinAccessor.x()）重定向到目标影子类。未注册/已跳过时原样返回。
                 final byte[] accessor = com.mcchajian.rt.mixin.AccessorSupport.rewriteClassBytes(
                         bytes, name.replace('.', '/'));
-                byte[] rewritten = ShadowFieldAccessRewriter.rewrite(accessor, getParent());
+                // Fabric-ASM replacement / transformation / postTransformation
+                // （如枚举扩展的 struct fixer 会改写 TropicalIslandGrassColorModifier/FOTGrassModifier）。
+                final byte[] fabricAsm = FabricAsmCompat.applyModHooks(name.replace('.', '/'),
+                        accessor, this);
+                byte[] rewritten = ShadowFieldAccessRewriter.rewrite(fabricAsm, getParent());
                 // A common mixin may target a class in the mod's own jar. Those targets are
                 // defined here rather than by the shadow loader, so apply them here.
                 rewritten = applyOwnMixins(name.replace('.', '/'), rewritten);
@@ -143,6 +168,14 @@ final class ModClassLoader extends URLClassLoader {
         final byte[] stub = FabricApiStubs.stubFor(name);
         if (stub != null) {
             return defineClass(name, stub, 0, stub.length);
+        }
+        // Fabric-ASM 的 EnumSubclasser$StructClassVisitor.<clinit> 需要
+        // org.spongepowered.asm.mixin.Mixin 可解析（Type.getDescriptor(Mixin.class)）；本运行时
+        // 没有 Sponge Mixin，这里回退到 SpongeApiSupport 生成的注解类型身份（不参与任何 mixin）。
+        final byte[] sponge = com.mcchajian.rt.mixin.SpongeApiSupport.bytesFor(
+                name.replace('.', '/'));
+        if (sponge != null) {
+            return defineClass(name, sponge, 0, sponge.length);
         }
         throw new ClassNotFoundException(name);
     }
