@@ -123,6 +123,19 @@ public final class MixinTransformer {
                     SpawnGroupWeaver.apply(classNode, application.inlineSource);
                     continue;
                 }
+                // Real Mixin adds the interfaces a mixin implements to the target. Only the
+                // interface methods (and the fields/helpers they reference) are transplanted;
+                // see InterfaceMixinWeaver for why a whole-mixin copy is refused.
+                if (INTERFACE_MIXINS_ENABLED && !application.info().interfaces().isEmpty()) {
+                    InterfaceMixinWeaver.Outcome outcome = InterfaceMixinWeaver.apply(
+                            classNode, application.inlineSource, application.info(), typeResolver);
+                    if (outcome.changed()) {
+                        recordInterfaceMixin(application, classNode, outcome);
+                    } else if (!outcome.refused.isEmpty()) {
+                        recordTolerantSkip(application, classNode, "interface skipped",
+                                new MixinException(String.join("; ", outcome.refused)));
+                    }
+                }
             } catch (MixinException e) {
                 if (!application.info().tolerant()) {
                     throw e;
@@ -213,6 +226,25 @@ public final class MixinTransformer {
                                            String what, MixinException e) {
         AccessorSupport.recordSkip(what + " " + application.mixinFqn() + " -> " + classNode.name
                 + ": " + e.getMessage());
+    }
+
+    /** Records a successful interface-edge transplant so the log shows exactly what was added. */
+    /**
+     * Interface edges are disabled by default. Adding them makes the target implement an
+     * interface that the MOD class loader defined, while the target itself is defined by the
+     * shadow class loader, so the JVM raises
+     * {@code LinkageError: loader constraint violation in interface itable initialization}.
+     * Making this correct requires the interface to be defined by the shadow loader too, and
+     * then the mod's {@code instanceof}/cast still sees the other copy. See
+     * docs/audits/2026-12-17-shadow-mod-type-visibility.md. Kept behind a switch so the
+     * transplant logic stays tested and can be revisited with a loader design.
+     */
+    private static final boolean INTERFACE_MIXINS_ENABLED = false;
+
+    private static void recordInterfaceMixin(MixinApplication application, ClassNode classNode,
+                                             InterfaceMixinWeaver.Outcome outcome) {
+        AccessorSupport.recordSkip("interface " + application.mixinFqn() + " -> " + classNode.name
+                + ": " + outcome.summary());
     }
 
     /**
