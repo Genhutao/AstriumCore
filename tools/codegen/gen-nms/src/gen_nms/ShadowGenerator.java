@@ -4327,6 +4327,24 @@ public final class ShadowGenerator {
                 sb.append("static ");
             }
             sb.append(type).append(' ').append(getter).append("() {\n");
+            // BuiltInRegistries.LOADERS is filled by the real <clinit> as registerSimple runs,
+            // which a shadow class never executes, so the slot starts null and any mod iterating
+            // it throws NPE (GlitchCore postRegisterEvents does LOADERS.keySet()). Seeding it from
+            // a static initialiser is not an option: class_7923 then initialises before the host
+            // has bound ShadowMemory's natives, the <clinit> fails, and every mod referencing the
+            // class reports it missing (measured: initialized 87 -> 65, root-init 12/19 -> 0/19).
+            // Lazily installing the empty map on first read keeps the timing safe and gives every
+            // caller the same instance.
+            // The emitted field name is the intermediary one (fname); primaryName() is the named
+            // namespace, so matching on it silently never fires.
+            boolean builtInRegistriesLoaders = f.isStatic
+                    && "field_41169".equals(fname)
+                    && c.canonicalName != null
+                    && c.canonicalName.contains("BuiltInRegistries");
+            if (builtInRegistriesLoaders) {
+                sb.append(pad).append("    ").append(SHADOW_PKG).append(".ShadowMemory.ensureStaticRef(")
+                        .append(slotRef).append(", java.util.LinkedHashMap::new);\n");
+            }
             appendReadBody(sb, pad + "    ", f.isStatic, type, slotRef);
             sb.append(pad).append("}\n");
             stats.accessors++;
@@ -5392,6 +5410,26 @@ public final class ShadowGenerator {
                             releaseHandleQuiet(previous);
                         }
                         return handle;
+                    }
+                }
+
+                /**
+                 * Installs a value into a static reference slot on first use and returns it.
+                 *
+                 * <p>Lets a class whose real {@code <clinit>} would have filled the slot be seeded
+                 * at first read instead. That matters because a {@code <clinit>} can run before
+                 * the host has bound these natives, and a failing initialiser makes the whole
+                 * class unloadable for every caller.</p>
+                 */
+                public static Object ensureStaticRef(int slot, java.util.function.Supplier<?> factory) {
+                    synchronized (REF_LOCK) {
+                        Object existing = readRef(slot);
+                        if (existing != null) {
+                            return existing;
+                        }
+                        Object created = factory.get();
+                        writeRef(slot, created);
+                        return created;
                     }
                 }
 
