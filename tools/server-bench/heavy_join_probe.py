@@ -1392,6 +1392,41 @@ def run_slug(slug: str, args) -> dict:
             else:
                 r['expect_met'] = st not in ('unknown', 'no_reply')
             mod_commands.append(r)
+        # 4f-bis. /forceload: real chunk loading + an honest failure for chunks that cannot load.
+        # 只对命令真实存在时才检查（未实现时 probe 报 unknown_command，不伪造通过）。
+        forceload = {}
+        fl_query0 = run_cmd(bot, '/forceload query')
+        forceload['query_initial'] = fl_query0['reply']
+        if 'unknown command' not in (fl_query0['reply'] or '').lower():
+            fl_add = run_cmd(bot, '/forceload add 0 0')
+            fl_query1 = run_cmd(bot, '/forceload query')
+            fl_remove = run_cmd(bot, '/forceload remove 0 0')
+            fl_query2 = run_cmd(bot, '/forceload query')
+            fl_far = run_cmd(bot, '/forceload add 900 900')
+            forceload.update({
+                'add': fl_add['reply'], 'query_after_add': fl_query1['reply'],
+                'remove': fl_remove['reply'], 'query_after_remove': fl_query2['reply'],
+                'add_far': fl_far['reply'],
+            })
+            check('content.forceload_add_loads_chunk',
+                  'force-loaded chunk (0, 0)' in (fl_add['reply'] or '').lower(),
+                  repr(fl_add['reply'])[:160])
+            check('content.forceload_query_lists_it',
+                  '(0, 0)' in (fl_query1['reply'] or ''),
+                  repr(fl_query1['reply'])[:160])
+            check('content.forceload_remove_works',
+                  'removed force-load' in (fl_remove['reply'] or '').lower(),
+                  repr(fl_remove['reply'])[:160])
+            check('content.forceload_query_after_remove_empty',
+                  '(0, 0)' not in (fl_query2['reply'] or ''),
+                  repr(fl_query2['reply'])[:160])
+            # flat fixture + worldgen disabled: the far chunk genuinely cannot load, so the
+            # command must say so instead of claiming success.
+            check('content.forceload_unloadable_chunk_fails_honestly',
+                  'could not force-load' in (fl_far['reply'] or '').lower(),
+                  repr(fl_far['reply'])[:160])
+        result['evidence']['forceload'] = forceload
+
         # 4g. /mod-content (Java-registry report; only exists once ModContentBridge
         # registers it -- absent => vanilla "Unknown command", never faked here)
         mod_content = run_mod_content(bot, '')

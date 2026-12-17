@@ -47,6 +47,7 @@ public final class BuiltinCommandRegistry {
             new TimeCommand(),
             new WeatherCommand(),
             new WorldBorderCommand(),
+            new ForceloadCommand(),
             new DifficultyCommand(),
             new GameRuleCommand(),
             new TeleportCommand("tp", "minecraft.command.tp"),
@@ -207,8 +208,6 @@ public final class BuiltinCommandRegistry {
                 return "Bukkit 运维命令未实现（本运行时无 timings 采集数据源）";
             case "fillbiome":
                 return "缺群系写回通道（第四轮复核）：McWorld.setBiome 三个重载均 UOE；native 只提供 mc_attrs_biome() 只读查询，没有改区块 biome 调色板并写回 region 的路径，故不伪造 /fillbiome";
-            case "forceload":
-                return "缺 chunk ticket 子系统（第四轮复核）：store 只装载启动期区域（如 4×4 区块），NativeBridge 无按坐标强制加载/卸载区块或查询 ticket 的接口；不伪造 forceload 成功";
             case "function":
             case "schedule":
             case "return":

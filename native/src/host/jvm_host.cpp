@@ -17,12 +17,21 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <thread>
 
 #include "../world/worldtime.h"
 #include "../world/worldplay.h"
 #include "mcchajian/registry/api.h"
+
+extern "C" {
+int           mc_forceload_add(struct mc_chunk_store* store, int cx, int cz, char* out_error,
+                               std::size_t out_error_n);
+int           mc_forceload_remove(int cx, int cz);
+std::uint32_t mc_forceload_count(void);
+int           mc_forceload_at(std::uint32_t index, int* out_cx, int* out_cz);
+}
 
 extern "C" {
 int           mc_reg_runtime_registry_add(const char* registry_id, const char* entry_id);
@@ -1364,6 +1373,45 @@ jint JNICALL mc_jni_regRuntimeRegistryTotal(JNIEnv*, jclass) {
     return static_cast<jint>(mc_reg_runtime_registry_total());
 }
 
+// ---------------------------------------------------------------------------
+//  /forceload：按坐标强制加载区块并记住（native/src/world/forceload.cpp）
+//
+//  store 没有卸载机制，所以「保持加载」天然满足；缺的是按坐标装载的入口与一份记录。
+//  记录是进程内的，重启恢复需要写 level.dat，尚未实现——不要声称重启后仍生效。
+jint JNICALL mc_jni_forceloadAdd(JNIEnv* env, jclass, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    char err[192] = {0};
+    const int ok = mc_forceload_add(mc_store_current(), static_cast<int>(cx),
+                                    static_cast<int>(cz), err, sizeof(err));
+    if (ok == 0) {
+        std::fprintf(stderr, "[forceload] add (%d,%d) failed: %s\n", static_cast<int>(cx),
+                     static_cast<int>(cz), err[0] != '\0' ? err : "unknown");
+        // 原因只写日志：worldLastError 绑的是 mobs 的错误槽，借用会让 /summon 的失败原因
+        // 串到 forceload 上。命令层用固定文案，不伪造具体原因。
+    }
+    return static_cast<jint>(ok);
+    MC_JNI_GUARD_END(env, "mc_jni_forceloadAdd", 0)
+}
+
+jint JNICALL mc_jni_forceloadRemove(JNIEnv*, jclass, jint cx, jint cz) {
+    return static_cast<jint>(mc_forceload_remove(static_cast<int>(cx), static_cast<int>(cz)));
+}
+
+jint JNICALL mc_jni_forceloadCount(JNIEnv*, jclass) {
+    return static_cast<jint>(mc_forceload_count());
+}
+
+// 取第 index 个已 forceload 区块；返回打包的 (cx<<32|cz)，越界返回 Long.MIN_VALUE。
+jlong JNICALL mc_jni_forceloadAt(JNIEnv*, jclass, jint index) {
+    int cx = 0;
+    int cz = 0;
+    if (mc_forceload_at(static_cast<std::uint32_t>(index), &cx, &cz) == 0) {
+        return static_cast<jlong>(std::numeric_limits<std::int64_t>::min());
+    }
+    return static_cast<jlong>((static_cast<std::int64_t>(cx) << 32)
+                              ^ (static_cast<std::int64_t>(cz) & 0xFFFFFFFFLL));
+}
+
 // 运行时方块的默认 state（世界层写方块要 state，不是 block_index）。
 jint JNICALL mc_jni_regRuntimeDefaultState(JNIEnv*, jclass, jint block_index) {
     if (block_index <= 0) {
@@ -2632,6 +2680,14 @@ bool JvmHost::bind_bridge(std::string& error) {
          to_jni_fn(&mc_jni_regFindRuntimeBlock)},
         {const_cast<char*>("regRuntimeDefaultState"), const_cast<char*>("(I)I"),
          to_jni_fn(&mc_jni_regRuntimeDefaultState)},
+        {const_cast<char*>("forceloadAdd"), const_cast<char*>("(II)I"),
+         to_jni_fn(&mc_jni_forceloadAdd)},
+        {const_cast<char*>("forceloadRemove"), const_cast<char*>("(II)I"),
+         to_jni_fn(&mc_jni_forceloadRemove)},
+        {const_cast<char*>("forceloadCount"), const_cast<char*>("()I"),
+         to_jni_fn(&mc_jni_forceloadCount)},
+        {const_cast<char*>("forceloadAt"), const_cast<char*>("(I)J"),
+         to_jni_fn(&mc_jni_forceloadAt)},
         // P17：世界时间 / 天气（宿主 tick 线程独占的 mc_worldtime 状态机）
         {const_cast<char*>("worldtimeSetDayTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetDayTime)},
         {const_cast<char*>("worldtimeSetFullTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetFullTime)},

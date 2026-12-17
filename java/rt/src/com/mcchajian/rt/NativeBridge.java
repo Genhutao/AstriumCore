@@ -145,6 +145,26 @@ public final class NativeBridge {
      */
     public static native int regRuntimeDefaultState(int blockIndex);
 
+    // ==================================================================
+    // /forceload：按坐标强制加载区块并记住
+    //
+    // store 没有卸载机制（已加载区块驻留到 4096 上限），所以「保持加载」天然满足；
+    // 缺的是按坐标装载的入口与一份记录。记录是**进程内**的，重启恢复要写 level.dat，
+    // 尚未实现 —— 不要声称重启后仍生效。
+    // ==================================================================
+
+    /** 强制加载区块并登记；返回 1 成功，0 失败。 */
+    public static native int forceloadAdd(int cx, int cz);
+
+    /** 取消登记；返回 1 = 原本已登记，0 = 原本未登记。**不会**卸载区块本身。 */
+    public static native int forceloadRemove(int cx, int cz);
+
+    /** 已 forceload 的区块数。 */
+    public static native int forceloadCount();
+
+    /** 取第 index 个已 forceload 区块（打包 cx<<32|cz）；越界返回 Long.MIN_VALUE。 */
+    public static native long forceloadAt(int index);
+
     /**
      * 追加一条运行时注册表条目（模组登记的<b>动态</b>内容：biome / dimension_type /
      * damage_type / trim_* 等）。客户端按 config Registry Data 现建这些注册表，所以追加
