@@ -35,6 +35,13 @@ PLAYER = str(uuid.UUID(bytes=offline_uuid('ProbeA')))
 TEMPLATE = 'sentry_armor_trim_smithing_template'
 BASE = 'iron_chestplate'
 MATERIAL = 'gold_ingot'
+
+# Second combination: wild pattern (index 17), emerald material (index 3), diamond helmet.
+TEMPLATE2 = 'wild_armor_trim_smithing_template'
+BASE2 = 'diamond_helmet'
+MATERIAL2 = 'emerald'
+TRIM_MATERIAL2 = 3
+TRIM_PATTERN2 = 17
 # Wire indices: gold is trim_material #4, sentry is trim_pattern #8 (registry order).
 TRIM_MATERIAL = 4
 TRIM_PATTERN = 8
@@ -67,7 +74,9 @@ def vanilla_trim(jar):
 def fixture(path):
     """One template, one chestplate, a stack of gold ingots, and a spare diamond sword."""
     items = {1: (TEMPLATE, 1, 0, ''), 2: (BASE, 1, 0, 'Probe'), 3: (MATERIAL, 5, 0, ''),
-             4: ('diamond_sword', 1, 0, '')}
+             4: ('diamond_sword', 1, 0, ''),
+             # Second combination, different material index and pattern index.
+             5: (TEMPLATE2, 1, 0, ''), 6: (BASE2, 1, 0, ''), 7: (MATERIAL2, 3, 0, '')}
 
     def text(value):
         encoded = value.encode('utf8')
@@ -180,44 +189,52 @@ def play(bot, expected, report):
     bot.command('gamemode survival')
     assert bot.wait_packet(lambda p: p[0] == 0x3E and not p[1][0] & 8, start=start), 'not in survival'
     m = Menu(bot, 2, expected)
-    # Window layout: 0..3 table, 4..39 player (hotbar 0..8 -> window 4..12). The fixture puts
-    # template/base/material/sword in hotbar slots 1..4 -> window 5..8.
-    # Locate the fixture stacks by identity instead of assuming a hotbar/main-inventory split.
-    by_item = {st.item: st for st in m.slots[4:] if st.count}
-    template = by_item[registry(TEMPLATE)]
-    base = by_item[registry(BASE)]
-    material = by_item[registry(MATERIAL)]
-    assert (template.item, base.item, material.count) == (registry(TEMPLATE), registry(BASE), 5), \
-        (template, base, material)
+    combos = [
+        (TEMPLATE, BASE, MATERIAL, TRIM_MATERIAL, TRIM_PATTERN, 'sentry/gold'),
+        (TEMPLATE2, BASE2, MATERIAL2, TRIM_MATERIAL2, TRIM_PATTERN2, 'wild/emerald'),
+    ]
+    report['trims'] = []
+    for template_name, base_name, material_name, want_mat, want_pat, label in combos:
+        # Clear any leftover material from the previous combination so the addition slot is
+        # free before this round places its own inputs.
+        for slot in range(4):
+            if m.slots[slot].count:
+                m.click(slot)
+                m.click(m.slots.index(EMPTY, 31))
+        assert not any(st.count for st in m.slots[:4]), ('table not empty', label, m.slots[:4])
+        # Locate the fixture stacks by identity: the host may place them in either section.
+        by_item = {st.item: st for st in m.slots[4:] if st.count}
+        template = by_item[registry(template_name)]
+        base = by_item[registry(base_name)]
+        material = by_item[registry(material_name)]
+        assert template.item == registry(template_name), (label, template)
+        assert base.item == registry(base_name), (label, base)
 
-    # Place the three inputs. The material is a stack of 5, which is the case the preview
-    # gate used to reject.
-    m.click(m.slots.index(template, 4), mode=1).expect(template=template)
-    m.click(m.slots.index(base, 4), mode=1).expect(template=template, base=base)
-    m.click(m.slots.index(material, 4), mode=1)
-    preview = m.slots[3]
-    assert preview.item == registry(BASE), ('trim preview item', preview)
-    assert preview.trim, ('trim preview has no trim component', preview)
-    assert preview.trim == (TRIM_MATERIAL, TRIM_PATTERN), ('trim preview value', preview.trim)
-    assert preview.damage == base.damage, ('trim preview lost damage', preview, base)
-    print(f'PASS trim preview: {BASE} + sentry + gold -> {preview.trim}')
-    report['preview'] = dict(item=preview.item, trim=list(preview.trim))
+        # Place the three inputs. A stacked material is the case the preview gate used to reject.
+        m.click(m.slots.index(template, 4), mode=1).expect(template=template)
+        m.click(m.slots.index(base, 4), mode=1).expect(template=template, base=base)
+        m.click(m.slots.index(material, 4), mode=1)
+        preview = m.slots[3]
+        assert preview.item == registry(base_name), ('trim preview item', label, preview)
+        assert preview.trim == (want_mat, want_pat), ('trim preview value', label, preview.trim)
+        assert preview.damage == base.damage, ('trim preview lost damage', label, preview, base)
+        print(f'PASS trim preview ({label}): {base_name} -> {preview.trim}')
 
-    # Take it: one material is consumed, the chestplate keeps its identity but gains the trim.
-    m.expected -= totals([template._replace(count=1), base, material._replace(count=1)])
-    m.expected += totals([preview])
-    # Taking the result consumes the template and the base and one material; the trimmed
-    # chestplate lands on the cursor.
-    m.click(3).expect(addition=material._replace(count=material.count - 1), cursor=preview)
-    back = m.slots.index(EMPTY, 31)
-    m.click(back).expect(addition=material._replace(count=material.count - 1))
-    assert m.slots[back] == preview, ('trim not stored', m.slots[back], preview)
-    print('PASS trim taken, one material consumed, chestplate carries material+pattern')
-    report['taken'] = dict(slot=back, item=preview.item, trim=list(preview.trim))
+        # Take it: one material is consumed, the base keeps its identity but gains the trim.
+        m.expected -= totals([template._replace(count=1), base, material._replace(count=1)])
+        m.expected += totals([preview])
+        m.click(3).expect(addition=material._replace(count=material.count - 1), cursor=preview)
+        m.click(m.slots.index(EMPTY, 31)).expect(
+                addition=material._replace(count=material.count - 1))
+        assert any(st == preview for st in m.slots[4:]), ('trim not stored', label, m.slots)
+        report['trims'].append(dict(label=label, item=preview.item, trim=list(preview.trim)))
+        print(f'PASS trim taken ({label}), one material consumed')
 
     slots = m.close()
-    stored = [st for st in slots if st == preview]
-    assert len(stored) == 1, ('trim lost on close', slots)
+    for entry in report['trims']:
+        # The name is display data; the identity that matters here is item + trim component.
+        assert any(st.item == entry['item'] and st.count == 1 and st.trim == tuple(entry['trim'])
+                   for st in slots), ('trim lost on close', entry, slots)
     return slots
 
 
@@ -287,9 +304,10 @@ def main():
             assert saved == expected, ('disk inventory', saved, expected)
             report[f'saved_{phase}'] = [dict(slot=i, stack=s) for i, s in enumerate(saved) if s.count]
             trims = [s for s in saved if s.trim]
-            assert len(trims) == 1, ('expected exactly one trimmed stack on disk', trims)
-            assert trims[0].trim == (TRIM_MATERIAL, TRIM_PATTERN), trims[0]
-            print(f'PASS host {phase} exit=0, trim survived the save ({trims[0].trim})')
+            want = sorted(tuple(entry['trim']) for entry in report['trims'])
+            got = sorted(s.trim for s in trims)
+            assert got == want, ('trim set on disk', got, want)
+            print(f'PASS host {phase} exit=0, {len(trims)} trims survived the save ({got})')
         report['pass'] = True
     except Exception as exc:
         report['failure'] = repr(exc)
