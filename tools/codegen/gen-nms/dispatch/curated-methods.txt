@@ -383,6 +383,16 @@ net/minecraft/core/Direction$AxisDirection#opposite:()Lnet/minecraft/core/Direct
 # whole body is reproducible in Java with no native state.  BiomesWeveGone calls it during
 # onInitialize and previously died on the uncurated dispatch entry.
 net/minecraft/core/particles/ColorParticleOption#create:(Lnet/minecraft/core/particles/ParticleType;I)Lnet/minecraft/core/particles/ColorParticleOption;	java_native	expr:new net.minecraft.class_9381(arg0, arg1)
+# WeightedList.Builder.add(E, int) -> result.add(new Weighted<>(element, weight)).  The real body
+# is exactly that (verified against the 1.21.11 decompiled source); the shadow class already has
+# the real Weighted(Object,int) record constructor from the ctor plan, and result is a plain
+# Guava builder held in a reference slot.  The element is typed java.lang.Object, which the
+# reference ABI refuses because it cannot be a concrete shadow class - but the body needs no
+# native state at all, so a Java body is the honest implementation.
+# BiomesWeveGone builds weighted lists while registering its worldgen features.
+net/minecraft/util/random/WeightedList$Builder#add:(Ljava/lang/Object;I)Lnet/minecraft/util/random/WeightedList$Builder;	java_native	stmts:((com.google.common.collect.ImmutableList.Builder) gen_nms.shadow.ShadowMemory.ensureInstanceRef(this, gen_nms.shadow.ShadowSlots0.S_10FBDE77, com.google.common.collect.ImmutableList::builder)).add(new net.minecraft.class_6010(arg0, arg1)); return this;
+# add(E) delegates to add(E, 1); rewriteSelfCalls maps the primary name onto the emitted method.
+net/minecraft/util/random/WeightedList$Builder#add:(Ljava/lang/Object;)Lnet/minecraft/util/random/WeightedList$Builder;	java_native	stmts:return add(arg0, 1);
 
 net/minecraft/world/level/Level#addParticle:(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V	mc_shadow_h_level_add_particle
 net/minecraft/world/level/Level#addAlwaysVisibleParticle:(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V	mc_shadow_h_level_add_always_visible_particle

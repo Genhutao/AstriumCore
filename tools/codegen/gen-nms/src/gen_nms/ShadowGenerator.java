@@ -5414,6 +5414,26 @@ public final class ShadowGenerator {
                 }
 
                 /**
+                 * Installs a value into an instance reference slot on first use and returns it.
+                 *
+                 * <p>Lets a class whose real constructor would have assigned the field be seeded
+                 * at first use instead, since a shadow class never runs that constructor body.
+                 * Every later caller sees the same instance.</p>
+                 */
+                public static Object ensureInstanceRef(Object self, int slot,
+                        java.util.function.Supplier<?> factory) {
+                    synchronized (REF_LOCK) {
+                        Object existing = readRef(self, slot);
+                        if (existing != null) {
+                            return existing;
+                        }
+                        Object created = factory.get();
+                        writeRef(self, slot, created);
+                        return created;
+                    }
+                }
+
+                /**
                  * Installs a value into a static reference slot on first use and returns it.
                  *
                  * <p>Lets a class whose real {@code <clinit>} would have filled the slot be seeded
