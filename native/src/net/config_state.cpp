@@ -27,6 +27,11 @@
 #include <utility>
 
 namespace mc::net {
+extern "C" {
+std::uint32_t mc_reg_runtime_registry_count(const char* registry_id);
+const char*   mc_reg_runtime_registry_entry(const char* registry_id, std::uint32_t index);
+}
+
 namespace {
 
 #include "registry_774_data.inc"
@@ -43,11 +48,24 @@ void append_registry_data_frame(WriteBuffer& out, const char* registry_id,
 }
 
 // 单个 registry 的 payload：Entry Count + [Entry ID + Has Data(=0)]（core 路径）
+//
+// 运行时条目（模组在 Java 注册表里登记的动态内容）必须在**同一帧内**追加：每个注册表在
+// config 阶段只发一帧，同注册表发第二帧会让客户端覆盖前一帧。原版条目排在前，保持线缆
+// 顺序不变（chunk_packet.cpp 的 kBiomePlains 等依赖这个顺序）；运行时条目排在后面。
 void append_entries_without_data(WriteBuffer& payload, const GeneratedRegistry& registry) {
-    payload.append_varint(static_cast<std::int32_t>(registry.entry_count));
+    const std::uint32_t runtime_count = mc_reg_runtime_registry_count(registry.key);
+    payload.append_varint(static_cast<std::int32_t>(registry.entry_count + runtime_count));
     for (std::size_t i = 0; i < registry.entry_count; ++i) {
         payload.append_string(registry.entries[i]);
         payload.append_u8(0);  // Has Data = false：客户端用 core pack 的数据补齐
+    }
+    for (std::uint32_t i = 0; i < runtime_count; ++i) {
+        const char* entry = mc_reg_runtime_registry_entry(registry.key, i);
+        if (entry == nullptr) {
+            continue;  // 并发 reset 等异常：跳过而不是写空 id（空 id 会让客户端解析失败）
+        }
+        payload.append_string(entry);
+        payload.append_u8(0);
     }
 }
 

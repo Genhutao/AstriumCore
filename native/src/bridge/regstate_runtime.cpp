@@ -38,7 +38,8 @@ const char* mc_reg_block_name(uint32_t block_index);
 namespace {
 
 // 与 worldplay.cpp 的 flammable/passable_extra 尺寸一致；改这里必须同步改那里。
-constexpr uint32_t kBlockIndexLimit = 2048u;
+// 8192 而不是 2048：decocraft 单个模组就注册 3527 个方块，882 个空位（2048-1166）不够。
+constexpr uint32_t kBlockIndexLimit = 8192u;
 // 运行时 state 起点：紧接生成表 state 空间之后。用常量而非运行时读取，
 // 因为 state 空间本身也是冻结契约（docs/contracts/registry-v1.md）。
 constexpr uint32_t kRuntimeStateBase = 40000u;
@@ -106,7 +107,7 @@ uint32_t mc_reg_runtime_register_block(const char* name, uint32_t flags,
     const uint32_t index = generated_block_count() + static_cast<uint32_t>(g_blocks.size());
     if (index >= kBlockIndexLimit) {
         // 明确拒绝而不是静默截断：worldplay 的定长表装不下会让行为错乱。
-        return fail("runtime block index space exhausted (limit 2048)");
+        return fail("runtime block index space exhausted (limit 8192)");
     }
     RuntimeBlock block;
     block.name = name;

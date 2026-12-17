@@ -23,6 +23,11 @@
 #include "../world/worldtime.h"
 #include "../world/worldplay.h"
 #include "mcchajian/registry/api.h"
+
+extern "C" {
+int           mc_reg_runtime_registry_add(const char* registry_id, const char* entry_id);
+std::uint32_t mc_reg_runtime_registry_total(void);
+}
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "../world/worldsave.h"  // P0：World.save() -> 脏区块落盘（mc_world_dirty_flush）
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
@@ -1326,6 +1331,47 @@ jint JNICALL mc_jni_regRegisterRuntimeBlock(JNIEnv* env, jclass, jstring name, j
     MC_JNI_GUARD_END(env, "mc_jni_regRegisterRuntimeBlock", 0)
 }
 
+// ---------------------------------------------------------------------------
+//  运行时注册表条目：模组登记的动态内容（biome / dimension_type / ...）-> config Registry Data
+//
+//  与方块层的区别：方块/物品是静态注册表，客户端只认 core pack 的 id；biome 这类是动态
+//  注册表，客户端按收到的 Registry Data 现建注册表，所以追加条目是真实可行的。
+//  实现见 native/src/net/registry_runtime.cpp，合并点见 config_state.cpp。
+jint JNICALL mc_jni_regAddRuntimeRegistryEntry(JNIEnv* env, jclass, jstring registry_id,
+                                               jstring entry_id) {
+    MC_JNI_GUARD_BEGIN
+    if (registry_id == nullptr || entry_id == nullptr) {
+        return 0;
+    }
+    const char* reg = env->GetStringUTFChars(registry_id, nullptr);
+    if (reg == nullptr) {
+        return 0;
+    }
+    const char* entry = env->GetStringUTFChars(entry_id, nullptr);
+    if (entry == nullptr) {
+        env->ReleaseStringUTFChars(registry_id, reg);
+        return 0;
+    }
+    const int ok = mc_reg_runtime_registry_add(reg, entry);
+    env->ReleaseStringUTFChars(registry_id, reg);
+    env->ReleaseStringUTFChars(entry_id, entry);
+    return static_cast<jint>(ok);
+    MC_JNI_GUARD_END(env, "mc_jni_regAddRuntimeRegistryEntry", 0)
+}
+
+// 已追加运行时条目的注册表数（自检用）。
+jint JNICALL mc_jni_regRuntimeRegistryTotal(JNIEnv*, jclass) {
+    return static_cast<jint>(mc_reg_runtime_registry_total());
+}
+
+// 运行时方块的默认 state（世界层写方块要 state，不是 block_index）。
+jint JNICALL mc_jni_regRuntimeDefaultState(JNIEnv*, jclass, jint block_index) {
+    if (block_index <= 0) {
+        return 0;
+    }
+    return static_cast<jint>(mc_reg_runtime_default_state(static_cast<uint32_t>(block_index)));
+}
+
 // 已注册的运行时方块数。
 jint JNICALL mc_jni_regRuntimeBlockCount(JNIEnv*, jclass) {
     return static_cast<jint>(mc_reg_runtime_block_count());
@@ -2577,8 +2623,15 @@ bool JvmHost::bind_bridge(std::string& error) {
          to_jni_fn(&mc_jni_regRegisterRuntimeBlock)},
         {const_cast<char*>("regRuntimeBlockCount"), const_cast<char*>("()I"),
          to_jni_fn(&mc_jni_regRuntimeBlockCount)},
+        {const_cast<char*>("regAddRuntimeRegistryEntry"),
+         const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)I"),
+         to_jni_fn(&mc_jni_regAddRuntimeRegistryEntry)},
+        {const_cast<char*>("regRuntimeRegistryTotal"), const_cast<char*>("()I"),
+         to_jni_fn(&mc_jni_regRuntimeRegistryTotal)},
         {const_cast<char*>("regFindRuntimeBlock"), const_cast<char*>("(Ljava/lang/String;)I"),
          to_jni_fn(&mc_jni_regFindRuntimeBlock)},
+        {const_cast<char*>("regRuntimeDefaultState"), const_cast<char*>("(I)I"),
+         to_jni_fn(&mc_jni_regRuntimeDefaultState)},
         // P17：世界时间 / 天气（宿主 tick 线程独占的 mc_worldtime 状态机）
         {const_cast<char*>("worldtimeSetDayTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetDayTime)},
         {const_cast<char*>("worldtimeSetFullTime"), const_cast<char*>("(J)V"), to_jni_fn(&mc_jni_worldtimeSetFullTime)},

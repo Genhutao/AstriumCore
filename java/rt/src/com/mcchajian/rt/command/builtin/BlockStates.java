@@ -208,7 +208,24 @@ public final class BlockStates {
         if (lower.startsWith("minecraft:")) {
             lower = lower.substring("minecraft:".length());
         }
-        if (lower.isEmpty() || lower.indexOf(':') >= 0) {
+        if (lower.indexOf(':') >= 0) {
+            // 带命名空间的 id：可能是模组方块。查 C++ 运行时方块表 —— 命中说明它真的进了世界层，
+            // 按它的默认 state 解析；未命中才按原版路径报 Unknown。
+            // 原版 id 剥掉 minecraft: 后不含 ':'，永远走不到这里，行为逐字不变。
+            final int runtimeIndex = com.mcchajian.rt.NativeBridge.regFindRuntimeBlock(lower);
+            if (runtimeIndex > 0) {
+                final int state = com.mcchajian.rt.NativeBridge.regRuntimeDefaultState(runtimeIndex);
+                if (state <= 0) {
+                    throw new BlockStateException("Block '" + blockToken
+                            + "' is registered but has no usable default state");
+                }
+                // material 只能是 null：运行时 state 无法反查 Bukkit Material，伪造一个 AIR
+                // 会让 isAir() 之类误判。SetBlockCommand 只用 state，不读 material。
+                return new Resolved(state, runtimeIndex, null, lower, Collections.<String, String>emptyMap());
+            }
+            throw new BlockStateException("Unknown block type '" + blockToken + "'");
+        }
+        if (lower.isEmpty()) {
             throw new BlockStateException("Unknown block type '" + blockToken + "'");
         }
         final Material material;

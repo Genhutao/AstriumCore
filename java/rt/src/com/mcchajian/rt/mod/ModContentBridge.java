@@ -438,14 +438,19 @@ public final class ModContentBridge {
                 final RealShadowRuntime.ContentEntry entry =
                         RealShadowRuntime.contentFind(registry, modId);
                 if (entry != null) {
+                    // 方块：运行时方块表已镜像的，世界层真的能放下它 —— 放行给原版执行器，
+                    // 由世界层给出真实结果（成功就是 Changed the block，不是伪造）。
+                    if ("setblock".equals(kind)
+                            && RealShadowRuntime.runtimeBlockIndex(modId) > 0) {
+                        return original.execute(sender, commandLabel, args);
+                    }
                     final String verb = "setblock".equals(kind) ? "place"
                             : ("give".equals(kind) ? "give" : "summon");
                     RealShadowRuntime.commandSendText(sender,
                             "The " + kind + " target '" + modId
                                     + "' is registered by mod in the Java registry ("
                                     + entry.registryId + ", kind=" + entry.kind
-                                    + "), but the world layer is vanilla-only (C++ static tables are"
-                                    + " not dynamically extended); cannot " + verb + " it. "
+                                    + "), but the world layer cannot hold it. "
                                     + entry.worldBoundary());
                     return false;
                 }

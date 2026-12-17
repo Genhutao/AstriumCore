@@ -139,6 +139,25 @@ public final class NativeBridge {
     /** 按完整 id 查运行时方块索引；未注册返回 -1。 */
     public static native int regFindRuntimeBlock(String name);
 
+    /**
+     * 运行时方块的默认 state id（世界层写方块要的是 state，不是 block_index）。
+     * 越界或属于生成表返回 0。
+     */
+    public static native int regRuntimeDefaultState(int blockIndex);
+
+    /**
+     * 追加一条运行时注册表条目（模组登记的<b>动态</b>内容：biome / dimension_type /
+     * damage_type / trim_* 等）。客户端按 config Registry Data 现建这些注册表，所以追加
+     * 是真实可行的 —— 与静态注册表（item/block/entity_type）不同。
+     *
+     * <p>返回 1 = 追加成功，0 = 拒绝（参数非法或重复）。重复必须拒绝：同一
+     * (registry, entry) 出现两次会让客户端看到重复条目。
+     */
+    public static native int regAddRuntimeRegistryEntry(String registryId, String entryId);
+
+    /** 已追加运行时条目的注册表数（自检用）。 */
+    public static native int regRuntimeRegistryTotal();
+
     // ==================================================================
     // 第9轮（A-4）：C++ 实体池写接口（契约 docs/contracts/entity-pool-v1.md §2.2）
     //

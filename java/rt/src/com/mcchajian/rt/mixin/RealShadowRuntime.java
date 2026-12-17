@@ -2126,6 +2126,10 @@ public final class RealShadowRuntime {
             CONTENT.add(entry);
             if ("block".equals(kind)) {
                 mirrorBlockToWorldLayer(id);
+            } else if (isDynamicRegistry(data.registryId)) {
+                final String wireRegistry = data.registryId.contains(":") ? data.registryId
+                        : "minecraft:" + data.registryId;
+                mirrorDynamicEntryToWire(wireRegistry, id);
             }
         }
     }
@@ -2159,6 +2163,66 @@ public final class RealShadowRuntime {
             // 桥不可用（无 native / 早期启动阶段）时静默跳过：这不是错误，只是世界层不可用，
             // worldBoundary() 会如实反映。
         }
+    }
+
+    /**
+     * 该注册表是否是<b>动态</b>注册表（config 阶段由服务端下发条目、客户端现建）。
+     *
+     * <p>只有动态注册表能运行时追加：静态注册表（block/item/entity_type/...）的 id 空间是
+     * 客户端 core pack 决定的，服务端加条目客户端也不认。这是协议约束，不是实现选择。
+     */
+    private static boolean isDynamicRegistry(final String registryId) {
+        // registryId 可能是裸路径（"worldgen/biome"）也可能是完整 id：统一归一化后再比。
+        final String id = registryId == null ? ""
+                : (registryId.contains(":") ? registryId : "minecraft:" + registryId);
+        return "minecraft:worldgen/biome".equals(id)
+                || "minecraft:dimension_type".equals(id)
+                || "minecraft:damage_type".equals(id)
+                || "minecraft:trim_material".equals(id)
+                || "minecraft:trim_pattern".equals(id)
+                || "minecraft:worldgen/noise".equals(id)
+                || "minecraft:worldgen/density_function".equals(id)
+                || "minecraft:chat_type".equals(id)
+                || "minecraft:wolf_variant".equals(id)
+                || "minecraft:painting_variant".equals(id)
+                || "minecraft:banner_pattern".equals(id)
+                || "minecraft:enchantment".equals(id);
+    }
+
+    /** 已追加进 config Registry Data 的动态注册表条目：registry -> 已追加条数。 */
+    private static final Map<String, Integer> RUNTIME_REGISTRY_ENTRIES =
+            new ConcurrentHashMap<String, Integer>();
+
+    /**
+     * 把模组登记的动态注册表条目追加进 config Registry Data。
+     *
+     * <p>为什么可行：biome / dimension_type 这类注册表由服务端在 config 阶段下发，客户端按收到
+     * 的条目现建；追加后客户端就认识它们了。这与静态注册表不同，后者客户端只认 core pack。
+     *
+     * <p>失败（重复/桥不可用）静默跳过：条目仍在 Java 注册表里，只是客户端看不到。
+     */
+    private static void mirrorDynamicEntryToWire(final String registryId, final String entryId) {
+        if (registryId == null || entryId == null || !entryId.contains(":")) {
+            return;
+        }
+        try {
+            if (NativeBridge.regAddRuntimeRegistryEntry(registryId, entryId) == 1) {
+                final Integer prev = RUNTIME_REGISTRY_ENTRIES.get(registryId);
+                RUNTIME_REGISTRY_ENTRIES.put(registryId,
+                        Integer.valueOf(prev == null ? 1 : prev.intValue() + 1));
+            }
+        } catch (Throwable t) {
+            // 桥不可用时跳过：worldBoundary() 会如实反映。
+        }
+    }
+
+    /** 已追加进 config Registry Data 的条目总数（自检/日志用）。 */
+    public static int runtimeRegistryEntryCount() {
+        int total = 0;
+        for (final Integer n : RUNTIME_REGISTRY_ENTRIES.values()) {
+            total += n.intValue();
+        }
+        return total;
     }
 
     /** 该 id 是否已进入 C++ 运行时方块表；是则返回分配的 block_index，否则 -1。 */
@@ -2232,6 +2296,13 @@ public final class RealShadowRuntime {
         sb.append("total=").append(CONTENT.size());
         for (Map.Entry<String, Integer> e : counts.entrySet()) {
             sb.append(' ').append(e.getKey()).append('=').append(e.getValue());
+        }
+        // 世界层/线缆的真实进展：让日志能区分「Java 注册了」和「真的进了 C++/线缆」。
+        final int rtBlocks = runtimeBlockCount();
+        final int rtEntries = runtimeRegistryEntryCount();
+        if (rtBlocks > 0 || rtEntries > 0) {
+            sb.append(" | runtime-block=").append(rtBlocks)
+              .append(" runtime-registry-entry=").append(rtEntries);
         }
         return sb.toString();
     }

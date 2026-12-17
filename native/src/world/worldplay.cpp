@@ -311,10 +311,12 @@ struct Worldplay {
     uint32_t soil_blocks[16] = {};
     int soil_count = 0;
 
-    uint8_t flammable[2048] = {};
+    // 上限 = 运行时方块索引上限（见 regstate_runtime.cpp 的 kBlockIndexLimit）。原版占
+    // 0..1165，其余留给模组方块；decocraft 单个就有 3527 个方块，2048 不够。
+    uint8_t flammable[8192] = {};
     // 非碰撞方块：水/沙可穿过并替换（torch / redstone_wire / sapling / 花草 / 雪层 /
     // 铁轨 / 拉杆按钮等；黑名单：sign / sugar_cane / 门 / 梯子 / 传送门 / 气泡柱等）。
-    uint8_t passable_extra[2048] = {};
+    uint8_t passable_extra[8192] = {};
     uint32_t oak_log_state = 0;
 
     PendingSlot pending[kPendingCap];
@@ -392,7 +394,7 @@ inline bool is_lava(uint32_t s) { return g.lava_block != 0u && block_of(s) == g.
 inline bool is_replaceable(uint32_t s) { return mc_reg_gen_state_replaceable(s) != 0; }
 
 inline bool is_passable_extra_block(uint32_t block) {
-    return block < 2048u && g.passable_extra[block] != 0;
+    return block < 8192u && g.passable_extra[block] != 0;
 }
 
 // 流体/重力可穿过的"空"格：空气 / 可替代 / 无碰撞非黑名单方块（torch、redstone_wire、
@@ -1069,7 +1071,7 @@ void spread_fabric_fire(uint64_t tick, int x, int y, int z, int age) {
 
 bool is_flammable_state(uint32_t s) {
     const uint32_t b = block_of(s);
-    return b < 2048u && g.flammable[b] != 0;
+    return b < 8192u && g.flammable[b] != 0;
 }
 
 bool fire_has_flammable_neighbor(int x, int y, int z) {
@@ -1613,7 +1615,7 @@ void collect_gravity_and_flammable() {
         // torch/redstone_wire/sapling/花草/雪层/铁轨/拉杆/按钮 -> 可穿过；
         // sign/sugar_cane/door/ladder/portal/bubble_column/structure_void/barrier/
         // light/bed/piston 部件 -> 黑名单。
-        if (b < 2048u && (mc_reg_flags(b) & MC_REG_FLAG_SOLID) == 0u) {
+        if (b < 8192u && (mc_reg_flags(b) & MC_REG_FLAG_SOLID) == 0u) {
             const bool blacklisted =
                 std::strstr(name, "_sign") != nullptr ||
                 std::strstr(name, "sugar_cane") != nullptr ||
@@ -1636,7 +1638,7 @@ void collect_gravity_and_flammable() {
             add_gravity_block(b);
         }
         // 可燃（简化集合：wood/planks/log/leaves/wool/fence/sapling/草/干草/书架/藤/竹）。
-        if (b < 2048u) {
+        if (b < 8192u) {
             const bool flam =
                 std::strstr(name, "_planks") != nullptr || std::strstr(name, "_log") != nullptr ||
                 std::strstr(name, "_wood") != nullptr || std::strstr(name, "leaves") != nullptr ||
@@ -1949,7 +1951,7 @@ void probe_observer(void* obs_ctx, int x, int y, int z, uint32_t old_state,
     if (old_state != new_state) {
         ++probe_obs_writes;
         const uint32_t b = mc_reg_block_of_state(new_state & 0xFFFFu);
-        if (b < 2048u) probe_obs_blocks[b] = 1;
+        if (b < 8192u) probe_obs_blocks[b] = 1;
     }
 }
 
@@ -2489,7 +2491,7 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
                                   g.oak_leaves_block};
         int seen = 0;
         for (int i = 0; i < 5; ++i) {
-            if (need[i] < 2048u && probe_obs_blocks[need[i]] != 0) ++seen;
+            if (need[i] < 8192u && probe_obs_blocks[need[i]] != 0) ++seen;
         }
         std::snprintf(detail, sizeof(detail), "observer_calls=%llu writes=%llu "
                       "block_kinds_seen=%d/5",
