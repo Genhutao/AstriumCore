@@ -179,7 +179,8 @@ class Reader:
         if not count:
             return EMPTY
         item, added, removed = self.vi(), self.vi(), self.vi()
-        assert item > 0 and 0 < count <= 64 and added in (0, 2) and removed == 0, (item, count, added, removed)
+        # A trimmed armour stack carries exactly one component (minecraft:trim).
+        assert item > 0 and 0 < count <= 64 and added in (0, 1, 2) and removed == 0, (item, count, added, removed)
         patch = {}
         for _ in range(added):
             # DataComponents 774 wire ids are the registration index - 1:

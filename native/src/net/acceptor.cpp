@@ -12336,18 +12336,18 @@ void broadcast_menu_level_event(mc::containers::Position pos, int event_id, int 
 // 返回 true 且 out 为空 = 同纹饰（无操作）。
 bool smithing_trim_payload(const char* base_id, const std::vector<std::uint8_t>& payload,
                            int material, int pattern, std::vector<std::uint8_t>& out) {
-    if (!inventory_jni_ensure()) return false;
+    if (!inventory_jni_ensure()) { log_net_hot("[trimjni] ensure failed"); return false; }
     auto& jni = inventory_jni();
-    if (!jni.cls) return false;
+    if (!jni.cls) { log_net_hot("[trimjni] cls null"); return false; }
     bool attached = false;
     JNIEnv* env = inventory_attach(jni, attached);
-    if (!env) return false;
+    if (!env) { log_net_hot("[trimjni] attach failed"); return false; }
     struct Detach {
         InventoryJni& jni;
         bool attached;
         ~Detach() { inventory_detach(jni, attached); }
     } detach{jni, attached};
-    if (env->PushLocalFrame(8) < 0) return false;
+    if (env->PushLocalFrame(8) < 0) { log_net_hot("[trimjni] push frame failed"); return false; }
     const auto method = env->GetStaticMethodID(jni.cls, "smithingTrimPayload",
             "(Ljava/lang/String;[BII)[B");
     if (!method) { env->PopLocalFrame(nullptr); return false; }
@@ -12401,13 +12401,28 @@ bool smithing_view(const SmithingWindow& table, StoredWindow& view) {
         // 组件编码只在 Java 侧（ContainerStackCodec 的无损往返），这里通过
         // InventoryBridge.smithingTrimPayload 拿到替换补丁；拒绝则不留预览。
         const auto trim = mc::smithing::match_trim(id(kTemplate), id(kBase), id(kAddition));
+        {
+            char hex[256] = {};
+            const std::size_t n = slots[kBase].payload.size() < 100 ? slots[kBase].payload.size() : 100;
+            for (std::size_t bi = 0; bi < n; ++bi) {
+                std::snprintf(hex + bi * 2, sizeof(hex) - bi * 2, "%02x", slots[kBase].payload[bi]);
+            }
+            log_net_hot("[trimdbg] t=%d b=%d a=%d matched=%d p=%d m=%d payload=%zu baseid=%s hex=%s",
+                        id(kTemplate), id(kBase), id(kAddition), trim.matched() ? 1 : 0,
+                        trim.pattern, trim.material, slots[kBase].payload.size(),
+                        slots[kBase].id.c_str(), hex);
+        }
         if (trim.matched()) {
             std::vector<std::uint8_t> patched;
-            if (!smithing_trim_payload(slots[kBase].id.c_str(), slots[kBase].payload,
-                                       trim.material, trim.pattern, patched)) {
-                return true;  // 无预览；点击结果槽会被规划器拒绝，不会静默替换
+            const bool trimOk = smithing_trim_payload(slots[kBase].id.c_str(), slots[kBase].payload,
+                                       trim.material, trim.pattern, patched);
+            log_net_hot("[trimdbg] payload ok=%d len=%zu", trimOk ? 1 : 0, patched.size());
+            if (!trimOk) {
+                // 无预览；点击结果槽会被规划器拒绝，不会静默替换。仍然要走
+                // encode_stored_window，否则 descriptors.menu 不会更新成 smithing。
+                return encode_stored_window(view);
             }
-            if (patched.empty()) return true;  // 同纹饰：无操作，不消耗
+            if (patched.empty()) return encode_stored_window(view);  // 同纹饰：无操作，不消耗
             slots[kResult].id = slots[kBase].id;
             slots[kResult].count = 1;
             slots[kResult].payload = std::move(patched);

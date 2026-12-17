@@ -112,12 +112,19 @@ public final class SmithingTrim {
         return writeRoot(components);
     }
 
-    /** Reads the {@code {components:{...}}} root; a null/empty payload yields an empty component set. */
+    /**
+     * Reads the {@code {components:{...}}} disk root.
+     *
+     * <p>The stack payload is a NAMED root compound: {@code u8 TAG_COMPOUND + UTF "" + payload},
+     * exactly what {@code ContainerStackCodec.diskPayload} writes. {@link Nbt#fromBytes} decodes
+     * the unnamed variant used for nested component values, so it must not be used here: feeding
+     * it a real payload makes it read the empty root name as the first compound entry.
+     */
     private static CompoundTag readRoot(final byte[] payload) {
         if (payload == null || payload.length == 0) {
             return new CompoundTag();
         }
-        final Tag root = Nbt.fromBytes(payload);
+        final Tag root = Nbt.fromNamedBytes(payload);
         if (!(root instanceof CompoundTag compound)) {
             throw new IllegalArgumentException("disk payload root is not a compound");
         }
@@ -125,7 +132,17 @@ public final class SmithingTrim {
     }
 
     private static byte[] writeRoot(final CompoundTag components) {
-        return Nbt.toBytes(new CompoundTag().put("components", components));
+        try {
+            final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(64);
+            final java.io.DataOutputStream out = new java.io.DataOutputStream(bytes);
+            out.writeByte(Nbt.TAG_COMPOUND);
+            out.writeUTF("");
+            new CompoundTag().put("components", components).writePayload(out);
+            out.flush();
+            return bytes.toByteArray();
+        } catch (final java.io.IOException e) {
+            throw new IllegalArgumentException("Cannot write stack disk NBT", e);
+        }
     }
 
     /** Component entry count of a disk payload, for callers that preserve the rest verbatim. */

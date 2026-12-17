@@ -39,6 +39,21 @@ import com.mcchajian.rt.inventory.Nbt.Tag;
 public class TrimProbe {
     static int failures = 0;
 
+    /** Item stack disk NBT: TAG_COMPOUND + UTF "" + compound payload. */
+    static byte[] namedRoot(CompoundTag body) {
+        try {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            java.io.DataOutputStream out = new java.io.DataOutputStream(bytes);
+            out.writeByte(Nbt.TAG_COMPOUND);
+            out.writeUTF("");
+            body.writePayload(out);
+            out.flush();
+            return bytes.toByteArray();
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     static void check(String what, boolean ok, String detail) {
         System.out.println((ok ? "PASS " : "FAIL ") + what + (detail.isEmpty() ? "" : " (" + detail + ")"));
         if (!ok) failures++;
@@ -95,12 +110,13 @@ public class TrimProbe {
         CompoundTag comps = new CompoundTag();
         comps.putInt("minecraft:damage", 42);
         comps.put("minecraft:custom_name", new CompoundTag());
-        byte[] before = Nbt.toBytes(new CompoundTag().put("components", comps));
+        // Item stack disk payloads are NAMED roots: TAG_COMPOUND + UTF "" + payload.
+        byte[] before = namedRoot(new CompoundTag().put("components", comps));
         byte[] after = InventoryBridge.smithingTrimPayload("minecraft:diamond_chestplate", before, 3, 2);
         if (after == null) {
             check("preserve other components", false, "refused");
         } else {
-            CompoundTag out = (CompoundTag) ((CompoundTag) Nbt.fromBytes(after)).get("components");
+            CompoundTag out = (CompoundTag) ((CompoundTag) Nbt.fromNamedBytes(after)).get("components");
             boolean damage = ((IntTag) out.get("minecraft:damage")).value() == 42;
             boolean name = out.get("minecraft:custom_name") != null;
             CompoundTag trim = (CompoundTag) out.get("minecraft:trim");

@@ -473,6 +473,31 @@ public final class Nbt {
         }
     }
 
+    /**
+     * 带根名的 NBT 二进制解码（{@code u8 TAG_COMPOUND + UTF 根名 + payload}）。
+     *
+     * <p>物品栈磁盘 payload 是带根名格式（{@code ContainerStackCodec.diskPayload} 写出），
+     * 与 {@link #fromBytes} 的无根名格式不同。嵌套组件值用无根名格式。
+     */
+    public static Tag fromNamedBytes(final byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            throw new IllegalStateException("NBT 字节为空（无法解码 root tag）");
+        }
+        try {
+            final DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+            final byte id = in.readByte();
+            in.readUTF();  // 根名（物品栈恒为空串）
+            final Tag tag = readPayload(in, id);
+            if (in.available() != 0) {
+                throw new IllegalStateException(
+                        "NBT root tag 后还有 " + in.available() + " 字节尾随数据");
+            }
+            return tag;
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     /** 从流里读一个完整 tag（{@code u8 tagId + payload}）。 */
     public static Tag readTag(final DataInputStream in) throws IOException {
         final byte id = in.readByte();

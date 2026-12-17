@@ -239,6 +239,9 @@ public final class ContainerStackCodec {
             if (meta.potionContents != null) {
                 components.put("minecraft:potion_contents", meta.potionContents.disk());
             }
+            if (meta.trim != null) {
+                components.put("minecraft:trim", meta.trim.disk());
+            }
             if (meta.glintOverride != null) {
                 components.putByte("minecraft:enchantment_glint_override", (byte) (meta.glintOverride ? 1 : 0));
             }
@@ -385,6 +388,7 @@ public final class ContainerStackCodec {
                         case CUSTOM_MODEL_DATA -> wire = customModelDataValue(value);
                         case ENCHANTMENT_GLINT_OVERRIDE -> wire = boolValue(bool(value));
                         case POTION_CONTENTS -> wire = potionContents(value).wire();
+                        case TRIM -> wire = trimValue(value).wire();
                         default -> throw invalid("unsupported component " + key);
                     }
                     added.put(type, wire);
@@ -407,6 +411,30 @@ public final class ContainerStackCodec {
         }
         return new Encoded(prototype.itemId(), max,
                 traits(equipment, max, prototype.emptyBucket(), bundle, binding, true), wire.toByteArray());
+    }
+
+    /** Disk {@code {material:"ns:id", pattern:"ns:id"}} -> {@link ArmorTrimValue}. */
+    private static ArmorTrimValue trimValue(Value value) {
+        if (value.type() != TAG_COMPOUND) {
+            throw invalid("trim must be a compound");
+        }
+        final var fields = value.compound();
+        if (fields.size() != 2 || !fields.containsKey("material") || !fields.containsKey("pattern")) {
+            throw invalid("trim must hold exactly material and pattern");
+        }
+        final int material = trimIndex(ArmorTrimValue.MATERIALS, vanillaPath(fields.get("material").string()));
+        final int pattern = trimIndex(ArmorTrimValue.PATTERNS, vanillaPath(fields.get("pattern").string()));
+        if (material < 0 || pattern < 0) {
+            throw invalid("unknown trim material or pattern");
+        }
+        return new ArmorTrimValue(material, pattern);
+    }
+
+    private static int trimIndex(final String[] table, final String name) {
+        for (int i = 0; i < table.length; ++i) {
+            if (table[i].equals(name)) return i;
+        }
+        return -1;
     }
 
     private static BasePotionContents potionContents(Value value) {
