@@ -550,6 +550,8 @@ public final class RealShadowSemantics {
                 "identifierTryParse", IDENTIFIER);
         n += toHelper(cn, "method_43902", "(Ljava/lang/String;Ljava/lang/String;)" + id,
                 "identifierTryBuild", IDENTIFIER);
+        n += toHelper(cn, "method_29186", "(Ljava/lang/String;)Lcom/mojang/serialization/DataResult;",
+                "identifierRead", "com/mojang/serialization/DataResult");
         n += toHelper(cn, "method_12831", "(C)Z", "isAllowedInIdentifier", "Z");
         n += toHelper(cn, "method_29185", "(C)Z", "validNamespaceChar", "Z");
         n += toHelper(cn, "method_29184", "(C)Z", "validPathChar", "Z");

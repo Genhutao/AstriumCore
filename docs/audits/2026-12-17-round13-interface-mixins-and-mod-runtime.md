@@ -67,15 +67,27 @@
 | 22 | `CheckClassAdapter` 缺失（bigglobe scripting `ExpressionParser.testForASMErrors`；AutoCodec 反射需要） | `java/rt/src/org/objectweb/asm/util/CheckClassAdapter.java`：继承 `ClassVisitor` 的直通实现（asm-util 不在运行时 classpath） |
 | 23 | fastutil 版本：deps-cp 里 paper-api 的 8.5.15 缺 `Int2ObjectMap.forEach(IntObjectBiConsumer)`（MC 1.21.11 用 8.5.18） | deps-cp.txt 的 fastutil 换成 `_testserver/libraries` 的 8.5.18 |
 
-## 当前状态（r12k 屏幕）
+### F. 后续推进（r12l）
 
-- 全量：`initialized=91 failed=4`，`strict root-init=15/19`。
-  ok：roadweaver, cc-tweaked, streams-reflowing, farmers-delight-refabricated,
-  friends-and-foes, the-graveyard-fabric, roguelikedungeons, biomes-o-plenty, decocraft,
-  artifacts, **frostiful**, repurposed-structures-fabric, **critters-and-companions**,
+| # | 问题 | 修复 |
+|---|---|---|
+| 24 | `StringRepresentable.fromEnum` 返回空 `class_7292` shell，`decode` 是 dispatch stub；生成器还用 `MapCodec.unit("")` 覆盖了 DFU `Codec` 的 `fieldOf`/`xmap`/`optionalFieldOf` 等真实默认方法 → `RecordCodecBuilder` 解码 `SeedMethod` 得到 `""` 再强转枚举（CCE） | 新增 `ShadowStringRepresentable`（`CodecImpl extends class_3542.class_7292` 实现 decode/encode/parse，按 `getSerializedName()` 解析）；`fromEnum`/`fromEnumWithMapping`/`fromValues`/`createNameLookup` 规则；删掉 `StringRepresentableCodec` 的 `fieldOf`/`optionalFieldOf`/`xmap`/`comapFlatMap`/`flatXmap`/`flatComapMap`/`listOf` 占位，让真实 DFU 默认方法生效（仅保留擦除桥 `encode(Object,...)`） |
+| 25 | 实体 AI 常量类（MemoryModuleType/SensorType/Activity/PoiType）静态字段为 null（biomeswevegone `PumpkinWarden.<clinit>` `ImmutableList.of(...)`） | `static_seed_plan` 加 4 个 `SHELL_TARGETS` → `new class_XXXX()` 种子 |
+| 26 | `Identifier#read(String) → DataResult` 是 dispatch stub | `RealShadowSemantics.rewriteIdentifier` 加 `method_29186 → identifierRead`；`RealShadowRuntime.identifierRead`（java/rt 无 DFU 编译依赖，用反射构造 `DataResult`） |
+| 27 | `LinearCongruentialGenerator#next(JJ)J` 未实现 | 规则 `stmts:long left = arg0; left *= left * 6364136223846793005L + 1442695040888963407L; return left + arg1;` |
+| 28 | `FileToIdConverter#idToFile/fileToId/registry` 是 dispatch stub（datapack 枚举路径） | 新增 `ShadowFilePath`（真实路径运算；`listMatchingResources*` 返回空 Map——宿主无 datapack 资源管理器，动态注册表不合并但初始化继续） |
+
+## 当前状态（r12n 屏幕）
+
+- 全量：`initialized=93 failed=2`，`strict root-init=17/19`。
+  ok：roadweaver, cc-tweaked, **moderner-beta**, streams-reflowing,
+  farmers-delight-refabricated, friends-and-foes, the-graveyard-fabric,
+  roguelikedungeons, biomes-o-plenty, **oh-the-biomes-weve-gone**, decocraft, artifacts,
+  **frostiful**, repurposed-structures-fabric, **critters-and-companions**,
   magic-vibe-decorations, prefab。
-- 相对 r12f 基线（89/6、13/19）：`frostiful`、`critters-and-companions` 从失败转为通过，
-  原有 13 个全部保持；`moderner_beta` 与 `biomeswevegone` 失败点大幅推后。
+- 相对 r12f 基线（89/6、13/19）：`frostiful`、`critters-and-companions`、
+  `oh-the-biomes-weve-gone`、`moderner-beta` 从失败转为通过，原有 13 个全部保持；
+  只剩 `big-globe`（AutoCodec）与 `fish-of-thieves`（Fabric-ASM）。
 
 ### big-globe
 
@@ -87,23 +99,27 @@
 `NoopStructure` 自身无字段，`BigGlobeStructure` 上有 `@AddPseudoField(name="config", getter="getConfig")`；
 AutoCodec 生成的 coder `hasKeys()` 为 false。已知线索：`BigGlobeAutoCodec$1` 用自定义
 `ReflectionManager`（`$1$4`）/`CoderFactoryList`（`$1$1`）；`PseudoField.parse` 只读
-`getDeclaredAnnotationsByType(AddPseudoField.class)`（不继承）。下一步：反编译 `$1$1`/`$1$4`
-定位 NoopStructure 的 coder 为何没有 keys（以及 `@AddPseudoField` 在真实运行中如何被收集）。
+`getDeclaredAnnotationsByType(AddPseudoField.class)`（不继承）；`ReflectionManager.getFields` 走
+`TypeCache.inheritedFields()`。下一步：反编译 `$1$1`/`$1$4` 与 `TypeCache` 定位 NoopStructure 的
+coder 为何没有 keys。
 
-### moderner-beta
+### moderner-beta（r12n 通过）
 
-已过 `BetaCaveCarverConfiguration.<clinit>`（MapCodecCodec）、`RegistryOps`、
-`ExtraCodecs.retrieveContext`；当前失败：
-`ClassCastException: String cannot be cast to CaveGeneration$SeedMethod` —— 仍是 codec 形状
-（占位 `MapCodec.unit(null)` 解码出 null/String 而非枚举值，mod 的 `xmap`/`flatXmap` 路径）。
+本轮依次越过（全部为通用修复）：
+1. `MapCodecCodec` 构造（`MapCodec.unit("").codec()` 是 unit Codec 而非 `MapCodecCodec`）；
+2. `RegistryOps.retrieveGetter/retrieveElement`、`ExtraCodecs.retrieveContext`（`ShadowCodecs`）；
+3. `CaveGeneration` 解码 CCE（`ShadowStringRepresentable` 真实 `EnumCodec` + 删掉覆盖 DFU 默认
+   方法的 `fieldOf`/`xmap` 占位）；
+4. `Identifier#read(String) → DataResult`（`RealShadowSemantics.identifierRead`，反射构造 DataResult）；
+5. `LinearCongruentialGenerator#next(JJ)J`（真实公式规则）；
+6. `FileToIdConverter#idToFile/fileToId/registry` 与 `listMatchingResources*`（`ShadowFilePath`；
+   宿主无 datapack 资源管理器，列表返回空 Map，动态注册表数据不合并但初始化继续）。
 
-### oh-the-biomes-weve-gone
+### oh-the-biomes-weve-gone（已通过）
 
-已过 compostables（Block.asItem 回退 Items.AIR）、trades（fastutil 8.5.18）、
-`VillagerType.BY_BIOME`；当前失败：`PumpkinWarden.<clinit>` 第 98 行
-`ImmutableList.of(MemoryModuleType.field_18438, ...)` 元素为 null（`class_4140` MemoryModuleType
-常量未种子）。下一步：为实体 AI 常量类（MemoryModuleType/SensorType/Activity/PoiType）加 shell 种子。
-之后可能到 `BiomeDefaultFeatures` 51 个成员的 data-gen 辅助。
+本轮依次越过：compostables（Block.asItem 回退 Items.AIR）、trades（fastutil 8.5.18）、
+`VillagerType.BY_BIOME`、`PumpkinWarden.<clinit>` 的 `MemoryModuleType` 常量（AI 常量类 shell 种子：
+MemoryModuleType/SensorType/Activity/PoiType）→ 后续 init 全部通过。
 
 ### critters-and-companions（已通过）
 
@@ -122,7 +138,9 @@ AutoCodec 生成的 coder `hasKeys()` 为 false。已知线索：`BigGlobeAutoCo
 
 | 项 | 结果 |
 |---|---|
-| 全量严格屏幕（r12k） | `initialized=91 failed=4`，`strict root-init=15/19`，`mixin-targets=254` |
+| 全量严格屏幕（r12n） | `initialized=93 failed=2`，`strict root-init=17/19`，`mixin-targets=254` |
+| 全量严格屏幕（r12l） | `initialized=92 failed=3`，`strict root-init=16/19` |
+| 全量严格屏幕（r12k） | `initialized=91 failed=4`，`strict root-init=15/19` |
 | `heavy_join_probe.py --slug artifacts` | （见本轮提交前探针记录）`JOIN_OK`，`/forceload` 5/5 |
 | `redstone_round3_probe.py` | 44/44 PASS |
 | `fluids_round2_probe.py` | 12/12 PASS |
@@ -133,13 +151,13 @@ AutoCodec 生成的 coder `hasKeys()` 为 false。已知线索：`BigGlobeAutoCo
 ## 复现
 
 ```
-SKIP_COVERAGE=1 SKIP_VALIDATE=1 bash tools/server-bench/fabric-mapping/run_fabric_shadow.sh build/fabric-r12k
+SKIP_COVERAGE=1 SKIP_VALIDATE=1 bash tools/server-bench/fabric-mapping/run_fabric_shadow.sh build/fabric-r12n
 python -B tools/codegen/gen-nms/netty_buffers.py \
-  build/fabric-r12k/mappings/fabric-1.21.11-official-intermediary-named.tiny \
-  J:/MC-chajian/build/tmp/server-1.21.11.jar build/fabric-r12k/classes-real-intermediary \
+  build/fabric-r12n/mappings/fabric-1.21.11-official-intermediary-named.tiny \
+  J:/MC-chajian/build/tmp/server-1.21.11.jar build/fabric-r12n/classes-real-intermediary \
   --libraries J:/MC-chajian/_testserver/libraries
 python -B -X utf8 tools/server-bench/screen_heavy.py \
-  build/fabric-r12k/classes-real-intermediary build/lite-host/heavy-r5/final/mcchajian_host.exe \
+  build/fabric-r12n/classes-real-intermediary build/lite-host/heavy-r5/final/mcchajian_host.exe \
   --pinned --named-shadow J:/MC-chajian/tools/codegen/gen-nms/classes-real-named \
   --only large --require-roots
 ```

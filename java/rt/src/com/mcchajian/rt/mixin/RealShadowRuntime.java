@@ -1454,6 +1454,34 @@ public final class RealShadowRuntime {
         return parts == null ? null : newIdentifier(parts[0], parts[1]);
     }
 
+    /** {@code Identifier.read(String)}: parse or DataResult.error (DFU is not on java/rt's compile cp). */
+    public static Object identifierRead(final String location) {
+        try {
+            return dataResultSuccess(identifierParse(location));
+        } catch (RuntimeException invalid) {
+            return dataResultError("Not a valid resource location: " + location + " " + invalid.getMessage());
+        }
+    }
+
+    private static Object dataResultSuccess(final Object value) {
+        try {
+            final Class<?> result = Class.forName("com.mojang.serialization.DataResult");
+            return result.getMethod("success", Object.class).invoke(null, value);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("cannot build DataResult.success", e);
+        }
+    }
+
+    private static Object dataResultError(final String message) {
+        try {
+            final Class<?> result = Class.forName("com.mojang.serialization.DataResult");
+            final java.util.function.Supplier<String> supplier = () -> message;
+            return result.getMethod("error", java.util.function.Supplier.class).invoke(null, supplier);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("cannot build DataResult.error", e);
+        }
+    }
+
     public static Object identifierTryParse(final String location) {
         return identifierTryBySeparator(location, ':');
     }

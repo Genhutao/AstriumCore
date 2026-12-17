@@ -2542,3 +2542,11 @@ net/minecraft/resources/RegistryOps#retrieveGetter:(Lnet/minecraft/resources/Res
 net/minecraft/resources/RegistryOps#retrieveElement:(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;	java_native	expr:net.minecraft.ShadowCodecs.retrieveContext()
 net/minecraft/world/entity/EntityType#getDefaultLootTable:()Ljava/util/Optional;	java_native	expr:this.field_16526 != null ? this.field_16526 : (this.getField_16526() != null ? this.getField_16526() : java.util.Optional.empty())
 net/minecraft/util/ExtraCodecs#retrieveContext:(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;	java_native	expr:net.minecraft.ShadowCodecs.retrieveContextMap(arg0)
+net/minecraft/util/LinearCongruentialGenerator#next:(JJ)J	java_native	stmts:long left = arg0; left *= left * 6364136223846793005L + 1442695040888963407L; return left + arg1;
+net/minecraft/util/StringRepresentable#createNameLookup:([Lnet/minecraft/util/StringRepresentable;)Ljava/util/function/Function;	java_native	expr:net.minecraft.ShadowStringRepresentable.lookupValues(arg0)
+net/minecraft/util/StringRepresentable#createNameLookup:([Ljava/lang/Object;Ljava/util/function/Function;)Ljava/util/function/Function;	java_native	expr:net.minecraft.ShadowStringRepresentable.lookupGeneric(arg0, arg1)
+net/minecraft/resources/FileToIdConverter#idToFile:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/Identifier;	java_native	expr:net.minecraft.ShadowFilePath.idToFile(this, arg0)
+net/minecraft/resources/FileToIdConverter#fileToId:(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/Identifier;	java_native	expr:net.minecraft.ShadowFilePath.fileToId(this, arg0)
+net/minecraft/resources/FileToIdConverter#registry:(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/FileToIdConverter;	java_native	expr:net.minecraft.ShadowFilePath.registry(arg0)
+net/minecraft/resources/FileToIdConverter#listMatchingResources:(Lnet/minecraft/server/packs/resources/ResourceManager;)Ljava/util/Map;	java_native	expr:net.minecraft.ShadowFilePath.listMatchingResources(this, arg0)
+net/minecraft/resources/FileToIdConverter#listMatchingResourceStacks:(Lnet/minecraft/server/packs/resources/ResourceManager;)Ljava/util/Map;	java_native	expr:net.minecraft.ShadowFilePath.listMatchingResourceStacks(this, arg0)

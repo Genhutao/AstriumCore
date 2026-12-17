@@ -6287,18 +6287,14 @@ public final class ShadowGenerator {
                     "public com.mojang.serialization.DataResult encode(Object input, com.mojang.serialization.DynamicOps ops, Object prefix) { return com.mojang.serialization.DataResult.error(() -> \"shadow: RegistryFixedCodec.encode not implemented\"); }");
         }
         if ("net/minecraft/util/StringRepresentable$StringRepresentableCodec".equals(canonicalName)) {
-            // Real StringRepresentableCodec extends DFU MapCodec (which implements Codec), so mods call
-            // inherited Codec/MapCodec defaults on EnumCodec; emit raw placeholders backed by real DFU objects.
+            // Real StringRepresentableCodec implements DFU Codec, so Codec's default methods
+            // (fieldOf/optionalFieldOf/listOf/xmap/comapFlatMap/flatXmap/flatComapMap/parse)
+            // must NOT be overridden with MapCodec.unit("") placeholders - they shadowed the
+            // real DFU defaults and made EnumCodec.fieldOf(...) decode to "" (moderner-beta's
+            // CaveGeneration codec then cast "" to SeedMethod). Keep only the erased encode
+            // bridge the generated class needs to be concrete; decode/encode are overridden by
+            // ShadowStringRepresentable.CodecImpl for the codecs fromEnum/fromValues return.
             return java.util.Arrays.asList(
-                    "public com.mojang.serialization.MapCodec fieldOf(String name) { return com.mojang.serialization.MapCodec.unit(\"\"); }",
-                    "public com.mojang.serialization.MapCodec optionalFieldOf(String name) { return com.mojang.serialization.MapCodec.unit(\"\"); }",
-                    "public com.mojang.serialization.MapCodec optionalFieldOf(String name, Object defaultValue) { return com.mojang.serialization.MapCodec.unit(\"\"); }",
-                    "public com.mojang.serialization.Codec listOf() { return com.mojang.serialization.Codec.STRING; }",
-                    "public com.mojang.serialization.Codec xmap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
-                    "public com.mojang.serialization.Codec comapFlatMap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
-                    "public com.mojang.serialization.Codec flatXmap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
-                    "public com.mojang.serialization.Codec flatComapMap(java.util.function.Function a, java.util.function.Function b) { return com.mojang.serialization.Codec.STRING; }",
-                    "public com.mojang.serialization.DataResult parse(com.mojang.serialization.DynamicOps ops, Object input) { return com.mojang.serialization.DataResult.error(() -> \"shadow: EnumCodec.parse not implemented\"); }",
                     "public com.mojang.serialization.DataResult encode(Object input, com.mojang.serialization.DynamicOps ops, Object prefix) { return com.mojang.serialization.DataResult.error(() -> \"shadow: EnumCodec.encode not implemented\"); }");
         }
         return null;

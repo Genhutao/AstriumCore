@@ -98,6 +98,12 @@ SHELL_TARGETS = {
     "net/minecraft/network/chat/Style",
     "net/minecraft/world/item/Items",
     "net/minecraft/world/entity/EntityType",
+    # Entity-AI constant holders: biomeswevegone's PumpkinWarden builds
+    # ImmutableList.of(MemoryModuleType.*), sensors, activities and POI types during <clinit>.
+    "net/minecraft/world/entity/ai/memory/MemoryModuleType",
+    "net/minecraft/world/entity/ai/sensing/SensorType",
+    "net/minecraft/world/entity/schedule/Activity",
+    "net/minecraft/world/entity/ai/village/poi/PoiType",
     "net/minecraft/core/particles/ParticleTypes",
 }
 
