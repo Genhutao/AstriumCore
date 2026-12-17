@@ -68,7 +68,8 @@ final class ShadowFieldAccessRewriter {
      * @param shadowParent 模组共享 classloader 的父链（能解析影子树里的 {@code net/minecraft/*}）
      */
     static byte[] rewrite(final byte[] bytes, final ClassLoader shadowParent) {
-        if (shadowParent == null || (!contains(bytes, SHADOW_PREFIX) && !contains(bytes, ENVIRONMENT))) {
+        if (shadowParent == null || (!contains(bytes, SHADOW_PREFIX) && !contains(bytes, ENVIRONMENT)
+                && !contains(bytes, ENVIRONMENT_INTERFACE))) {
             return bytes;
         }
         final ClassNode cn = new ClassNode();
@@ -78,7 +79,8 @@ final class ShadowFieldAccessRewriter {
         if (clientOnly(cn.invisibleAnnotations) || clientOnly(cn.visibleAnnotations)) {
             throw new NoClassDefFoundError(cn.name + " is marked @Environment(CLIENT) on the server");
         }
-        boolean stripped = cn.fields.removeIf(f -> clientOnly(f.invisibleAnnotations) || clientOnly(f.visibleAnnotations));
+        boolean stripped = stripClientInterfaces(cn);
+        stripped |= cn.fields.removeIf(f -> clientOnly(f.invisibleAnnotations) || clientOnly(f.visibleAnnotations));
         stripped |= cn.methods.removeIf(m -> clientOnly(m.invisibleAnnotations) || clientOnly(m.visibleAnnotations));
         int changed = 0;
         // Fabric Item API's only dependency here on a Sponge Mixin service is reading
@@ -252,6 +254,78 @@ final class ShadowFieldAccessRewriter {
     }
 
     private static final String ENVIRONMENT = "Lnet/fabricmc/api/Environment;";
+    private static final String ENVIRONMENT_INTERFACE = "Lnet/fabricmc/api/EnvironmentInterface;";
+    private static final String ENVIRONMENT_INTERFACES = "Lnet/fabricmc/api/EnvironmentInterfaces;";
+
+    /**
+     * Drops interface edges that only exist on the client from a class the dedicated server is
+     * about to define.
+     *
+     * <p>{@code @EnvironmentInterface(value=CLIENT, itf=...)} marks an implemented interface as
+     * client-only (e.g. bigglobe's BigGlobeNetwork implements both ClientPlayNetworking and
+     * ServerPlayNetworking payload handlers; the client receive method is @Environment(CLIENT) and
+     * stripped above, but the interface edge itself would still make defineClass resolve the
+     * client-only interface). Fabric's dedicated server removes those edges. Any interface in
+     * {@code net/fabricmc/fabric/api/client/} is also absent on a server, so such edges are
+     * removed even without the annotation.
+     *
+     * @return true when the interface list changed (the class must be rewritten)
+     */
+    private static boolean stripClientInterfaces(ClassNode cn) {
+        boolean changed = false;
+        final java.util.List<AnnotationNode> annotations = new java.util.ArrayList<AnnotationNode>();
+        if (cn.invisibleAnnotations != null) {
+            annotations.addAll(cn.invisibleAnnotations);
+        }
+        if (cn.visibleAnnotations != null) {
+            annotations.addAll(cn.visibleAnnotations);
+        }
+        for (AnnotationNode a : annotations) {
+            final java.util.List<AnnotationNode> entries = new java.util.ArrayList<AnnotationNode>();
+            if (ENVIRONMENT_INTERFACE.equals(a.desc)) {
+                entries.add(a);
+            } else if (ENVIRONMENT_INTERFACES.equals(a.desc) && a.values != null) {
+                for (Object value : a.values) {
+                    if (value instanceof AnnotationNode nested) {
+                        entries.add(nested);
+                    } else if (value instanceof java.util.List<?> list) {
+                        for (Object item : list) {
+                            if (item instanceof AnnotationNode nested) {
+                                entries.add(nested);
+                            }
+                        }
+                    }
+                }
+            }
+            for (AnnotationNode entry : entries) {
+                if (entry.values == null) {
+                    continue;
+                }
+                String env = null;
+                org.objectweb.asm.Type itf = null;
+                for (int i = 0; i + 1 < entry.values.size(); i += 2) {
+                    final String key = String.valueOf(entry.values.get(i));
+                    final Object value = entry.values.get(i + 1);
+                    if ("value".equals(key) && value instanceof String[] enumValue
+                            && enumValue.length == 2) {
+                        env = enumValue[1];
+                    } else if ("itf".equals(key) && value instanceof org.objectweb.asm.Type type) {
+                        itf = type;
+                    }
+                }
+                if ("CLIENT".equals(env) && itf != null && cn.interfaces.remove(itf.getInternalName())) {
+                    changed = true;
+                }
+            }
+        }
+        for (int i = cn.interfaces.size() - 1; i >= 0; i--) {
+            if (cn.interfaces.get(i).startsWith("net/fabricmc/fabric/api/client/")) {
+                cn.interfaces.remove(i);
+                changed = true;
+            }
+        }
+        return changed;
+    }
 
     private static boolean clientOnly(java.util.List<AnnotationNode> annotations) {
         if (annotations == null) return false;

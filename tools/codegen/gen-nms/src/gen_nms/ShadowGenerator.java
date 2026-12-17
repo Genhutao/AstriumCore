@@ -782,6 +782,13 @@ public final class ShadowGenerator {
                 String category = classify(m, params, ret, varargs);
                 String handler = plan.handlers.get(m.canonicalKey);
                 String javaRule = plan.javaRules.get(m.canonicalKey);
+                if (javaRule == null) {
+                    // StringRepresentable enum shells: getSerializedName() returns the lowercase
+                    // constant name (vanilla passes "none"/"beard_thin"/... to the enum ctor).
+                    // The generated body would otherwise be a dispatch stub whose String return
+                    // cannot cross the ABI (big-globe: TerrainAdjustment#getSerializedName).
+                    javaRule = enumSerializedNameRule(c, m, params, ret, sourceNs);
+                }
                 boolean curated = handler != null;
                 boolean javaNative = javaRule != null;
                 if (!"C".equals(category) && !curated && !javaNative && !enumClass) {
@@ -878,6 +885,38 @@ public final class ShadowGenerator {
             }
         }
         return out;
+    }
+
+    /**
+     * Synthetic {@code stmts:} rule for StringRepresentable enum shells: {@code
+     * getSerializedName()} returns the lowercase Mojang constant name (NONE -> "none").  Only
+     * emitted for generated Java enum shells (enumConstantOrder known, class not bridged into an
+     * ordinal shell) so the real enum identity and constant names are preserved.
+     */
+    private static String enumSerializedNameRule(ClassMapping c, MethodMapping m,
+            List<String> params, String ret, int ns) {
+        if (c == null || !c.isEnum() || c.isInterface() || m.isStatic) {
+            return null;
+        }
+        if (params == null || !params.isEmpty() || !"java.lang.String".equals(ret)) {
+            return null;
+        }
+        if (!"getSerializedName".equals(m.primaryName()) || c.enumConstantOrder.isEmpty()) {
+            return null;
+        }
+        StringBuilder body = new StringBuilder();
+        for (FieldMapping f : c.enumConstantOrder) {
+            String named = f.primaryName();
+            String src = f.name(ns);
+            if (named == null || src == null || !isValidIdent(src)) {
+                return null;
+            }
+            String serialized = named.toLowerCase(java.util.Locale.ROOT);
+            body.append("if (this == ").append(sanitizeIdent(src)).append(") return ")
+                    .append(javaStringLiteral(serialized)).append("; ");
+        }
+        body.append("return \"\";");
+        return "stmts:" + body;
     }
 
     /**
@@ -3855,14 +3894,23 @@ public final class ShadowGenerator {
                 // VillagerType.BY_BIOME: real <clinit> fills it with the vanilla biome->type
                 // defaults; biomeswevegone passes BY_BIOME::put to setVillagerBiomes.
                 case "net/minecraft/class_3854.field_17078" -> "new java.util.HashMap()";
-                default -> "net/minecraft/class_7924".equals(targetName) && f.isStatic
-                        ? registryKeyInitializer(type, f.primaryName())
-                        : "net/minecraft/class_1972".equals(targetName) && f.isStatic
-                                ? biomeKeyInitializer(type, f.primaryName())
-                                : "net/minecraft/class_1740".equals(targetName) && f.isStatic
-                                        && "net.minecraft.class_1741".equals(type)
-                                        ? "new net.minecraft.class_1741(0, java.util.Map.of(), 0, null, 0.0F, 0.0F, null, null)"
-                                        : codecFieldInitializer(type);
+                // SpawnPlacements.DATA_BY_TYPE: real <clinit> builds the entity->spawn-data map;
+                // big-globe's BigGlobeMod.onInitialize does restrictions.putIfAbsent(...) through
+                // its SpawnRestriction_BackingMapAccess mixin (NPE'd on the null field).
+                case "net/minecraft/class_1317.field_6313" -> "new java.util.HashMap()";
+                default -> {
+                    if ("net/minecraft/class_7924".equals(targetName) && f.isStatic) {
+                        yield registryKeyInitializer(type, f.primaryName());
+                    }
+                    if ("net/minecraft/class_1972".equals(targetName) && f.isStatic) {
+                        yield biomeKeyInitializer(type, f.primaryName());
+                    }
+                    if ("net/minecraft/class_1740".equals(targetName) && f.isStatic
+                            && "net.minecraft.class_1741".equals(type)) {
+                        yield "new net.minecraft.class_1741(0, java.util.Map.of(), 0, null, 0.0F, 0.0F, null, null)";
+                    }
+                    yield codecFieldInitializer(type);
+                }
             };
             if (isInterface) {
                 final String tagInit = tagKeyInitializer(c, f);
@@ -6430,7 +6478,11 @@ public final class ShadowGenerator {
                     + "com.mojang.serialization.MapCodec.unit(\"\"))";
         }
         if ("com.mojang.serialization.MapCodec".equals(type)) {
-            return "com.mojang.serialization.MapCodec.unit(\"\")";
+            // Must be a MapCodec whose codec() is a real MapCodecCodec with a non-null key
+            // stream: big-globe wraps StructureSettings.CODEC via mapCodec.codec() and
+            // AutoCodec's DFU2AutoCoder.getKeys() returns null for non-MapCodecCodec codecs
+            // ("Coder must have keys"). See ShadowCodecs.emptyMapCodec().
+            return "net.minecraft.ShadowCodecs.emptyMapCodec()";
         }
         if ("net.minecraft.class_9139".equals(type)) {
             return "new net.minecraft.class_10185._1()";

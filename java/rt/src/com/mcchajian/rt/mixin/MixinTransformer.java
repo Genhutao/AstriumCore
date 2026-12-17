@@ -272,6 +272,67 @@ public final class MixinTransformer {
                 } else {
                     call.owner = to;
                 }
+            } else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy) {
+                // Lambdas: the indy descriptor carries the captured argument types (the receiver
+                // `this` was the mixin class) and the bootstrap Handle names the mixin's
+                // synthetic lambda$ method. Both must point at the target after transplanting.
+                rewriteOwnIndy(indy, from, to);
+            } else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc) {
+                ldc.cst = rewriteOwnConstant(ldc.cst, from, to);
+            } else if (insn instanceof org.objectweb.asm.tree.TypeInsnNode type
+                    && from.equals(type.desc)) {
+                type.desc = to;
+            }
+        }
+    }
+
+    /** Replaces every {@code L<from>;} in a JVM descriptor with {@code L<to>;}. */
+    static String rewriteOwnTypes(String desc, String from, String to) {
+        if (desc == null || from == null || to == null || from.equals(to)
+                || desc.indexOf("L" + from + ";") < 0) {
+            return desc;
+        }
+        return desc.replace("L" + from + ";", "L" + to + ";");
+    }
+
+    /** Repoints a method handle whose owner is the mixin class at the target class. */
+    static org.objectweb.asm.Handle rewriteOwnHandle(org.objectweb.asm.Handle handle,
+                                                     String from, String to) {
+        if (handle == null || from == null || to == null || !from.equals(handle.getOwner())) {
+            return handle;
+        }
+        return new org.objectweb.asm.Handle(handle.getTag(), to, handle.getName(),
+                rewriteOwnTypes(handle.getDesc(), from, to), handle.isInterface());
+    }
+
+    /** Rewrites an LDC / bootstrap constant that may name the mixin class or its methods. */
+    static Object rewriteOwnConstant(Object value, String from, String to) {
+        if (value instanceof org.objectweb.asm.Handle handle) {
+            return rewriteOwnHandle(handle, from, to);
+        }
+        if (value instanceof org.objectweb.asm.Type type) {
+            if (type.getSort() == org.objectweb.asm.Type.METHOD) {
+                final String rewritten = rewriteOwnTypes(type.getDescriptor(), from, to);
+                return rewritten.equals(type.getDescriptor())
+                        ? type : org.objectweb.asm.Type.getMethodType(rewritten);
+            }
+            if (type.getSort() == org.objectweb.asm.Type.OBJECT
+                    && from.equals(type.getInternalName())) {
+                return org.objectweb.asm.Type.getObjectType(to);
+            }
+            return type;
+        }
+        return value;
+    }
+
+    /** Rewrites one invokedynamic instruction: capture descriptor, bootstrap handle and args. */
+    static void rewriteOwnIndy(org.objectweb.asm.tree.InvokeDynamicInsnNode indy,
+                               String from, String to) {
+        indy.desc = rewriteOwnTypes(indy.desc, from, to);
+        indy.bsm = rewriteOwnHandle(indy.bsm, from, to);
+        if (indy.bsmArgs != null) {
+            for (int i = 0; i < indy.bsmArgs.length; i++) {
+                indy.bsmArgs[i] = rewriteOwnConstant(indy.bsmArgs[i], from, to);
             }
         }
     }
@@ -616,7 +677,28 @@ public final class MixinTransformer {
                 if (call.owner.equals(owner) && call.getOpcode() != org.objectweb.asm.Opcodes.INVOKEINTERFACE) {
                     methods.add(call.name + call.desc);
                 }
+            } else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy) {
+                // Lambda bodies live in synthetic methods of the mixin class; the bootstrap
+                // handle is the only reference to them, so they must join the copy closure.
+                collectOwnHandle(indy.bsm, owner, methods);
+                if (indy.bsmArgs != null) {
+                    for (Object arg : indy.bsmArgs) {
+                        if (arg instanceof org.objectweb.asm.Handle handle) {
+                            collectOwnHandle(handle, owner, methods);
+                        }
+                    }
+                }
+            } else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc
+                    && ldc.cst instanceof org.objectweb.asm.Handle handle) {
+                collectOwnHandle(handle, owner, methods);
             }
+        }
+    }
+
+    private static void collectOwnHandle(org.objectweb.asm.Handle handle, String owner,
+                                         java.util.ArrayDeque<String> methods) {
+        if (handle != null && owner.equals(handle.getOwner()) && !"<init>".equals(handle.getName())) {
+            methods.add(handle.getName() + handle.getDesc());
         }
     }
 

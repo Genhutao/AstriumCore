@@ -179,6 +179,17 @@ TARGETS = {
         'command_tokens': ['roguelike'],
         'javadoc': 'blocks=0 items=0 entities=0; command /roguelike config reload|dungeon here',
     },
+    'big-globe': {
+        'modid': 'bigglobe',
+        'archive': 'xsng1aJf-Big Globe-5.3.2-MC1.21.11.jar',
+        'blocks': ['bigglobe:charred_door', 'bigglobe:ashen_netherrack'],
+        'items': ['bigglobe:charred_door', 'bigglobe:ball_of_string'],
+        'entities': [],
+        'commands': [],
+        'command_expect': {},
+        'command_tokens': [],
+        'javadoc': 'worldgen mod: blocks/items registered via AutoCodec-driven init',
+    },
 }
 DEFAULT_SLUGS = ['the-graveyard-fabric', 'streams-reflowing', 'prefab']
 ALL_SLUGS = list(TARGETS)

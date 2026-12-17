@@ -87,7 +87,7 @@ def prepare():
         if extra:
             deps = deps + ';' + ';'.join(extra)
         (wd/'tools/codegen/deps-cp.txt').write_text(deps, encoding='utf-8')
-        env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','PATH','JAVA_HOME','WINDIR','COMSPEC','PATHEXT','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE')}
+        env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','PATH','JAVA_HOME','WINDIR','COMSPEC','PATHEXT','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','_JAVA_OPTIONS','JAVA_TOOL_OPTIONS')}
         named = _named_shadow or os.environ.get('ASTRIUM_NAMED_SHADOW_DIR')
         inter = _inter_shadow or os.environ.get('ASTRIUM_INTERMEDIARY_SHADOW_DIR')
         if not inter and Path(_shadow_arg).name == 'classes-real-intermediary':

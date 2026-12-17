@@ -152,6 +152,17 @@ final class InterfaceMixinWeaver implements Opcodes {
                             outcome.refused.add("helper " + callee + " is missing from the mixin");
                             return outcome;
                         }
+                        if ((helper.access & ACC_ABSTRACT) != 0) {
+                            // An abstract declaration in the mixin (e.g. the interface method
+                            // override declared abstract) is the TARGET's own implementation;
+                            // retarget() points the call at the target, nothing is copied.
+                            if (implementsMethod(target, callee)) {
+                                continue;
+                            }
+                            outcome.refused.add("abstract helper " + callee
+                                    + " is not implemented by the target");
+                            return outcome;
+                        }
                         transplants.put(callee, helper);
                         pending.add(callee);
                     }
@@ -371,9 +382,31 @@ final class InterfaceMixinWeaver implements Opcodes {
                 if (field.owner.equals(owner)) {
                     result.add("F:" + field.name + ":" + field.desc);
                 }
+            } else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy) {
+                // Lambdas in a transplanted method body: the bootstrap handle references the
+                // mixin's synthetic lambda$ method, which must be transplanted too.
+                addHandleReference(result, indy.bsm, owner);
+                if (indy.bsmArgs != null) {
+                    for (Object arg : indy.bsmArgs) {
+                        if (arg instanceof org.objectweb.asm.Handle handle) {
+                            addHandleReference(result, handle, owner);
+                        }
+                    }
+                }
+            } else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc
+                    && ldc.cst instanceof org.objectweb.asm.Handle handle) {
+                addHandleReference(result, handle, owner);
             }
         }
         return result;
+    }
+
+    private static void addHandleReference(List<String> result, org.objectweb.asm.Handle handle,
+                                           String owner) {
+        if (handle != null && owner.equals(handle.getOwner())
+                && !"<init>".equals(handle.getName())) {
+            result.add("M:" + handle.getName() + handle.getDesc());
+        }
     }
 
     /** Point the copied members' own-class references at the target class. */
@@ -387,6 +420,14 @@ final class InterfaceMixinWeaver implements Opcodes {
                 if (field.owner.equals(from)) {
                     field.owner = to;
                 }
+            } else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy) {
+                // Capture descriptor / bootstrap handle / Handle constants must name the target.
+                MixinTransformer.rewriteOwnIndy(indy, from, to);
+            } else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc) {
+                ldc.cst = MixinTransformer.rewriteOwnConstant(ldc.cst, from, to);
+            } else if (insn instanceof org.objectweb.asm.tree.TypeInsnNode type
+                    && from.equals(type.desc)) {
+                type.desc = to;
             }
         }
     }
