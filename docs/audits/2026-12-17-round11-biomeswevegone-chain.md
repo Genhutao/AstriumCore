@@ -107,6 +107,41 @@ public static List<PlacementModifier> worldSurfaceSquaredWithCount(int count) {
 | `critters-and-companions` | `NoSuchMethodError: 'class_1792$class_1793 class_1792$class_1793.arch$tab(...)'`（Architectury 注入的 Item.Properties 接口方法缺失） |
 | `biomeswevegone` | 见上：`VegetationPlacements#treePlacement` |
 
+## 新发现：frostiful 与 critters-and-companions 是同一个根因（接口注入受类加载器层级阻塞）
+
+两家的异常不同，但根因一致：**Fabric/Architectury 的接口 mixin 给影子（原版）类添加接口边，但没有生效**。
+
+| 模组 | 异常 | mixin 记录 |
+|---|---|---|
+| `frostiful` | `class net.minecraft.class_12279 cannot be cast to net.fabricmc.fabric.impl.gamerule.RuleCategoryExtensions` | `GameRuleMixin` 已匹配 `class_12279` 并 transform，但从未把 `RuleCategoryExtensions` 加到 `class_12279` 的 interfaces |
+| `critters-and-companions` | `NoSuchMethodError: class_1792$class_1793.arch$tab(DeferredSupplier)` | `dev.architectury.mixin.inject.MixinItemProperties` 已匹配 `class_1792$class_1793` 并 transform，但同样没加接口边 |
+
+根因在 `MixinTransformer`：
+
+```java
+if (interfaceEdges && !application.info().interfaces().isEmpty()) {
+    InterfaceMixinWeaver.apply(...);
+}
+```
+
+- `interfaceEdges` 只在 `transformOwnTarget`（目标类也由 `ModClassLoader` 定义）时为 true；
+- 影子类走 `MixinTransformer.transform(...)`（默认 `interfaceEdges=false`），所以接口边永远不加。
+
+为什么当初关掉：类加载器层级是
+`ModClassLoader(全部 mod) -> FabricApiClassLoader -> FabricLoaderApiClassLoader -> ShadowClassLoader(影子树)`，
+`ModClassLoader` 是 `ShadowClassLoader` 的**子**加载器。类加载器层级里，父加载器看不到子加载器定义的类：
+
+- 目标 `class_12279` 由 **ShadowClassLoader** 定义；
+- 接口 `RuleCategoryExtensions` 由 **ModClassLoader** 定义（异常信息里的 loader 名正好印证）。
+
+所以影子类 `implements` 一个子加载器里的接口会触发 JVM 可见性/loader constraint 失败，不是简单把
+`interfaceEdges` 打开就行。要真修，需要改加载器布局（例如让影子加载器对 mod/Fabric 包向后委托，或
+把目标类改由能看到 mod 类的加载器定义），属于架构级改动、风险高，不宜在小轮里顺手改。
+
+`bigglobe` 则是另一回事：`ClothConfigCompat$ClothCode.initCloth` 里 `Class.asSubclass` 抛
+`ClassCastException: builderb0y.bigglobe.config.BigGlobeConfig`——模组自己的 Cloth Config 兼容层
+（第三方库/接口形状）问题，不是 mixin 引擎问题。
+
 ## 复现
 
 ```
