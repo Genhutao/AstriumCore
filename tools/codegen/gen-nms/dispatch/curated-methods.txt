@@ -377,6 +377,13 @@ net/minecraft/core/Direction$AxisDirection#opposite:()Lnet/minecraft/core/Direct
 # the receiver and the carried ParticleOptions shadow object, then report success.
 # addAlwaysVisibleParticle(ParticleOptions,Z,DDDDDD) is 8 parameters and crosses the
 # appended nCall8 ABI entry (append-only: nCall keeps its 6-slot signature).
+# ColorParticleOption.create(ParticleType, I) -> new ColorParticleOption(type, color).  The real
+# method is exactly that one line (verified against the 1.21.11 decompiled source), and the shadow
+# class_9381 already carries the real (ParticleType, int) constructor from the ctor plan, so the
+# whole body is reproducible in Java with no native state.  BiomesWeveGone calls it during
+# onInitialize and previously died on the uncurated dispatch entry.
+net/minecraft/core/particles/ColorParticleOption#create:(Lnet/minecraft/core/particles/ParticleType;I)Lnet/minecraft/core/particles/ColorParticleOption;	java_native	expr:new net.minecraft.class_9381(arg0, arg1)
+
 net/minecraft/world/level/Level#addParticle:(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V	mc_shadow_h_level_add_particle
 net/minecraft/world/level/Level#addAlwaysVisibleParticle:(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V	mc_shadow_h_level_add_always_visible_particle
 net/minecraft/world/level/Level#addAlwaysVisibleParticle:(Lnet/minecraft/core/particles/ParticleOptions;ZDDDDDD)V	mc_shadow_h_level_add_always_visible_particle_z
