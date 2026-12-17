@@ -45,11 +45,61 @@ ok = big-globe, roadweaver, cc-tweaked, moderner-beta, fish-of-thieves,
   （`bridge_ok=true`，`/mod-content` + bigglobe 5 条命令）；红石 round3 **44/44 PASS**；
   流体 round2 **12/12 PASS**。
 
-## 仍未覆盖（如实记录）
+## fish-of-thieves 进服实测
 
-- `fish-of-thieves` 只验证到**严格 onInitialize 完成**（与其余 18 个同口径）；尚未新增它的
-  `heavy_join_probe` 目标做进服/内容实测。
-- 世界层模组物品 `/give`、模组实体 `/summon` 仍为 `java_only`（见第 15 轮缺口盘点）；
-  19 个原版命令占位仍未实现。
+`heavy_join_probe.py` 新增 `fish-of-thieves` 目标（`fishofthieves:banana_leaves` /
+`fishofthieves:banana_shoots` 方块、`fishofthieves:banana` / `fishofthieves:coconut` 物品）：
+
+```
+[heavy-join] fish-of-thieves -> JOIN_OK; root init; at least one world command succeeded
+  root_init=True join=True content_state=world_command_only bridge_ok=True
+  PASS mod_blocks_visible / mod_blocks_recognized / mod_items_recognized /
+       mod_content_command_works / mod_commands_registered / mod_entities_*
+  FAIL content.mod_items_visible :: 0/2 (java_only=2)      ← 世界层模组物品缺口（全局性）
+```
+
+## 既有自测回归（r12z 源码，standalone JVM）
+
+| 套件 | 结果 |
+|---|---|
+| `CommandSelfTest` | PASS 35/35 |
+| `CommandExecutionSelfTest` | PASS 285/285 |
+| `TabTrimSelfTest` | PASS 12/12 |
+| `NamespacedKeySelfTest` | PASS 19/19 |
+| `PermissionSelfTest` | PASS 54/54 |
+| `ScoreboardSelfTest` | PASS 70/70 |
+| `ChatSelfTest` / `MessageSelfTest` | PASS 93/93 / 57/57 |
+| `BossSelfTest` | PASS 34/34 |
+| `SchedulerSelfTest` | PASS 18/18 |
+| `ResourcePackSelfTest` | PASS 23/23 |
+| `RecipeSelfTest` / `PlayerDataSelfTest` / `MixinSelfTest` | 环境夹具缺失（standalone 无 datapack table / 宿主 server-dir / `gen-nms/build/tmp/compile-real` 影子目录）；非本轮回归 |
+
+## 仍未覆盖 / 下一轮设计（世界层模组物品 `/give`）
+
+- `/give <player> mod:item` 当前被 `ModContentBridge.BoundaryCommand` 拦截为边界回复
+  （`mod_items_visible` 0/2，`java_only=2`，big-globe / fish-of-thieves / artifacts 一致）。
+- 现有链路：`BuiltinCommands` 的 `GiveCommand` 只认 `Material.matchMaterial`；`ItemStack` 只有
+  `Material` 字段；协议 774 的物品栈 = `count + itemRegistryId + DataComponentPatch`，item id 来自
+  Java `InventoryBridge.networkItemId()` / `ContainerStackCodec`（`ItemRegistryIds` 1505 项 +
+  `ItemComponentDefaults` 原型表，`BY_PATH` 只含原版材料）；C++ 侧只做 VarInt 编码、不查表；
+  `config Registry Data` 目前只含原版条目（`registry_data_has_mod_namespace_entries` 失败）。
+- 可行落地（需一次 Java+协议改动，下一轮做）：
+  1. `ModItemRegistry`：给 `RealShadowRuntime` 里 `minecraft:item` 注册的模组条目分配运行时
+     item id（从 1505 起，懒分配/按 CONTENT 顺序），提供 id↔`ns:path` 映射；
+  2. `ItemStack` 增加 mod-item 表示（`modItemId` + `runtimeItemId`；`isEmpty`/`isSimilar`/堆叠上限
+     走 mod 分支，`getType()` 对 mod 物品返回明确的哨兵并在 API 侧新增 `getModItemId()`）；
+  3. `ContainerStackCodec` / `InventoryBridge.networkItemId` / `itemComponents` 支持运行时原型
+     （max 64、空 patch），`GiveCommand` 对带命名空间且命中 `minecraft:item` 注册表的 id 走
+     `ItemStack.modItem(...)` → 真实 41 槽背包 `addItem`；`BoundaryCommand` 放行 `give` 分支；
+  4. `config Registry Data` 追加模组 item 条目（与 `registry_data_has_mod_namespace_entries` 对齐），
+     并补 `heavy_join_probe` 的 `mod_items_visible` / 背包槽位回归；
+  5. 真实 vanilla 客户端仍不认未同步的模组物品（与模组方块/实体相同边界，需要 Fabric registry
+     sync 语义的客户端；probe 的 bot 以 registry data 解析为准）。
+
+## 仍未覆盖（其他）
+
+- 模组实体 `/summon` 仍 `java_only`（C++ 实体池为原版生物表）。
+- 19 个原版命令占位（`attribute data datapack debug fillbiome function jfr loot perf place
+  publish recipe return schedule setidletimeout spectate tick timings transfer`）。
 - 枚举扩展只对「单一安全构造器」的枚举 shell 生成真实构造器；多构造器/复杂参数枚举保持旧
   shell 行为（Fabric-ASM 若扩展这类枚举会如实失败）。

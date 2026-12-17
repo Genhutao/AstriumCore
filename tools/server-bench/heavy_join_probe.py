@@ -190,6 +190,17 @@ TARGETS = {
         'command_tokens': [],
         'javadoc': 'worldgen mod: blocks/items registered via AutoCodec-driven init',
     },
+    'fish-of-thieves': {
+        'modid': 'fishofthieves',
+        'archive': 'BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar',
+        'blocks': ['fishofthieves:banana_leaves', 'fishofthieves:banana_shoots'],
+        'items': ['fishofthieves:banana', 'fishofthieves:coconut'],
+        'entities': [],
+        'commands': [],
+        'command_expect': {},
+        'command_tokens': [],
+        'javadoc': 'Fabric-ASM enum extension + dynamic registries + fish/content registrations',
+    },
 }
 DEFAULT_SLUGS = ['the-graveyard-fabric', 'streams-reflowing', 'prefab']
 ALL_SLUGS = list(TARGETS)
