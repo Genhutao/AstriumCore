@@ -1425,6 +1425,58 @@ def run_slug(slug: str, args) -> dict:
         control_texts = {k: v['reply'] for k, v in controls.items()}
         result['evidence']['controls'] = control_texts
 
+        # 4b-bis. server diagnostics/performance commands (real executors in this runtime):
+        # /timings (wall-clock tick sampler), /perf start|stop (JFR + tick report in debug/),
+        # /jfr start|stop (real .jfr with FLR magic in debug/).
+        diag = {}
+        r_tim = run_cmd(bot, '/timings')
+        diag['timings'] = {'reply': r_tim['reply'][:320],
+                           'report': ('Timings report' in r_tim['reply']
+                                      or 'No tick timing samples yet' in r_tim['reply'])}
+        r_perf_start = run_cmd(bot, '/perf start')
+        time.sleep(0.35)
+        r_perf_stop = run_cmd(bot, '/perf stop', 'Profiling stopped', timeout=8.0)
+        diag['perf'] = {'start': r_perf_start['reply'][:240],
+                        'stop': r_perf_stop['reply'][:320],
+                        'started': 'Profiling started' in r_perf_start['reply'],
+                        'stopped': 'Profiling stopped' in r_perf_stop['reply']}
+        r_jfr_start = run_cmd(bot, '/jfr start diag diag.jfr')
+        time.sleep(0.3)
+        r_jfr_stop = run_cmd(bot, '/jfr stop diag', 'Stopped JFR recording', timeout=8.0)
+        diag['jfr'] = {'start': r_jfr_start['reply'][:240],
+                       'stop': r_jfr_stop['reply'][:320],
+                       'started': 'Started JFR recording' in r_jfr_start['reply'],
+                       'stopped': 'Stopped JFR recording' in r_jfr_stop['reply']}
+        dbg_dir = out / 'debug'
+        perf_txts = sorted(dbg_dir.glob('perf-*.txt')) if dbg_dir.is_dir() else []
+        perf_jfrs = sorted(dbg_dir.glob('perf-*.jfr')) if dbg_dir.is_dir() else []
+        perf_txt = perf_txts[-1].read_text(encoding='utf-8') if perf_txts else ''
+        perf_jfr_magic = bool(perf_jfrs) and perf_jfrs[-1].stat().st_size > 0 \
+            and perf_jfrs[-1].read_bytes()[:4] == b'FLR\x00'
+        diag_jfr = dbg_dir / 'diag.jfr'
+        diag_jfr_magic = (diag_jfr.is_file() and diag_jfr.stat().st_size > 0
+                          and diag_jfr.read_bytes()[:4] == b'FLR\x00')
+        diag['files'] = {
+            'debug_dir': str(dbg_dir),
+            'perf_txt': perf_txts[-1].name if perf_txts else None,
+            'perf_jfr': perf_jfrs[-1].name if perf_jfrs else None,
+            'perf_jfr_magic_ok': perf_jfr_magic,
+            'diag_jfr_magic_ok': diag_jfr_magic,
+        }
+        diag['perf_report_has_real_data'] = bool(
+            perf_txt and 'TPS ' in perf_txt and 'tick wall-clock interval' in perf_txt
+            and 'AstriumCore perf report' in perf_txt)
+        result['evidence']['server_diag'] = diag
+        check('server.timings_report', bool(diag['timings']['report']),
+              diag['timings']['reply'])
+        check('server.perf_report',
+              bool(diag['perf']['started'] and diag['perf']['stopped']
+                   and diag['perf_report_has_real_data'] and perf_jfr_magic),
+              'perf=%s files=%s' % (diag['perf'], diag['files']))
+        check('server.jfr_recording',
+              bool(diag['jfr']['started'] and diag['jfr']['stopped'] and diag_jfr_magic),
+              'jfr=%s files=%s' % (diag['jfr'], diag['files']))
+
         # 4c. mod blocks: /setblock <modid>:<name>  (tri-state: usable / java_only / unknown)
         mod_blocks = []
         for i, bid in enumerate(tgt['blocks']):

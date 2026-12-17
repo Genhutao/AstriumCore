@@ -87,6 +87,10 @@ public final class BuiltinCommandRegistry {
             new TagCommand(),
             new DefaultGameModeCommand(),
             new TpsCommand(),
+            // ---- 第七批：服务器诊断/性能（真实执行器：JFR 录制 / 性能会话 / tick 墙钟统计）----
+            new JfrCommand(),
+            new PerfCommand(),
+            new TimingsCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -204,8 +208,6 @@ public final class BuiltinCommandRegistry {
         switch (name) {
             case "datapack":
                 return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
-            case "timings":
-                return "Bukkit 运维命令未实现（本运行时无 timings 采集数据源）";
             case "fillbiome":
                 return "缺群系写回通道（第四轮复核）：McWorld.setBiome 三个重载均 UOE；native 只提供 mc_attrs_biome() 只读查询，没有改区块 biome 调色板并写回 region 的路径，故不伪造 /fillbiome";
             case "function":
@@ -231,9 +233,8 @@ public final class BuiltinCommandRegistry {
             case "transfer":
                 return "缺跨服转移通道（第四轮复核）：McPlayer.transfer 明确 UOE，native/Java 均无 Transfer 包编码与重连下发路径，不伪造转服";
             case "debug":
-            case "jfr":
-            case "perf":
-                return "调试/性能采集命令未实现（无调试订阅、JFR 或 tick 性能报告数据源）";
+                return "调试订阅命令未实现（/debug start|stop 等调试订阅未建；性能采样请用"
+                        + "真实执行器 /timings、/perf、/jfr）";
             case "publish":
                 return "局域网发布未实现（无 LAN 发布/端口重绑子系统；acceptor 端口在启动期绑定，无运行期 publish 通道）";
             default:

@@ -40,7 +40,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（64 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（67 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -69,10 +69,11 @@ public final class CommandExecutionSelfTest {
      * 期望有真实执行器的命令数：第一批 18 + 第二批 20 + 第三批 10 + 第四批 10
      * （bossbar/scoreboard/team/damage/clone/execute/random/locate/spreadplayers/item）
      * + 第五批 2（playsound 真实 0x73 音效包 / ride 真实 0x69 乘客侧车）
-     * + 第六批 2（stopsound 真实 0x75 停止音效包 / particle 真实 0x2E 粒子包）。
+     * + 第六批 2（stopsound 真实 0x75 停止音效包 / particle 真实 0x2E 粒子包）
+     * + 第七批 3（/jfr 真实 JFR 录制 / /perf 性能会话 / /timings tick 墙钟统计）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 64;
+    private static final int EXPECTED_IMPLEMENTED = 67;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -987,6 +988,215 @@ public final class CommandExecutionSelfTest {
         } else {
             System.out.println("[command] selftest SKIP world.* (fixture level.dat 不存在: "
                     + FIXTURE_LEVEL_DAT + ")");
+        }
+
+        // ---------------- 13b 服务器诊断/性能：/timings /perf /jfr（真实执行器） ----------------
+        final Path diagDir;
+        try {
+            diagDir = Files.createTempDirectory("mcchajian-diag-selftest");
+        } catch (final java.io.IOException ex) {
+            throw new IllegalStateException("cannot create selftest temp dir", ex);
+        }
+        final String oldDebugDir = System.getProperty("mcchajian.debug.dir");
+        System.setProperty("mcchajian.debug.dir", diagDir.toString());
+        try {
+          try {
+            // /timings：空样本明确说明；人工样本算出真实 TPS / 分位（2 个 50ms 间隔 -> 20.00 TPS）。
+            TickTimings.reset();
+            clear(allowed);
+            dispatch(allowed, "/timings");
+            check("timings.no samples explicit",
+                    allowed.last() != null && allowed.last().contains("No tick timing samples"),
+                    String.valueOf(allowed.last()));
+            TickTimings.reset();
+            TickTimings.record(100L, 1_000_000_000L);
+            TickTimings.record(101L, 1_050_000_000L);
+            TickTimings.record(102L, 1_100_000_000L);
+            clear(allowed);
+            dispatch(allowed, "/timings");
+            final String timingsText = String.join(" | ", allowed.messages);
+            check("timings.report computed from real samples (2x50ms -> TPS 20.00, avg/p50=50.00)",
+                    timingsText.contains("Timings report")
+                            && timingsText.contains("TPS: 20.00")
+                            && timingsText.contains("avg=50.00")
+                            && timingsText.contains("p50=50.00")
+                            && timingsText.contains("max=50.00")
+                            && timingsText.contains("samples=2"),
+                    timingsText);
+            clear(allowed);
+            dispatch(allowed, "/timings reset");
+            check("timings.reset acknowledged",
+                    allowed.last() != null && allowed.last().contains("Tick timing samples reset"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/timings report");
+            check("timings.empty after reset",
+                    allowed.last() != null && allowed.last().contains("No tick timing samples"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/timings explode");
+            check("timings.unknown action explicit",
+                    allowed.last() != null && allowed.last().contains("Unknown timings action"),
+                    String.valueOf(allowed.last()));
+
+            // /jfr：真实 JFR 录制 start/stop/dump/list + 文件魔数 FLR\0。
+            clear(allowed);
+            dispatch(allowed, "/jfr");
+            check("jfr.usage", allowed.last() != null && allowed.last().contains("Usage: /jfr"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/jfr start selftest selftest.jfr");
+            check("jfr.start acknowledged",
+                    allowed.last() != null && allowed.last().contains("Started JFR recording 'selftest'"),
+                    String.valueOf(allowed.last()));
+            try {
+                Thread.sleep(80L);
+            } catch (final InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            clear(allowed);
+            dispatch(allowed, "/jfr stop selftest");
+            final Path jfrFile = diagDir.resolve("debug").resolve("selftest.jfr");
+            final boolean jfrExists = Files.isRegularFile(jfrFile) && Files.size(jfrFile) > 0L;
+            final byte[] jfrHead = jfrExists ? Files.readAllBytes(jfrFile) : new byte[0];
+            final boolean jfrMagic = jfrHead.length >= 4
+                    && jfrHead[0] == 0x46 && jfrHead[1] == 0x4C && jfrHead[2] == 0x52
+                    && jfrHead[3] == 0x00;
+            check("jfr.stop writes real .jfr (FLR magic, non-empty)",
+                    jfrExists && jfrMagic && allowed.last() != null
+                            && allowed.last().contains("Stopped JFR recording 'selftest'")
+                            && allowed.last().contains("saved"),
+                    "path=" + jfrFile + " exists=" + jfrExists
+                            + " size=" + (jfrExists ? Files.size(jfrFile) : -1L)
+                            + " magic=" + jfrMagic + " reply=" + allowed.last());
+            clear(allowed);
+            dispatch(allowed, "/jfr stop selftest");
+            check("jfr.stop not running explicit",
+                    allowed.last() != null
+                            && allowed.last().contains("No JFR recording named 'selftest' is running"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/jfr start selftest2");
+            try {
+                Thread.sleep(60L);
+            } catch (final InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            clear(allowed);
+            dispatch(allowed, "/jfr dump selftest2 dumped.jfr");
+            final Path dumped = diagDir.resolve("debug").resolve("dumped.jfr");
+            final boolean dumpedOk = Files.isRegularFile(dumped) && Files.size(dumped) > 0L
+                    && allowed.last() != null
+                    && allowed.last().contains("Dumped JFR recording 'selftest2'");
+            check("jfr.dump writes real file while recording keeps running", dumpedOk,
+                    "path=" + dumped + " reply=" + allowed.last());
+            clear(allowed);
+            dispatch(allowed, "/jfr stop selftest2");
+            check("jfr.stop without file discards honestly",
+                    allowed.last() != null && allowed.last().contains("no file configured"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/jfr start selftest3 selftest3.jfr");
+            clear(allowed);
+            dispatch(allowed, "/jfr start selftest3");
+            check("jfr.start duplicate explicit",
+                    allowed.last() != null && allowed.last().contains("already running"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/jfr stop selftest3");
+            clear(allowed);
+            dispatch(allowed, "/jfr list");
+            check("jfr.list empty after stop",
+                    allowed.last() != null && allowed.last().contains("Active JFR recordings (0)"),
+                    String.valueOf(allowed.last()));
+
+            // /perf：会话 start/stop 写真实 .txt 报告 + .jfr；停止后再次 stop 明确报错。
+            clear(allowed);
+            dispatch(allowed, "/perf");
+            check("perf.usage", allowed.last() != null && allowed.last().contains("Usage: /perf"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/perf stop");
+            check("perf.stop not running explicit",
+                    allowed.last() != null && allowed.last().contains("No profiling session is running"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/perf start");
+            check("perf.start acknowledged",
+                    allowed.last() != null && allowed.last().contains("Profiling started"),
+                    String.valueOf(allowed.last()));
+            TickTimings.record(200L, 2_000_000_000L);
+            TickTimings.record(201L, 2_050_000_000L);
+            clear(allowed);
+            dispatch(allowed, "/perf stop");
+            final Path debugDir = diagDir.resolve("debug");
+            Path perfTxt = null;
+            Path perfJfr = null;
+            try (java.util.stream.Stream<Path> files = Files.list(debugDir)) {
+                for (final Path file : (Iterable<Path>) files::iterator) {
+                    final String name = file.getFileName().toString();
+                    if (name.startsWith("perf-") && name.endsWith(".txt")) {
+                        perfTxt = file;
+                    } else if (name.startsWith("perf-") && name.endsWith(".jfr")) {
+                        perfJfr = file;
+                    }
+                }
+            }
+            final String perfReport = perfTxt != null ? Files.readString(perfTxt) : "";
+            final boolean perfJfrOk = perfJfr != null && Files.size(perfJfr) > 0L;
+            check("perf.stop writes real .txt report + .jfr (TPS 20.00 from samples)",
+                    perfTxt != null && perfJfrOk && perfReport.contains("AstriumCore perf report")
+                            && perfReport.contains("TPS 20.00") && perfReport.contains("avg=50.00")
+                            && allowed.last() != null
+                            && allowed.last().contains("Profiling stopped")
+                            && allowed.last().contains("perf-"),
+                    "txt=" + perfTxt + " jfr=" + perfJfr + " reply=" + allowed.last()
+                            + " report=" + perfReport.replace('\n', '/'));
+            clear(allowed);
+            dispatch(allowed, "/perf stop");
+            check("perf.stop second call explicit",
+                    allowed.last() != null && allowed.last().contains("No profiling session is running"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/perf status");
+            check("perf.status idle", allowed.last() != null
+                    && allowed.last().contains("Profiling is not running"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/perf start");
+            clear(allowed);
+            dispatch(allowed, "/perf start");
+            check("perf.start duplicate explicit",
+                    allowed.last() != null && allowed.last().contains("Profiling is already running"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/perf status");
+            check("perf.status running", allowed.last() != null
+                    && allowed.last().contains("Profiling is running"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/perf stop");
+          } catch (final java.io.IOException ioEx) {
+            check("diag.io-exception", false, String.valueOf(ioEx));
+          }
+        } finally {
+            if (oldDebugDir == null) {
+                System.clearProperty("mcchajian.debug.dir");
+            } else {
+                System.setProperty("mcchajian.debug.dir", oldDebugDir);
+            }
+            // 清理临时目录（含 JFR 文件）。
+            try (java.util.stream.Stream<Path> walk = Files.walk(diagDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (final java.io.IOException ignored) {
+                        // 测试清理尽力而为。
+                    }
+                });
+            } catch (final java.io.IOException ignored) {
+                // 同上。
+            }
         }
 
         // ---------------- 14 /say（真实广播路径：无在线玩家时控制台记录） ----------------
