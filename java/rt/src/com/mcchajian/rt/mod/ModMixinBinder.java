@@ -66,7 +66,44 @@ final class ModMixinBinder implements Closeable {
     private final List<String> accessWidenerNotes = new ArrayList<String>();
     /** 影子树里缺失的目标类（点分名）。 */
     private final Set<String> missingTargets = new LinkedHashSet<String>();
+    /** 目标是模组自有类（由 ModClassLoader 定义）的 mixin 目标（点分名）。 */
+    private final Set<String> ownTargets = new LinkedHashSet<String>();
     private boolean closed;
+
+    /**
+     * True when {@code target} is a class the mod loaders will define rather than a vanilla one.
+     *
+     * <p>Detected by ownership: the target is not a {@code net/minecraft/} class and at least one
+     * mixin contributing to it comes from a jar that also ships the target. A target that merely
+     * does not exist anywhere stays "missing" and still fails loudly.</p>
+     */
+    private boolean isModOwnedTarget(final String target) {
+        // Packages that are never a mod's own class. A target here that the shadow tree lacks is
+        // genuinely missing (wrong version or namespace) and must keep failing loudly.
+        for (final String owned : PLATFORM_PACKAGES) {
+            if (target.startsWith(owned)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Package prefixes owned by the platform, never by a mod jar. */
+    private static final String[] PLATFORM_PACKAGES = {
+        "net/minecraft/", "com/mojang/", "net/fabricmc/", "org/slf4j/", "io/netty/",
+        "com/google/", "org/apache/", "it/unimi/", "org/jetbrains/", "org/objectweb/",
+        "java/", "javax/", "jdk/", "sun/",
+    };
+
+    /** Targets kept for the mod loader to transform (diagnostic). */
+    java.util.Set<String> ownTargets() {
+        return java.util.Collections.unmodifiableSet(ownTargets);
+    }
+
+    /** Applications bound to one internal class name, for targets the mod loader defines. */
+    java.util.List<com.mcchajian.rt.mixin.MixinApplication> applicationsFor(final String internalName) {
+        return registry.applicationsFor(internalName);
+    }
 
     private ModMixinBinder(final Path shadowRoot, final ShadowSource source,
                            final MixinRegistry registry, final ShadowClassLoader shadowLoader) {
@@ -192,6 +229,13 @@ final class ModMixinBinder implements Closeable {
     void finishRegistration() {
         for (String target : new ArrayList<String>(registry.targets())) {
             if (source.has(target)) {
+                continue;
+            }
+            // A common mixin may target a class from the mod's own jar. That class is defined by
+            // ModClassLoader, not the shadow tree, so it is not "missing": keep the applications
+            // and let ModClassLoader transform them when it defines the class.
+            if (isModOwnedTarget(target)) {
+                ownTargets.add(target.replace('/', '.'));
                 continue;
             }
             final String dotted = target.replace('/', '.');

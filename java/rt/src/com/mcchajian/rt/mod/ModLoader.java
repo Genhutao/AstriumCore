@@ -929,7 +929,7 @@ public final class ModLoader {
         final ClassLoader parent = API_LOADERS.containsKey(ns) ? API_LOADERS.get(ns)
                 : binder != null ? binder.shadowLoader() : ModLoader.class.getClassLoader();
         final ModClassLoader loader = new ModClassLoader(urls.toArray(URL[]::new), parent,
-                "shared-" + ns.suffix());
+                "shared-" + ns.suffix(), binder);
         shared.put(ns, loader);
         System.out.println(PREFIX + "classloader ns=" + ns.suffix() + " jars=" + urls.size()
                 + " parent=" + parent.getClass().getSimpleName());

@@ -27,10 +27,17 @@ final class ModClassLoader extends URLClassLoader {
     }
 
     private final String modId;
+    private final ModMixinBinder mixinBinder;
 
     ModClassLoader(final URL[] urls, final ClassLoader parent, final String modId) {
+        this(urls, parent, modId, null);
+    }
+
+    ModClassLoader(final URL[] urls, final ClassLoader parent, final String modId,
+                   final ModMixinBinder mixinBinder) {
         super(urls, parent);
         this.modId = modId;
+        this.mixinBinder = mixinBinder;
     }
 
     String modId() {
@@ -68,6 +75,47 @@ final class ModClassLoader extends URLClassLoader {
         return super.loadClass(name, resolve);
     }
 
+    /**
+     * Transforms a class in this jar when a mod mixin targets it.
+     *
+     * <p>Real Mixin allows a mixin to target a class from the same jar. The binder resolves
+     * targets against the shadow tree only, so such a mixin used to be dropped with
+     * "target class ... not present in shadow tree" and the mod then failed on the untouched
+     * vanilla-behaving body (GlitchCore's PacketHandler.register throws
+     * UnsupportedOperationException). This class loader defines those targets, so the
+     * transformation belongs here.</p>
+     *
+     * <p>Returns the bytes unchanged when no mixin targets the class, and also when the
+     * transform fails: a broken mixin must not make an otherwise loadable mod class
+     * unloadable, and the failure is recorded instead of being silent.</p>
+     */
+    private byte[] applyOwnMixins(final String internalName, final byte[] bytes) {
+        if (mixinBinder == null) {
+            return bytes;
+        }
+        final java.util.List<com.mcchajian.rt.mixin.MixinApplication> applications =
+                mixinBinder.applicationsFor(internalName);
+        if (applications.isEmpty()) {
+            return bytes;
+        }
+        try {
+            // transformOwnTarget also adds interface edges: target and interfaces are both
+            // defined by this loader, so the JVM loader constraint that blocks the shadow-tree
+            // case does not apply here.
+            // Pass this loader, not the parent: the interfaces a mod mixin declares live in the
+            // mod's own jar, which only this loader can see.
+            final byte[] transformed = com.mcchajian.rt.mixin.MixinTransformer.transformOwnTarget(
+                    bytes, applications, this);
+            com.mcchajian.rt.mixin.AccessorSupport.recordSkip("mixin own-target " + internalName
+                    + ": applied " + applications.size() + " mixin(s)");
+            return transformed;
+        } catch (final Throwable failure) {
+            com.mcchajian.rt.mixin.AccessorSupport.recordSkip("mixin own-target " + internalName
+                    + ": transform failed: " + failure);
+            return bytes;
+        }
+    }
+
     @Override
     protected Class<?> findClass(final String name) throws ClassNotFoundException {
         // 自己读字节（而不是 super.findClass）以便在 defineClass 之前做影子字段访问改写：
@@ -83,7 +131,10 @@ final class ModClassLoader extends URLClassLoader {
                 // MixinAccessor.x()）重定向到目标影子类。未注册/已跳过时原样返回。
                 final byte[] accessor = com.mcchajian.rt.mixin.AccessorSupport.rewriteClassBytes(
                         bytes, name.replace('.', '/'));
-                final byte[] rewritten = ShadowFieldAccessRewriter.rewrite(accessor, getParent());
+                byte[] rewritten = ShadowFieldAccessRewriter.rewrite(accessor, getParent());
+                // A common mixin may target a class in the mod's own jar. Those targets are
+                // defined here rather than by the shadow loader, so apply them here.
+                rewritten = applyOwnMixins(name.replace('.', '/'), rewritten);
                 return defineClass(name, rewritten, 0, rewritten.length);
             } catch (java.io.IOException e) {
                 throw new ClassNotFoundException(name, e);

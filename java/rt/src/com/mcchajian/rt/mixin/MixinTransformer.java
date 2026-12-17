@@ -85,6 +85,11 @@ public final class MixinTransformer {
      */
     public static byte[] transform(byte[] classBytes, List<MixinApplication> applications,
                                    ClassLoader typeResolver) {
+        return transform(classBytes, applications, typeResolver, INTERFACE_MIXINS_ENABLED);
+    }
+
+    private static byte[] transform(byte[] classBytes, List<MixinApplication> applications,
+                                    ClassLoader typeResolver, boolean interfaceEdges) {
         if (applications == null || applications.isEmpty()) {
             return classBytes;
         }
@@ -126,7 +131,7 @@ public final class MixinTransformer {
                 // Real Mixin adds the interfaces a mixin implements to the target. Only the
                 // interface methods (and the fields/helpers they reference) are transplanted;
                 // see InterfaceMixinWeaver for why a whole-mixin copy is refused.
-                if (INTERFACE_MIXINS_ENABLED && !application.info().interfaces().isEmpty()) {
+                if (interfaceEdges && !application.info().interfaces().isEmpty()) {
                     InterfaceMixinWeaver.Outcome outcome = InterfaceMixinWeaver.apply(
                             classNode, application.inlineSource, application.info(), typeResolver);
                     if (outcome.changed()) {
@@ -180,12 +185,15 @@ public final class MixinTransformer {
             }
             if (!application.info().uniqueFields().isEmpty()
                     || !application.info().uniqueMethods().isEmpty()) {
-                recordTolerantSkip(application, classNode, "overwrite skipped",
-                        new MixinException("@Overwrite body references @Unique members "
-                                + "(" + application.info().uniqueFields().size() + " field(s), "
-                                + application.info().uniqueMethods().size() + " method(s)) which "
-                                + "cannot be merged into the target class without its private types"));
-                continue;
+                try {
+                    mergeUniqueMembers(application, classNode, typeResolver);
+                } catch (MixinException e) {
+                    if (!application.info().tolerant()) {
+                        throw e;
+                    }
+                    recordTolerantSkip(application, classNode, "overwrite skipped", e);
+                    continue;
+                }
             }
             try {
                 applyOverwrites(application, classNode, typeResolver);
@@ -228,6 +236,415 @@ public final class MixinTransformer {
                 + ": " + e.getMessage());
     }
 
+    /** Repoints own-class field/method references from the mixin to the target class. */
+    private static void retargetOwnClassReferences(org.objectweb.asm.tree.InsnList instructions,
+                                                   String from, String to) {
+        retargetOwnClassReferences(instructions, from, to, null, null);
+    }
+
+    /**
+     * As above, and additionally rewrites calls to inherited interface default methods.
+     *
+     * @param interfaces interfaces the target now implements; a call to a method the mixin does
+     *                   not declare becomes {@code invokeinterface} on the interface that does
+     */
+    private static void retargetOwnClassReferences(org.objectweb.asm.tree.InsnList instructions,
+                                                   String from, String to,
+                                                   java.util.List<String> interfaces,
+                                                   ClassLoader resolver) {
+        for (org.objectweb.asm.tree.AbstractInsnNode insn : instructions) {
+            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field) {
+                if (field.owner.equals(from)) {
+                    field.owner = to;
+                }
+            } else if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call) {
+                if (!call.owner.equals(from)
+                        || call.getOpcode() == org.objectweb.asm.Opcodes.INVOKEINTERFACE) {
+                    continue;
+                }
+                String declaring = declaringInterface(interfaces, call.name, call.desc, resolver);
+                if (declaring != null) {
+                    // A default/abstract method of an interface the target implements: the class
+                    // itself declares nothing, so the call must go through the interface.
+                    call.setOpcode(org.objectweb.asm.Opcodes.INVOKEINTERFACE);
+                    call.itf = true;
+                    call.owner = declaring;
+                } else {
+                    call.owner = to;
+                }
+            }
+        }
+    }
+
+    /**
+     * The interface among {@code interfaces} declaring the method, or null.
+     *
+     * <p>Reads the interface's class file through {@code resolver} instead of loading it: the
+     * target is being defined right now, and forcing a dependent interface to load during that
+     * definition is both fragile and unnecessary. Bytecode inspection also sees default methods
+     * that {@code getMethods()} would only expose after initialisation.</p>
+     */
+    private static String declaringInterface(java.util.List<String> interfaces,
+                                             String name, String desc, ClassLoader resolver) {
+        if (interfaces == null) {
+            return null;
+        }
+        final ClassLoader loader = resolver == null
+                ? MixinTransformer.class.getClassLoader() : resolver;
+        for (String iface : interfaces) {
+            java.io.InputStream opened = loader.getResourceAsStream(iface + ".class");
+            if (opened == null && loader instanceof java.net.URLClassLoader urlLoader) {
+                // The interface may live in a jar the parent chain does not expose; look through
+                // this loader's own URLs.
+                for (java.net.URL url : urlLoader.getURLs()) {
+                    try {
+                        java.net.URL own = new java.net.URL(url, iface + ".class");
+                        try (java.io.InputStream probe = own.openStream()) {
+                            opened = probe.readAllBytes().length == 0 ? null : own.openStream();
+                        }
+                        if (opened != null) {
+                            break;
+                        }
+                    } catch (java.io.IOException ignored) {
+                        // Not in this jar; keep looking.
+                    }
+                }
+            }
+            if (opened == null) {
+                continue;
+            }
+            final java.io.InputStream in = opened;
+            try (java.io.InputStream stream = in) {
+                org.objectweb.asm.ClassReader reader = new org.objectweb.asm.ClassReader(
+                        stream.readAllBytes());
+                String[] found = new String[1];
+                reader.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                    @Override
+                    public org.objectweb.asm.MethodVisitor visitMethod(
+                            int access, String methodName, String descriptor, String signature,
+                            String[] exceptions) {
+                        if (found[0] == null && methodName.equals(name) && descriptor.equals(desc)) {
+                            found[0] = iface;
+                        }
+                        return null;
+                    }
+                }, org.objectweb.asm.ClassReader.SKIP_CODE | org.objectweb.asm.ClassReader.SKIP_FRAMES);
+                if (found[0] != null) {
+                    return found[0];
+                }
+            } catch (java.io.IOException | RuntimeException ignored) {
+                // Unreadable interface: leave the call as a class call rather than guess.
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Merges the {@code @Unique} members an {@code @Overwrite} body needs.
+     *
+     * <p>Scope is the whole point: only members the overwrite body references are copied, plus
+     * whatever those transitively reference. Copying a whole mixin regressed the pack
+     * (initialized 87 -> 74) because @Inject handlers and their private state machine came along;
+     * copying nothing leaves the overwrite calling methods the target does not have. The
+     * overwrite bodies here need two methods and one field out of sixteen members.</p>
+     */
+    private static void mergeUniqueMembers(MixinApplication application, ClassNode classNode,
+                                           ClassLoader resolver) {
+        ClassNode mixin = new ClassNode();
+        new ClassReader(application.inlineSource).accept(mixin,
+                ClassReader.SKIP_FRAMES);
+        java.util.Set<String> uniqueFields = new java.util.LinkedHashSet<>();
+        for (MixinInfo.UniqueMember unique : application.info().uniqueFields()) {
+            uniqueFields.add(unique.name + ":" + unique.descriptor);
+        }
+        java.util.Set<String> uniqueMethods = new java.util.LinkedHashSet<>();
+        for (MixinInfo.UniqueMember unique : application.info().uniqueMethods()) {
+            uniqueMethods.add(unique.name + unique.descriptor);
+        }
+
+        // Seeds: everything the overwrite bodies reference on the mixin itself.
+        java.util.Set<String> fields = new java.util.LinkedHashSet<>();
+        java.util.Set<String> methods = new java.util.LinkedHashSet<>();
+        java.util.ArrayDeque<String> pendingMethods = new java.util.ArrayDeque<>();
+        for (MixinInfo.OverwriteSpec spec : application.info().overwrites()) {
+            MethodNode body = findMethodIn(mixin, spec.methodName, spec.methodDescriptor);
+            if (body == null) {
+                continue;
+            }
+            collectOwnReferences(body, mixin.name, fields, pendingMethods);
+        }
+        while (!pendingMethods.isEmpty()) {
+            String sig = pendingMethods.removeFirst();
+            if (!methods.add(sig)) {
+                continue;
+            }
+            int colon = sig.indexOf('(');
+            MethodNode body = findMethodIn(mixin, sig.substring(0, colon), sig.substring(colon));
+            if (body == null) {
+                // Not declared by the mixin: the call resolves through a supertype (an interface
+                // default method, or the target's own member). Nothing to copy.
+                continue;
+            }
+            collectOwnReferences(body, mixin.name, fields, pendingMethods);
+        }
+
+        // Every referenced member must be declared @Unique; anything else belongs to the target.
+        java.util.List<FieldNode> fieldNodes = new java.util.ArrayList<>();
+        for (String fieldSig : fields) {
+            if (!uniqueFields.contains(fieldSig)) {
+                continue;  // a field the target already has; retargeting makes it resolve
+            }
+            int colon = fieldSig.indexOf(':');
+            FieldNode source = findFieldIn(mixin, fieldSig.substring(0, colon),
+                    fieldSig.substring(colon + 1));
+            if (source == null) {
+                throw new MixinException("@Unique field " + fieldSig + " is declared but absent "
+                        + "from the mixin class file");
+            }
+            // A mixin may declare a field the target already has (it is then just a typed view of
+            // the target's field, which is what @Shadow means). Reuse it instead of refusing.
+            boolean present = false;
+            for (FieldNode existing : classNode.fields) {
+                if (existing.name.equals(source.name) && existing.desc.equals(source.desc)) {
+                    present = true;
+                    break;
+                }
+                if (existing.name.equals(source.name)) {
+                    throw new MixinException("@Unique field " + source.name
+                            + " collides with a differently-typed field on the target");
+                }
+            }
+            if (present) {
+                // The field exists on the target already, but the mixin constructor may still be
+                // the only place that initialises it. Record it so the initialiser is merged.
+                fieldNodes.add(source);
+                continue;
+            }
+            requireResolvableFieldType(source.desc, resolver, source.name);
+            fieldNodes.add(source);
+        }
+        java.util.List<MethodNode> methodNodes = new java.util.ArrayList<>();
+        for (String sig : methods) {
+            int colon = sig.indexOf('(');
+            String name = sig.substring(0, colon);
+            String desc = sig.substring(colon);
+            MethodNode source = findMethodIn(mixin, name, desc);
+            // A @Shadow method is the target's own member and already exists there; anything else
+            // declared by the mixin (with or without @Unique) is the mixin's to contribute.
+            if (isShadowMethod(application, name, desc)) {
+                continue;
+            }
+            for (MethodNode existing : classNode.methods) {
+                if (existing.name.equals(name) && existing.desc.equals(desc)) {
+                    // Already present on the target: the retargeted call resolves to it.
+                    source = null;
+                    break;
+                }
+            }
+            if (source != null) {
+                methodNodes.add(source);
+            }
+        }
+
+        for (FieldNode field : fieldNodes) {
+            classNode.fields.add(field);
+        }
+        for (MethodNode method : methodNodes) {
+            retargetOwnClassReferences(method.instructions, mixin.name, classNode.name);
+            classNode.methods.add(method);
+        }
+        if (!fieldNodes.isEmpty()) {
+            mergeConstructorInitialisers(mixin, classNode, fieldNodes);
+        }
+    }
+
+    /**
+     * Appends the mixin constructor's field stores to each target constructor.
+     *
+     * <p>Java instance initialisers run in the constructor, so a mixin that initialises a
+     * contributed field there has that code merged into the target constructor by real Mixin.
+     * Without it the field stays null even though it exists. Only stores into the contributed
+     * fields are taken, and the mixin's own super() call is never copied.</p>
+     */
+    private static void mergeConstructorInitialisers(ClassNode mixin, ClassNode target,
+                                                     java.util.List<FieldNode> contributed) {
+        java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        for (FieldNode field : contributed) {
+            names.add(field.name);
+        }
+        // Take the mixin's <init> instructions that store a contributed field.
+        org.objectweb.asm.tree.InsnList initialisers = new org.objectweb.asm.tree.InsnList();
+        for (MethodNode method : mixin.methods) {
+            if (!"<init>".equals(method.name)) {
+                continue;
+            }
+            boolean afterSuper = false;
+            for (org.objectweb.asm.tree.AbstractInsnNode insn : method.instructions) {
+                if (!afterSuper) {
+                    if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+                            && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL
+                            && "<init>".equals(call.name)) {
+                        afterSuper = true;
+                    }
+                    continue;
+                }
+                if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field
+                        && field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD
+                        && names.contains(field.name)) {
+                    // Copy the store and the value-producing expression that precedes it: walk
+                    // back to the start of this basic expression by re-scanning from the last
+                    // statement boundary. A simple, sufficient rule here: take the whole tail
+                    // from the first contributed store to the RETURN.
+                    break;
+                }
+            }
+            // Simpler and safe for the observed shape: copy the post-super tail wholesale when it
+            // ends in RETURN and only touches contributed fields or locals it creates itself.
+            if (afterSuper) {
+                org.objectweb.asm.tree.InsnList tail = new org.objectweb.asm.tree.InsnList();
+                boolean started = false;
+                for (org.objectweb.asm.tree.AbstractInsnNode insn : method.instructions) {
+                    if (!started) {
+                        if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+                                && call.getOpcode() == org.objectweb.asm.Opcodes.INVOKESPECIAL
+                                && "<init>".equals(call.name)) {
+                            started = true;
+                        }
+                        continue;
+                    }
+                    if (insn.getOpcode() == org.objectweb.asm.Opcodes.RETURN) {
+                        break;
+                    }
+                    tail.add(insn);
+                }
+                if (tail.size() > 0 && touchesOnlyContributed(tail, names)) {
+                    initialisers.add(tail);
+                }
+            }
+            break;
+        }
+        if (initialisers.size() == 0) {
+            return;
+        }
+        for (MethodNode constructor : target.methods) {
+            if (!"<init>".equals(constructor.name)) {
+                continue;
+            }
+            for (org.objectweb.asm.tree.AbstractInsnNode insn : constructor.instructions) {
+                if (insn.getOpcode() == org.objectweb.asm.Opcodes.RETURN) {
+                    constructor.instructions.insertBefore(insn,
+                            cloneInstructions(initialisers, target.name));
+                }
+            }
+        }
+    }
+
+    /** True when the instructions only store into contributed fields. */
+    private static boolean touchesOnlyContributed(org.objectweb.asm.tree.InsnList insns,
+                                                  java.util.Set<String> names) {
+        for (org.objectweb.asm.tree.AbstractInsnNode insn : insns) {
+            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field) {
+                if (field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD && !names.contains(field.name)) {
+                    return false;
+                }
+                if (field.getOpcode() == org.objectweb.asm.Opcodes.GETFIELD && !names.contains(field.name)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** Deep-copies instructions so the same initialiser can be inserted into several constructors. */
+    private static org.objectweb.asm.tree.InsnList cloneInstructions(
+            org.objectweb.asm.tree.InsnList source, String targetName) {
+        org.objectweb.asm.tree.InsnList copy = new org.objectweb.asm.tree.InsnList();
+        java.util.IdentityHashMap<org.objectweb.asm.tree.LabelNode,
+                org.objectweb.asm.tree.LabelNode> labels = new java.util.IdentityHashMap<>();
+        for (org.objectweb.asm.tree.AbstractInsnNode insn : source) {
+            org.objectweb.asm.tree.AbstractInsnNode clone = insn.clone(labels);
+            if (clone instanceof org.objectweb.asm.tree.FieldInsnNode field) {
+                field.owner = targetName;
+            }
+            copy.add(clone);
+        }
+        return copy;
+    }
+
+    /** True when the mixin declares this method as a @Shadow (i.e. it belongs to the target). */
+    private static boolean isShadowMethod(MixinApplication application, String name, String desc) {
+        for (MixinInfo.ShadowMember shadow : application.info().shadows()) {
+            if (shadow.isField()) {
+                continue;
+            }
+            if (shadow.name().equals(name) && shadow.desc().equals(desc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static MethodNode findMethodIn(ClassNode node, String name, String desc) {
+        for (MethodNode method : node.methods) {
+            if (method.name.equals(name) && method.desc.equals(desc)) {
+                return method;
+            }
+        }
+        return null;
+    }
+
+    private static FieldNode findFieldIn(ClassNode node, String name, String desc) {
+        for (FieldNode field : node.fields) {
+            if (field.name.equals(name) && field.desc.equals(desc)) {
+                return field;
+            }
+        }
+        return null;
+    }
+
+    /** Collects own-class field references and method calls made by a method body. */
+    private static void collectOwnReferences(MethodNode body, String owner,
+                                             java.util.Set<String> fields,
+                                             java.util.ArrayDeque<String> methods) {
+        for (org.objectweb.asm.tree.AbstractInsnNode insn : body.instructions) {
+            if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field) {
+                if (field.owner.equals(owner)) {
+                    fields.add(field.name + ":" + field.desc);
+                }
+            } else if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call) {
+                if (call.owner.equals(owner) && call.getOpcode() != org.objectweb.asm.Opcodes.INVOKEINTERFACE) {
+                    methods.add(call.name + call.desc);
+                }
+            }
+        }
+    }
+
+    /** Refuses a field whose type the target's loader cannot see. */
+    private static void requireResolvableFieldType(String descriptor, ClassLoader resolver,
+                                                   String fieldName) {
+        org.objectweb.asm.Type type = org.objectweb.asm.Type.getType(descriptor);
+        java.util.ArrayDeque<org.objectweb.asm.Type> pending = new java.util.ArrayDeque<>();
+        pending.add(type);
+        while (!pending.isEmpty()) {
+            org.objectweb.asm.Type current = pending.removeFirst();
+            if (current.getSort() == org.objectweb.asm.Type.ARRAY) {
+                pending.add(current.getElementType());
+                continue;
+            }
+            if (current.getSort() != org.objectweb.asm.Type.OBJECT) {
+                continue;
+            }
+            String name = current.getClassName();
+            try {
+                Class.forName(name, false, resolver == null
+                        ? MixinTransformer.class.getClassLoader() : resolver);
+            } catch (ClassNotFoundException | LinkageError e) {
+                throw new MixinException("@Unique field " + fieldName + " has type " + name
+                        + " which the target class loader cannot resolve (" + e + ")");
+            }
+        }
+    }
+
     /** Records a successful interface-edge transplant so the log shows exactly what was added. */
     /**
      * Interface edges are disabled by default. Adding them makes the target implement an
@@ -240,6 +657,20 @@ public final class MixinTransformer {
      * transplant logic stays tested and can be revisited with a loader design.
      */
     private static final boolean INTERFACE_MIXINS_ENABLED = false;
+
+    /**
+     * Same transplant, but for a target the mod loader defines.
+     *
+     * <p>Safe where {@link #INTERFACE_MIXINS_ENABLED} is not: the target and its interfaces are
+     * defined by the same class loader, so the JVM's one-loader-per-interface rule is satisfied
+     * and there is no {@code loader constraint violation in interface itable initialization}.
+     * </p>
+     */
+    public static byte[] transformOwnTarget(byte[] classBytes,
+                                            List<MixinApplication> applications,
+                                            ClassLoader typeResolver) {
+        return transform(classBytes, applications, typeResolver, true);
+    }
 
     private static void recordInterfaceMixin(MixinApplication application, ClassNode classNode,
                                              InterfaceMixinWeaver.Outcome outcome) {
@@ -285,6 +716,11 @@ public final class MixinTransformer {
                         + " does not exist (require=1 for @Overwrite)");
             }
             for (MethodNode target : matches) {
+                // The body came from the mixin, so its own-class field/method references still
+                // name the mixin as owner. Point them at the target; the @Unique fields the body
+                // reads were merged onto the target above.
+                retargetOwnClassReferences(source.instructions, mixinNode.name, classNode.name,
+                        application.info().interfaces(), typeResolver);
                 // Keep the target's access flags and annotations; only the body is replaced.
                 target.instructions = source.instructions;
                 target.tryCatchBlocks = source.tryCatchBlocks;
