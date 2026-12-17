@@ -96,6 +96,11 @@ public final class CommandFunctions {
     private static boolean loadTagsRun;
     private static List<String> loadTagFunctions = List.of();
     private static List<String> tickTagFunctions = List.of();
+    /** 运行期禁用的世界数据包目录名（/datapack disable；仅本进程，不写 level.dat）。 */
+    private static final java.util.Set<String> DISABLED_PACKS =
+            new java.util.LinkedHashSet<String>();
+    /** 启用顺序（/datapack enable first/last/before/after）；未列出的启用包按目录名排序。 */
+    private static final List<String> PACK_ORDER = new ArrayList<String>();
 
     private CommandFunctions() {
     }
@@ -144,7 +149,14 @@ public final class CommandFunctions {
         return id;
     }
 
-    private static List<Path> datapackDirs() {
+    /** 数据包目录名（单个包 override 用目录名；否则子目录名）。 */
+    private static String packName(final Path dir) {
+        final Path fileName = dir.getFileName();
+        return fileName == null ? dir.toString() : fileName.toString();
+    }
+
+    /** 世界数据包全部目录（含被禁用的），按目录名排序；不存在的根返回空。 */
+    private static List<Path> allPackDirs() {
         final List<Path> out = new ArrayList<Path>();
         final Path root = datapacksRoot();
         if (root == null || !Files.isDirectory(root)) {
@@ -163,6 +175,40 @@ public final class CommandFunctions {
             }
         } catch (IOException ignored) {
             // 目录不可读：按无数据包处理（/function 会报 Unknown function）。
+        }
+        out.sort(java.util.Comparator.comparing(CommandFunctions::packName));
+        return out;
+    }
+
+    /**
+     * 参与函数/标签查找的世界数据包目录：跳过 /datapack disable 的包，按 PACK_ORDER 优先、
+     * 其余按目录名排序（同 id 资源先命中者生效）。
+     */
+    private static List<Path> datapackDirs() {
+        final List<Path> out = new ArrayList<Path>();
+        final List<Path> packs = allPackDirs();
+        final List<Path> ordered = new ArrayList<Path>();
+        for (final String name : PACK_ORDER) {
+            if (DISABLED_PACKS.contains(name)) {
+                continue;
+            }
+            for (final Path pack : packs) {
+                if (packName(pack).equals(name)) {
+                    ordered.add(pack);
+                    break;
+                }
+            }
+        }
+        for (final Path pack : packs) {
+            final String name = packName(pack);
+            if (!DISABLED_PACKS.contains(name) && !PACK_ORDER.contains(name)) {
+                ordered.add(pack);
+            }
+        }
+        for (final Path pack : ordered) {
+            if (!DISABLED_PACKS.contains(packName(pack))) {
+                out.add(pack);
+            }
         }
         return out;
     }
@@ -515,6 +561,160 @@ public final class CommandFunctions {
     }
 
     // ==================================================================
+    //  数据包运行期管理（/datapack）：真实影响函数/标签查找
+    // ==================================================================
+
+    /** 一个世界数据包的运行期视图。 */
+    public static final class DatapackEntry {
+        /** 数据包目录名（/datapack enable|disable 使用的名字）。 */
+        public final String name;
+        /** 当前是否启用。 */
+        public final boolean enabled;
+        /** pack.mcmeta 的 description（字符串或 {"text":...}；缺失时如实标注）。 */
+        public final String description;
+
+        DatapackEntry(final String name, final boolean enabled, final String description) {
+            this.name = name;
+            this.enabled = enabled;
+            this.description = description;
+        }
+    }
+
+    private static String readPackDescription(final Path pack) {
+        final Path meta = pack.resolve("pack.mcmeta");
+        if (!Files.isRegularFile(meta)) {
+            return "(no pack.mcmeta)";
+        }
+        try {
+            final String raw = Files.readString(meta, StandardCharsets.UTF_8);
+            final java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(
+                    "\"description\"\\s*:\\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\""
+                            + "|\\{[^}]*\"text\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\")")
+                    .matcher(raw);
+            if (matcher.find()) {
+                final String text = matcher.group(1) != null ? matcher.group(1) : matcher.group(2);
+                if (text != null && !text.isEmpty()) {
+                    return text;
+                }
+            }
+            return "(description is not a plain string)";
+        } catch (IOException ignored) {
+            return "(pack.mcmeta unreadable)";
+        }
+    }
+
+    /** 所有世界数据包（含禁用的），按目录名排序。 */
+    public static synchronized List<DatapackEntry> datapackEntries() {
+        final List<DatapackEntry> out = new ArrayList<DatapackEntry>();
+        for (final Path pack : allPackDirs()) {
+            final String name = packName(pack);
+            out.add(new DatapackEntry(name, !DISABLED_PACKS.contains(name),
+                    readPackDescription(pack)));
+        }
+        return out;
+    }
+
+    private static String findDatapackName(final String raw) {
+        if (raw == null) {
+            return null;
+        }
+        final String want = raw.trim();
+        if (want.isEmpty()) {
+            return null;
+        }
+        for (final DatapackEntry entry : datapackEntries()) {
+            if (entry.name.equals(want) || entry.name.equalsIgnoreCase(want)) {
+                return entry.name;
+            }
+        }
+        return null;
+    }
+
+    /** 把当前所有启用包按实际顺序固化进 PACK_ORDER（用于 before/after 定位与保序禁用）。 */
+    private static void materializePackOrder() {
+        for (final Path pack : allPackDirs()) {
+            final String name = packName(pack);
+            if (!DISABLED_PACKS.contains(name) && !PACK_ORDER.contains(name)) {
+                PACK_ORDER.add(name);
+            }
+        }
+    }
+
+    private static void invalidateTagCache() {
+        tagsInitialized = false;
+        loadTagsRun = false;
+        loadTagFunctions = List.of();
+        tickTagFunctions = List.of();
+    }
+
+    /**
+     * 启用世界数据包并刷新函数/标签查找。
+     *
+     * @param rawName  目录名（大小写不敏感匹配）
+     * @param position 空 → last；first / last / before:&lt;name&gt; / after:&lt;name&gt;
+     * @return ok / already_enabled / unknown / unknown_anchor / disabled_anchor / invalid_position
+     */
+    public static synchronized String enableDatapack(final String rawName, final String position) {
+        final String name = findDatapackName(rawName);
+        if (name == null) {
+            return "unknown";
+        }
+        if (!DISABLED_PACKS.contains(name)) {
+            return "already_enabled";
+        }
+        final String pos = (position == null || position.isEmpty()) ? "last" : position;
+        String anchor = null;
+        if (pos.startsWith("before:") || pos.startsWith("after:")) {
+            final String rawAnchor = pos.substring(pos.indexOf(':') + 1);
+            anchor = findDatapackName(rawAnchor);
+            if (anchor == null) {
+                return "unknown_anchor";
+            }
+            if (DISABLED_PACKS.contains(anchor)) {
+                return "disabled_anchor";
+            }
+        } else if (!pos.equals("first") && !pos.equals("last")) {
+            return "invalid_position";
+        }
+        materializePackOrder();
+        DISABLED_PACKS.remove(name);
+        PACK_ORDER.remove(name);
+        if (pos.equals("first")) {
+            PACK_ORDER.add(0, name);
+        } else if (pos.equals("last")) {
+            PACK_ORDER.add(name);
+        } else {
+            int index = PACK_ORDER.indexOf(anchor);
+            if (index < 0) {
+                index = PACK_ORDER.size();
+            }
+            PACK_ORDER.add(pos.startsWith("before:") ? index : index + 1, name);
+        }
+        invalidateTagCache();
+        return "ok";
+    }
+
+    /**
+     * 禁用一个世界数据包并刷新函数/标签查找。
+     *
+     * @return ok / already_disabled / unknown
+     */
+    public static synchronized String disableDatapack(final String rawName) {
+        final String name = findDatapackName(rawName);
+        if (name == null) {
+            return "unknown";
+        }
+        if (DISABLED_PACKS.contains(name)) {
+            return "already_disabled";
+        }
+        materializePackOrder();
+        PACK_ORDER.remove(name);
+        DISABLED_PACKS.add(name);
+        invalidateTagCache();
+        return "ok";
+    }
+
+    // ==================================================================
     //  Tab 补全
     // ==================================================================
 
@@ -591,6 +791,8 @@ public final class CommandFunctions {
         lastTick = 0L;
         totalDispatches = 0;
         totalNestedCalls = 0;
+        DISABLED_PACKS.clear();
+        PACK_ORDER.clear();
     }
 
     /** 关闭路径：清空调度与标签缓存，避免持有命令/世界状态。 */

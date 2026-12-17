@@ -677,6 +677,9 @@ def write_probe_function_pack(world: Path) -> None:
     put('r19probe/function/on_tick.mcfunction', 'setblock 1 100 0 gold_block\n')
     put('minecraft/tags/function/load.json', '{"values":["r19probe:on_load"]}\n')
     put('minecraft/tags/function/tick.json', '{"values":["r19probe:on_tick"]}\n')
+    (world / 'datapacks' / 'r19probe' / 'pack.mcmeta').write_text(
+        '{"pack":{"pack_format":71,"description":"r19 probe datapack"}}\n',
+        encoding='utf8', newline='\n')
 
 
 def stage_world(src: Path, world: Path):
@@ -1574,6 +1577,43 @@ def run_slug(slug: str, args) -> dict:
         check('server.function_load_tick_tags',
               bool(fn['tags']['load_observed'] and fn['tags']['tick_observed']),
               fn['tags'])
+
+        # 4b-quinquies. /datapack: enable/disable changes the real function/tag lookup.
+        dp = {}
+        r_en0 = run_cmd(bot, '/datapack list enabled')
+        r_av0 = run_cmd(bot, '/datapack list available')
+        r_dis = run_cmd(bot, '/datapack disable r19probe', 'Disabled data pack', timeout=5.0)
+        r_fn_off = run_cmd(bot, '/function r19probe:hello')
+        r_en1 = run_cmd(bot, '/datapack list enabled')
+        r_av1 = run_cmd(bot, '/datapack list available')
+        r_en2 = run_cmd(bot, '/datapack enable r19probe', 'Enabled data pack', timeout=5.0)
+        r_fn_on = run_cmd(bot, '/function r19probe:hello', 'r19-function-hello', timeout=5.0)
+        r_unk = run_cmd(bot, '/datapack disable nope')
+        dp = {
+            'list_enabled_before': r_en0['reply'][:320],
+            'list_available_before': r_av0['reply'][:240],
+            'disable': r_dis['reply'][:260],
+            'function_after_disable': r_fn_off['reply'][:260],
+            'list_enabled_after_disable': r_en1['reply'][:280],
+            'list_available_after_disable': r_av1['reply'][:280],
+            'enable': r_en2['reply'][:260],
+            'function_after_enable': r_fn_on['reply'][:340],
+            'unknown': r_unk['reply'][:220],
+        }
+        dp['checks'] = {
+            'listed_enabled_before': ('r19probe' in r_en0['reply']
+                                      and 'r19 probe datapack' in r_en0['reply']),
+            'listed_available_before_empty': 'No disabled data packs' in r_av0['reply'],
+            'disabled': 'Disabled data pack r19probe' in r_dis['reply'],
+            'function_blocked': 'Unknown function: r19probe:hello' in r_fn_off['reply'],
+            'removed_from_enabled': 'r19probe' not in r_en1['reply'],
+            'listed_available_after_disable': 'r19probe' in r_av1['reply'],
+            'enabled': 'Enabled data pack r19probe' in r_en2['reply'],
+            'function_restored': 'r19-function-hello' in r_fn_on['reply'],
+            'unknown_rejected': 'Unknown data pack: nope' in r_unk['reply'],
+        }
+        result['evidence']['server_datapack'] = dp
+        check('server.datapack_command', all(dp['checks'].values()), dp)
 
         # 4b-quater. /tick control: freeze pauses the world tick, step advances exactly N,
         # unfreeze resumes, rate changes target period, sprint rushes ticks.

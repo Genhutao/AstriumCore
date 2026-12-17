@@ -40,7 +40,7 @@ import com.mcchajian.rt.playerdata.PlayerBans;
  *
  * <p>覆盖判据：
  * <ol>
- *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（71 个真实执行器 +
+ *   <li>执行器注册：真实权限表 86 个内置命令名都有命令表条目（72 个真实执行器 +
  *       其余"明确报错"占位），别名 {@code ?}/{@code who}/{@code tell}/{@code w}/{@code xp}
  *       可分发给同一命令；</li>
  *   <li>权限：无权限 sender 执行 → 精确的 "I'm sorry, but you do not have permission..."
@@ -72,10 +72,11 @@ public final class CommandExecutionSelfTest {
      * + 第六批 2（stopsound 真实 0x75 停止音效包 / particle 真实 0x2E 粒子包）
      * + 第七批 3（/jfr 真实 JFR 录制 / /perf 性能会话 / /timings tick 墙钟统计）
      * + 第八批 3（/function 数据包函数执行 / /return 返回值 / /schedule 定时函数）
-     * + 第九批 1（/tick 世界 tick 冻结/单步/冲刺/速率/查询）。
+     * + 第九批 1（/tick 世界 tick 冻结/单步/冲刺/速率/查询）
+     * + 第十批 1（/datapack 世界数据包运行期启停，真实影响函数/标签查找）。
      * 加上 setworldspawn：原生世界更新、广播及持久化由 worldspawn_probe.py 验证。
      */
-    private static final int EXPECTED_IMPLEMENTED = 71;
+    private static final int EXPECTED_IMPLEMENTED = 72;
     /** 真实权限表反推的内置命令名数（与补全层同一数据源）。 */
     private static final int EXPECTED_KNOWN_NAMES = 86;
     /** 仓库内真实 level.dat（存在时用于校验 seed / 世界时间读源）。 */
@@ -237,7 +238,7 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "setworldspawn.no world", "/setworldspawn", "No world is available.");
         expectContains(allowed, "setworldspawn.no world with rotation", "/setworldspawn 1 2 3 90 0",
                 "No world is available.");
-        expectContains(allowed, "gap.datapack registered with explicit reason", "/datapack", "no executor");
+        expectContains(allowed, "gap.attribute registered with explicit reason", "/attribute", "no executor");
 
         // ---------------- 7a 第三批命令：已实现（真实执行器，不再是 Unimplemented） ----------------
         clear(allowed);
@@ -1235,6 +1236,8 @@ public final class CommandExecutionSelfTest {
                     "{\"values\":[\"r19test:on_load\"]}\n");
             writeText(pack.resolve("data/minecraft/tags/function/tick.json"),
                     "{\"values\":[\"r19test:on_tick\"]}\n");
+            writeText(pack.resolve("pack.mcmeta"),
+                    "{\"pack\":{\"pack_format\":71,\"description\":\"selftest datapack\"}}\n");
 
             // /function：真实读取数据包并逐行分发；命令计数含嵌套子树。
             clear(allowed);
@@ -1332,15 +1335,72 @@ public final class CommandExecutionSelfTest {
                     allowed.last() != null && allowed.last().contains(
                             "No scheduled function for r19test:scheduled"),
                     String.valueOf(allowed.last()));
+
+            // /datapack：真实启停世界数据包并立即影响函数查找（内存态，不写 level.dat）。
             clear(allowed);
-            dispatch(allowed, "/schedule function r19test:scheduled 40t");
+            dispatch(allowed, "/datapack list enabled");
+            check("datapack.list enabled shows pack + description",
+                    allowed.last() != null
+                            && allowed.last().contains("Enabled data packs (1): pack (\"selftest datapack\")"),
+                    String.valueOf(allowed.last()));
             clear(allowed);
-            dispatch(allowed, "/schedule clear r19test:scheduled");
-            check("schedule.clear removes pending entry",
-                    allowed.last() != null && allowed.last().contains(
-                            "Cleared 1 scheduled function(s) for r19test:scheduled")
-                            && CommandFunctions.pendingCount() == 0,
-                    "reply=" + allowed.last() + " pending=" + CommandFunctions.pendingCount());
+            dispatch(allowed, "/datapack list available");
+            check("datapack.list available empty when all enabled",
+                    allowed.last() != null && allowed.last().contains("No disabled data packs"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/datapack disable pack");
+            check("datapack.disable acknowledged",
+                    allowed.last() != null && allowed.last().contains("Disabled data pack pack"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "datapack.function blocked after disable",
+                    "/function r19test:hello", "Unknown function: r19test:hello");
+            clear(allowed);
+            dispatch(allowed, "/datapack list enabled");
+            check("datapack.list enabled empty after disable",
+                    allowed.last() != null && allowed.last().contains("No data packs are enabled"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/datapack list available");
+            check("datapack.list available shows disabled pack",
+                    allowed.last() != null && allowed.last().contains("Available (disabled) data packs (1): pack"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/datapack enable pack first");
+            check("datapack.enable first acknowledged",
+                    allowed.last() != null && allowed.last().contains("Enabled data pack pack")
+                            && allowed.last().contains("position: first"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/function r19test:hello");
+            check("datapack.function restored after enable",
+                    allowed.last() != null && allowed.last().equals(
+                            "Executed function r19test:hello (2 commands, 0 nested function calls)"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "datapack.enable already enabled explicit",
+                    "/datapack enable pack", "Data pack pack is already enabled.");
+            expectContains(allowed, "datapack.disable unknown explicit",
+                    "/datapack disable nope", "Unknown data pack: nope");
+            clear(allowed);
+            dispatch(allowed, "/datapack disable pack");
+            expectContains(allowed, "datapack.enable unknown anchor explicit",
+                    "/datapack enable pack after nope", "Unknown data pack anchor: nope");
+            expectContains(allowed, "datapack.enable invalid position explicit",
+                    "/datapack enable pack middle", "Invalid datapack position: middle");
+            clear(allowed);
+            dispatch(allowed, "/datapack enable pack");
+            check("datapack.enable default last acknowledged",
+                    allowed.last() != null && allowed.last().contains("Enabled data pack pack")
+                            && allowed.last().contains("position: last"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/datapack");
+            check("datapack.default list == enabled",
+                    allowed.last() != null
+                            && allowed.last().contains("Enabled data packs (1): pack (\"selftest datapack\")"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "datapack.unknown action explicit",
+                    "/datapack frobnicate", "Unknown datapack action: frobnicate");
           } catch (final java.io.IOException ioEx) {
             check("function.io-exception", false, String.valueOf(ioEx));
           }

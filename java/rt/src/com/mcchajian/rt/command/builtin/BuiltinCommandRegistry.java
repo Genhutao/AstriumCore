@@ -97,6 +97,8 @@ public final class BuiltinCommandRegistry {
             new ScheduleCommand(),
             // ---- 第九批：世界 tick 控制（真实执行器：native tick_control 冻结/单步/冲刺/速率）----
             new TickCommand(),
+            // ---- 第十批：世界数据包运行期管理（真实执行器：函数/标签查找实时启停）----
+            new DatapackCommand(),
             new SaveOnCommand(),
             new SaveOffCommand(),
             new TriggerCommand(),
@@ -212,8 +214,6 @@ public final class BuiltinCommandRegistry {
      */
     private static String missingReason(final String name) {
         switch (name) {
-            case "datapack":
-                return "数据包管理未实现（datapack 只有启动期扫描，无运行期启用/禁用）";
             case "fillbiome":
                 return "缺群系写回通道（第四轮复核）：McWorld.setBiome 三个重载均 UOE；native 只提供 mc_attrs_biome() 只读查询，没有改区块 biome 调色板并写回 region 的路径，故不伪造 /fillbiome";
             case "attribute":
