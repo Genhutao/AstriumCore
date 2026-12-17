@@ -1998,6 +1998,28 @@ jstring JNICALL mc_jni_worldLastError(JNIEnv* env, jclass) {
     MC_JNI_GUARD_END(env, "mc_jni_worldLastError", nullptr)
 }
 
+// 运行时模组实体类型：Java RealShadowRuntime 在 content 注册时调用
+// regRegisterRuntimeMobType(name, width, height, maxHealth, hostile) -> net entity_type id。
+// >0 = 分配/已有的 network entity_type id；<=0 = 参数非法/重名冲突/空间耗尽。
+int JNICALL mc_jni_regRegisterRuntimeMobType(JNIEnv* env, jclass, jstring name, jfloat width,
+                                             jfloat height, jfloat max_health, jint hostile) {
+    MC_JNI_GUARD_BEGIN
+    if (name == nullptr) {
+        return -1;
+    }
+    const char* utf = env->GetStringUTFChars(name, nullptr);
+    if (utf == nullptr) {
+        return -1;
+    }
+    const int net = mc_mobs_register_runtime_type(utf, static_cast<float>(width),
+                                                  static_cast<float>(height),
+                                                  static_cast<float>(max_health),
+                                                  static_cast<int>(hostile));
+    env->ReleaseStringUTFChars(name, utf);
+    return net;
+    MC_JNI_GUARD_END(env, "mc_jni_regRegisterRuntimeMobType", -1)
+}
+
 #if defined(_MSC_VER)
 #pragma optimize("", off) // 恢复宿主 Debug 目标的默认 /Od（后续代码保持原行为）
 #endif
@@ -2720,6 +2742,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         // /summon → 原生生物子系统（mobs.*）
         {const_cast<char*>("worldSummon"), const_cast<char*>("(Ljava/lang/String;DDD)I"), to_jni_fn(&mc_jni_worldSummon)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
+        {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

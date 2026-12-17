@@ -2089,7 +2089,16 @@ public final class RealShadowRuntime {
                 return "java-registry-only: no runtime item id available for /give";
             }
             if ("entity_type".equals(kind)) {
-                return "java-registry-only: C++ mob/entity pool (vanilla mob types) not dynamically extended; /summon not available";
+                final int netId = runtimeEntityTypeId(id);
+                if (netId > 0) {
+                    return "world-layer-available: /summon spawns it as a runtime mob type (network"
+                            + " entity_type id " + netId + "; default 0.6x1.8 hitbox, 20 HP, passive"
+                            + " wander; mod AI/drops/trades not implemented; entities are not"
+                            + " persisted across restarts; client static entity_type registry is"
+                            + " core-pack-bound)";
+                }
+                return "java-registry-only: not mirrored into the C++ runtime mob type table"
+                        + " (rejected: invalid name/params or table full); /summon not available";
             }
             return "java-registry-only: no C++ world/client table for this registry";
         }
@@ -2163,6 +2172,8 @@ public final class RealShadowRuntime {
             CONTENT.add(entry);
             if ("block".equals(kind)) {
                 mirrorBlockToWorldLayer(id);
+            } else if ("entity_type".equals(kind)) {
+                mirrorEntityTypeToWorldLayer(id);
             } else if (isDynamicRegistry(data.registryId)) {
                 final String wireRegistry = data.registryId.contains(":") ? data.registryId
                         : "minecraft:" + data.registryId;
@@ -2274,6 +2285,47 @@ public final class RealShadowRuntime {
     /** 已镜像进 C++ 运行时方块表的方块数（用于自检/日志）。 */
     public static int runtimeBlockCount() {
         return RUNTIME_BLOCK_INDEX.size();
+    }
+
+    /** Java 实体类型 -> C++ 运行时生物类型表：id -> 分配的 network entity_type id（失败不登记）。 */
+    private static final Map<String, Integer> RUNTIME_ENTITY_TYPE_ID =
+            new ConcurrentHashMap<String, Integer>();
+
+    /**
+     * 把 Java 注册表里的模组实体类型镜像进 C++ 生物子系统的运行时类型表，让 {@code /summon}
+     * 真的生成它（与运行时方块表 / 运行时物品 id 同构）。
+     *
+     * <p><b>诚实边界</b>：影子实体类型对象目前报不出真实碰撞箱/血量/敌对性，这里用明确默认值
+     * （0.6×1.8、20 HP、被动游荡、无模组 AI/掉落/交易/繁殖）；network id 从原版 157 个实体类型
+     * 之后分配，真实 vanilla 客户端静态注册表不认（需要客户端注册表同步，与方块/物品相同）。
+     * 实体只存活于进程内 mob 表，不写存档（重启后消失）。
+     */
+    private static void mirrorEntityTypeToWorldLayer(final String id) {
+        if (id == null || !id.contains(":")) {
+            return;
+        }
+        try {
+            final int netId = NativeBridge.regRegisterRuntimeMobType(id, 0.6f, 1.8f, 20.0f, 0);
+            if (netId > 0) {
+                RUNTIME_ENTITY_TYPE_ID.put(id, Integer.valueOf(netId));
+            }
+        } catch (Throwable t) {
+            // 桥不可用时跳过：worldBoundary() 会如实反映。
+        }
+    }
+
+    /** 该模组实体类型已镜像进 C++ 运行时生物类型表的 network id；未镜像返回 -1。 */
+    public static int runtimeEntityTypeId(final String id) {
+        if (id == null) {
+            return -1;
+        }
+        final Integer idValue = RUNTIME_ENTITY_TYPE_ID.get(id);
+        return idValue == null ? -1 : idValue.intValue();
+    }
+
+    /** 已镜像进运行时生物类型表的模组实体类型数（自检/日志用）。 */
+    public static int runtimeEntityTypeCount() {
+        return RUNTIME_ENTITY_TYPE_ID.size();
     }
 
     /** 已登记的全部模组/运行时内容（按登记顺序）。 */

@@ -115,6 +115,15 @@ int  mc_mobs_summon_raw(const char* type, double x, double y, double z, double h
 // 不依赖 acceptor 网络层：验证类型表 / summon / AI 移动 / 玩家攻击致死 / 掉落。
 int  mc_mobs_probe_run(struct mc_chunk_store* store);
 
+// ---- 运行时模组实体类型（Java RealShadowRuntime 注册；network id 从原版 157 之后分配） ----
+// 语义边界：默认 0.6x1.8 碰撞箱 / 20 HP / 被动游荡 / 无模组 AI、掉落、交易、繁殖；
+// 实体只存在于进程内 mob 表（不写存档，重启后消失）。同名重复注册幂等返回已有 id。
+struct mc_mob_type_def;
+int  mc_mobs_register_runtime_type(const char* name, float width, float height,
+                                   float max_health, int32_t hostile);
+// 先查原版 157 类型表，再查运行时模组类型表；未找到返回 nullptr。
+const struct mc_mob_type_def* mc_mobs_type_by_id(int32_t net_type);
+
 #ifdef __cplusplus
 }
 #endif

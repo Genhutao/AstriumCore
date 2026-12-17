@@ -450,6 +450,11 @@ public final class ModContentBridge {
                             && com.mcchajian.rt.inventory.ModItemRegistry.runtimeIdFor(modId) > 0) {
                         return original.execute(sender, commandLabel, args);
                     }
+                    // 实体：已镜像进运行时生物类型表的模组实体，/summon 真实生成运行时生物。
+                    if ("summon".equals(kind)
+                            && RealShadowRuntime.runtimeEntityTypeId(modId) > 0) {
+                        return original.execute(sender, commandLabel, args);
+                    }
                     final String verb = "setblock".equals(kind) ? "place"
                             : ("give".equals(kind) ? "give" : "summon");
                     RealShadowRuntime.commandSendText(sender,

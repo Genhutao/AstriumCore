@@ -6559,7 +6559,7 @@ void combat_net_tick() {
                     continue;
                 }
                 g_combat_attack_settled.fetch_add(1, std::memory_order_relaxed);
-                const auto* mob_type = mc_mob_type_by_id(static_cast<std::int32_t>(mob_net));
+                const auto* mob_type = mc_mobs_type_by_id(static_cast<std::int32_t>(mob_net));
                 const int hurt_sound =
                     (mob_type != nullptr && std::strcmp(mob_type->name, "zombie") == 0)
                         ? mc::net::kPlaySoundRegistryZombieHurt
@@ -6867,7 +6867,7 @@ bool append_mob_spawn_frame(mc::net::WriteBuffer& frame, const mc_mob_view& v) {
 }
 
 std::string mob_display_name(std::uint32_t wire_id) {
-    const auto* t = mc_mob_type_by_id(mc_mobs_net_type(wire_id));
+    const auto* t = mc_mobs_type_by_id(mc_mobs_net_type(wire_id));
     if (t == nullptr) return "mob";
     std::string name = t->name;
     if (!name.empty() && name[0] >= 'a' && name[0] <= 'z') {

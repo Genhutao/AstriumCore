@@ -357,6 +357,17 @@ public final class NativeBridge {
     /** 最近一次 worldSummon 失败原因（无错误返回空串，绝不为 null）。 */
     public static native String worldLastError();
 
+    /**
+     * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
+     *
+     * <p>返回分配的 network {@code entity_type} id（原版 157 个类型之后，从 157 起）；{@code <=0}
+     * 失败（参数非法/空间耗尽）。同名重复登记幂等返回已有 id。默认碰撞箱/血量/敌对性由调用方给
+     * （{@code RealShadowRuntime} 目前用 0.6×1.8、20 HP、被动），模组 AI/掉落/交易/繁殖未实现；
+     * 实体只在进程内 mob 表，不写存档。
+     */
+    public static native int regRegisterRuntimeMobType(String entityTypeId, float width,
+                                                       float height, float maxHealth, int hostile);
+
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 

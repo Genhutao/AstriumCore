@@ -196,7 +196,7 @@ TARGETS = {
         'archive': 'BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar',
         'blocks': ['fishofthieves:banana_leaves', 'fishofthieves:banana_shoots'],
         'items': ['fishofthieves:banana', 'fishofthieves:coconut'],
-        'entities': [],
+        'entities': ['fishofthieves:pondie', 'fishofthieves:devilfish'],
         'commands': [],
         'command_expect': {},
         'command_tokens': [],
@@ -869,6 +869,10 @@ def parse_add_entity(body: bytes):
 # (Java ModItemRegistry, deterministic sorted order of the mod item ids).
 MOD_ITEM_ID_FLOOR = 1505
 
+# Vanilla 1.21.11 entity_type registry has 157 entries (ids 0..156); runtime mod entity types
+# get network ids from 157 upward (native mc_mobs_register_runtime_type).
+VANILLA_ENTITY_TYPE_COUNT = 157
+
 
 def _read_vi(data: bytes, off: int):
     result = 0
@@ -1478,11 +1482,19 @@ def run_slug(slug: str, args) -> dict:
             r['summoned'] = r['usable']  # round1 alias
             r['network_id'] = None
             r['add_entity_matched'] = None
+            r['add_entity_type'] = None
+            r['runtime_type_ok'] = False
             if r['usable']:
                 mm = re.search(r'network entity id (\d+)', r['reply'])
                 r['network_id'] = int(mm.group(1)) if mm else None
                 r['add_entity_matched'] = wait_summon_add_entity(bot, st_ent,
                                                                  r['network_id'])
+                if r['add_entity_matched']:
+                    r['add_entity_type'] = r['add_entity_matched'].get('type')
+                    r['runtime_type_ok'] = (
+                        r['add_entity_type'] is not None
+                        and r['add_entity_type'] >= VANILLA_ENTITY_TYPE_COUNT)
+                    r['matched'] = r['add_entity_matched']
             r['classification'] = ('summoned' if r['usable']
                                    else ('unknown_entity' if r['unknown']
                                          else ('java_only_registered' if r['java_only']
@@ -1807,6 +1819,19 @@ def run_slug(slug: str, args) -> dict:
               'recognized=%d/%d (usable=%d java_only=%d unknown=%d)' % (
                   recognized_items, len(mod_items), usable_items, java_items,
                   len(mod_items) - recognized_items))
+        usable_entity_rows = [e for e in mod_entities if e['state'] == 'usable']
+        check('content.mod_entities_add_entity_matched',
+              all(e.get('add_entity_matched') for e in usable_entity_rows)
+              if mod_entities else True,
+              'matched=%d/%d' % (
+                  sum(1 for e in usable_entity_rows if e.get('add_entity_matched')),
+                  len(usable_entity_rows)))
+        check('content.mod_entities_runtime_type_id',
+              all(e.get('runtime_type_ok') for e in usable_entity_rows)
+              if mod_entities else True,
+              'types=%s (vanilla_count=%d)' % (
+                  [(e['id'], e.get('add_entity_type')) for e in mod_entities],
+                  VANILLA_ENTITY_TYPE_COUNT))
         check('content.mod_items_wire_synced',
               item_wire['wire_ok'] == len(mod_items) if mod_items else True,
               'wire_ok=%d/%d ids=%s' % (item_wire['wire_ok'], len(mod_items),

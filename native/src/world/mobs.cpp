@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -67,6 +69,33 @@ bool g_spawn_fast = false;
 bool g_spawn_fast_env_read = false;
 bool g_natural_spawning = true;
 std::vector<mc_mob_attack_event> g_attacks;
+
+// ---- 运行时模组实体类型表（Java content 注册时经 JNI 登记） --------------------------
+// net id 从原版 157 个类型（0..156）之后按注册顺序分配（Java 侧按 content id 字典序注册）。
+// std::deque 保证元素地址稳定：Mob::def 持有 &RuntimeMobType::def，且 def.name 指向
+// RuntimeMobType::name.c_str()（emplace 后不再修改该 string）。mutex 保护并发登记/查找
+// （JVM 启动线程登记；网络/tick 线程查找）。
+struct RuntimeMobType {
+    mc_mob_type_def def;
+    std::string name;
+};
+std::deque<RuntimeMobType> g_runtime_types;
+std::mutex g_runtime_types_mutex;
+
+int runtime_mob_type_base() {
+    size_t count = 0;
+    (void)mc_mob_types_table(&count);
+    return static_cast<int>(count);  // 原版 157 项 -> 运行时从 157 起
+}
+
+const mc_mob_type_def* runtime_type_find(const char* name) {
+    if (name == nullptr || *name == '\0') return nullptr;
+    std::lock_guard<std::mutex> lock(g_runtime_types_mutex);
+    for (const auto& r : g_runtime_types) {
+        if (r.name == name) return &r.def;
+    }
+    return nullptr;
+}
 
 // ---------------------------------------------------------------- 小工具
 
@@ -217,6 +246,10 @@ int summon_impl(const char* type, double x, double y, double z, bool raw) {
     }
     const mc_mob_type_def* def = mc_mob_type_find(type);
     if (def == nullptr) {
+        // 模组实体：完整 ns:path 在运行时类型表里查（不剥 minecraft: 前缀）。
+        def = runtime_type_find(type);
+    }
+    if (def == nullptr) {
         char msg[192];
         std::snprintf(msg, sizeof(msg), "unknown entity type '%s'", type);
         set_error(msg);
@@ -365,6 +398,53 @@ void mc_mobs_shutdown(void) {
 void mc_mobs_set_spawn_fast(int enabled) {
     g_spawn_fast = enabled != 0;
     g_spawn_fast_env_read = true;
+}
+
+// 运行时模组实体类型登记：返回分配的 network entity_type id（>0）；失败 <=0。
+// 幂等：同名已登记返回已有 id。name 必须是带命名空间的完整 id（ns:path）。
+int mc_mobs_register_runtime_type(const char* name, float width, float height,
+                                  float max_health, int32_t hostile) {
+    if (name == nullptr || *name == '\0' || std::strchr(name, ':') == nullptr) {
+        return -1;
+    }
+    if (!(width > 0.0f) || !(height > 0.0f) || !(max_health > 0.0f) ||
+        !std::isfinite(width) || !std::isfinite(height) || !std::isfinite(max_health)) {
+        return -1;
+    }
+    const int32_t hostile_flag = hostile != 0 ? 1 : 0;
+    std::lock_guard<std::mutex> lock(g_runtime_types_mutex);
+    for (const auto& r : g_runtime_types) {
+        if (r.name == name) return r.def.id;
+    }
+    // 原版 157 + 运行时上限 4096；net id 必须为正且 VarInt 安全（远小于 2^31）。
+    if (g_runtime_types.size() >= 4096u) return -1;
+    const int base = runtime_mob_type_base();
+    const int net = base + static_cast<int>(g_runtime_types.size());
+    if (net <= 0 || net > 0x7FFFFFF) return -1;
+    RuntimeMobType& entry = g_runtime_types.emplace_back();
+    entry.name = name;
+    entry.def.id = net;
+    entry.def.name = entry.name.c_str();
+    entry.def.width = width;
+    entry.def.height = height;
+    entry.def.max_health = max_health;
+    entry.def.hostile = hostile_flag;
+    log_mob("runtime mob type registered name=%s net=%d size=%.2fx%.2f hp=%.1f hostile=%d",
+            entry.name.c_str(), net, static_cast<double>(width), static_cast<double>(height),
+            static_cast<double>(max_health), static_cast<int>(hostile_flag));
+    return net;
+}
+
+// 先原版后运行时（acceptor 的受伤音效/显示名/碰撞箱查询走这里）。
+const struct mc_mob_type_def* mc_mobs_type_by_id(int32_t net_type) {
+    if (const mc_mob_type_def* vanilla = mc_mob_type_by_id(net_type)) {
+        return vanilla;
+    }
+    std::lock_guard<std::mutex> lock(g_runtime_types_mutex);
+    for (const auto& r : g_runtime_types) {
+        if (r.def.id == net_type) return &r.def;
+    }
+    return nullptr;
 }
 
 int mc_mobs_summon(const char* type, double x, double y, double z) {

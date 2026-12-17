@@ -58,9 +58,27 @@ public final class SummonCommand implements BuiltinCommand {
         final String normalized = rawType.toLowerCase(Locale.ROOT);
         final String id = normalized.startsWith("minecraft:")
                 ? normalized.substring("minecraft:".length()) : normalized;
-        final EntityType type = EntityType.fromName(id);
-        if (type == null || type == EntityType.UNKNOWN) {
-            return CommandSupport.error(sender, "Unknown entity type: " + rawType);
+        // 模组实体（ns:path，非 minecraft 命名空间）：Java 注册表 + C++ 运行时生物类型表。
+        final boolean modEntity = normalized.indexOf(':') >= 0
+                && !normalized.startsWith("minecraft:");
+        final String entityName;
+        if (modEntity) {
+            if (com.mcchajian.rt.mixin.RealShadowRuntime.contentFind(
+                    "minecraft:entity_type", normalized) == null) {
+                return CommandSupport.error(sender, "Unknown entity type: " + rawType);
+            }
+            if (com.mcchajian.rt.mixin.RealShadowRuntime.runtimeEntityTypeId(normalized) <= 0) {
+                return CommandSupport.error(sender, "Failed to summon " + normalized
+                        + ": registered by mod in the Java registry, but not mirrored into the"
+                        + " C++ runtime mob type table (world layer cannot spawn it).");
+            }
+            entityName = normalized;
+        } else {
+            final EntityType type = EntityType.fromName(id);
+            if (type == null || type == EntityType.UNKNOWN) {
+                return CommandSupport.error(sender, "Unknown entity type: " + rawType);
+            }
+            entityName = type.getName();
         }
         final double x;
         final double y;
@@ -94,7 +112,7 @@ public final class SummonCommand implements BuiltinCommand {
         }
         final int networkId;
         try {
-            networkId = NativeBridge.worldSummon(type.getName(), x, y, z);
+            networkId = NativeBridge.worldSummon(entityName, x, y, z);
         } catch (LinkageError | RuntimeException ex) {
             return CommandSupport.error(sender, "Summon data source unavailable:"
                     + " NativeBridge.worldSummon is not bound (" + ex + "); not faking success.");
@@ -108,10 +126,10 @@ public final class SummonCommand implements BuiltinCommand {
             }
             final String detail = (reason == null || reason.isEmpty())
                     ? ("native worldSummon returned " + networkId) : reason;
-            return CommandSupport.error(sender, "Failed to summon " + type.getName()
+            return CommandSupport.error(sender, "Failed to summon " + entityName
                     + ": " + detail);
         }
-        CommandSupport.send(sender, "Summoned new " + type.getName()
+        CommandSupport.send(sender, "Summoned new " + entityName
                 + " at " + x + ", " + y + ", " + z + " (network entity id " + networkId + ")");
         return true;
     }
