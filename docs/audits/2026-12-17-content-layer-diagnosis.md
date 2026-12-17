@@ -153,3 +153,27 @@ python -B tools/server-bench/registry_listener_probe.py \
 注意  里的  是**世界体素
 总数**，与注册表同名不同义； 的
 也是独立的第三个数。改注册表时不能误伤这两个。
+
+
+## 关于 45/36/9 回归：本轮无法在当前环境复现基线
+
+尝试用 `functional_probe.py` 复现历史基线（`build/lead8t-op/result.json` = 45/45 全通过），
+结果不稳定，且失败项与本轮改动无关：
+
+- 用 `fixtures/world-20261209` 跑：30/35，失败 `cmd_seed`、`place_block_update`、
+  `gui_chest` / `gui_crafting_table` / `gui_furnace`。查宿主日志，`BlockPlaceEvent` 出现
+  **0 次** —— 该 fixture 的地形让放置落点无效，放置根本没触发。
+- 用基线自己的世界 `build/lead8t-op/world/region` 跑：宿主日志里 `BlockPlaceEvent` 出现
+  **4 次**，参数与基线逐字一致（`pos=(8,101,8) placedState=1 blockAgainst=(8,100,8)`），
+  证明放置链路正常；但探针在 `/worldborder get` 处
+  `ConnectionAbortedError: [WinError 10053]`，多次重试均在同一位置中止，拿不到 result.json。
+
+即：宿主侧行为正常且与基线一致，中止发生在探针客户端。当前环境（宿主 v0.17.0 + 当前
+`java/rt/build/classes`）无法稳定跑完 `functional_probe`，所以它**不能**用作本轮的回归证据。
+
+本轮真正的回归证据是严格屏幕：`initialized=89 failed=6`、`strict root-init=13/19`，与上轮
+提交后完全一致（`build/tmp/lead10/screen-r10e.log`）。本轮改的是 `curated-methods.txt` 与
+`ShadowGenerator` 的生成逻辑，影响面正是这条屏幕链路，而它没有变化。
+
+`functional_probe` 走 `--plugins`（DemoPlugin / DemoGradle / ListenerProbe），不加载 Fabric
+模组、不经过本轮改动的 dispatch/生成路径，因此它本身也不是本轮改动的敏感探针。
