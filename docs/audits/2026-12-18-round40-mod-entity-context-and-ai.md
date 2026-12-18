@@ -90,8 +90,10 @@
 
 - 模组实体最大血量仍为 20 HP；附魔/装备（`entity_equipment`）、交易（模组村民报价）、繁殖、寻路（A*）、跳跃/游泳/
   飞行、远程弹射物、药水、盔甲减伤均未建模；模组实体不参与自然刷怪（自然刷怪仍只选原版 4 类 hostile / 4 类 passive）。
-- 模组实体"装备/交易"仍为既有原版体系：原版村民 297 报价（含农夫乐事物品）与堆肥/繁殖等既有能力不变；模组实体自身
-  无装备/交易（各目标模组数据中无模组实体 `entity_equipment`，big-globe 的 `zombie_villager` 交易数据非模组实体）。
+- 模组实体"装备/交易"未实现：模组实体无装备/交易；村民交易仅有 Java 侧报价工厂数据测试
+  （`farmer_offers_probe.py` 在隔离 Fabric 宿主调用 297 条报价工厂，文档明写 "not a world test"），
+  **游戏内无村民实体、交易 GUI、村民 AI 或繁殖**（`0x32 merchant_offers` 无发送点、`McPlayer.openMerchant` UOE）；
+  堆肥桶已实现。各目标模组数据中无模组实体 `entity_equipment`，big-globe 的 `zombie_villager` 交易数据非模组实体。
 - `entity_properties` 变体 `components` 不跟踪（鱼变体未建模，掉落为默认基础鱼物品且 `enableFishItemDropWithVariant`
   false → 与模组默认行为一致）；`trophy`/`treasured` 恒 false；`flags.is_on_fire` 恒 false（mob 无燃烧状态）；
   `direct_attacker` 仅主手 `smelts_loot`（火焰附加）可匹配，其它装备槽/物品谓词不匹配；`furnace_smelt` 条件满足时

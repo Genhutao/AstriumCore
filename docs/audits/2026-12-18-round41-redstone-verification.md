@@ -13,7 +13,7 @@
 | **压力板** | 同上 `redstone_round2_probe.py` | **50/50 PASS**：石质/木质压力板 powered 状态、轻/重加权压力值、实体站立触发与离开释放（`plate_writes`） |
 | **绊线 / 绊线钩** | `redstone_round3_probe.py`（ctypes，rel17） | **44/44 PASS**（`piston_anim=on`）：tripwire attach/trigger/release、tripwire_hook 朝向/供电/切断、trapped_chest comparator 读数、sticky/normal piston 时序 |
 | **阳光传感器** | `redstone_round2_probe.py` | **50/50 PASS**：白天/夜晚功率曲线、`inverted` 反转、20-tick 节拍（`daylight_writes`） |
-| **红石事件 / 比较器 / 中继器 / 观察者** | `redstone_probe.py`（协议级） | **26/26 PASS**：repeater 放置/延迟开/关/交互档位；comparator compare/subtract/交互模式；observer 脉冲与静止；lamp 联动；所有广播（0x08/0x52）到达客户端 |
+| **协议级红石更新与元件 / 比较器 / 中继器 / 观察者** | `redstone_probe.py`（协议级） | **26/26 PASS**：repeater 放置/延迟开/关/交互档位；comparator compare/subtract/交互模式；observer 脉冲与静止；lamp 联动；所有广播（0x08/0x52）到达客户端。**注意：这是协议级方块更新/事件，不含 Bukkit `BlockRedstoneEvent`/活塞事件（仍缺，见 complete-gap-inventory §1.1 A7）** |
 | **analog 源（43 种方块 / 407 state）** | `analog_sources_probe.py --dll build/native/msvc-x64-rel/mcchajian_bridge.dll --region build/analog-r41-region`（fixture 副本） | **1817/1817 PASS**（`blocks=43 states=407 lanes=direct,stone checks=1780 failed=0`，`passed=1817 comparator_writes=286 wire_writes=3618`）：炼药锅/堆肥桶/蛋糕/蜡烛蛋糕/重生锚/蜂巢蜂箱/末地传送门框/铜灯各氧化涂蜡变体/铜傀儡雕像；比较器直读/隔导体读数/减法与侧输入；直邻与隔一导体通知 |
 | round2 协议级（历史） | 2026-12-15 文档 | 24/24 default / 26/26 `--piston-anim`（与本次 26/26 一致，行为未回归） |
 
