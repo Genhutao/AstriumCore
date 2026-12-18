@@ -121,6 +121,46 @@ public final class MixinDispatch {
         }
     }
 
+    /**
+     * 第 57 轮：带目标方法实参前缀的 {@code @Inject} handler 派发。
+     * {@code args} 按 handler 形参顺序排列：目标实参（已装箱/引用）+ 自研 CallbackInfo；
+     * 若 handler 的 CallbackInfo 形参是 Sponge 类型则就地适配包装后调用。
+     */
+    public static void invokeArgs(int id, Object[] args) {
+        Handler handler = handler(id);
+        Object[] call = args == null ? NO_ARGS : args;
+        final Class<?>[] paramTypes = handler.method.getParameterTypes();
+        for (int i = 0; i < paramTypes.length && i < call.length; i++) {
+            final Object value = call[i];
+            if (value instanceof CallbackInfo && !paramTypes[i].isInstance(value)) {
+                if (call == args) {
+                    call = args.clone();
+                }
+                try {
+                    final java.lang.reflect.Constructor<?> ctor =
+                            paramTypes[i].getConstructor(CallbackInfo.class);
+                    ctor.setAccessible(true);
+                    call[i] = ctor.newInstance(value);
+                } catch (ReflectiveOperationException e) {
+                    throw new MixinException("cannot adapt CallbackInfo for mixin handler "
+                            + handler.mixinFqn + "#" + handler.handlerName + " (param "
+                            + paramTypes[i].getName() + "): " + e, e);
+                }
+            }
+        }
+        try {
+            handler.method.invoke(handler.instance, call);
+        } catch (InvocationTargetException e) {
+            throw rethrow(e.getCause());
+        } catch (IllegalAccessException e) {
+            throw new MixinException("cannot invoke mixin handler " + handler.mixinFqn + "#"
+                    + handler.handlerName + ": " + e, e);
+        } catch (IllegalArgumentException e) {
+            throw new MixinException("mixin handler argument mismatch " + handler.mixinFqn + "#"
+                    + handler.handlerName + " " + handler.handlerDesc + ": " + e, e);
+        }
+    }
+
     /** Invokes a {@code @ModifyVariable} handler and returns its (boxed) replacement value. */
     public static Object modify(int id, Object value) {
         Handler handler = handler(id);

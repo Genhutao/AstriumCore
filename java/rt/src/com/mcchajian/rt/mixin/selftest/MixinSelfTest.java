@@ -239,6 +239,24 @@ public final class MixinSelfTest {
                 tailEarlyOut.contains("[shadow] Level.tailOnly early return")
                 && !tailEarlyOut.contains("[mixin] TAIL tailOnly"));
 
+        // ---- parameterised handlers: target args prefix + CallbackInfo (any position)
+        String[] addHolder = new String[1];
+        String addOut = capture(() -> {
+            Object value = levelClass.getMethod("addScore", int.class, String.class)
+                    .invoke(level, 5, "abc");
+            addHolder[0] = String.valueOf(value);
+        });
+        printCaptured(addOut);
+        check("param HEAD handler invoked with target args",
+                addOut.contains("[mixin] HEAD addScore a=5 tag=abc targetPresent=true"));
+        check("param HEAD ran before body", addOut.contains("[shadow] Level.addScore body a=5 tag=abc")
+                && addOut.indexOf("[mixin] HEAD addScore") < addOut.indexOf("[shadow] Level.addScore"));
+        check("param RETURN handler (CallbackInfo first) invoked with target args",
+                addOut.contains("[mixin] RETURN addScore a=5 tag=abc"));
+        check("param RETURN ran after body", addOut.indexOf("[shadow] Level.addScore body")
+                < addOut.indexOf("[mixin] RETURN addScore"));
+        check("param method value unchanged (12)", "12".equals(addHolder[0]));
+
         // ---- cancellable HEAD on void method
         String explodeOut = capture(() -> levelClass.getMethod("explode").invoke(level));
         printCaptured(explodeOut);
@@ -658,6 +676,11 @@ public final class MixinSelfTest {
                     return score - amount;
                 }
 
+                public int addScore(int a, String tag) {
+                    System.out.println("[shadow] Level.addScore body a=" + a + " tag=" + tag);
+                    return score + a;
+                }
+
                 public int tailOnly(int value) {
                     if (value < 0) {
                         System.out.println("[shadow] Level.tailOnly early return");
@@ -719,6 +742,17 @@ public final class MixinSelfTest {
                 @Inject(method = "tailOnly", desc = "(I)I", at = @At("TAIL"))
                 public void onTailOnly(CallbackInfo ci) {
                     System.out.println("[mixin] TAIL tailOnly handler called");
+                }
+
+                @Inject(method = "addScore", desc = "(ILjava/lang/String;)I", at = @At("HEAD"))
+                private static void onAddScoreHead(int a, String tag, CallbackInfo ci) {
+                    System.out.println("[mixin] HEAD addScore a=" + a + " tag=" + tag
+                            + " targetPresent=" + (ci.getTarget() != null));
+                }
+
+                @Inject(method = "addScore", desc = "(ILjava/lang/String;)I", at = @At("RETURN"))
+                private static void onAddScoreReturn(CallbackInfo ci, int a, String tag) {
+                    System.out.println("[mixin] RETURN addScore a=" + a + " tag=" + tag);
                 }
 
                 @Inject(method = "explode", at = @At("HEAD"), cancellable = true)

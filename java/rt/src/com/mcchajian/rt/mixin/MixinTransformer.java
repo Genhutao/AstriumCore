@@ -68,8 +68,13 @@ public final class MixinTransformer {
     static final String DISPATCH = "com/mcchajian/rt/mixin/MixinDispatch";
 
     private static final String CI_DESC = "L" + CALLBACK_INFO + ";";
+    private static final String SPONGE_CI_DESC =
+            "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
+    private static final String SPONGE_CIR_DESC =
+            "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;";
     private static final String CTOR_DESC = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V";
     private static final String INVOKE_DESC = "(I" + CI_DESC + ")V";
+    private static final String INVOKE_ARGS_DESC = "(I[Ljava/lang/Object;)V";
     private static final String MODIFY_DESC = "(ILjava/lang/Object;)Ljava/lang/Object;";
 
     private MixinTransformer() {
@@ -914,8 +919,9 @@ public final class MixinTransformer {
         List<InsnList> stagedHooks = new ArrayList<InsnList>();
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "HEAD");
+            final InjectShape shape = resolveInjectShape(application, spec, method, "HEAD");
             InsnList hooks = new InsnList();
-            hooks.add(buildHeadHook(method, spec));
+            hooks.add(buildHeadHook(method, spec, shape));
             stagedMethods.add(method);
             stagedHooks.add(hooks);
             applied++;
@@ -964,6 +970,7 @@ public final class MixinTransformer {
             if (lastReturn == null) {
                 continue;
             }
+            final InjectShape shape = resolveInjectShape(application, spec, method, "TAIL");
             ReturnSite site = new ReturnSite(method, lastReturn);
             LabelNode label = returnLabels.get(site);
             if (label == null) {
@@ -975,7 +982,7 @@ public final class MixinTransformer {
                 hooks = new InsnList();
                 stagedHooks.put(site, hooks);
             }
-            hooks.add(buildReturnHook(method, spec, label));
+            hooks.add(buildReturnHook(method, spec, shape, label));
             applied++;
         }
         if (applied == 0) {
@@ -1009,6 +1016,7 @@ public final class MixinTransformer {
         Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "RETURN");
+            final InjectShape shape = resolveInjectShape(application, spec, method, "RETURN");
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
                 int opcode = insn.getOpcode();
                 if (opcode < Opcodes.IRETURN || opcode > Opcodes.RETURN) {
@@ -1025,7 +1033,7 @@ public final class MixinTransformer {
                     hooks = new InsnList();
                     stagedHooks.put(site, hooks);
                 }
-                hooks.add(buildReturnHook(method, spec, label));
+                hooks.add(buildReturnHook(method, spec, shape, label));
                 applied++;
             }
         }
@@ -1191,14 +1199,12 @@ public final class MixinTransformer {
 
     // ------------------------------------------------------------------ bytecode builders
 
-    private static InsnList buildHeadHook(MethodNode method, InjectSpec spec) {
+    private static InsnList buildHeadHook(MethodNode method, InjectSpec spec, InjectShape shape) {
         InsnList code = new InsnList();
         int callbackSlot = method.maxLocals;
         method.maxLocals += 1;
         emitCallbackInfo(code, method, callbackSlot);
-        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
-        code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
-        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invoke", INVOKE_DESC, false));
+        emitDispatch(code, method, spec, shape, callbackSlot);
         if (spec.cancellable()) {
             LabelNode continueLabel = new LabelNode();
             code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
@@ -1210,14 +1216,13 @@ public final class MixinTransformer {
         return code;
     }
 
-    private static InsnList buildReturnHook(MethodNode method, InjectSpec spec, LabelNode returnLabel) {
+    private static InsnList buildReturnHook(MethodNode method, InjectSpec spec, InjectShape shape,
+                                            LabelNode returnLabel) {
         InsnList code = new InsnList();
         int callbackSlot = method.maxLocals;
         method.maxLocals += 1;
         emitCallbackInfo(code, method, callbackSlot);
-        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
-        code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
-        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invoke", INVOKE_DESC, false));
+        emitDispatch(code, method, spec, shape, callbackSlot);
         if (spec.cancellable()) {
             LabelNode continueLabel = new LabelNode();
             code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
@@ -1244,6 +1249,115 @@ public final class MixinTransformer {
         }
         code.add(new VarInsnNode(storeOpcode(localType), spec.index()));
         return code;
+    }
+
+    /**
+     * 第 57 轮：@Inject handler 的目标方法实参前缀支持。
+     * handler 参数 = 目标方法参数的前 k 个（按顺序，类型精确匹配）+ 一个 CallbackInfo
+     * （CallbackInfo 可在任意位置；v1 不支持 CallbackInfoReturnable / @Local 等额外参数）。
+     */
+    private static final class InjectShape {
+        final boolean simple;            // 0 参或仅 CallbackInfo：走既有 MixinDispatch.invoke
+        final Type[] handlerArgs;
+        final int[] paramKind;           // -1 = CallbackInfo；>=0 = 目标参数下标
+        final int[] targetArgSlots;      // 目标参数在方法局部变量表中的槽位
+        final Type[] targetArgs;
+
+        InjectShape(final boolean simple, final Type[] handlerArgs, final int[] paramKind,
+                    final int[] targetArgSlots, final Type[] targetArgs) {
+            this.simple = simple;
+            this.handlerArgs = handlerArgs;
+            this.paramKind = paramKind;
+            this.targetArgSlots = targetArgSlots;
+            this.targetArgs = targetArgs;
+        }
+    }
+
+    private static InjectShape resolveInjectShape(final MixinApplication application,
+                                                   final InjectSpec spec, final MethodNode method,
+                                                   final String at) {
+        final String location = location(application, method);
+        final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
+        final Type[] targetArgs = Type.getArgumentTypes(method.desc);
+        final int[] kind = new int[handlerArgs.length];
+        int callbackIndex = -1;
+        int targetIndex = 0;
+        for (int j = 0; j < handlerArgs.length; j++) {
+            final String desc = handlerArgs[j].getDescriptor();
+            if (CI_DESC.equals(desc) || SPONGE_CI_DESC.equals(desc)) {
+                if (callbackIndex >= 0) {
+                    throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
+                            "multiple CallbackInfo parameters in handler " + spec.handlerDesc()
+                                    + " (at " + at + ")");
+                }
+                callbackIndex = j;
+                kind[j] = -1;
+            } else if (SPONGE_CIR_DESC.equals(desc)) {
+                throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable", location,
+                        "CallbackInfoReturnable handler is not implemented (at " + at + "): "
+                                + spec.handlerDesc());
+            } else {
+                if (targetIndex >= targetArgs.length) {
+                    throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
+                            "handler has more target arguments than " + method.name + method.desc
+                                    + " (at " + at + "): " + spec.handlerDesc());
+                }
+                if (!targetArgs[targetIndex].getDescriptor().equals(desc)) {
+                    throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
+                            "handler parameter " + targetIndex + " (" + desc
+                                    + ") does not match target " + method.name + method.desc
+                                    + " parameter (" + targetArgs[targetIndex].getDescriptor()
+                                    + ") at " + at);
+                }
+                kind[j] = targetIndex;
+                targetIndex++;
+            }
+        }
+        if (callbackIndex < 0 && handlerArgs.length > 0) {
+            throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
+                    "handler has target arguments but no CallbackInfo (at " + at + "): "
+                            + spec.handlerDesc());
+        }
+        final int[] slots = new int[targetArgs.length];
+        int slot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+        for (int i = 0; i < targetArgs.length; i++) {
+            slots[i] = slot;
+            slot += targetArgs[i].getSize();
+        }
+        final boolean simple = targetIndex == 0;
+        return new InjectShape(simple, handlerArgs, kind, slots, targetArgs);
+    }
+
+    /** 发出注入点对 handler 的派发：简单形态走 invoke(id, ci)，带目标实参走 invokeArgs(id, Object[])。 */
+    private static void emitDispatch(final InsnList code, final MethodNode method,
+                                     final InjectSpec spec, final InjectShape shape,
+                                     final int callbackSlot) {
+        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
+        if (shape.simple) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
+            code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invoke", INVOKE_DESC, false));
+            return;
+        }
+        final int n = shape.handlerArgs.length;
+        code.add(new LdcInsnNode(Integer.valueOf(n)));
+        code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        for (int j = 0; j < n; j++) {
+            code.add(new InsnNode(Opcodes.DUP));
+            code.add(new LdcInsnNode(Integer.valueOf(j)));
+            final int argIndex = shape.paramKind[j];
+            if (argIndex < 0) {
+                code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
+            } else {
+                final Type argType = shape.targetArgs[argIndex];
+                code.add(new VarInsnNode(loadOpcode(argType), shape.targetArgSlots[argIndex]));
+                if (isPrimitive(argType)) {
+                    box(code, argType);
+                }
+            }
+            code.add(new InsnNode(Opcodes.AASTORE));
+        }
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeArgs",
+                INVOKE_ARGS_DESC, false));
     }
 
     private static void emitCallbackInfo(InsnList code, MethodNode method, int callbackSlot) {
