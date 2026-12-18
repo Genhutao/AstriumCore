@@ -2272,6 +2272,17 @@ public final class RealShadowRuntime {
         return null;
     }
 
+    /** 第 49 轮：模组方块默认 state 的属性表（副本；未知返回 null），供放置状态解析。 */
+    public static Map<String, String> runtimeBlockDefaultProps(final String rawId) {
+        if (rawId == null) {
+            return null;
+        }
+        final Map<String, String> d = RUNTIME_BLOCK_DEFAULT_PROPS.get(
+                rawId.toLowerCase(java.util.Locale.ROOT));
+        return d == null ? null : java.util.Collections.unmodifiableMap(
+                new java.util.LinkedHashMap<>(d));
+    }
+
     /** 运行时 state 的属性表（只读）；未知返回 null。 */
     public static Map<String, String> runtimeBlockStatePropsMap(final int state) {
         final Map<String, String> props = RUNTIME_STATE_PROP_MAP.get(Integer.valueOf(state));

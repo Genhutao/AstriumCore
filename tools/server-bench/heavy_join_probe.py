@@ -3334,10 +3334,12 @@ def run_slug(slug: str, args) -> dict:
                     bot.use_item_on(tx, ty, tz, 1, seq)
                     time.sleep(0.6)
                     for pkt in bot.packets[st_leave:]:
-                        if pkt[0] == 0x08 and len(pkt[1]) > 8:
-                            bx, by, bz = fp.unpack_block_pos(
-                                struct.unpack('>q', pkt[1][:8])[0])
-                            bstate, _ = fp.read_vi(pkt[1], 8)
+                        # Round 49: door placement writes lower+upper in the same section;
+                        # the flush may aggregate them into 0x52 SectionBlocksUpdate, so
+                        # decode both 0x08 and 0x52 instead of raw 0x08 only.
+                        for upd in decode_block_updates([pkt]):
+                            bx, by, bz = upd['pos']
+                            bstate = upd['state']
                             # Only the expected placement cell (unrelated world block updates can
                             # arrive in the same window, e.g. random/block ticks on heavy mods).
                             if bstate > 0 and (bx, by, bz) == want_pos:
@@ -4256,6 +4258,167 @@ def run_slug(slug: str, args) -> dict:
             ms['checks'] = {'na': True}
         result['evidence']['server_mod_block_states_tool_loot'] = ms
         check('server.mod_block_states_tool_loot', all(ms['checks'].values()), ms)
+
+        # 4b-sexies-quater-ter. Round 49: mod block placement states + neighbour shape updates.
+        # Big-globe's charred_* blocks are vanilla-class blocks: stairs (80 states), door (64),
+        # trapdoor (64), slab (6), log (3), fence (32) / fence_gate. Placement now resolves the
+        # real facing/half/axis/type/hinge from click face + yaw + click height, places both
+        # door halves, connects fences to same-fence / solid neighbours, and updates neighbour
+        # connections when a fence/solid/door is placed or broken.
+        pl = {'applicable': slug == 'big-globe'}
+        if pl['applicable']:
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+            time.sleep(0.35)
+            pl_seq = 500
+            inv = {}
+
+            def give_block(item):
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.2)
+                st = len(bot.packets)
+                r = run_cmd(bot, '/give HeavyProbe %s 1' % item, 'Gave 1', timeout=5.0)
+                time.sleep(0.3)
+                slot = None
+                for w in decode_inventory_sync(bot.packets[st:]):
+                    if w['item_id'] > 0 or w.get('mod_id'):
+                        slot = (w['slot'] - 36) if w['pid'] == 0x14 else w['slot']
+                        break
+                if slot is not None and 0 <= slot <= 8:
+                    bot.send(0x34, struct.pack('>h', slot))
+                    time.sleep(0.22)
+                return r['reply'][:100]
+
+            def set_yaw(yaw):
+                bot.send(0x1E, struct.pack('>dddffB', 0.5, -59.0, 0.5, yaw, 0.0, 1))
+                time.sleep(0.3)
+
+            def use_on(cx, cy, cz, face, cursor_y=0.5):
+                nonlocal pl_seq
+                pl_seq += 1
+                body = (fp.vi(0) + struct.pack('>q', fp.pack_block_pos(cx, cy, cz))
+                        + fp.vi(face) + struct.pack('>fff', 0.5, cursor_y, 0.5)
+                        + b'\0\0' + fp.vi(pl_seq))
+                bot.send(0x3F, body)
+                time.sleep(0.42)
+
+            def has_block(x, y, z, spec, mark='ok'):
+                r = run_cmd(
+                    bot, '/execute if block %d %d %d %s run say r49-%s' % (x, y, z, spec, mark),
+                    'r49-' + mark, timeout=5.0)
+                return ('r49-' + mark) in r['reply']
+
+            def place_ground(tx, tz, face=1, cursor_y=0.5, yaw=0.0):
+                set_yaw(yaw)
+                use_on(tx, -60, tz, face, cursor_y)
+
+            def break_creative(x, y, z):
+                nonlocal pl_seq
+                pl_seq += 1
+                bot.player_action(0, x, y, z, 1, pl_seq)  # creative START = instant break
+                time.sleep(0.6)
+
+            # stairs A at (1,-59,2): ground click, yaw 180 -> facing north, half bottom.
+            inv['stairs'] = give_block('bigglobe:charred_stairs')
+            place_ground(1, 2, yaw=180.0)
+            # stairs B at (2,-59,2): clicked north face of a stone support at (2,-59,3),
+            # click height 0.75, yaw 0 -> facing south, half top.
+            run_cmd(bot, '/setblock 2 -59 3 stone', 'Changed the block')
+            time.sleep(0.25)
+            set_yaw(0.0)
+            use_on(2, -59, 3, 2, cursor_y=0.75)
+            run_cmd(bot, '/setblock 2 -59 3 air', 'Changed the block')
+            time.sleep(0.2)
+            # trapdoor at (1,-59,3): ground click yaw 0 -> facing north, half bottom.
+            inv['trapdoor'] = give_block('bigglobe:charred_trapdoor')
+            place_ground(1, 3, yaw=0.0)
+            # logs: y at (1,-59,4); x at (2,-59,4) from east face of (1,4); z at (1,-59,5)
+            # from south face of (1,4).
+            inv['log'] = give_block('bigglobe:charred_log')
+            place_ground(1, 4)
+            set_yaw(0.0)
+            use_on(1, -59, 4, 5)
+            use_on(1, -59, 4, 3)
+            # slabs: bottom at (3,-59,4) ground click; top at (4,-59,4) from DOWN face of a
+            # support placed at (4,-58,4).
+            inv['slab'] = give_block('bigglobe:charred_slab')
+            place_ground(3, 4)
+            run_cmd(bot, '/setblock 4 -58 4 stone', 'Changed the block')
+            time.sleep(0.25)
+            set_yaw(0.0)
+            use_on(4, -58, 4, 0, cursor_y=0.5)
+            # fences: A at (4,-59,3); B at (4,-59,2) is NORTH of A (z-1). A's south
+            # neighbour is the top slab at (4,-59,4) (solid). Before B: A south=true.
+            # After B: A north=true+south=true; B south=true (same fence south). A fence
+            # also sees B's north side: B north only sees air at (4,-59,1).
+            inv['fence'] = give_block('bigglobe:charred_fence')
+            place_ground(4, 3)
+            place_ground(4, 2)
+            time.sleep(0.4)
+            pl.update({
+                'give_replies': inv,
+                'stairs_a': has_block(1, -59, 2, 'bigglobe:charred_stairs[facing=north,'
+                                    'half=bottom,shape=straight,waterlogged=false]', 'sa'),
+                'stairs_b': has_block(2, -59, 2, 'bigglobe:charred_stairs[facing=south,'
+                                    'half=top,shape=straight,waterlogged=false]', 'sb'),
+                'log_y': has_block(1, -59, 4, 'bigglobe:charred_log[axis=y]', 'ly'),
+                'log_x': has_block(2, -59, 4, 'bigglobe:charred_log[axis=x]', 'lx'),
+                'log_z': has_block(1, -59, 5, 'bigglobe:charred_log[axis=z]', 'lz'),
+                'trapdoor': has_block(1, -59, 3, 'bigglobe:charred_trapdoor[facing=north,'
+                                     'half=bottom,open=false,powered=false,waterlogged=false]', 'tp'),
+                'slab_bottom': has_block(3, -59, 4, 'bigglobe:charred_slab[type=bottom,'
+                                         'waterlogged=false]', 'sb0'),
+                'slab_top': has_block(4, -59, 4, 'bigglobe:charred_slab[type=top,'
+                                      'waterlogged=false]', 'sbt'),
+                'fence_a_before': has_block(4, -59, 3, 'bigglobe:charred_fence[north=true,'
+                                          'east=false,west=false,south=true,waterlogged=false]', 'fa1'),
+                'fence_b': has_block(4, -59, 2, 'bigglobe:charred_fence[north=false,'
+                                     'east=false,west=false,south=true,waterlogged=false]', 'fb'),
+            })
+            # break fence B -> A east disconnects.
+            break_creative(4, -59, 2)
+            pl['fence_a_after_break_b'] = has_block(4, -59, 3, 'bigglobe:charred_fence[north=false,'
+                                                   'east=false,west=false,south=true,waterlogged=false]', 'fa2')
+            # break top slab (north of A) -> A north disconnects.
+            break_creative(4, -59, 4)
+            pl['fence_a_after_break_slab'] = has_block(4, -59, 3, 'bigglobe:charred_fence[north=false,'
+                                                      'east=false,west=false,south=false,waterlogged=false]', 'fa3')
+            # door at (3,-59,2) + upper (3,-58,2): ground click yaw 90 -> facing west.
+            inv['door'] = give_block('bigglobe:charred_door')
+            place_ground(3, 2, yaw=90.0)
+            time.sleep(0.5)
+            pl['door_lower'] = has_block(3, -59, 2, 'bigglobe:charred_door[facing=west,'
+                                         'half=lower,hinge=left,open=false,powered=false]', 'dl')
+            pl['door_upper'] = has_block(3, -58, 2, 'bigglobe:charred_door[facing=west,'
+                                         'half=upper,hinge=left,open=false,powered=false]', 'du')
+            # break door lower -> upper half removed too (both air).
+            break_creative(3, -59, 2)
+            pl['door_lower_air'] = has_block(3, -59, 2, 'minecraft:air', 'dla')
+            pl['door_upper_air'] = has_block(3, -58, 2, 'minecraft:air', 'dua')
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+            pl['checks'] = {
+                'stairs_a_facing_north_bottom': pl['stairs_a'],
+                'stairs_b_side_top_facing_south': pl['stairs_b'],
+                'log_axis_y': pl['log_y'],
+                'log_axis_x': pl['log_x'],
+                'log_axis_z': pl['log_z'],
+                'trapdoor_facing_north_bottom': pl['trapdoor'],
+                'slab_bottom': pl['slab_bottom'],
+                'slab_top': pl['slab_top'],
+                'door_lower_facing_west': pl['door_lower'],
+                'door_upper_facing_west': pl['door_upper'],
+                'fence_a_connected_both': pl['fence_a_before'],
+                'fence_b_connected_to_a': pl['fence_b'],
+                'fence_a_east_disconnects_on_break_b': pl['fence_a_after_break_b'],
+                'fence_a_north_disconnects_on_break_slab': pl['fence_a_after_break_slab'],
+                'door_lower_removed': pl['door_lower_air'],
+                'door_upper_removed_with_lower': pl['door_upper_air'],
+            }
+        else:
+            pl['checks'] = {'na': True}
+        result['evidence']['server_mod_block_placement_states'] = pl
+        check('server.mod_block_placement_states', all(pl['checks'].values()), pl)
 
         # 4b-sexies-quinquies. Mob kill -> real entity loot table + mod entity AI (rounds 31/33):
         # the player kills mod entities with a diamond sword (creative; 7 dmg -> 3 hits);

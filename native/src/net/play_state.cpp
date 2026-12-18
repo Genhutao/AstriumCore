@@ -3098,6 +3098,31 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
     return result;
 }
 
+bool play_store_write_state_silent(mc_chunk_store* store, int x, int y, int z,
+                                   std::uint32_t expected_state, std::uint32_t state) {
+    if (store == nullptr || state > 0xFFFFU || expected_state > 0xFFFFU) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(play_store_write_mutex());
+    const std::uint32_t current = mc_store_get(store, x, y, z);
+    if (current != expected_state) {
+        return current == state;  // 已被其它写者改成目标态：视为成功；否则拒绝
+    }
+    if (current == state) {
+        return true;
+    }
+    using mc::containers::Kind;
+    if (mc::containers::kind_of_state(current) != Kind::none ||
+        mc::containers::kind_of_state(state) != Kind::none) {
+        return false;  // 托管容器必须走 repository 事务
+    }
+    if (mc::store_detail::compare_exchange(store, x, y, z, expected_state, state) == 0) {
+        return false;
+    }
+    (void)mc_world_dirty_mark_block(x, y, z);
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 //  G2：右键交互（拉杆 / 按钮）—— Interact Block 语义
 //

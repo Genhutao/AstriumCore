@@ -1153,6 +1153,110 @@ public final class InventoryBridge {
         }
     }
 
+    /**
+     * 第 49 轮（B3-3）：带目标坐标的原子放块事务（网络 Use Item On 走这里）。
+     *
+     * <p>模组方块物品按 {@link ModBlockPlacement} 解析真实放置状态（楼梯 facing/half、柱 axis、
+     * 台阶 type、活板门 facing/half、栅栏门 facing、门两格、栅栏/墙连接）；目标被挡（如门上方
+     * 不可替换）返回 0（不扣物品）。原版物品沿用既有 {@link PlacementStateTable} 规则。
+     * 门的伴随上半格经 {@link #placeSecondary()} 取走；相邻模组栅栏/墙的形状更新经
+     * {@link #modNeighborUpdates} 提供。
+     */
+    public static long placeHeldBlock(final int entityId, final int clickedFace,
+                                      final float playerYaw, final boolean instabuild,
+                                      final int tx, final int ty, final int tz,
+                                      final float clickOffsetY) {
+        final PlayerInventoryImpl inventory = inventoryOf(entityId);
+        if (inventory == null) {
+            return 0L;
+        }
+        synchronized (inventory) {
+            final int held = inventory.getHeldItemSlot();
+            final ItemStack stack = inventory.internalItem(held);
+            if (stack == null || stack.isEmpty()) {
+                return 0L;
+            }
+            int state;
+            int itemId;
+            if (stack.isModItem()) {
+                final String modId = stack.getModItemId();
+                final int modDefault = com.mcchajian.rt.mixin.RealShadowRuntime
+                        .runtimeBlockDefaultState(modId);
+                if (modDefault <= 0 || modDefault > 0xFFFF) {
+                    return 0L;
+                }
+                state = ModBlockPlacement.resolve(modId, modDefault, tx, ty, tz,
+                        clickedFace, playerYaw, clickOffsetY);
+                if (state <= 0 || state > 0xFFFF) {
+                    return 0L;  // 目标不可放（如门上方被挡）：不扣物品
+                }
+                itemId = stack.getModItemRuntimeId() > 0
+                        ? stack.getModItemRuntimeId() : ModItemRegistry.runtimeIdFor(modId);
+            } else {
+                final Material type = stack.getType();
+                if (type == null || type == Material.AIR
+                        || !BlockRegistry.hasTable() || !BlockRegistry.hasDefaultTable()) {
+                    return 0L;
+                }
+                final int blockIndex = BlockRegistry.blockIndexOf(type);
+                if (blockIndex < 0) {
+                    return 0L;
+                }
+                state = BlockRegistry.defaultState(blockIndex);
+                if (clickedFace >= 0) {
+                    final int rule = PlacementStateTable.stateFor(
+                            type, clickedFace, PlacementStateTable.yawBucket(playerYaw));
+                    if (rule == PlacementStateTable.NOT_PLACEABLE) {
+                        PlacementStateTable.noteNotPlaceable();
+                        return 0L;
+                    }
+                    if (rule > 0) {
+                        state = rule;
+                    } else {
+                        PlacementStateTable.noteFallback();
+                    }
+                }
+                if (state <= 0 || state > 0xFFFF) {
+                    return 0L;
+                }
+                itemId = ItemRegistryIds.idOf(type);
+            }
+            final int left;
+            if (instabuild) {
+                left = stack.getAmount();
+            } else {
+                final int consumed = inventory.consumeMainHand(1);
+                if (consumed < 0) {
+                    return 0L;
+                }
+                left = consumed;
+            }
+            final int packedRemaining = Math.min(left, PLACE_REMAINING_MASK);
+            final int packedItemId = (itemId < 0) ? PLACE_ITEM_ID_UNKNOWN : itemId;
+            return ((long) state & 0xFFFFL)
+                    | (((long) packedRemaining & PLACE_REMAINING_MASK) << PLACE_REMAINING_SHIFT)
+                    | (((long) held & PLACE_SLOT_MASK) << PLACE_SLOT_SHIFT)
+                    | (((long) packedItemId & PLACE_ITEM_ID_MASK) << PLACE_ITEM_ID_SHIFT);
+        }
+    }
+
+    /** 第 49 轮：取走最近一次 {@link #placeHeldBlock(int,int,float,boolean,int,int,int,float)} 的伴随块。 */
+    public static long placeSecondary() {
+        return ModBlockPlacement.takeSecondary();
+    }
+
+    /** 第 49 轮：方块变化后的模组形状更新（扁平 x,y,z,newState；不含原版方块）。 */
+    public static int[] modNeighborUpdates(final int oldState, final int newState,
+                                           final int x, final int y, final int z) {
+        try {
+            return ModBlockPlacement.neighborUpdates(oldState, newState, x, y, z);
+        } catch (final RuntimeException | LinkageError ex) {
+            System.out.println("[modplacement] neighborUpdates failed at " + x + "," + y + ","
+                    + z + ": " + ex);
+            return new int[0];
+        }
+    }
+
     // The preview uses the same placement rules without consuming the held item.
     private static long previewManagedPlacement(final int entityId, final int face,
                                                 final float yaw) {

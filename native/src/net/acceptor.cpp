@@ -1234,6 +1234,10 @@ struct InventoryJni {
     jmethodID place_held_block_face = nullptr;
     // A2（R4）：placeHeldBlock(IIFZ)J —— 第 4 参数 instabuild（创造模式不消耗物品）。
     jmethodID place_held_block_face_instabuild = nullptr;
+    // 第 49 轮（B3-3）：带目标坐标/点击高度的放块（模组方块放置状态 + 门上半格）。
+    jmethodID place_held_block_at = nullptr;       // (IIFZIIIF)J
+    jmethodID place_secondary = nullptr;           // ()J 伴随块（门上半格；同线程紧接调用）
+    jmethodID mod_neighbor_updates = nullptr;      // (IIIII)[I 模组栅栏/墙/门伴随更新
     jmethodID rollback_held_block = nullptr;  // (II)I 放块失败退还物品
     jmethodID collect_drop = nullptr;
     jmethodID collect_drop_detailed = nullptr;  // (II)J 掉落 + 第一件落位槽
@@ -1737,6 +1741,9 @@ bool inventory_jni_ensure() {
         {"placeHeldBlock", "(I)J", &jni.place_held_block},
         {"placeHeldBlock", "(IIF)J", &jni.place_held_block_face},
         {"placeHeldBlock", "(IIFZ)J", &jni.place_held_block_face_instabuild},
+        {"placeHeldBlock", "(IIFZIIIF)J", &jni.place_held_block_at},
+        {"placeSecondary", "()J", &jni.place_secondary},
+        {"modNeighborUpdates", "(IIIII)[I", &jni.mod_neighbor_updates},
         {"rollbackHeldBlock", "(III)I", &jni.rollback_held_block},
         {"collectBlockDrop", "(III)I", &jni.collect_drop},
         {"collectBlockDropDetailed", "(III)J", &jni.collect_drop_detailed},
@@ -5033,6 +5040,50 @@ long long inventory_place_held_block_with_face(int clicked_face, float player_ya
         clicked_face, static_cast<jfloat>(player_yaw), instabuild ? JNI_TRUE : JNI_FALSE,
         "placeHeldBlock(face,yaw,instabuild)", 0LL));
 }
+
+// 第 49 轮（B3-3）：带目标坐标 + 点击高度的放块（模组方块放置状态解析/门两格）。
+long long inventory_place_held_block_at(int clicked_face, float player_yaw, bool instabuild,
+                                        int tx, int ty, int tz, float click_offset_y) {
+    InventoryJni& jni = inventory_jni();
+    if (!inventory_jni_ensure() || jni.place_held_block_at == nullptr) {
+        return 0LL;
+    }
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) {
+        return 0LL;
+    }
+    jlong value = env->CallStaticLongMethod(
+        jni.cls, jni.place_held_block_at, t_inventory_entity_id,
+        static_cast<jint>(clicked_face), static_cast<jfloat>(player_yaw),
+        instabuild ? JNI_TRUE : JNI_FALSE, static_cast<jint>(tx), static_cast<jint>(ty),
+        static_cast<jint>(tz), static_cast<jfloat>(click_offset_y));
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        inventory_jni_note_exception(env, "placeHeldBlock(at)");
+        value = 0LL;
+    }
+    inventory_detach(jni, attached);
+    return static_cast<long long>(value);
+}
+
+long long inventory_place_secondary() {
+    InventoryJni& jni = inventory_jni();
+    if (!inventory_jni_ensure() || jni.place_secondary == nullptr) {
+        return 0LL;
+    }
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) {
+        return 0LL;
+    }
+    jlong value = env->CallStaticLongMethod(jni.cls, jni.place_secondary);
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        inventory_jni_note_exception(env, "placeSecondary");
+        value = 0LL;
+    }
+    inventory_detach(jni, attached);
+    return static_cast<long long>(value);
+}
 int inventory_place_state(long long packed) {
     return static_cast<int>(packed & kPlaceStateMask);
 }
@@ -5743,6 +5794,85 @@ std::uint64_t broadcast_play_block_update(int x, int y, int z, std::uint32_t sta
                                           int dimension = -1) {
     mc::net::play_broadcast_block_update(x, y, z, state, dimension);
     return static_cast<std::uint64_t>(play_slots_count());
+}
+
+// 第 49 轮（B3-3）：模组方块形状跟随更新（门上半格 + 邻接栅栏/墙重算）。
+// 静默写（不派发 EV_BLOCK2/EV_BLOCK_PLACE，形状变化不是破块/放块），随后广播 Block Update。
+void apply_mod_block_shape_followups(mc_chunk_store* store, int old_state, int new_state,
+                                     int x, int y, int z, bool with_secondary) {
+    if (store == nullptr) {
+        return;
+    }
+    if (with_secondary) {
+        const long long sec = inventory_place_secondary();
+        if (sec != 0LL) {
+            const std::uint32_t st = static_cast<std::uint32_t>(sec & 0xFFFFLL);
+            const int dx = static_cast<int>((sec >> 16) & 0xFLL) - 8;
+            const int dy = static_cast<int>((sec >> 20) & 0xFLL) - 8;
+            const int dz = static_cast<int>((sec >> 24) & 0xFLL) - 8;
+            const int sx = x + dx;
+            const int sy = y + dy;
+            const int sz = z + dz;
+            const std::uint32_t cur = mc_store_get(store, sx, sy, sz);
+            if (st != 0U && cur != st &&
+                mc::net::play_store_write_state_silent(store, sx, sy, sz, cur, st)) {
+                (void)broadcast_play_block_update(sx, sy, sz, st);
+                log_net_hot("play mod block secondary placed: (%d,%d,%d) state=%u -> %u "
+                        "(companion of (%d,%d,%d) state=%u)",
+                        sx, sy, sz, static_cast<unsigned>(cur), static_cast<unsigned>(st),
+                        x, y, z, static_cast<unsigned>(new_state));
+            }
+        }
+    }
+    InventoryJni& jni = inventory_jni();
+    if (!inventory_jni_ensure() || jni.mod_neighbor_updates == nullptr) {
+        return;
+    }
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) {
+        return;
+    }
+    jintArray arr = static_cast<jintArray>(env->CallStaticObjectMethod(
+        jni.cls, jni.mod_neighbor_updates, static_cast<jint>(old_state),
+        static_cast<jint>(new_state), static_cast<jint>(x), static_cast<jint>(y),
+        static_cast<jint>(z)));
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        inventory_jni_note_exception(env, "modNeighborUpdates");
+        env->ExceptionClear();
+        arr = nullptr;
+    }
+    if (arr != nullptr) {
+        const jsize n = env->GetArrayLength(arr);
+        std::vector<jint> buf(static_cast<std::size_t>(n > 0 ? n : 1));
+        if (n > 0) {
+            env->GetIntArrayRegion(arr, 0, n, buf.data());
+        }
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            inventory_jni_note_exception(env, "modNeighborUpdates.region");
+            env->ExceptionClear();
+        } else {
+            for (jsize i = 0; i + 3 < n; i += 4) {
+                const int ux = static_cast<int>(buf[i]);
+                const int uy = static_cast<int>(buf[i + 1]);
+                const int uz = static_cast<int>(buf[i + 2]);
+                const std::uint32_t ns = static_cast<std::uint32_t>(buf[i + 3]);
+                const std::uint32_t cur = mc_store_get(store, ux, uy, uz);
+                if (cur == ns) {
+                    continue;
+                }
+                if (mc::net::play_store_write_state_silent(store, ux, uy, uz, cur, ns)) {
+                    (void)broadcast_play_block_update(ux, uy, uz, ns);
+                    log_net_hot("play mod block shape update: (%d,%d,%d) state=%u -> %u "
+                            "(after change at (%d,%d,%d) %d -> %d)",
+                            ux, uy, uz, static_cast<unsigned>(cur), static_cast<unsigned>(ns),
+                            x, y, z, old_state, new_state);
+                }
+            }
+        }
+        env->DeleteLocalRef(arr);
+    }
+    inventory_detach(jni, attached);
 }
 
 // ---------------------------------------------------------------------------
@@ -14829,6 +14959,9 @@ bool handle_play_player_action(std::uint64_t conn_index,
         broadcast_play_block_update(action.x, action.y, action.z, 0U);
     runtime.block_update_recipients += recipients;
     ++runtime.block_update_broadcasts;
+    // 第 49 轮（B3-3）：破坏门一半 → 另一格一并移除；邻接模组栅栏/墙取消/更新连接。
+    apply_mod_block_shape_followups(store, static_cast<int>(old_state), 0,
+                                    action.x, action.y, action.z, false);
     // 本轮（lead 修正）：**不在此处发 sound_effect**。实测 Paper 的 sound_effect 里没有
     // 方块破坏音——vanilla 的破块音是客户端本地预测播放，服务端不发；这里再发一遍会让
     // 真实客户端听到两遍。方块音效只保留编码器（append_play_sound_effect），不接线。
@@ -15486,8 +15619,12 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     // **玩家 yaw** 传给 Java（NMS 探针导出的放置规则：wall_torch[facing]、lever[face]、
     // 楼梯 half/facing 等）。face=0..5 = Direction.get3DDataValue()。
     const auto t_place_start = std::chrono::steady_clock::now();
-    const long long place_tx = inventory_place_held_block_with_face(
-        use.face, runtime.position.yaw, instabuild);
+    // 第 49 轮（B3-3）：点击点 y 相对目标方块原点（侧面上半/下半 → 楼梯/台阶/活板门 half）。
+    const float click_offset_y = static_cast<float>(
+        (static_cast<double>(use.y) + static_cast<double>(use.cursor_y))
+        - static_cast<double>(py));
+    const long long place_tx = inventory_place_held_block_at(
+        use.face, runtime.position.yaw, instabuild, px, py, pz, click_offset_y);
     if (place_tx == 0LL) {
         ++runtime.place_rejected;
         const std::string held_debug = inventory_held_item_debug();
@@ -15585,6 +15722,9 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
         broadcast_play_block_update(px, py, pz, place_state);
     runtime.block_update_recipients += recipients;
     ++runtime.block_update_broadcasts;
+    // 第 49 轮（B3-3）：门上半格（伴随块）+ 邻接模组栅栏/墙连接重算。
+    apply_mod_block_shape_followups(store, static_cast<int>(old_state), place_state,
+                                    px, py, pz, true);
     // 本轮（lead 修正）：**不在此处发 sound_effect**（同破块：Paper 的服务端不发放块音，
     // 客户端本地预测已有；再发一遍 = 两遍）。编码器保留，发送点不接线。
     // H-1：逐事件明细日志**移出计时窗口** —— 统一在 t_place_end（计时采样点）之后

@@ -1837,6 +1837,12 @@ PlayStoreWriteResult play_store_write_block(mc_chunk_store* store, int x, int y,
                                             std::uint32_t expected_state, std::uint32_t state,
                                             const PlayPlaceEventContext* place = nullptr,
                                             std::int32_t actor_entity_id = -1);
+// 第 49 轮（B3-3）：静默形状更新写（门另一半 / 邻接栅栏连接 / 楼梯-门伴随块）：
+// 只做 store CAS + 脏标记，不派发 EV_BLOCK2/EV_BLOCK_PLACE（形状变化不是破块/放块，
+// 不能让插件误收 BlockBreakEvent/BlockPlaceEvent），也不碰托管容器。调用方负责
+// broadcast_play_block_update。返回 true = 已写入（或已是目标态）。
+bool play_store_write_state_silent(mc_chunk_store* store, int x, int y, int z,
+                                   std::uint32_t expected_state, std::uint32_t state);
 // 网络层唯一的 store 写锁（放块/破块/红石交互/回滚共用；store 的段指针缓存与
 // find_chunk 缓存不是多生产者安全的，两个写者并发会破坏它们）。暴露给 host 侧
 // 的 Java World.save() 落盘路径：写盘期间持同一把锁，避免与连接线程写者并发读写
