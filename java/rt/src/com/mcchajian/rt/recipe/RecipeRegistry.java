@@ -117,10 +117,26 @@ public final class RecipeRegistry {
         final Map<String, Recipe> byId = new LinkedHashMap<>();
         int skippedUnknownResult = 0;
         int skippedBadShape = 0;
+        int skippedModRecipes = 0;
         final List<String> skippedSamples = new ArrayList<>();
+        // 第 50 轮（B3-4）：模组 jar 配方已进入 C++ 配方表（native 合成台/熔炉直接消费），
+        // 但 Bukkit Recipe API 以 Material/ItemStack 为中心、无法表示模组物品与模组原料：
+        // 模组命名空间的配方在 Java 侧整条跳过（保持 /recipe 1470 条原版口径与既有测试），
+        // 数据包命名空间（如 r19probe）仍按旧行为进入。
+        final java.util.Set<String> modIds = new java.util.HashSet<String>();
+        try {
+            modIds.addAll(com.mcchajian.rt.mod.ModLoader.loadedModIds());
+        } catch (final RuntimeException | LinkageError ignored) {
+            // 无模组运行时/隔离自测：空集合
+        }
 
         for (int i = 0; i < table.recipeCount(); ++i) {
             final String id = table.id(i);
+            final int idColon = id == null ? -1 : id.indexOf(':');
+            if (idColon > 0 && modIds.contains(id.substring(0, idColon))) {
+                ++skippedModRecipes;
+                continue;
+            }
             final String type = table.type(i);
             final String resultItem = table.resultItem(i);
             final int resultCount = table.resultCount(i);
@@ -161,6 +177,10 @@ public final class RecipeRegistry {
         for (int i = 0; i < table.unsupportedCount(); ++i) {
             LOG.warning("[recipe] 类型 " + table.unsupportedType(i) + " 未支持：跳过 "
                     + table.unsupportedRecipeCount(i) + " 条（不在 getRecipesFor 返回，不伪造）");
+        }
+        if (skippedModRecipes > 0) {
+            LOG.info("[recipe] 模组配方 " + skippedModRecipes
+                    + " 条由 native 合成/熔炉处理（Bukkit Recipe 不表示模组物品/原料，不在 /recipe 列表）");
         }
         if (skippedUnknownResult > 0) {
             LOG.warning("[recipe] 跳过 " + skippedUnknownResult

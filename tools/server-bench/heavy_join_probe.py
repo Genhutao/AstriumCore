@@ -53,7 +53,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import functional_probe as fp  # noqa: E402
-from worldgen_probe import parse_chunk_payload  # noqa: E402
+from persistence_probe import parse_inventory as _parse_window_content  # noqa: E402
+from worldgen_probe import parse_chunk_payload, decode_indices  # noqa: E402
 
 PROTOCOL = 774
 BOT_NAME = 'HeavyProbe'
@@ -601,9 +602,75 @@ def biome_wire_ids_from_registry(frames):
     return ids
 
 
+def _chunk_sections_only(data):
+    """Parse heightmaps + 24 sections (incl. biome cells) and STOP before block entities.
+
+    worldgen_probe.parse_chunk_payload raises on chunks that contain block entities
+    (e.g. a smoker/furnace placed in chunk (0,0)); biome sampling does not need the
+    BE/light tail, so skip it here.
+    """
+    off = 8
+    hm_count, off = fp.read_vi(data, off)
+    for _ in range(hm_count):
+        _, off = fp.read_vi(data, off)
+        nlongs, off = fp.read_vi(data, off)
+        off += nlongs * 8
+    data_len, off = fp.read_vi(data, off)
+    data_end = off + data_len
+    sections = []
+    for _si in range(24):
+        off += 2  # block_count
+        bits = data[off]
+        off += 1
+        if bits == 0:
+            _, off = fp.read_vi(data, off)
+        elif bits <= 8:
+            plen, off = fp.read_vi(data, off)
+            for _ in range(plen):
+                _, off = fp.read_vi(data, off)
+            per = 64 // bits
+            nlongs = (4096 + per - 1) // per
+            off += nlongs * 8
+        elif bits == 15:
+            per = 64 // 15
+            nlongs = (4096 + per - 1) // per
+            off += nlongs * 8
+        else:
+            raise ValueError(f'section bits {bits}')
+        bbits = data[off]
+        off += 1
+        if bbits == 0:
+            bid, off = fp.read_vi(data, off)
+            bcells, bpalette = [bid] * 64, [bid]
+        elif bbits in (1, 2, 3):
+            plen, off = fp.read_vi(data, off)
+            bpalette = []
+            for _ in range(plen):
+                v, off = fp.read_vi(data, off)
+                bpalette.append(v)
+            per = 64 // bbits
+            nlongs = (64 + per - 1) // per
+            longs = struct.unpack_from('>%dQ' % nlongs, data, off)
+            off += nlongs * 8
+            bcells = decode_indices(longs, bbits, per, 64, bpalette)
+        elif bbits == 7:
+            per = 64 // 7
+            nlongs = (64 + per - 1) // per
+            longs = struct.unpack_from('>%dQ' % nlongs, data, off)
+            off += nlongs * 8
+            bcells = decode_indices(longs, 7, per, 64, None)
+            bpalette = None
+        else:
+            raise ValueError(f'biome bits {bbits}')
+        sections.append({'biomes': bcells, 'biome_palette': bpalette})
+    if off > data_end:
+        raise ValueError('section data overruns chunk data')
+    return {'sections': sections}
+
+
 def decode_chunk_biomes(packets, cx, cz):
     """Decode the LAST Level Chunk With Light(0x2C) payload for chunk (cx,cz).
-    Returns the parse_chunk_payload dict or None."""
+    Returns {'sections': [...]} or None (block entities / light tail not needed)."""
     found = None
     for pkt in packets:
         if pkt[0] != 0x2C or len(pkt[1]) < 8:
@@ -611,7 +678,7 @@ def decode_chunk_biomes(packets, cx, cz):
         if struct.unpack_from('>ii', pkt[1], 0) != (cx, cz):
             continue
         try:
-            found = parse_chunk_payload(pkt[1], decode_blocks=False)
+            found = _chunk_sections_only(pkt[1])
         except Exception:  # noqa: BLE001
             continue
     return found
@@ -4419,6 +4486,226 @@ def run_slug(slug: str, args) -> dict:
             pl['checks'] = {'na': True}
         result['evidence']['server_mod_block_placement_states'] = pl
         check('server.mod_block_placement_states', all(pl['checks'].values()), pl)
+
+        # 4b-sexies-quater-quater. Round 50 (B3-4): mod jar recipes in real crafting & smelting.
+        # Recipe table now includes mod jar data/<ns>/recipe/*.json (vanilla -> datapacks ->
+        # mod jars): crafting_find_recipe and furnace_find_recipe consume mod ingredients /
+        # produce mod results natively. Tests:
+        #  * fish: shapeless fishofthieves:fish_bone -> 4x bone_meal (mod ingredient, vanilla
+        #    result); shaped acacia_fish_plaque (8 acacia_planks + item_frame -> 6x mod item);
+        #    wrong grid (2 fish bones in one cell) -> no result; smoker smelts
+        #    fishofthieves:ancientscale -> fishofthieves:cooked_ancientscale (100 ticks).
+        #  * graveyard: shaped acacia_coffin (8 acacia_planks + graveyard:dark_iron_ingot ->
+        #    graveyard:acacia_coffin).
+        mr = {'applicable': slug in ('fish-of-thieves', 'the-graveyard-fabric',
+                                       'friends-and-foes')}
+        if mr['applicable']:
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+            time.sleep(0.35)
+            mr_seq = [700]
+
+            def mr_learn(item):
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.2)
+                st = len(bot.packets)
+                r = run_cmd(bot, '/give HeavyProbe %s 1' % item, 'Gave 1', timeout=5.0)
+                time.sleep(0.35)
+                ws = [w for w in decode_inventory_sync(bot.packets[st:])
+                      if w['item_id'] > 0]
+                rid = ws[0]['item_id'] if ws else None
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.2)
+                return rid, r['reply'][:100]
+
+            def win_latest(start=0):
+                for p in reversed(bot.packets[start:]):
+                    if p[0] == 0x12:
+                        ci = _parse_window_content(p[1])
+                        return ci, {sl[0]: (sl[1], sl[2]) for sl in ci['slots']}
+                return None, {}
+
+            def mr_click(wid, state, slot, button=0, mode=0, settle=0.6):
+                # Refresh the window stateId right before each click: furnace/smoker
+                # tick updates advance it, so a stale stateId is rejected silently.
+                pre, _ = win_latest(0)
+                if pre is not None:
+                    state = pre['state']
+                st = len(bot.packets)
+                body = (fp.vi(wid) + fp.vi(state) + struct.pack('>h', slot)
+                        + bytes([button]) + fp.vi(mode) + fp.vi(0) + b'\x00')
+                bot.send(0x11, body)
+                time.sleep(settle)
+                ci, slots = win_latest(st)
+                if ci is None:
+                    ci, slots = win_latest(0)
+                return (ci['state'] if ci else state), slots
+
+            def mr_open(x, z):
+                mr_seq[0] += 1
+                st = len(bot.packets)
+                bot.use_item_on(x, -59, z, 1, mr_seq[0])
+                end = time.time() + 3.0
+                openp = None
+                while time.time() < end and openp is None:
+                    openp = next((p[1] for p in bot.packets[st:] if p[0] == 0x39), None)
+                    if openp is None:
+                        time.sleep(0.05)
+                time.sleep(0.5)
+                if openp is None:
+                    return None, None, {}
+                wid, off = fp.read_vi(openp, 0)
+                wtype, off = fp.read_vi(openp, off)
+                ci, slots = win_latest(st)
+                return ({'wid': wid, 'type': wtype, 'state': ci['state'] if ci else 1},
+                        ci, slots)
+
+            def find_slot(slots, iid, lo=0, hi=46):
+                for sl in sorted(slots):
+                    if lo <= sl < hi and slots[sl][0] == iid and slots[sl][1] > 0:
+                        return sl
+                return None
+
+            def mr_craft(cx, cz, give_list, grid_ops):
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.25)
+                for item, cnt in give_list:
+                    run_cmd(bot, '/give HeavyProbe %s %d' % (item, cnt), 'Gave', timeout=5.0)
+                    time.sleep(0.25)
+                run_cmd(bot, '/setblock %d -59 %d minecraft:crafting_table' % (cx, cz),
+                        'Changed the block', timeout=5.0)
+                time.sleep(0.3)
+                win, ci, slots = mr_open(cx, cz)
+                if win is None:
+                    return {'error': 'crafting window did not open'}
+                state = win['state']
+                wid = win['wid']
+                trace = []
+                for iid, placements in grid_ops:
+                    src = find_slot(slots, iid)
+                    if src is None:
+                        return {'error': 'missing ingredient', 'want': iid,
+                                'slots': {k: v for k, v in slots.items() if v[1]},
+                                'trace': trace}
+                    state, slots = mr_click(wid, state, src, 0, 0)
+                    trace.append(('pick', iid, src, slots.get(src)))
+                    for gslot, button in placements:
+                        state, slots = mr_click(wid, state, gslot, button, 0)
+                        trace.append(('place', gslot, button, slots.get(gslot)))
+                time.sleep(0.5)
+                ci, slots = win_latest(0)
+                result = slots.get(0, (0, 0))
+                after = None
+                if result[0] != 0:
+                    state, slots = mr_click(wid, state, 0, 0, 1, settle=0.85)
+                    after = slots
+                bot.container_close(wid)
+                time.sleep(0.35)
+                return {'result': result, 'after_take': after, 'trace': trace,
+                        'window_type': win['type']}
+
+            def inv_count(slots, iid):
+                if not slots:
+                    return 0
+                return sum(v[1] for k, v in slots.items() if 10 <= k < 46 and v[0] == iid)
+
+            # Learn expected runtime item ids first (via /give + inventory sync).
+            coal_id = fp.item_id('COAL')
+            acacia_planks_id = fp.item_id('ACACIA_PLANKS')
+            copper_ingot_id = fp.item_id('COPPER_INGOT')
+            if slug == 'fish-of-thieves':
+                ancientscale_id, _ = mr_learn('fishofthieves:ancientscale')
+                cooked_id, _ = mr_learn('fishofthieves:cooked_ancientscale')
+                mr['ids'] = {'ancientscale': ancientscale_id, 'cooked': cooked_id,
+                             'coal': coal_id}
+                # Smoker: mod fish -> mod cooked fish (100 ticks).
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.25)
+                run_cmd(bot, '/give HeavyProbe fishofthieves:ancientscale 1', 'Gave',
+                        timeout=5.0)
+                time.sleep(0.25)
+                run_cmd(bot, '/give HeavyProbe minecraft:coal 2', 'Gave', timeout=5.0)
+                time.sleep(0.25)
+                run_cmd(bot, '/setblock 0 -59 3 minecraft:smoker', 'Changed the block',
+                        timeout=5.0)
+                time.sleep(0.35)
+                win3, ci3, slots3 = mr_open(0, 3)
+                smelt = {'window_open': win3 is not None}
+                if win3 is not None:
+                    state = win3['state']
+                    wid = win3['wid']
+                    src_fish = find_slot(slots3, ancientscale_id)
+                    src_coal = find_slot(slots3, coal_id)
+                    smelt.update({'src_fish': src_fish, 'src_coal': src_coal,
+                                  'slots': {k: v for k, v in slots3.items() if v[1]}})
+                    if src_fish is not None and src_coal is not None:
+                        # Mod fish -> input slot by cursor (furnace input accept rules allow
+                        # any item); coal -> fuel via shift-click (player stack gets the
+                        # fuel classification; cursor stacks are not classified).
+                        state, slots3 = mr_click(wid, state, src_fish, 0, 0)
+                        state, slots3 = mr_click(wid, state, 0, 0, 0)
+                        state, slots3 = mr_click(wid, state, src_coal, 0, 1, settle=0.8)
+                        smelt['after_feed'] = {k: v for k, v in slots3.items() if v[1]}
+                        end = time.time() + 10.0
+                        smelt_out = None
+                        while time.time() < end:
+                            _, sl = win_latest(0)
+                            if sl.get(2, (0, 0))[0] == cooked_id:
+                                smelt_out = sl
+                                break
+                            time.sleep(0.25)
+                        smelt['output'] = (smelt_out or {}).get(2)
+                        if smelt_out is not None:
+                            state, sl = mr_click(wid, state, 2, 0, 1, settle=0.85)
+                            smelt['after_take'] = {k: v for k, v in sl.items() if v[1]}
+                            smelt['cooked_in_inventory'] = inv_count(sl, cooked_id)
+                    bot.container_close(wid)
+                    time.sleep(0.35)
+                mr.update({'smelt': smelt})
+                mr['checks'] = {
+                    'learned_smelt_ids': ancientscale_id is not None and cooked_id is not None,
+                    'smoker_opened': bool(smelt.get('window_open')),
+                    'smoker_fed_input_fuel': bool(smelt.get('after_feed', {}).get(0))
+                        and bool(smelt.get('after_feed', {}).get(1)),
+                    'smoker_output_cooked': smelt.get('output') == (cooked_id, 1),
+                    'smoker_taken_cooked': smelt.get('cooked_in_inventory', 0) >= 1,
+                }
+            elif slug == 'the-graveyard-fabric':
+                coffin_id, _ = mr_learn('graveyard:acacia_coffin')
+                ingot_id, _ = mr_learn('graveyard:dark_iron_ingot')
+                cells = [1, 2, 3, 4, 6, 7, 8, 9]
+                r3 = mr_craft(0, 2,
+                              [('minecraft:acacia_planks', 8),
+                               ('graveyard:dark_iron_ingot', 1)],
+                              [(acacia_planks_id, [(g, 1) for g in cells]),
+                               (ingot_id, [(5, 0)])])
+                mr.update({'coffin': r3, 'ids': {'coffin': coffin_id,
+                                                  'dark_iron_ingot': ingot_id,
+                                                  'acacia_planks': acacia_planks_id}})
+                mr['checks'] = {
+                    'coffin_ingot_learned': ingot_id is not None,
+                    'coffin_learned': coffin_id is not None,
+                    'coffin_crafted_1_mod_result': r3.get('result') == (coffin_id, 1),
+                    'coffin_taken_to_inventory': inv_count(r3.get('after_take'), coffin_id) >= 1,
+                }
+            else:
+                button_id, _ = mr_learn('friendsandfoes:copper_button')
+                r4 = mr_craft(0, 2, [('minecraft:copper_ingot', 2)],
+                              [(copper_ingot_id, [(1, 1), (4, 1)])])
+                mr.update({'copper_button': r4,
+                           'ids': {'copper_button': button_id,
+                                   'copper_ingot': copper_ingot_id}})
+                mr['checks'] = {
+                    'button_learned': button_id is not None,
+                    'copper_button_crafted_2_mod_result': r4.get('result') == (button_id, 2),
+                    'copper_button_taken': inv_count(r4.get('after_take'), button_id) >= 2,
+                }
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+        else:
+            mr['checks'] = {'na': True}
+        result['evidence']['server_mod_recipes'] = mr
+        check('server.mod_recipes', all(mr['checks'].values()), mr)
 
         # 4b-sexies-quinquies. Mob kill -> real entity loot table + mod entity AI (rounds 31/33):
         # the player kills mod entities with a diamond sword (creative; 7 dmg -> 3 hits);

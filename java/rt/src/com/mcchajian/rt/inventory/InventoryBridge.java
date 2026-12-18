@@ -262,6 +262,11 @@ public final class InventoryBridge {
         }
     }
 
+    /** 第 51 轮：运行时模组物品 id → 完整 id（native 容器 top 槽回写名字）；未知返回 null。 */
+    public static String modItemName(final int runtimeId) {
+        return ModItemRegistry.nameOf(runtimeId);
+    }
+
     /** descriptors: [id,count,max,componentKind,identity,equipment|flags].
      * edits: [sourceOwner,sourceIndex,id,count,identity]; unchanged uses owner -1.
      * The native planner validates the original source (including top/cursor payload) and
@@ -382,6 +387,26 @@ public final class InventoryBridge {
                 continue;
             }
             if (stack == null || stack.isEmpty()) {
+                continue;
+            }
+            // 第 51 轮（B3-4b）：模组物品也参与容器点击事务（此前一律 unknown → 模组
+            // 物品在合成格/熔炉输入/箱子里无法拿起/放下）。运行时 item id 作为 descriptor
+            // item_id；prototype-only（空组件 patch）。
+            if (stack.isModItem()) {
+                final int modId = stack.getModItemRuntimeId() > 0
+                        ? stack.getModItemRuntimeId()
+                        : ModItemRegistry.runtimeIdFor(stack.getModItemId());
+                final int modMax = stack.getMaxStackSize();
+                if (modId <= 0 || modMax <= 0 || stack.getClass() != ItemStack.class) {
+                    markUnknown(descriptors, row);
+                    continue;
+                }
+                descriptors[row] = modId;
+                descriptors[row + 1] = stack.getAmount();
+                descriptors[row + 2] = modMax;
+                descriptors[row + 3] = COMPONENT_PROTOTYPE;
+                descriptors[row + 5] = modMax > 1 ? STACKABLE : 0;
+                originals[slot] = stack;
                 continue;
             }
             final Material material = stack.getType();
@@ -574,7 +599,7 @@ public final class InventoryBridge {
                 }
                 continue;
             }
-            if (id <= 0 || id >= itemMaterials.length || count <= 0 || count > playerLimit) {
+            if (id <= 0 || count <= 0 || count > playerLimit) {
                 return -1L;
             }
             final ItemStack replacement;
@@ -590,42 +615,62 @@ public final class InventoryBridge {
                     return -1L;
                 }
                 final ItemStack original = originals[index];
-                replacement = new ItemStack(original.getType(), count);
-                if (original.hasItemMeta()) {
-                    final ItemMetaImpl meta = (ItemMetaImpl) original.getItemMeta();
-                    if (meta.customData != null) {
-                        // The ordinary meta copy shares nested PDC nodes. A split must
-                        // remain independent when Bukkit later exposes either slot.
-                        meta.customData = (Nbt.CompoundTag) Nbt.fromBytes(Nbt.toBytes(meta.customData));
+                if (original.isModItem()) {
+                    final String modId = original.getModItemId();
+                    final int origRuntime = original.getModItemRuntimeId() > 0
+                            ? original.getModItemRuntimeId() : ModItemRegistry.runtimeIdFor(modId);
+                    if (origRuntime != id) {
+                        return -1L;
                     }
-                    replacement.setItemMeta(meta);
+                    replacement = ItemStack.modItem(modId, id, count);
+                } else {
+                    replacement = new ItemStack(original.getType(), count);
+                    if (original.hasItemMeta()) {
+                        final ItemMetaImpl meta = (ItemMetaImpl) original.getItemMeta();
+                        if (meta.customData != null) {
+                            // The ordinary meta copy shares nested PDC nodes. A split must
+                            // remain independent when Bukkit later exposes either slot.
+                            meta.customData = (Nbt.CompoundTag) Nbt.fromBytes(Nbt.toBytes(meta.customData));
+                        }
+                        replacement.setItemMeta(meta);
+                    }
                 }
                 equipment = descriptors[source + 5] & EQUIPMENT_MASK;
             } else if (owner == OWNER_TOP || owner == OWNER_CURSOR) {
-                final Material material = itemMaterials[id];
-                if (material == null || (owner == OWNER_TOP ? index < 0 || index >= 54 : index != 0)) {
+                if (owner == OWNER_TOP ? index < 0 || index >= 54 : index != 0) {
                     return -1L;
                 }
-                final int prototype = ItemComponentDefaults.indexOf(material);
-                if (prototype < 0) {
-                    return -1L;
-                }
-                if (identity == 0) {
-                    replacement = new ItemStack(material, count);
+                final Material material = id < itemMaterials.length ? itemMaterials[id] : null;
+                if (material == null) {
+                    // 第 51 轮：运行时模组物品（prototype-only，无组件）进出顶槽/光标。
+                    final String modId = ModItemRegistry.nameOf(id);
+                    if (modId == null || identity != 0) {
+                        return -1L;
+                    }
+                    replacement = ItemStack.modItem(modId, id, count);
+                    equipment = 0;
                 } else {
-                    if (identity < 0) return -1L;
-                    final byte[] payload = readContainerTopPayload(transaction,
-                            owner == OWNER_CURSOR ? -1 : index, id, identity);
-                    if (payload == null) {
+                    final int prototype = ItemComponentDefaults.indexOf(material);
+                    if (prototype < 0) {
                         return -1L;
                     }
-                    try {
-                        replacement = ContainerStackCodec.decodeDiskStack(material.getKey().toString(), count, payload);
-                    } catch (final IllegalArgumentException incompatible) {
-                        return -1L;
+                    if (identity == 0) {
+                        replacement = new ItemStack(material, count);
+                    } else {
+                        if (identity < 0) return -1L;
+                        final byte[] payload = readContainerTopPayload(transaction,
+                                owner == OWNER_CURSOR ? -1 : index, id, identity);
+                        if (payload == null) {
+                            return -1L;
+                        }
+                        try {
+                            replacement = ContainerStackCodec.decodeDiskStack(material.getKey().toString(), count, payload);
+                        } catch (final IllegalArgumentException incompatible) {
+                            return -1L;
+                        }
                     }
+                    equipment = ContainerStackCodec.prototypeEquipment(id);
                 }
-                equipment = ContainerStackCodec.prototypeEquipment(id);
             } else {
                 return -1L;
             }

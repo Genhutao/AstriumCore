@@ -1242,6 +1242,7 @@ struct InventoryJni {
     jmethodID collect_drop = nullptr;
     jmethodID collect_drop_detailed = nullptr;  // (II)J 掉落 + 第一件落位槽
     jmethodID material_name = nullptr;
+    jmethodID mod_item_name = nullptr;             // (I)Ljava/lang/String; 运行时模组物品 id→名称
     jmethodID summary = nullptr;
     // 创造模式 Set Creative Mode Slot(0x37)：写该玩家自己的服务端背包。
     jmethodID set_creative_item = nullptr;   // (IIII)I entityId,menuSlot,count,itemId
@@ -1490,6 +1491,8 @@ jbyteArray smithing_player_payload(JNIEnv* env, jint entity, jint slot) {
     return static_cast<jbyteArray>(env->PopLocalFrame(env->ExceptionCheck() ? nullptr : payload));
 }
 
+std::string inventory_mod_item_name(int runtime_id);
+
 bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
     auto& slot_edits = request.slot_edits.emplace();
     const auto& plan = request.prepared.transaction;
@@ -1506,8 +1509,13 @@ bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
             target = *request.cursor;
         } else if (source.owner == container_slots::Owner::player) {
             const char* name = furnace_item_name_by_id(change.after.item_id);
-            if (!name) return false;
-            target.id = name;
+            if (name != nullptr) {
+                target.id = name;
+            } else {
+                // 第 51 轮：运行时模组物品（id 不在原版 furnace 表）→ 经 Java 反查完整 id。
+                target.id = inventory_mod_item_name(change.after.item_id);
+                if (target.id.empty()) return false;
+            }
             if (change.after.components != container_slots::Components::prototype) {
                 jbyteArray bytes = nullptr;
                 if ((request.smithing && request.options.smithing_payloads) || request.enchanting ||
@@ -1748,6 +1756,7 @@ bool inventory_jni_ensure() {
         {"collectBlockDrop", "(III)I", &jni.collect_drop},
         {"collectBlockDropDetailed", "(III)J", &jni.collect_drop_detailed},
         {"materialNameOfState", "(I)Ljava/lang/String;", &jni.material_name},
+        {"modItemName", "(I)Ljava/lang/String;", &jni.mod_item_name},
         {"inventorySummary", "(I)Ljava/lang/String;", &jni.summary},
         {"setCreativeItem", "(IIII)I", &jni.set_creative_item},
         {"setCreativeItem", "(III)I", &jni.set_creative_item_current},
@@ -2200,6 +2209,11 @@ int inventory_item_components(int entity_id, int local_slot,
     }
     inventory_detach(jni, attached);
     return rc;
+}
+
+std::string inventory_mod_item_name(int runtime_id) {
+    return inventory_call_string1(inventory_jni().mod_item_name, runtime_id,
+                                  "modItemName");
 }
 
 std::string inventory_material_name(int block_state) {

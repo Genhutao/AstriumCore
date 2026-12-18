@@ -22,8 +22,10 @@ import com.mcchajian.rt.mixin.RealShadowRuntime;
  *
  * <p><b>边界（如实）</b>：客户端静态注册表由 core pack 固定（原版 1505 项）；与模组方块/
  * 实体一样，未做 Fabric registry-sync 语义的客户端不会认识运行时 id，需要客户端侧注册表同步
- * （本项目 probe bot 按服务端 registry data / 包体解析）。模组物品也不参与容器事务
- * （{@code describeContainerItems} 对其标记 unknown），没有模组物品的方块放置/使用行为。
+ * （本项目 probe bot 按服务端 registry data / 包体解析）。第 51 轮起模组物品参与容器
+ * 点击事务（{@code describeContainerItems}/{@code prepareContainerItems} 以运行时 item id
+ * 承载 prototype-only 堆叠：可放入合成格、熔炉输入、箱子并作为光标物品；仍不支持组件）。
+ * 模组物品的方块放置/使用行为由其物品 registry 与运行时方块表提供。
  */
 public final class ModItemRegistry {
 

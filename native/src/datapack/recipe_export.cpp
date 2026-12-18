@@ -19,9 +19,12 @@
 #include "miniz.h"
 #include "pack.h"
 #include "recipe.h"
+#include "ziprd.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -314,9 +317,49 @@ int publish_records(const std::vector<mc_recipe_record>& records,
     return static_cast<int>(header->recipe_count);
 }
 
-// 装载实现：**始终**装载内嵌原版 1470 条；world_dir 非空时再叠加 world/datapacks
-// （同 id 后者覆盖前者：数据包可覆盖原版配方，不会产生重复 getRecipesFor 项）。
-int recipes_load_impl(const char* world_dir) {
+// 第 50 轮（B3-4）：扫描 mods 目录里的模组 jar，收录 data/<ns>/recipe(s)/**.json。
+// 只读中央目录里匹配配方路径的条目（ziprd 有 64MB/4096 条目安全上限，超限 jar 跳过并
+// 不影响其它 jar）；同 id 后者覆盖前者（模组按文件名排序，确定性）。结果进入同一张
+// C++ 配方表 → native 合成台匹配 / 熔炉族查找自动支持模组配方。
+void load_mod_recipes(BuildContext* context, const char* mods_dir) {
+    if (context == nullptr || mods_dir == nullptr || mods_dir[0] == '\0') return;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(mods_dir, ec);
+    if (ec) return;
+    std::vector<std::filesystem::path> jars;
+    for (const auto& entry : it) {
+        std::error_code fec;
+        if (entry.is_regular_file(fec) && entry.path().extension() == ".jar") {
+            jars.push_back(entry.path());
+        }
+    }
+    std::sort(jars.begin(), jars.end());
+    for (const auto& jar : jars) {
+        mc_dp_zip zip;
+        std::memset(&zip, 0, sizeof(zip));
+        const std::string path = jar.string();
+        if (mc_dp_zip_open_file(&zip, path.c_str()) != MC_DP_ZIP_OK) {
+            mc_dp_zip_close(&zip);
+            continue;  // 超限/坏 zip：跳过（不阻断其它模组）
+        }
+        for (uint32_t i = 0; i < zip.entry_count; ++i) {
+            const mc_dp_zip_entry& e = zip.entries[i];
+            char id[MC_DP_RECIPE_ID_MAX] = {};
+            if (!mc_datapack_recipe_path_to_id(e.name, id, sizeof(id))) continue;
+            unsigned char* bytes = nullptr;
+            size_t size = 0;
+            if (mc_dp_zip_read_entry(&zip, &e, &bytes, &size) != MC_DP_ZIP_OK) continue;
+            if (bytes != nullptr && size > 0) emit_recipe(context, e.name, bytes, size);
+            if (bytes != nullptr) std::free(bytes);
+        }
+        mc_dp_zip_close(&zip);
+    }
+}
+
+// 装载实现：**始终**装载内嵌原版 1470 条；world_dir 非空时再叠加 world/datapacks，
+// mods_dir 非空时再叠加模组 jar 配方（同 id 后者覆盖前者：数据包/模组可覆盖原版，
+// 不会产生重复 getRecipesFor 项）。
+int recipes_load_impl(const char* world_dir, const char* mods_dir) {
     std::vector<mc_recipe_record> records;
     records.reserve(2048u);
     std::vector<UnsupportedType> unsupported;
@@ -337,6 +380,7 @@ int recipes_load_impl(const char* world_dir) {
                                           sizeof(err));
         }
     }
+    load_mod_recipes(&context, mods_dir);
     return publish_records(records, unsupported);
 }
 
@@ -344,11 +388,17 @@ int recipes_load_impl(const char* world_dir) {
 
 int mc_datapack_recipes_load(const char* world_dir) {
     if (world_dir == nullptr) return -1;
-    return recipes_load_impl(world_dir);
+    std::string mods;
+    const char* mods_env = std::getenv("MCCHAJIAN_MODS_DIR");
+    if (mods_env != nullptr) mods = mods_env;
+    return recipes_load_impl(world_dir, mods.empty() ? nullptr : mods.c_str());
 }
 
 int mc_datapack_recipes_load_vanilla(void) {
-    return recipes_load_impl(nullptr);
+    // 宿主在加载配方前已把 --mods 目录写进 MCCHAJIAN_MODS_DIR（main.cpp）：
+    // 无模组启动（REL/自测）时仍 1470 条原版；重型宿主自动叠加模组 jar 配方。
+    const char* mods_env = std::getenv("MCCHAJIAN_MODS_DIR");
+    return recipes_load_impl(nullptr, (mods_env != nullptr && mods_env[0] != '\0') ? mods_env : nullptr);
 }
 
 int mc_datapack_recipe_count(void) {
