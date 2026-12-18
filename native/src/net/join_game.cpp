@@ -50,8 +50,17 @@ static_assert(kDimensionNames[2].length == 17U, "\"minecraft:the_end\" 必须是
 static_assert(sizeof(float) == 4U, "协议 f32 需要 4 字节 IEEE-754 float");
 static_assert(sizeof(double) == 8U, "协议 f64 需要 8 字节 IEEE-754 double");
 
-// 当前维度固定为 overworld：Dimension Type registry id = 0，Dimension Name 见上。
+// 当前维度默认 overworld：Dimension Type registry id = 0，Dimension Name 见上。
 constexpr std::uint32_t kOverworldDimensionTypeId = 0U;
+
+// B2：当前维度名（0=overworld / 1=the_nether / 2=the_end）；越界回退 overworld。
+const DimensionName& current_dimension_name(const mc_join_game_params& p) noexcept {
+    const int index = (p.dimension_index >= 0 && p.dimension_index <= 2)
+                          ? p.dimension_index : 0;
+    return kDimensionNames[static_cast<std::size_t>(index)];
+}
+
+constexpr std::size_t kCurrentDimensionMaxNameLength = 20U;  // the_nether
 
 // 最坏情况下 Join Game payload 的精确字节数（用于 static_assert 锁死上界宏）：
 //   4(Entity ID) + 1(Hardcore) + 1(Dimension Count ≤ 3)
@@ -73,7 +82,7 @@ constexpr std::size_t kJoinGameWorstBytes =
     + 3U * 5U
     + 3U
     + 1U
-    + (1U + kDimensionNames[0].length)
+    + (1U + kCurrentDimensionMaxNameLength)
     + 8U
     + 2U
     + 3U
@@ -81,7 +90,7 @@ constexpr std::size_t kJoinGameWorstBytes =
     + 5U
     + 1U;
 
-static_assert(kJoinGameWorstBytes == 124U, "Join Game 最坏字节数应为 124（3 维度平坦默认 113）");
+static_assert(kJoinGameWorstBytes == 125U, "Join Game 最坏字节数应为 125（3 维度平坦默认 113）");
 static_assert(kJoinGameWorstBytes <= static_cast<std::size_t>(MC_NET_JOIN_GAME_MAX_BYTES),
               "MC_NET_JOIN_GAME_MAX_BYTES 必须覆盖最坏情况 payload");
 
@@ -344,6 +353,9 @@ int validate_join_game(const mc_join_game_params& p) noexcept {
     if (p.max_players < 0 || p.view_distance < 0 || p.simulation_distance < 0) {
         return MC_JOIN_GAME_ERR_INVALID;
     }
+    if (p.dimension_type_id < 0 || p.dimension_index < 0 || p.dimension_index > 2) {
+        return MC_JOIN_GAME_ERR_INVALID;
+    }
     return MC_JOIN_GAME_OK;
 }
 
@@ -363,9 +375,12 @@ std::size_t join_game_size(const mc_join_game_params& p) noexcept {
     n += 1U;  // 8.  Reduced Debug Info (bool)
     n += 1U;  // 9.  Enable Respawn Screen (bool)
     n += 1U;  // 10. Do Limited Crafting (bool)
-    n += mc::net::varint_size(kOverworldDimensionTypeId);  // 11. Dimension Type
-    n += mc::net::varint_size(static_cast<std::uint32_t>(kDimensionNames[0].length));  // 12.
-    n += kDimensionNames[0].length;
+    const std::uint32_t dimension_type = p.dimension_type_id >= 0
+        ? static_cast<std::uint32_t>(p.dimension_type_id) : kOverworldDimensionTypeId;
+    const DimensionName& current_dim = current_dimension_name(p);
+    n += mc::net::varint_size(dimension_type);  // 11. Dimension Type
+    n += mc::net::varint_size(static_cast<std::uint32_t>(current_dim.length));  // 12.
+    n += current_dim.length;
     n += 8U;  // 13. Hashed Seed (i64)
     n += 1U;  // 14. Game Mode (u8)
     n += 1U;  // 15. Previous Game Mode (i8)
@@ -464,11 +479,16 @@ extern "C" int mc_net_encode_join_game(const mc_join_game_params* p, uint8_t* ou
     w.u8(bool_byte(p->enable_respawn_screen));
     // 10. Do Limited Crafting (bool)
     w.u8(bool_byte(p->do_limited_crafting));
-    // 11. Dimension Type (VarInt registry id；本实现固定 overworld = 0)
-    w.varint(kOverworldDimensionTypeId);
+    // 11. Dimension Type (VarInt registry id；B2 支持 overworld/nether/end)
+    w.varint(p->dimension_type_id >= 0
+                 ? static_cast<std::uint32_t>(p->dimension_type_id)
+                 : kOverworldDimensionTypeId);
     // 12. Dimension Name (Identifier)
-    w.varint(static_cast<std::uint32_t>(kDimensionNames[0].length));
-    w.bytes(kDimensionNames[0].data, kDimensionNames[0].length);
+    {
+        const DimensionName& current_dim = current_dimension_name(*p);
+        w.varint(static_cast<std::uint32_t>(current_dim.length));
+        w.bytes(current_dim.data, current_dim.length);
+    }
     // 13. Hashed Seed (i64 BE)
     w.be64(static_cast<std::uint64_t>(p->hashed_seed));
     // 14. Game Mode (u8)

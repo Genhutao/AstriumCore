@@ -441,6 +441,17 @@ public final class NativeBridge {
                                             int maxX, int maxY, int maxZ,
                                             int wireId, int[] outCounts);
 
+    /**
+     * B2：/execute in &lt;dimension&gt; run tp 的跨维度传送请求。dim: 0=overworld /
+     * 1=the_nether / 2=the_end。native 连接线程在下一次 ≤200ms 循环里发 Respawn +
+     * 全量新区块 + Sync Position 完成切换。返回 true = 已登记请求。
+     */
+    public static native boolean dimensionTeleport(int entityId, int dimension,
+                                                   double x, double y, double z);
+
+    /** B2：在线玩家当前维度（0=overworld / 1=the_nether / 2=the_end）；不在线 -1。 */
+    public static native int playerDimension(int entityId);
+
     /** {@code (III)I} —— 天空光原始值 0..15（Bukkit {@code getLightFromSky} 语义）。 */
     public static native int worldSkyLightAt(int x, int y, int z);
 

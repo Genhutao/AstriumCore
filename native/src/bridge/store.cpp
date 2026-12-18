@@ -216,6 +216,8 @@ struct mc_chunk_store {
     // flat 世界永不生成（保持既有 flat/missing/negative-cache 行为）。
     bool                    worldgen_enabled = false;
     std::int64_t            worldgen_seed = mc::worldgen::kDefaultSeed;
+    // B2：维度（0=overworld / 1=nether / 2=end）；装载前由 mc_store_set_dimension 设置。
+    int                     dimension = 0;
 };
 
 namespace {
@@ -431,13 +433,14 @@ void worldgen_emit(void* user, int lx, int y, int lz, std::uint16_t state) {
 }
 
 // 生成 (cx,cz) 到 ctx.chunk。失败：释放半成品、写 error、返回 1。
-int generate_worldgen_chunk(std::int64_t seed, int cx, int cz, load_ctx& ctx,
+int generate_worldgen_chunk(int dimension, std::int64_t seed, int cx, int cz, load_ctx& ctx,
                             char* error, std::size_t error_n) {
     worldgen_emit_ctx emit;
     try {
         mc::worldgen::ChunkSink sink{&emit, &worldgen_emit};
         char werr[160] = {};
-        if (mc::worldgen::generate_chunk(seed, cx, cz, sink, werr, sizeof(werr)) != 0) {
+        if (mc::worldgen::generate_chunk_dim(seed, dimension, cx, cz, sink, werr,
+                                             sizeof(werr)) != 0) {
             destroy_chunk(emit.chunk, false);
             if (error != nullptr && error_n != 0) {
                 std::snprintf(error, error_n, "%s", werr[0] != '\0' ? werr : "worldgen failed");
@@ -587,7 +590,7 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
         // P0 动态世界生成：开关/种子只在装载时解析一次。flat 世界（含 fixture
         // world-20261209）永不生成；非-flat 真实存档默认开启。详见 worldgen.h。
         const auto wg = mc::worldgen::resolve_config(
-            region_dir, s->flat_preset.data_version != 0);
+            region_dir, s->flat_preset.data_version != 0, s->dimension);
         s->worldgen_enabled = wg.enabled;
         s->worldgen_seed = wg.seed;
     } catch (...) {
@@ -1723,8 +1726,8 @@ extern "C" int mc_store_load_chunk(mc_chunk_store* s, int cx, int cz,
         // 缺失的 overworld 区块（region 无记录、非 flat preset）→ 确定性生成。
         // 已有存档区块（含全 air 区块）已在上方 decode 命中，绝不覆盖。
         char gen_error[256] = {};
-        if (generate_worldgen_chunk(s->worldgen_seed, cx, cz, ctx, gen_error,
-                                    sizeof(gen_error)) != 0) {
+        if (generate_worldgen_chunk(s->dimension, s->worldgen_seed, cx, cz, ctx,
+                                    gen_error, sizeof(gen_error)) != 0) {
             return fail(gen_error[0] != '\0' ? gen_error : "worldgen failed");
         }
     }
@@ -1820,8 +1823,8 @@ int mc::store_detail::snapshot_light_chunk(const mc_chunk_store* store, int cx, 
         // 生成区块的光照邻区：只读 transient 生成（不入 store、不标脏、不发布），
         // 与存档邻区的 transient 解码同语义。仅 worldgen 生效的存档走到这里。
         char gen_error[256] = {};
-        if (generate_worldgen_chunk(store->worldgen_seed, cx, cz, ctx, gen_error,
-                                    sizeof(gen_error)) != 0) {
+        if (generate_worldgen_chunk(store->dimension, store->worldgen_seed, cx, cz, ctx,
+                                    gen_error, sizeof(gen_error)) != 0) {
             if (error != nullptr && error_n != 0) {
                 std::snprintf(error, error_n, "%s",
                               gen_error[0] != '\0' ? gen_error : "worldgen failed");
@@ -2098,12 +2101,44 @@ namespace {
 mc_chunk_store* g_store_current = nullptr;
 } // namespace
 
+namespace {
+thread_local mc_chunk_store* tls_store_current = nullptr;
+mc_chunk_store* g_dimension_stores[3] = {nullptr, nullptr, nullptr};
+}  // namespace
+
 extern "C" void mc_store_set_current(mc_chunk_store* s) {
     g_store_current = s;
 }
 
 extern "C" mc_chunk_store* mc_store_current(void) {
-    return g_store_current;
+    return tls_store_current != nullptr ? tls_store_current : g_store_current;
+}
+
+extern "C" void mc_store_set_thread_current(mc_chunk_store* s) {
+    tls_store_current = s;
+}
+
+extern "C" int mc_store_dimension(const mc_chunk_store* s) {
+    if (s == nullptr) return -1;
+    if (s->dimension < 0 || s->dimension > 2) return -1;
+    return s->dimension;
+}
+
+extern "C" void mc_store_set_dimension(mc_chunk_store* s, int dim) {
+    if (s == nullptr) return;
+    if (dim < 0 || dim > 2) return;
+    s->dimension = dim;
+}
+
+extern "C" void mc_store_register_dimension(int dim, mc_chunk_store* s) {
+    if (dim < 0 || dim > 2) return;
+    g_dimension_stores[dim] = s;
+    if (s != nullptr) s->dimension = dim;
+}
+
+extern "C" mc_chunk_store* mc_store_dimension_store(int dim) {
+    if (dim < 0 || dim > 2) return nullptr;
+    return g_dimension_stores[dim];
 }
 
 // 模组方块持久化：运行时方块注册后由 regstate_runtime.cpp 调用（g_mutex 之外）。
@@ -2135,6 +2170,6 @@ extern "C" int mc_worldgen_store_chunk_biomes(const mc_chunk_store* s, int cx, i
     if (s == nullptr || out_24x64 == nullptr || !chunk_coord_valid(cx, cz)) return 0;
     const store_chunk* ch = lookup_chunk(s, cx, cz);
     if (ch == nullptr || !ch->generated_by_worldgen) return 0;
-    mc::worldgen::chunk_biome_cells(s->worldgen_seed, cx, cz, out_24x64);
+    mc::worldgen::chunk_biome_cells_dim(s->worldgen_seed, s->dimension, cx, cz, out_24x64);
     return 1;
 }

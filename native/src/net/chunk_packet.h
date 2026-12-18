@@ -135,6 +135,13 @@ struct mc_light_chunk;
 int mc_net_encode_chunk_data(struct mc_chunk_store* s, int cx, int cz,
                              uint8_t* out, size_t cap, size_t* out_len);
 
+// B2：维度版编码（0=overworld 24 段；1=nether / 2=end 16 段 y0..255 无天空光）。
+// s == NULL 编码该维度的"全 air 区块"；s != NULL 编码 store 内已装载区块（维度由
+// 显式 dimension 参数给定，须与 store 维度一致）。成功返回 0。
+int mc_net_encode_chunk_data_dim(struct mc_chunk_store* s, int cx, int cz,
+                                 int dimension, uint8_t* out, size_t cap,
+                                 size_t* out_len);
+
 // 带光照的 Chunk Data 编码：light == NULL 或 mc_light_has_data(light)==0 时
 // **完全走旧路径**（字节不变）；否则按 light 的段掩码写真实 sky/block 光照数组。
 //   light 由 native/src/world/light.h 提供（mc_light_load_region / mc_light_compute），

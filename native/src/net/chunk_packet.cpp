@@ -404,16 +404,20 @@ inline bool row_is_all_air(const std::uint16_t* row) noexcept {
 //   4) 谓词用 65536 项 stateId 位表，避免逐格函数调用/vector 间接寻址。
 // 增量语义保持：不做跨编码缓存，因此方块变更后**下一次编码自然重算**，不存在
 // "缓存过期 → heightmaps 与方块不一致"的正确性风险（用户硬约束：正确性不能退）。
+// B2：维度参数 base/count —— overworld base=0,count=24（值 = si*16+ly+1 = y+64+1）；
+// nether/end base=4,count=16（store 段 4..19 对应世界 y 0..255，值 = (si-4)*16+ly+1）。
 void compute_heightmaps(const mc_chunk_store* s, int cx, int cz, HeightColumns& surface,
-                        HeightColumns& motion, HeightColumns& no_leaves) noexcept {
+                        HeightColumns& motion, HeightColumns& no_leaves, int base,
+                        int count) noexcept {
     std::memset(&surface, 0, sizeof(surface));
     std::memset(&motion, 0, sizeof(motion));
     std::memset(&no_leaves, 0, sizeof(no_leaves));
 
-    // 一次性取 24 段指针：store 定位走线程局部缓存，避免逐列/逐层重复调用。
+    // 一次性取本维度段指针：store 定位走线程局部缓存，避免逐列/逐层重复调用。
     const std::uint16_t* secs[kSections];
+    for (int i = 0; i < kSections; ++i) secs[i] = nullptr;
     bool any_section = false;
-    for (int si = 0; si < kSections; ++si) {
+    for (int si = base; si < base + count; ++si) {
         secs[si] = mc_store_section_ptr(s, cx, cz, si);
         any_section = any_section || (secs[si] != nullptr);
     }
@@ -428,7 +432,7 @@ void compute_heightmaps(const mc_chunk_store* s, int cx, int cz, HeightColumns& 
     std::memset(need, 7, sizeof(need));
     int remaining = 256;
 
-    for (int si = kSections - 1; si >= 0 && remaining > 0; --si) {
+    for (int si = base + count - 1; si >= base && remaining > 0; --si) {
         const std::uint16_t* const sec = secs[si];
         if (sec == nullptr) {
             continue;
@@ -437,7 +441,8 @@ void compute_heightmaps(const mc_chunk_store* s, int cx, int cz, HeightColumns& 
         for (int ly = 15; ly >= 0 && remaining > 0; --ly) {
             const std::uint16_t* const layer =
                 sec + static_cast<std::size_t>(ly) * 256u;
-            const std::uint16_t value = static_cast<std::uint16_t>(si * 16 + ly + 1);
+            const std::uint16_t value =
+                static_cast<std::uint16_t>((si - base) * 16 + ly + 1);
             for (int lz = 0; lz < 16 && remaining > 0; ++lz) {
                 const std::uint16_t* const row =
                     layer + static_cast<std::size_t>(lz) * 16u;
@@ -1319,12 +1324,18 @@ inline void write_uniform_section_block(Writer& w, std::uint16_t state) noexcept
     w.varint(state);                                      // 单一 palette 值
 }
 
-// 取一段的 biome cells：有真实值用真实值，否则用 plains 回退（不写死整包一处）。
-const BiomeId* biome_cells_for(const ChunkSideData* side, int si) noexcept {
-    if (side == nullptr || (side->biome_sections & (std::uint32_t{1} << si)) == 0) {
+// 取一段的 biome cells：有真实值用真实值；否则用 fallback 回退（overworld 保持
+// 既有 nullptr → encode_section 的 plains 回退，字节不变；nether/end 传维度默认群系）。
+const BiomeId* biome_cells_for(const ChunkSideData* side, int si, BiomeId fallback,
+                               BiomeId* fallback_buf) noexcept {
+    if (side != nullptr && (side->biome_sections & (std::uint32_t{1} << si)) != 0) {
+        return side->biomes[si].cells;
+    }
+    if (fallback == kBiomePlains) {
         return nullptr;
     }
-    return side->biomes[si].cells;
+    for (int i = 0; i < 64; ++i) fallback_buf[i] = fallback;
+    return fallback_buf;
 }
 
 // 段内 4096 格是否全等于 v（全 air / 全同方块快路径；非常见情况第 2 格即返回）。
@@ -1667,10 +1678,13 @@ std::uint32_t mc_block_entity_type_wire_id(const char* id) noexcept {
 //       sky 掩码 26 位全 1 + 26 个 0xFF；block 掩码空 + Empty Block 掩码全 1）；
 //   否则 -> 真实逐区块光照 + 空段压缩：sky/block 数据掩码 = 引擎掩码剔除"真全 0"
 //       的段（这些段进 Empty 掩码、不发数组），数组按段索引（bit）升序写。
-extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
-                                              struct mc_light_chunk* light, int cx,
-                                              int cz, uint8_t* out, size_t cap,
-                                              size_t* out_len) {
+namespace {
+
+// B2：维度布局 —— overworld 24 段（y -64..319，有天空光）；nether/end 16 段
+// （世界 y 0..255 位于 store 段 4..19；无天空光；光照掩码 18 位）。
+int encode_chunk_impl(struct mc_chunk_store* s, struct mc_light_chunk* light, int cx,
+                      int cz, int dim_override, uint8_t* out, size_t cap,
+                      size_t* out_len) {
     if (out_len != nullptr) {
         *out_len = 0;
     }
@@ -1681,6 +1695,26 @@ extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
     if (!all_air_chunk && mc_store_has_chunk(s, cx, cz) == 0) {
         return MC_CHUNK_ENCODE_ERR_NOT_LOADED;
     }
+    int dim = dim_override;
+    if (dim < 0) {
+        dim = (s != nullptr) ? mc_store_dimension(s) : 0;
+    }
+    if (dim < 0 || dim > 2) dim = 0;
+    const bool dim_side = (dim == 1 || dim == 2);
+    const int sec_base = dim_side ? 4 : 0;
+    const int sec_count = dim_side ? 16 : kSections;
+    const bool has_sky = !dim_side;
+    const std::uint32_t full_mask =
+        (1u << static_cast<unsigned>(sec_count + 2)) - 1u;
+    // nether_wastes = 34 / the_end = 56（真实 biome 线缆顺序）；失败回退 34/56。
+    BiomeId dim_default_biome = kBiomePlains;
+    if (dim == 1) {
+        const int id = mc::worldgen::biome_wire_id_for_key("minecraft:nether_wastes");
+        dim_default_biome = static_cast<BiomeId>(id >= 0 ? id : 34);
+    } else if (dim == 2) {
+        const int id = mc::worldgen::biome_wire_id_for_key("minecraft:the_end");
+        dim_default_biome = static_cast<BiomeId>(id >= 0 ? id : 56);
+    }
 
     // 分段剖析（chunk_packet.h「编码分段剖析」；关闭时只有一次 bool 判断）。
     const bool prof = encode_profile_enabled();
@@ -1688,11 +1722,13 @@ extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
     std::uint64_t prof_t0 = prof ? now_ns() : 0;
 
     // 0) 光照掩码决策。旧路径的掩码常量 = (sky 全 1, block 0)，与接线前字节一致。
-    const bool use_light = (light != nullptr) && (mc_light_has_data(light) != 0);
-    std::uint32_t sky_mask = kLightMaskAll;
-    std::uint32_t block_mask = 0;
-    std::uint32_t sky_empty_mask = 0;
-    std::uint32_t block_empty_mask = kLightMaskAll;
+    // nether/end 无天空光：sky mask=0、sky empty=全 18 位、block 不提供（empty 全 18 位）；
+    // 客户端按维度 ambient_light 渲染，绝不伪造天空光。
+    const bool use_light = has_sky && (light != nullptr) && (mc_light_has_data(light) != 0);
+    std::uint32_t sky_mask = has_sky ? kLightMaskAll : 0u;
+    std::uint32_t block_mask = 0u;
+    std::uint32_t sky_empty_mask = has_sky ? 0u : full_mask;
+    std::uint32_t block_empty_mask = has_sky ? kLightMaskAll : full_mask;
     if (use_light) {
         const std::uint32_t raw_sky = mc_light_sky_mask(light);
         const std::uint32_t raw_block = mc_light_block_mask(light);
@@ -1786,7 +1822,8 @@ extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
     HeightColumns hm_motion{};
     HeightColumns hm_no_leaves{};
     if (!all_air_chunk) {
-        compute_heightmaps(s, cx, cz, hm_surface, hm_motion, hm_no_leaves);
+        compute_heightmaps(s, cx, cz, hm_surface, hm_motion, hm_no_leaves, sec_base,
+                           sec_count);
     }
     if (prof) {
         profile_add(g_encode_profile.heightmap_ns, prof_t0);
@@ -1810,10 +1847,13 @@ extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
         scratch.resize(kSectionDataMaxBytes);
     }
     Writer sw(scratch.data(), scratch.size());
-    for (int si = 0; si < kSections; ++si) {
+    for (int j = 0; j < sec_count; ++j) {
+        const int si = sec_base + j;
         const std::uint16_t* sec =
             all_air_chunk ? nullptr : mc_store_section_ptr(s, cx, cz, si);
-        if (!encode_section(sec, biome_cells_for(side, si), sw)) {
+        BiomeId dim_fallback[64];
+        const BiomeId* bc = biome_cells_for(side, si, dim_default_biome, dim_fallback);
+        if (!encode_section(sec, bc, sw)) {
             return MC_CHUNK_ENCODE_ERR_STATE;
         }
     }
@@ -1869,7 +1909,7 @@ extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
     }
     w.put(be_wire.data(), be_wire.size());
 
-    if (!use_light) {
+    if (!use_light && has_sky) {
         // 3.5 旧路径光照（**逐字节冻结**：接线光照引擎之前就是这些字节）。
         // 全部是常量：4 个 BitSet（20B）+ VarInt(26) + 26 × 2050B 数组 + VarInt(0)。
         if (!w.ensure(kOldLightBytes)) {
@@ -1938,6 +1978,21 @@ extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
         g_encode_profile.encodes.fetch_add(1, std::memory_order_relaxed);
     }
     return MC_CHUNK_ENCODE_OK;
+}
+
+}  // namespace
+
+extern "C" int mc_net_encode_chunk_data_light(struct mc_chunk_store* s,
+                                              struct mc_light_chunk* light, int cx,
+                                              int cz, uint8_t* out, size_t cap,
+                                              size_t* out_len) {
+    return encode_chunk_impl(s, light, cx, cz, -1, out, cap, out_len);
+}
+
+extern "C" int mc_net_encode_chunk_data_dim(struct mc_chunk_store* s, int cx, int cz,
+                                            int dimension, uint8_t* out, size_t cap,
+                                            size_t* out_len) {
+    return encode_chunk_impl(s, nullptr, cx, cz, dimension, out, cap, out_len);
 }
 
 extern "C" int mc_net_encode_light_update(struct mc_light_chunk* light, int cx, int cz,

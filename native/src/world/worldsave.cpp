@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <tuple>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -2217,14 +2218,21 @@ extern "C" int mc_world_saver_flush_all(mc_world_saver* sv, mc_ws_stats* out) {
 // ============================================================================
 namespace {
 std::mutex g_dirty_mutex;
-std::set<std::pair<int, int>> g_dirty_chunks;
+// B2：键 = (dimension, cx, cz)。旧 API 一律按维度 0（overworld）或当前 store 维度。
+using DirtyKey = std::tuple<int, int, int>;
+std::set<DirtyKey> g_dirty_chunks;
 
 // 块坐标 -> 区块坐标（floor 除法；负数正确：-1 >> 4 == -1）。
 int chunk_of_block(int c) { return c >> 4; }
+int current_dirty_dim() {
+    const int d = mc_store_dimension(mc_store_current());
+    return d >= 0 && d <= 2 ? d : 0;
+}
 }  // namespace
 
 void mc::worldsave::mark_dirty_chunks(std::span<const std::pair<int, int>> chunks) {
-    std::set<std::pair<int, int>> pending(chunks.begin(), chunks.end());
+    std::set<DirtyKey> pending;
+    for (const auto& c : chunks) pending.emplace(0, c.first, c.second);
     std::lock_guard guard(g_dirty_mutex);
     g_dirty_chunks.merge(pending);
 }
@@ -2232,22 +2240,30 @@ void mc::worldsave::mark_dirty_chunks(std::span<const std::pair<int, int>> chunk
 void mc::worldsave::publish_dirty_chunk(int cx, int cz, void* context,
                                         void (*publish)(void*) noexcept) {
     std::lock_guard guard(g_dirty_mutex);
-    g_dirty_chunks.emplace(cx, cz);
+    g_dirty_chunks.emplace(0, cx, cz);
     publish(context);
 }
 
-extern "C" int mc_world_dirty_mark_chunk(int cx, int cz) {
-    if (!coord_valid(cx, cz)) {
+extern "C" int mc_world_dirty_mark_chunk_dim(int dim, int cx, int cz) {
+    if (dim < 0 || dim > 2 || !coord_valid(cx, cz)) {
         return MC_WS_ERR_BOUNDS;
     }
     std::lock_guard<std::mutex> guard(g_dirty_mutex);
-    g_dirty_chunks.insert({cx, cz});
+    g_dirty_chunks.emplace(dim, cx, cz);
     return MC_WS_OK;
 }
 
-extern "C" int mc_world_dirty_mark_block(int x, int y, int z) {
+extern "C" int mc_world_dirty_mark_chunk(int cx, int cz) {
+    return mc_world_dirty_mark_chunk_dim(current_dirty_dim(), cx, cz);
+}
+
+extern "C" int mc_world_dirty_mark_block_dim(int dim, int x, int y, int z) {
     (void)y;  // 区块只按 (x,z) 分块
-    return mc_world_dirty_mark_chunk(chunk_of_block(x), chunk_of_block(z));
+    return mc_world_dirty_mark_chunk_dim(dim, chunk_of_block(x), chunk_of_block(z));
+}
+
+extern "C" int mc_world_dirty_mark_block(int x, int y, int z) {
+    return mc_world_dirty_mark_block_dim(current_dirty_dim(), x, y, z);
 }
 
 extern "C" std::uint64_t mc_world_dirty_count(void) {
@@ -2255,26 +2271,44 @@ extern "C" std::uint64_t mc_world_dirty_count(void) {
     return static_cast<std::uint64_t>(g_dirty_chunks.size());
 }
 
+extern "C" std::uint64_t mc_world_dirty_count_dim(int dim) {
+    std::lock_guard<std::mutex> guard(g_dirty_mutex);
+    std::uint64_t n = 0;
+    for (const auto& c : g_dirty_chunks) {
+        if (std::get<0>(c) == dim) ++n;
+    }
+    return n;
+}
+
 extern "C" void mc_world_dirty_clear(void) {
     std::lock_guard<std::mutex> guard(g_dirty_mutex);
     g_dirty_chunks.clear();
 }
 
-extern "C" std::size_t mc_world_dirty_snapshot(int* cx, int* cz, std::size_t cap) {
+extern "C" std::size_t mc_world_dirty_snapshot_dim(int dim, int* cx, int* cz, std::size_t cap) {
     std::lock_guard<std::mutex> guard(g_dirty_mutex);
+    std::size_t total = 0;
+    for (const auto& c : g_dirty_chunks) {
+        if (std::get<0>(c) == dim) ++total;
+    }
     if (cx == nullptr || cz == nullptr || cap == 0U) {
-        return g_dirty_chunks.size();
+        return total;
     }
     std::size_t n = 0U;
     for (const auto& c : g_dirty_chunks) {
+        if (std::get<0>(c) != dim) continue;
         if (n >= cap) {
             break;
         }
-        cx[n] = c.first;
-        cz[n] = c.second;
+        cx[n] = std::get<1>(c);
+        cz[n] = std::get<2>(c);
         ++n;
     }
     return n;
+}
+
+extern "C" std::size_t mc_world_dirty_snapshot(int* cx, int* cz, std::size_t cap) {
+    return mc_world_dirty_snapshot_dim(0, cx, cz, cap);
 }
 
 // Java 直写通知环 -> 脏区块登记（布局与 bridge/store.h 的冻结契约逐字段一致：
@@ -2348,11 +2382,13 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
                        "invalid compression type (1=gzip 2=zlib 3=none)");
     }
     std::lock_guard save_guard(g_store_save_mutex);
+    const int store_dim = mc_store_dimension(s) >= 0 ? mc_store_dimension(s) : 0;
     struct DirtyCapture {
         SaveCapture data;
-        std::set<ChunkCoordinate> selected;
+        std::set<DirtyKey> selected;
         std::vector<ChunkCoordinate> loaded;
         bool saved = false;
+        int dim = 0;
 
         ~DirtyCapture() {
             if (!saved && !selected.empty()) {
@@ -2360,7 +2396,7 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
                 g_dirty_chunks.merge(selected);
             }
         }
-    } capture{{s, {}, {}, {}, {}}, {}, {}};
+    } capture{{s, {}, {}, {}, {}}, {}, {}, false, store_dim};
     try {
         capture.data.container_updates = mc::containers::capture_for_save(s, &capture,
             [](void* context) -> std::span<const ChunkCoordinate> {
@@ -2369,19 +2405,30 @@ extern "C" int mc_world_dirty_flush(struct mc_chunk_store* s, const char* region
                 // ordering here would deadlock and separate one transaction from its marks.
                 {
                     std::lock_guard dirty_guard(g_dirty_mutex);
-                    pending.selected.swap(g_dirty_chunks);
+                    for (auto it = g_dirty_chunks.begin(); it != g_dirty_chunks.end();) {
+                        if (std::get<0>(*it) == pending.dim) {
+                            pending.selected.insert(*it);
+                            it = g_dirty_chunks.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
                 }
                 pending.loaded.reserve(pending.selected.size());
-                for (const auto& coordinate : pending.selected) {
-                    if (mc_store_has_chunk(pending.data.store, coordinate.first, coordinate.second)) {
-                        pending.loaded.push_back(coordinate);
+                for (const auto& key : pending.selected) {
+                    const int cx = std::get<1>(key);
+                    const int cz = std::get<2>(key);
+                    if (mc_store_has_chunk(pending.data.store, cx, cz)) {
+                        pending.loaded.push_back({cx, cz});
                     }
                 }
                 pending.data.chunks = pending.loaded;
                 pending.data.copy_states();
                 return pending.data.chunks;
             });
-        for (const auto& [cx, cz] : capture.selected) {
+        for (const auto& key : capture.selected) {
+            const int cx = std::get<1>(key);
+            const int cz = std::get<2>(key);
             if (!mc_store_has_chunk(s, cx, cz)) {
                 std::fprintf(stderr,
                              "[worldsave] 脏区块 (%d,%d) 已不在 store 中装载，跳过写回\n",

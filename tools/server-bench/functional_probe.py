@@ -60,7 +60,9 @@ def mcstr(s: str) -> bytes:
 
 
 def pack_block_pos(x: int, y: int, z: int) -> int:
-    return (((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF))
+    # 26-bit signed x/z + 12-bit signed y, packed into a signed i64 (negative coords OK).
+    v = (((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)) & 0xFFFFFFFFFFFFFFFF
+    return v - (1 << 64) if v >= (1 << 63) else v
 
 
 def unpack_block_pos(packed: int):

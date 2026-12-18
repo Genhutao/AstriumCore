@@ -212,6 +212,17 @@ struct BlockPalette {
     std::uint16_t copper_ore = 0;
     std::uint16_t oak_log = 0;
     std::uint16_t oak_leaves = 0;
+    // B2 维度方块（nether / end）
+    std::uint16_t netherrack = 0;
+    std::uint16_t soul_sand = 0;
+    std::uint16_t soul_soil = 0;
+    std::uint16_t lava = 0;
+    std::uint16_t glowstone = 0;
+    std::uint16_t quartz_ore = 0;
+    std::uint16_t magma_block = 0;
+    std::uint16_t blackstone = 0;
+    std::uint16_t end_stone = 0;
+    std::uint16_t obsidian = 0;
     bool ok = false;
 };
 
@@ -261,6 +272,20 @@ const BlockPalette& palette() {
             out.oak_leaves = state_with("oak_leaves", keys, vals, 3,
                                         default_state_of("oak_leaves"));
         }
+        out.netherrack = default_state_of("netherrack");
+        out.soul_sand = default_state_of("soul_sand");
+        out.soul_soil = default_state_of("soul_soil");
+        {
+            const char* keys[] = {"level"};
+            const char* vals[] = {"0"};
+            out.lava = state_with("lava", keys, vals, 1, default_state_of("lava"));
+        }
+        out.glowstone = default_state_of("glowstone");
+        out.quartz_ore = default_state_of("nether_quartz_ore");
+        out.magma_block = default_state_of("magma_block");
+        out.blackstone = default_state_of("blackstone");
+        out.end_stone = default_state_of("end_stone");
+        out.obsidian = default_state_of("obsidian");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -447,6 +472,10 @@ std::string level_dat_path(const char* region_dir) {
     if (region_dir == nullptr || region_dir[0] == '\0') return {};
     std::filesystem::path p = std::filesystem::path(region_dir).lexically_normal();
     if (p.has_filename() && p.filename() == "region") p = p.parent_path();
+    // B2：DIM-1/region 或 DIM1/region → 世界根（level.dat 在根目录）。
+    if (p.has_filename() && (p.filename() == "DIM-1" || p.filename() == "DIM1")) {
+        p = p.parent_path();
+    }
     if (p.empty()) return {};
     return (p / "level.dat").string();
 }
@@ -484,17 +513,29 @@ bool leveldat_generator_is_flat(const std::string& path) {
 }
 } // namespace
 
-Config resolve_config(const char* region_dir, bool flat_world) {
+Config resolve_config(const char* region_dir, bool flat_world, int dimension) {
     Config out;
     out.seed = kDefaultSeed;
     const int sw = env_switch();
     if (sw == 0) return out;                       // 显式关闭
-    if (!is_overworld_region(region_dir)) return out; // 仅 overworld
-    if (flat_world) return out;                    // 已识别 flat preset 永不生成
     const std::string ld_path = level_dat_path(region_dir);
     mc_leveldat ld{};
     const bool ld_ok =
         !ld_path.empty() && mc_leveldat_load(ld_path.c_str(), &ld) == MC_LEVELDAT_OK;
+    // B2：下界/末地由本实现生成（即使 overworld 是 flat 或 region 目录尚不存在）。
+    // seed 仍来自真实 level.dat（读不到时显式 =1 或默认常量）。
+    if (dimension == static_cast<int>(Dim::Nether) ||
+        dimension == static_cast<int>(Dim::End)) {
+        out.enabled = true;
+        out.level_dat_ok = ld_ok;
+        std::int64_t seed_override = 0;
+        if (env_seed(&seed_override)) out.seed = seed_override;
+        else if (ld_ok && ld.has_random_seed != 0) out.seed = ld.random_seed;
+        else out.seed = kDefaultSeed;
+        return out;
+    }
+    if (!is_overworld_region(region_dir)) return out; // overworld 路径仅 overworld
+    if (flat_world) return out;                    // 已识别 flat preset 永不生成
     // flat generator（含 load_preset 不支持的 flat 变体：features=1/自定义图层）
     // 永不生成——即使 MCCHAJIAN_WORLDGEN=1。
     if (leveldat_generator_is_flat(ld_path)) return out;
@@ -648,6 +689,197 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     return 0;
 }
 
+namespace {
+
+// 维度群系常量（线缆 id 来自真实 biome 标签表；未解析时 -1 → 回退 plains/0）。
+int dim_biome_wire(int dimension) {
+    if (dimension == static_cast<int>(Dim::Nether)) {
+        const int id = biome_wire_id_for_key("minecraft:nether_wastes");
+        return id >= 0 ? id : 0;
+    }
+    if (dimension == static_cast<int>(Dim::End)) {
+        const int id = biome_wire_id_for_key("minecraft:the_end");
+        return id >= 0 ? id : 0;
+    }
+    return biome_wire_id(Biome::Plains);
+}
+
+void fill_dim_biome_cells(int dimension, std::uint8_t* out_24x64) {
+    if (out_24x64 == nullptr) return;
+    const std::uint8_t id = static_cast<std::uint8_t>(dim_biome_wire(dimension));
+    std::memset(out_24x64, id, static_cast<std::size_t>(kSections) * 64u);
+}
+
+int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
+                          const BlockPalette& p, char* err, std::size_t err_n) {
+    if (p.netherrack == 0 || p.lava == 0 || p.bedrock == 0 || p.glowstone == 0 ||
+        p.quartz_ore == 0 || p.soul_sand == 0 || p.magma_block == 0) {
+        if (err != nullptr && err_n != 0) {
+            std::snprintf(err, err_n, "worldgen(nether): required block missing in registry");
+        }
+        return -1;
+    }
+    const int base_x = cx * 16;
+    const int base_z = cz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            const int wx = base_x + lx;
+            const int wz = base_z + lz;
+            const double x = static_cast<double>(wx);
+            const double z = static_cast<double>(wz);
+            // 地面高度 24..66（下界岩地形）；顶部天花板 100..114；中间为洞穴空间。
+            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
+            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
+            int h = static_cast<int>(std::floor(44.0 + floor_n * 17.0 + floor_d * 5.0 + 0.5));
+            if (h < 22) h = 22;
+            if (h > 70) h = 70;
+            const double ceil_n = fbm2(s, x / 38.0, z / 38.0, 2, 303);
+            int ceiling_y = static_cast<int>(std::floor(106.0 + ceil_n * 7.0 + 0.5));
+            if (ceiling_y < 96) ceiling_y = 96;
+            if (ceiling_y > 120) ceiling_y = 120;
+            const double patch_n = fbm2(s, x / 21.0, z / 21.0, 2, 304);
+            // 表层：灵魂沙/沙砾/黑石/下界岩
+            std::uint16_t top_state = p.netherrack;
+            if (patch_n > 0.22) top_state = p.soul_sand;
+            else if (patch_n < -0.26) top_state = p.gravel != 0 ? p.gravel : p.netherrack;
+            else if (patch_n > 0.10 && p.blackstone != 0) top_state = p.blackstone;
+            const std::uint16_t sub_state =
+                top_state == p.soul_sand && p.soul_soil != 0 ? p.soul_soil : p.netherrack;
+            for (int y = 0; y <= 127; ++y) {
+                std::uint16_t state = 0;
+                if (y == 0 || y == 127) {
+                    state = p.bedrock;
+                } else if (y <= h) {
+                    if (y == h) {
+                        state = top_state;
+                    } else if (y >= h - 2) {
+                        state = sub_state;
+                    } else {
+                        const double r = unit01(hash3(s, wx, y, wz, 311));
+                        if (r < 0.010) state = p.quartz_ore;
+                        else if (r < 0.016 && y <= 34) state = p.magma_block;
+                        else state = p.netherrack;
+                    }
+                } else if (y <= 31) {
+                    state = p.lava;
+                } else if (y >= ceiling_y) {
+                    state = p.netherrack;
+                }
+                if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
+            }
+            // 萤石簇：垂挂在天花板下方（仅洞穴空间内，稀疏）。
+            for (int gy = ceiling_y - 1; gy >= ceiling_y - 3 && gy > h + 2; --gy) {
+                const double r = unit01(hash3(s, wx, gy, wz, 317));
+                if (r < 0.020) {
+                    sink.emit(sink.ctx, lx, gy, lz, p.glowstone);
+                    if (r < 0.008 && gy - 1 > h + 2) {
+                        sink.emit(sink.ctx, lx, gy - 1, lz, p.glowstone);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
+                       const BlockPalette& p, char* err, std::size_t err_n) {
+    if (p.end_stone == 0 || p.obsidian == 0 || p.bedrock == 0) {
+        if (err != nullptr && err_n != 0) {
+            std::snprintf(err, err_n, "worldgen(end): required block missing in registry");
+        }
+        return -1;
+    }
+    const int base_x = cx * 16;
+    const int base_z = cz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            const int wx = base_x + lx;
+            const int wz = base_z + lz;
+            const double x = static_cast<double>(wx);
+            const double z = static_cast<double>(wz);
+            const double r = std::sqrt(x * x + z * z);
+            if (r >= 78.0) continue;
+            const double n = fbm2(s, x / 34.0, z / 34.0, 3, 401);
+            const double edge = r > 54.0 ? (r - 54.0) * 0.65 : 0.0;
+            int top = static_cast<int>(std::floor(63.0 + n * 6.0 - edge + 0.5));
+            if (top < 40) top = 40;
+            if (top > 76) top = 76;
+            const double thick = 13.0 + fbm2(s, x / 27.0, z / 27.0, 2, 402) * 5.0;
+            int bottom = static_cast<int>(std::floor(top - thick - edge * 1.4));
+            if (bottom < 28) bottom = 28;
+            for (int y = bottom; y <= top; ++y) {
+                sink.emit(sink.ctx, lx, y, lz, p.end_stone);
+            }
+            // 主岛中心平台下补一层基岩（y=0 附近不需要；不生成空洞）。
+        }
+    }
+    // 4 根黑曜石柱（世界坐标 ±22,±22，半径 2，顶部 y=78）。
+    for (int px = -1; px <= 1; px += 2) {
+        for (int pz = -1; pz <= 1; pz += 2) {
+            const int pillar_x = 22 * px;
+            const int pillar_z = 22 * pz;
+            if (pillar_x < base_x || pillar_x >= base_x + 16 || pillar_z < base_z ||
+                pillar_z >= base_z + 16) {
+                continue;
+            }
+            const int lx0 = pillar_x - base_x;
+            const int lz0 = pillar_z - base_z;
+            for (int dx = -2; dx <= 2; ++dx) {
+                for (int dz = -2; dz <= 2; ++dz) {
+                    if (dx * dx + dz * dz > 5) continue;
+                    const int lx = lx0 + dx;
+                    const int lz = lz0 + dz;
+                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15) continue;
+                    for (int y = 58; y <= 78 + ((dx == 0 && dz == 0) ? 2 : 0); ++y) {
+                        sink.emit(sink.ctx, lx, y, lz, p.obsidian);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+int generate_chunk_dim(std::int64_t seed, int dimension, int cx, int cz,
+                       const ChunkSink& sink, char* err, std::size_t err_n) {
+    if (dimension == static_cast<int>(Dim::Overworld)) {
+        return generate_chunk(seed, cx, cz, sink, err, err_n);
+    }
+    if (sink.emit == nullptr) {
+        if (err != nullptr && err_n != 0) std::snprintf(err, err_n, "worldgen: null sink");
+        return -1;
+    }
+    const BlockPalette& p = palette();
+    if (!p.ok) {
+        if (err != nullptr && err_n != 0) {
+            std::snprintf(err, err_n, "worldgen: required block missing in registry");
+        }
+        return -1;
+    }
+    const std::uint64_t s = static_cast<std::uint64_t>(seed);
+    if (dimension == static_cast<int>(Dim::Nether)) {
+        return generate_nether_chunk(s, cx, cz, sink, p, err, err_n);
+    }
+    if (dimension == static_cast<int>(Dim::End)) {
+        return generate_end_chunk(s, cx, cz, sink, p, err, err_n);
+    }
+    if (err != nullptr && err_n != 0) err[0] = '\0';
+    return 0;  // 未知维度：全 air（不伪造）
+}
+
+void chunk_biome_cells_dim(std::int64_t seed, int dimension, int cx, int cz,
+                           std::uint8_t* out_24x64) {
+    if (out_24x64 == nullptr) return;
+    if (dimension == static_cast<int>(Dim::Overworld)) {
+        chunk_biome_cells(seed, cx, cz, out_24x64);
+        return;
+    }
+    fill_dim_biome_cells(dimension, out_24x64);
+}
+
 void chunk_biome_cells(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64) {
     if (out_24x64 == nullptr) return;
     const std::uint64_t s = static_cast<std::uint64_t>(seed);
@@ -710,6 +942,13 @@ int mc_worldgen_biome_wire_id(const char* key) {
 int mc_worldgen_chunk_biomes(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64) {
     if (out_24x64 == nullptr) return -1;
     mc::worldgen::chunk_biome_cells(seed, cx, cz, out_24x64);
+    return 0;
+}
+
+int mc_worldgen_chunk_biomes_dim(std::int64_t seed, int dimension, int cx, int cz,
+                                 std::uint8_t* out_24x64) {
+    if (out_24x64 == nullptr) return -1;
+    mc::worldgen::chunk_biome_cells_dim(seed, dimension, cx, cz, out_24x64);
     return 0;
 }
 

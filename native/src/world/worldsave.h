@@ -292,11 +292,17 @@ int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
 // 块坐标 -> 区块坐标后登记（y 忽略；调用方必须在 store 写成功后调用）。
 int      mc_world_dirty_mark_block(int x, int y, int z);
 int      mc_world_dirty_mark_chunk(int cx, int cz);
+// B2：维度感知脏区块（0=overworld / 1=nether / 2=end）。无 dim 版本按当前
+// store（mc_store_current() 的维度，TLS/全局）登记。
+int      mc_world_dirty_mark_block_dim(int dim, int x, int y, int z);
+int      mc_world_dirty_mark_chunk_dim(int dim, int cx, int cz);
 uint64_t mc_world_dirty_count(void);
+uint64_t mc_world_dirty_count_dim(int dim);
 void     mc_world_dirty_clear(void);
 // 读取当前脏集合快照（证据/诊断用；最多 cap 个，返回实际写入 out 的条目数）。
 // 不改变脏集合；cx/cz 可为 NULL（只取数量，等价 mc_world_dirty_count）。
 size_t   mc_world_dirty_snapshot(int* cx, int* cz, size_t cap);
+size_t   mc_world_dirty_snapshot_dim(int dim, int* cx, int* cz, size_t cap);
 
 // Java 直写（插件 Bukkit Block.setType / StoreView 直写段内存，0 JNI）不会经过任何
 // C++ store 写函数，只在 Java→C++ 写通知环里留下记录。本函数读取环里**尚未消费**的

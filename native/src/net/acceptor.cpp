@@ -792,6 +792,18 @@ struct PlaySlot {
     std::atomic<std::int64_t> last_action_ms{0};
     // /fillbiome：群系覆盖变更后置位 → 连接线程重发本连接已发送的全部区块。
     std::atomic<bool> chunk_resync_requested{false};
+    // ---- B2：维度与传送门（0=overworld / 1=the_nether / 2=the_end）----
+    // dimension 由连接线程写（进服/切维度），tick 线程读（生存/传送门/追踪过滤）。
+    std::atomic<std::int32_t> dimension{0};
+    // 传送门/跨维度传送请求：tick 线程（或 Java /execute in）写目标，连接线程消费。
+    std::atomic<bool> portal_travel_pending{false};
+    std::atomic<std::int32_t> portal_target_dim{0};
+    double portal_target_x = 0.0;
+    double portal_target_y = 0.0;
+    double portal_target_z = 0.0;
+    std::atomic<std::int32_t> portal_cooldown_until{0};  // 宿主 tick 序号（0=无冷却）
+    // 维度切换代次：连接线程每次切换 +1；tick 线程据此重置摔落/传送门/环境状态。
+    std::atomic<std::uint32_t> dimension_epoch{0};
     std::uint8_t uuid[16] = {};            // 离线 UUID（Player Info 用）
     std::string name;                      // 玩家名（注册后不再修改）
     std::int32_t gamemode = 1;             // 与 Join Game 一致：1 = creative
@@ -4223,17 +4235,18 @@ bool apply_playerdata_start_state(mc::net::PlaySession& session,
     // 首屏区块中心 = 存档位置所在区块（与 Paper 一致：update_view_position 跟玩家）。
     session.center_cx = static_cast<int>(std::floor(x / 16.0));
     session.center_cz = static_cast<int>(std::floor(z / 16.0));
-    if (profile.has_dimension && profile.dimension_id != 0) {
-        log_net("play conn=%llu playerdata Dimension=%d（本运行时只支持 overworld）→ "
-                "按 overworld 坐标进服（位置本身不丢失）",
-                static_cast<unsigned long long>(conn_index), profile.dimension_id);
+    // B2：playerdata 的 Dimension 决定进服维度（0=overworld / 1=the_nether / 2=the_end）。
+    if (profile.has_dimension && profile.dimension_id >= 0 && profile.dimension_id <= 2) {
+        session.dimension = profile.dimension_id;
     }
-    log_net("play conn=%llu reconnect state: playerdata Pos=(%.2f,%.2f,%.2f) "
+    log_net("play conn=%llu reconnect state: playerdata Dimension=%d (%s) "
+            "Pos=(%.2f,%.2f,%.2f) "
             "Rotation=(%.2f,%.2f) -> start=(%.2f,%.2f,%.2f) center=(%d,%d) "
             "[0x46 用存档位置；0x5F 仍是世界出生点]",
-            static_cast<unsigned long long>(conn_index), x, y, z, profile.rotation[0],
-            profile.rotation[1], session.start_x, session.start_y, session.start_z,
-            session.center_cx, session.center_cz);
+            static_cast<unsigned long long>(conn_index), session.dimension,
+            mc::net::play_dimension_name(session.dimension), x, y, z,
+            profile.rotation[0], profile.rotation[1], session.start_x, session.start_y,
+            session.start_z, session.center_cx, session.center_cz);
     return true;
 }
 
@@ -5696,8 +5709,9 @@ std::uint64_t broadcast_play_position(const PlaySlotPtr& self,
 //  连接数（即未来接收者；真实写出在 flush，失败由每槽 write_mutex 路径自行记录）。
 //  **不伪造**：没写入 store 就不登记（调用点先确认 store 写结果）。
 // ---------------------------------------------------------------------------
-std::uint64_t broadcast_play_block_update(int x, int y, int z, std::uint32_t state) {
-    mc::net::play_broadcast_block_update(x, y, z, state);
+std::uint64_t broadcast_play_block_update(int x, int y, int z, std::uint32_t state,
+                                          int dimension = -1) {
+    mc::net::play_broadcast_block_update(x, y, z, state, dimension);
     return static_cast<std::uint64_t>(play_slots_count());
 }
 
@@ -6107,6 +6121,11 @@ std::uint64_t track_fanout(const std::vector<PlaySlotPtr>& slots,
         }
         if (!include_self && other == subject) {
             continue;  // 自己的位置由本地预测，不回发（避免抖动）
+        }
+        // B2：跨维度实体不可见（不同维度的观察者不收该实体追踪包）。
+        if (other->dimension.load(std::memory_order_acquire) !=
+            subject->dimension.load(std::memory_order_acquire)) {
+            continue;
         }
         const mc::net::PlayPosition other_position = play_slot_position(other);
         const double dx = subject_position.x - other_position.x;
@@ -8498,6 +8517,8 @@ struct PendingBlockRollback {
     int x = 0;
     int y = 0;
     int z = 0;
+    // B2：写入所属维度（sweep 可能在切换维度后由任意连接线程执行，必须按维度读回）。
+    int dimension = 0;
     std::uint32_t written_state = 0;  // 网络层已写入并广播过的 state
     std::uint32_t restore_state = 0;  // 插件取消后 A-7 回滚成的 state（写入前值）
     std::chrono::steady_clock::time_point deadline{};
@@ -8529,6 +8550,10 @@ void remember_block_rollback_watch(int x, int y, int z, std::uint32_t written_st
     entry.x = x;
     entry.y = y;
     entry.z = z;
+    {
+        const int d = mc_store_dimension(mc_store_current());
+        entry.dimension = d >= 0 && d <= 2 ? d : 0;
+    }
     entry.written_state = written_state;
     entry.restore_state = restore_state;
     entry.kind = kind;
@@ -8544,8 +8569,9 @@ void remember_block_rollback_watch(int x, int y, int z, std::uint32_t written_st
     // 同一坐标只保留最新一次写入的观察记录（旧记录的"已写入 state"已过时）。
     g_block_rollbacks.erase(
         std::remove_if(g_block_rollbacks.begin(), g_block_rollbacks.end(),
-                       [x, y, z](const PendingBlockRollback& item) {
-                           return item.x == x && item.y == y && item.z == z;
+                       [x, y, z, dim = entry.dimension](const PendingBlockRollback& item) {
+                           return item.x == x && item.y == y && item.z == z &&
+                                  item.dimension == dim;
                        }),
         g_block_rollbacks.end());
     g_block_rollbacks.push_back(entry);
@@ -8596,8 +8622,12 @@ std::size_t sweep_block_rollback_watches() {
             }
             continue;
         }
+        // B2：按写入维度读回权威 store（否则切换维度后同坐标读到 air 会误判为"已回滚"）。
+        mc_chunk_store* entry_store = entry.dimension == 0
+            ? store : mc_store_dimension_store(entry.dimension);
+        if (entry_store == nullptr) entry_store = store;
         const std::uint32_t current =
-            mc::net::play_store_read_block(store, entry.x, entry.y, entry.z);
+            mc::net::play_store_read_block(entry_store, entry.x, entry.y, entry.z);
         if (current == entry.written_state) {
             if (now < entry.deadline) {
                 keep.push_back(entry);  // 窗口内：插件决策可能还没发生
@@ -8696,7 +8726,8 @@ std::size_t sweep_block_rollback_watches() {
         }
         // current == restore_state：A-7 回滚已落地 = 插件取消了这次写入。
         const std::uint64_t recipients =
-            broadcast_play_block_update(entry.x, entry.y, entry.z, entry.restore_state);
+            broadcast_play_block_update(entry.x, entry.y, entry.z, entry.restore_state,
+                                        entry.dimension);
         ++corrections;
         log_net_hot("play Block Update(0x%X) ROLLBACK CORRECTION pos=(%d,%d,%d) "
                 "restored_state=%u (plugin cancelled; A-7 rollback wrote %u over the "
@@ -9888,11 +9919,13 @@ bool send_play_initial(socket_type client, std::uint64_t conn_index, NetCodec* c
     burst_bytes += frame.size();
     // sea_level 读**实际发送值**（play_join_game_sea_level 与 append_play_join_game
     // 编码同一公式）；平坦世界是 -63，之前文案硬编码 63 已随 join-game-fields 修复。
-    log_net_hot("play conn=%llu Join Game(0x%X) entity_id=%d gamemode=%d dim=overworld "
-            "view_distance=%d simulation_distance=%d sea_level=%d",
+    log_net_hot("play conn=%llu Join Game(0x%X) entity_id=%d gamemode=%d dim=%s "
+            "(type=%d) view_distance=%d simulation_distance=%d sea_level=%d",
             static_cast<unsigned long long>(conn_index),
             static_cast<unsigned>(mc::net::kPlayClientboundJoinGame), session.entity_id,
-            session.gamemode, session.view_distance, session.simulation_distance,
+            session.gamemode, mc::net::play_dimension_name(session.dimension),
+            static_cast<int>(mc::net::play_dimension_type_id(session.dimension)),
+            session.view_distance, session.simulation_distance,
             static_cast<int>(mc::net::play_join_game_sea_level(session)));
     frame.clear();
 
@@ -10372,6 +10405,9 @@ struct PlayRuntime {
     // 0x46 Synchronize Player Position 的出生点/朝向都从这里取，绝不硬编码猜测。
     mc::net::PlaySession session;
     bool has_session = false;
+    // B2：本连接当前所在维度（0/1/2）与维度切换计数（诊断）。
+    int dimension = 0;
+    std::uint64_t dimension_switches = 0;
     // 0x0B RESP：重生后 0x46 的 teleportId（客户端原样回 Teleport Confirm；单调递增）。
     std::int32_t next_teleport_id = 2;
     // 0x27 abilities：客户端最近一次上报的 Abilities 位图（bit1 = flying）。
@@ -10607,7 +10643,9 @@ bool send_play_chunk_delta(std::uint64_t conn_index, PlayRuntime& runtime,
     if (!center_changed && delta.added.empty() && delta.removed.empty()) {
         return true;
     }
-    mc_chunk_store* store = mc_store_current();
+    // B2：区块数据来自本连接当前维度的 store（overworld 用全局/TLS 当前 store）。
+    mc_chunk_store* store = mc_store_dimension_store(runtime.dimension);
+    if (store == nullptr) store = mc_store_current();
     mc::net::WriteBuffer frame;
     if (!delta.added.empty()) {
         frame.reserve(mc::net::kPlayChunkPayloadMaxBytes + 64);
@@ -14979,6 +15017,252 @@ bool handle_composter(PlayRuntime& runtime, mc_chunk_store* store, const PlayUse
     return true;
 }
 
+// 本块内独立实现（与下方 survival_block_name 同义；避免跨命名空间前置声明歧义）。
+std::string dim_block_name(mc_chunk_store* store, int x, int y, int z) {
+    if (store == nullptr) return {};
+    const std::uint32_t state = mc::net::play_store_read_block(store, x, y, z);
+    const auto block = mc_reg_block_of_state_exact(state);
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    return name != nullptr ? std::string(name) : std::string();
+}
+
+// ---------------------------------------------------------------------------
+//  B2：多维度辅助（方块状态查找 / 按需加载区块 / 下界传送门搜索与搭建 / 点燃）
+//
+//  传送门语义（如实）：obsidian 框（内空 2 宽 × 3 高，axis=x 或 z）+ flint_and_steel
+//  点燃 → 内部生成 nether_portal[axis]；玩家站在 portal 中 4 s（80 tick）→ 切维度：
+//  overworld(x,z) ↔ nether(x/8,z/8)；落点附近 16 格内已有传送门则复用，否则按目标
+//  地表搭建（obsidian 框 + portal）。末地无传送门（用 /execute in ... run tp 进入）。
+// ---------------------------------------------------------------------------
+std::uint32_t dim_block_state(const char* name, const char* const* keys = nullptr,
+                              const char* const* vals = nullptr, int n = 0) {
+    if (name == nullptr) return 0;
+    const std::uint32_t count = mc_reg_block_count();
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const char* bn = mc_reg_block_name(i);
+        if (bn != nullptr && std::strcmp(bn, name) == 0) {
+            const std::uint32_t st = mc_reg_state_of(
+                i, keys, vals, static_cast<std::uint32_t>(n));
+            return st <= 0xFFFFu ? st : 0;
+        }
+    }
+    return 0;
+}
+
+bool dim_load_chunk(mc_chunk_store* s, int cx, int cz) {
+    if (s == nullptr) return false;
+    char err[128] = {};
+    const int rc = mc_store_load_chunk(s, cx, cz, err, sizeof(err));
+    return rc == MC_STORE_CHUNK_LOADED || rc == MC_STORE_CHUNK_MISSING;
+}
+
+bool dim_is_air_name(const std::string& n) {
+    return n.empty() || n == "air" || n == "cave_air" || n == "void_air";
+}
+bool dim_is_lava_name(const std::string& n) { return n == "lava" || n == "flowing_lava"; }
+bool dim_is_water_name(const std::string& n) { return n == "water" || n == "bubble_column" || n == "flowing_water"; }
+
+// 在目标维度 store 的 (tx, ty_hint, tz) 附近找现成传送门或搭建一个。
+// 成功写回玩家落点 (ox, oy, oz)（站在 portal 方块内）；调用方须先把 TLS 切到 s。
+bool ensure_portal_in_store(mc_chunk_store* s, int dim, int tx, int y_hint, int tz,
+                            double* ox, double* oy, double* oz) {
+    if (s == nullptr || ox == nullptr || oy == nullptr || oz == nullptr) return false;
+    if (dim != 0 && dim != 1) return false;
+    if (tx < -29999000 || tx > 29999000 || tz < -29999000 || tz > 29999000) return false;
+    const int ccx = tx >> 4;
+    const int ccz = tz >> 4;
+    for (int dx = -1; dx <= 1; ++dx) {
+        for (int dz = -1; dz <= 1; ++dz) (void)dim_load_chunk(s, ccx + dx, ccz + dz);
+    }
+    // 1) 搜索已有传送门（x/z ±16，y 范围按维度）。
+    const int ylo = dim == 0 ? std::max(-60, y_hint - 24) : std::max(3, y_hint - 24);
+    const int yhi = dim == 0 ? std::min(300, y_hint + 24) : std::min(124, y_hint + 24);
+    for (int x = tx - 16; x <= tx + 16; ++x) {
+        for (int z = tz - 16; z <= tz + 16; ++z) {
+            for (int y = yhi; y >= ylo; --y) {
+                if (dim_block_name(s, x, y, z) == "nether_portal") {
+                    *ox = static_cast<double>(x) + 0.5;
+                    *oy = static_cast<double>(y);
+                    *oz = static_cast<double>(z) + 0.5;
+                    return true;
+                }
+            }
+        }
+    }
+    // 2) 搭建新传送门：找地表。
+    int y0 = 0;
+    if (dim == 1) {
+        auto solid_at = [&](int y) {
+            const std::string n = dim_block_name(s, tx, y, tz);
+            return !dim_is_air_name(n) && !dim_is_lava_name(n) && n != "nether_portal" &&
+                   n != "fire" && n != "soul_fire";
+        };
+        int probe = std::min(118, std::max(36, y_hint + 8));
+        // 起点可能埋在地形里：先向上爬到空气，再向下找最高实心面（避免把传送门修进山体）。
+        while (probe < 122 && solid_at(probe)) ++probe;
+        int surf = -1;
+        for (int y = probe; y >= 2; --y) {
+            if (solid_at(y)) {
+                surf = y;
+                break;
+            }
+        }
+        if (surf < 2) surf = 31;
+        y0 = surf + 1;
+    } else {
+        const int start = std::min(300, std::max(-50, y_hint + 8));
+        int surf = -10000;
+        for (int y = start; y >= -62; --y) {
+            const std::string n = dim_block_name(s, tx, y, tz);
+            if (!dim_is_air_name(n) && !dim_is_water_name(n) && !dim_is_lava_name(n) &&
+                n != "nether_portal" && n != "fire" && n != "soul_fire") {
+                surf = y;
+                break;
+            }
+        }
+        if (surf < -62) {
+            // 无地表（虚空/未生成）：在 y_hint 附近用黑曜石平台自建落点。
+            surf = std::max(-60, std::min(280, y_hint - 1));
+        }
+        y0 = surf + 1;
+    }
+    const std::uint32_t obsidian = dim_block_state("obsidian");
+    const char* axis_keys[] = {"axis"};
+    const char* axis_vals[] = {"x"};
+    const std::uint32_t portal_x = dim_block_state("nether_portal", axis_keys, axis_vals, 1);
+    if (obsidian == 0 || portal_x == 0 || y0 < 1 || y0 + 3 > 320) return false;
+    const int x0 = tx;
+    const int z0 = tz;
+    auto put = [&](int x, int y, int z, std::uint32_t st) -> bool {
+        const std::uint32_t old = mc_store_get(s, x, y, z);
+        if (old == st) return true;
+        return play_store_write_block(s, x, y, z, old, st).ok;
+    };
+    for (int x = x0 - 1; x <= x0 + 2; ++x) {
+        if (!put(x, y0 - 1, z0, obsidian)) return false;
+        if (!put(x, y0 + 3, z0, obsidian)) return false;
+    }
+    for (int y = y0; y <= y0 + 2; ++y) {
+        if (!put(x0 - 1, y, z0, obsidian)) return false;
+        if (!put(x0 + 2, y, z0, obsidian)) return false;
+        if (!put(x0, y, z0, portal_x)) return false;
+        if (!put(x0 + 1, y, z0, portal_x)) return false;
+    }
+    *ox = static_cast<double>(x0) + 0.5;
+    *oy = static_cast<double>(y0);
+    *oz = static_cast<double>(z0) + 0.5;
+    return true;
+}
+
+// 检查 (x0..x0+1, y0..y0+2, z0) 或 (x0, y0..y0+2, z0..z0+1) 是否为合法空框，
+// 若合法则写入 portal 方块并广播。返回写入的 portal 数（0 = 不合法）。
+int build_portal_at_frame(mc_chunk_store* s, int axis, int x0, int y0, int z0) {
+    const std::uint32_t obsidian = dim_block_state("obsidian");
+    const char* axis_keys[] = {"axis"};
+    const char* axis_vals[] = {axis == 0 ? "x" : "z"};
+    const std::uint32_t portal = dim_block_state("nether_portal", axis_keys, axis_vals, 1);
+    if (obsidian == 0 || portal == 0) return 0;
+    const int wx = axis == 0 ? 2 : 1;
+    const int wz = axis == 0 ? 1 : 2;
+    auto solid_obsidian = [&](int x, int y, int z) {
+        const std::uint32_t st = mc_store_get(s, x, y, z);
+        if (st == 0) return false;
+        const auto blk = mc_reg_block_of_state_exact(st);
+        const char* nm = blk < mc_reg_block_count() ? mc_reg_block_name(blk) : nullptr;
+        return nm != nullptr && std::strcmp(nm, "obsidian") == 0;
+    };
+    auto empty_or_portal = [&](int x, int y, int z) {
+        const std::string n = dim_block_name(s, x, y, z);
+        return dim_is_air_name(n) || n == "nether_portal" || n == "fire" ||
+               n == "soul_fire" || n == "short_grass" || n == "fern";
+    };
+    // 框：底 y0-1 / 顶 y0+3（宽 wx+2），两侧 x/z 列 y0..y0+2。
+    for (int d = -1; d <= wx; ++d) {
+        const int x = axis == 0 ? x0 + d : x0;
+        const int z = axis == 0 ? z0 : z0 + d;
+        if (!solid_obsidian(x, y0 - 1, z) || !solid_obsidian(x, y0 + 3, z)) return 0;
+    }
+    for (int y = y0; y <= y0 + 2; ++y) {
+        const int xa = axis == 0 ? x0 - 1 : x0;
+        const int za = axis == 0 ? z0 : z0 - 1;
+        const int xb = axis == 0 ? x0 + wx : x0;
+        const int zb = axis == 0 ? z0 : z0 + wx;
+        if (!solid_obsidian(xa, y, za) || !solid_obsidian(xb, y, zb)) return 0;
+    }
+    for (int y = y0; y <= y0 + 2; ++y) {
+        for (int dx = 0; dx < wx; ++dx) {
+            for (int dz = 0; dz < wz; ++dz) {
+                if (!empty_or_portal(x0 + dx, y, z0 + dz)) return 0;
+            }
+        }
+    }
+    int placed = 0;
+    for (int y = y0; y <= y0 + 2; ++y) {
+        for (int dx = 0; dx < wx; ++dx) {
+            for (int dz = 0; dz < wz; ++dz) {
+                const int x = x0 + dx;
+                const int z = z0 + dz;
+                const std::uint32_t old = mc_store_get(s, x, y, z);
+                if (old == portal) continue;
+                if (play_store_write_block(s, x, y, z, old, portal).ok) ++placed;
+            }
+        }
+    }
+    return placed;
+}
+
+// 打火石点燃：在点击的 obsidian 附近尝试所有 2×3 空框（X/Z 轴；y0 取点击 y 的 ±2）。
+bool try_ignite_nether_portal(PlayRuntime& runtime, mc_chunk_store* store, int cx, int cy,
+                              int cz, std::uint32_t sequence) {
+    if (runtime.dimension != 0 && runtime.dimension != 1) return false;
+    for (int axis = 0; axis <= 1; ++axis) {
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -3; dx <= 2; ++dx) {
+                for (int dz = -3; dz <= 2; ++dz) {
+                    const int x0 = cx + dx;
+                    const int y0 = cy + dy;
+                    const int z0 = cz + dz;
+                    if (axis == 0 && z0 != cz) continue;
+                    if (axis == 1 && x0 != cx) continue;
+                    const int placed = build_portal_at_frame(store, axis, x0, y0, z0);
+                    if (placed > 0) {
+                        // 广播 portal 方块（Block Update 队列）+ 回执。
+                        const char* axis_keys[] = {"axis"};
+                        const char* axis_vals[] = {axis == 0 ? "x" : "z"};
+                        const std::uint32_t portal =
+                            dim_block_state("nether_portal", axis_keys, axis_vals, 1);
+                        const int wx = axis == 0 ? 2 : 1;
+                        const int wz = axis == 0 ? 1 : 2;
+                        for (int y = y0; y <= y0 + 2; ++y) {
+                            for (int ddx = 0; ddx < wx; ++ddx) {
+                                for (int ddz = 0; ddz < wz; ++ddz) {
+                                    (void)broadcast_play_block_update(x0 + ddx, y, z0 + ddz,
+                                                                      portal,
+                                                                      runtime.dimension);
+                                }
+                            }
+                        }
+                        if (runtime.slot) {
+                            mc::net::WriteBuffer ack;
+                            mc::net::append_play_block_changed_ack(ack, sequence);
+                            (void)play_slot_send_frame(runtime.slot, ack);
+                        }
+                        log_net("play conn=%llu Use Item On(0x%X) -> PORTAL IGNITED: "
+                                "obsidian frame axis=%c inner=(%d,%d,%d) 2x3 portal blocks=%d "
+                                "(flint_and_steel; no item consumed: durability not modelled)",
+                                static_cast<unsigned long long>(runtime.slot
+                                    ? runtime.slot->conn_index : 0),
+                                static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn),
+                                axis == 0 ? 'x' : 'z', x0, y0, z0, placed);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool handle_play_use_item_on(std::uint64_t conn_index,
                              const mc::net::PacketView& packet, PlayRuntime& runtime,
                              std::string& why) {
@@ -15008,6 +15292,22 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                     static_cast<unsigned long long>(runtime.place_rejected));
         }
         return true;
+    }
+
+    // ---- B2：flint_and_steel + obsidian → 点燃下界传送门（2×3 空框 + portal）----
+    if (runtime.dimension == 0 || runtime.dimension == 1) {
+        const std::uint32_t click_state =
+            mc::net::play_store_read_block(store, use.x, use.y, use.z);
+        if (click_state != 0) {
+            const auto click_block = mc_reg_block_of_state_exact(click_state);
+            const char* cb_name = click_block < mc_reg_block_count()
+                                      ? mc_reg_block_name(click_block) : nullptr;
+            if (cb_name != nullptr && std::strcmp(cb_name, "obsidian") == 0 &&
+                inventory_held_item_debug().find("FLINT_AND_STEEL") != std::string::npos &&
+                try_ignite_nether_portal(runtime, store, use.x, use.y, use.z, use.sequence)) {
+                return true;
+            }
+        }
     }
 
     // ---- G2：先做方块交互（拉杆/按钮），再走物品使用/放块 ----
@@ -17066,6 +17366,24 @@ void play_broadcast_block_frames(const WriteBuffer& frames) {
     (void)broadcast_play_world_frame(frames);
 }
 
+// B2：只发给当前维度 == dimension 的 PLAY 连接（方块更新按维度隔离）。
+void play_broadcast_block_frames_dim(const WriteBuffer& frames, int dimension) {
+    if (frames.empty()) return;
+    if (dimension < 0 || dimension > 2) {
+        (void)broadcast_play_world_frame(frames);
+        return;
+    }
+    const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+    for (const PlaySlotPtr& slot : slots) {
+        if (!slot || slot->closed.load(std::memory_order_acquire) ||
+            slot->write_failed.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (slot->dimension.load(std::memory_order_acquire) != dimension) continue;
+        (void)play_slot_send_frame(slot, frames);
+    }
+}
+
 // 仅在一次光照广播内复用压缩后的完整帧。每次 deflate 完成后流都会重置，
 // 不共享连接缓冲、握手状态或密文。调用期间 frame 不变，按原顺序逐连接加锁。
 static std::uint64_t broadcast_large_light(const std::vector<PlaySlotPtr>& slots,
@@ -17102,6 +17420,29 @@ static std::uint64_t broadcast_large_light(const std::vector<PlaySlotPtr>& slots
             found = groups.emplace(key, std::move(shared)).first;
         }
         if (play_slot_send_encoded(slot, found->second)) ++sent;
+    }
+    return sent;
+}
+
+std::uint64_t play_send_encoded_packet_dim(int dimension, std::int32_t packet_id,
+                                           const std::uint8_t* payload,
+                                           std::size_t payload_len) {
+    if (packet_id < 0 || payload == nullptr || payload_len == 0) return 0;
+    if (dimension < 0 || dimension > 2) {
+        return play_send_encoded_packet(0, packet_id, payload, payload_len);
+    }
+    const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+    if (slots.empty()) return 0;
+    std::uint64_t sent = 0;
+    for (const PlaySlotPtr& slot : slots) {
+        if (!slot || slot->closed.load(std::memory_order_acquire) ||
+            slot->write_failed.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (slot->dimension.load(std::memory_order_acquire) != dimension) continue;
+        WriteBuffer frame;
+        packet_append(frame, packet_id, payload, payload_len);
+        if (play_slot_send_frame(slot, frame)) ++sent;
     }
     return sent;
 }
@@ -17596,6 +17937,9 @@ struct SurvivalTrack {
     double last_z = 0.0;
     double fall = 0.0;
     bool has_last = false;
+    // B2：传送门驻留计时（80 tick = 4 s 切维度）与维度切换代次。
+    int portal_ticks = 0;
+    std::uint32_t dim_epoch = 0;
     std::uint64_t fall_damage_count = 0;
     std::uint64_t env_damage_count = 0;
 };
@@ -17721,13 +18065,77 @@ void survival_tick() {
             t.has_last = false;
             continue;
         }
+        const int pdim = slot->dimension.load(std::memory_order_acquire);
+        mc_chunk_store* pstore = mc_store_dimension_store(pdim);
+        if (pstore == nullptr) pstore = store;
+        // 维度切换后重置位置基准/摔落/传送门/环境状态（否则跨维度坐标差会误算成摔落）。
+        {
+            const std::uint32_t epoch = slot->dimension_epoch.load(std::memory_order_acquire);
+            if (t.dim_epoch != epoch) {
+                t.dim_epoch = epoch;
+                t.has_last = false;
+                t.fall = 0.0;
+                t.portal_ticks = 0;
+                t.air = 300;
+                t.next_fire = t.next_lava = t.next_drown = t.next_void = 0;
+                t.next_regen = t.next_poison = t.next_wither = t.next_starve = 0;
+                t.next_natural = 0;
+                t.next_stats = 0;
+            }
+        }
         const PlayPosition pos = play_slot_position(slot);
         const int bx = static_cast<int>(std::floor(pos.x));
         const int by = static_cast<int>(std::floor(pos.y));
         const int bz = static_cast<int>(std::floor(pos.z));
-        const std::string feet = survival_block_name(store, bx, by, bz);
-        const std::string head = survival_block_name(store, bx, by + 1, bz);
-        const std::string below = survival_block_name(store, bx, by - 1, bz);
+        const std::string feet = survival_block_name(pstore, bx, by, bz);
+        const std::string head = survival_block_name(pstore, bx, by + 1, bz);
+        const std::string below = survival_block_name(pstore, bx, by - 1, bz);
+        // ---- B2：下界传送门旅行（站在 nether_portal 中 4 s = 80 tick）----
+        {
+            const bool in_portal = (feet == "nether_portal" || head == "nether_portal");
+            const std::int32_t cooldown = slot->portal_cooldown_until.load(std::memory_order_acquire);
+            if (in_portal && (pdim == 0 || pdim == 1) && cooldown <= static_cast<std::int32_t>(now) &&
+                !slot->portal_travel_pending.load(std::memory_order_acquire)) {
+                t.portal_ticks += 1;
+                if (t.portal_ticks >= 80) {
+                    const int dest_dim = pdim == 0 ? 1 : 0;
+                    mc_chunk_store* dstore = mc_store_dimension_store(dest_dim);
+                    if (dstore != nullptr) {
+                        double tx = pdim == 0 ? pos.x / 8.0 : pos.x * 8.0;
+                        double ty = pos.y;
+                        double tz = pdim == 0 ? pos.z / 8.0 : pos.z * 8.0;
+                        double ox = 0.0, oy = 0.0, oz = 0.0;
+                        mc_store_set_thread_current(dstore);
+                        const bool ok = ensure_portal_in_store(
+                            dstore, dest_dim, static_cast<int>(std::floor(tx)),
+                            static_cast<int>(std::floor(ty)),
+                            static_cast<int>(std::floor(tz)), &ox, &oy, &oz);
+                        mc_store_set_thread_current(nullptr);
+                        if (ok) {
+                            slot->portal_target_dim.store(dest_dim, std::memory_order_relaxed);
+                            slot->portal_target_x = ox;
+                            slot->portal_target_y = oy;
+                            slot->portal_target_z = oz;
+                            slot->portal_cooldown_until.store(
+                                static_cast<std::int32_t>(now + 200), std::memory_order_release);
+                            slot->portal_travel_pending.store(true, std::memory_order_release);
+                            log_net_hot("play portal travel requested: player=%d %s -> %s "
+                                        "pos=(%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f) [80 ticks]",
+                                        entity_id, pdim == 0 ? "overworld" : "the_nether",
+                                        dest_dim == 1 ? "the_nether" : "overworld", pos.x,
+                                        pos.y, pos.z, ox, oy, oz);
+                        } else {
+                            log_net("play portal travel failed: player=%d no safe portal in "
+                                    "destination %s", entity_id,
+                                    dest_dim == 1 ? "the_nether" : "overworld");
+                        }
+                        t.portal_ticks = 0;
+                    }
+                }
+            } else {
+                t.portal_ticks = 0;
+            }
+        }
         const bool feet_water = survival_is_water(feet) || survival_is_water(head);
         const bool feet_lava = survival_is_lava(feet) || survival_is_lava(head);
         const bool feet_fire = survival_is_fire(feet) || survival_is_fire(head);
@@ -17924,6 +18332,195 @@ void survival_tick() {
             ++it;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+//  B2：维度切换（连接线程执行）：Respawn(0x50) + Sync Position(0x46) + Health/XP/
+//  Abilities + world spawn，随后按新维度 store 重发整个视距的 Level Chunk With Light
+//  （Chunk Batch Start → 0x2C × N → Finished）。目标坐标由 tick/传送门或
+//  /execute in ... run tp 写入 slot->portal_target_*。
+// ---------------------------------------------------------------------------
+bool perform_dimension_switch(std::uint64_t conn_index, PlayRuntime& runtime,
+                              int target_dim, double x, double y, double z,
+                              std::string& why) {
+    if (runtime.slot == nullptr || !runtime.has_session) {
+        why = "dimension switch without slot/session";
+        return false;
+    }
+    if (target_dim < 0 || target_dim > 2) {
+        why = "invalid target dimension";
+        return false;
+    }
+    mc_chunk_store* target_store = mc_store_dimension_store(target_dim);
+    if (target_store == nullptr) {
+        why = "target dimension store not attached";
+        return false;
+    }
+    const int old_dim = runtime.dimension;
+    if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) ||
+        std::fabs(x) > 30000000.0 || std::fabs(z) > 30000000.0 || y < -100.0 || y > 400.0) {
+        why = "invalid dimension target position";
+        return false;
+    }
+    mc_store_set_thread_current(target_store);
+    const mc::net::PlayPosition old_pos = play_slot_position(runtime.slot);
+    const float yaw = old_pos.yaw;
+    const float pitch = old_pos.pitch;
+
+    mc::net::PlayRespawnInfo info;
+    info.gamemode = runtime.gamemode;
+    info.hashed_seed = runtime.session.hashed_seed;
+    info.is_flat = runtime.session.is_flat;
+    info.sea_level = mc::net::play_join_game_sea_level(runtime.session);
+    info.dimension = target_dim;
+    info.portal_cooldown = 0;
+    mc::net::PlaySession sync_session = runtime.session;
+    sync_session.teleport_id = runtime.next_teleport_id;
+    sync_session.start_x = x;
+    sync_session.start_y = y;
+    sync_session.start_z = z;
+    sync_session.start_yaw = yaw;
+    sync_session.start_pitch = pitch;
+
+    PlayPlayerState stats;
+    std::string stats_text;
+    std::string stats_why;
+    const bool stats_ok = play_player_stats_via_bridge(runtime.slot->entity_id, stats_text,
+                                                       stats_why) &&
+                          parse_player_state_text(stats_text, stats, stats_why);
+
+    mc::net::WriteBuffer frame;
+    frame.reserve(200);
+    if (!mc::net::append_play_respawn(frame, info, why)) return false;
+    if (!mc::net::append_play_sync_position(frame, sync_session, why)) return false;
+    if (stats_ok) {
+        mc::net::append_play_set_health(frame, stats.health, stats.food, stats.saturation);
+        mc::net::append_play_set_experience(frame, stats.experience_progress,
+                                            stats.experience_level,
+                                            stats.total_experience);
+    }
+    std::uint8_t ability_flags = 0;
+    float flying_speed = 0.0F;
+    float walking_speed = 0.0F;
+    play_abilities_for_gamemode(runtime.gamemode, ability_flags, flying_speed, walking_speed);
+    if (runtime.gamemode != 3) {
+        ability_flags &= static_cast<std::uint8_t>(~mc::net::kPlayAbilitiesFlying);
+    }
+    mc::net::append_play_player_abilities(frame, ability_flags, flying_speed, walking_speed);
+    runtime.ability_flags = ability_flags;
+    {
+        std::lock_guard guard(g_spawn_broadcast_mutex);
+        append_world_spawn(frame, play_world_spawn());
+        if (!play_slot_send_frame(runtime.slot, frame)) {
+            why = "dimension respawn frame send failed";
+            return false;
+        }
+    }
+    runtime.next_teleport_id = sync_session.teleport_id + 1;
+
+    mc::net::PlayPosition np;
+    np.x = x;
+    np.y = y;
+    np.z = z;
+    np.yaw = yaw;
+    np.pitch = pitch;
+    np.on_ground = true;
+    np.eye_height = mc::net::kPlayEyeHeightStanding;
+    runtime.dimension = target_dim;
+    runtime.session.dimension = target_dim;
+    runtime.session.start_x = x;
+    runtime.session.start_y = y;
+    runtime.session.start_z = z;
+    runtime.session.start_yaw = yaw;
+    runtime.session.start_pitch = pitch;
+    runtime.session.center_cx = block_to_chunk_coord(x);
+    runtime.session.center_cz = block_to_chunk_coord(z);
+    runtime.position = np;
+    play_slot_set_position(runtime.slot, np);
+    runtime.slot->dimension.store(target_dim, std::memory_order_release);
+    runtime.slot->dimension_epoch.fetch_add(1, std::memory_order_acq_rel);
+    runtime.slot->track_force_resync.store(true, std::memory_order_release);
+    (void)player_registry_on_move(runtime.slot->entity_id, x, y, z, yaw, pitch);
+    const std::uint64_t moved_others = broadcast_play_position(runtime.slot, np);
+
+    // 全量区块（新维度 store）：中心变更 + 视距内全部坐标。
+    const int ncx = runtime.session.center_cx;
+    const int ncz = runtime.session.center_cz;
+    const std::int32_t vd = runtime.chunk_view.view_distance;
+    mc::net::PlayChunkDelta delta;
+    delta.removed.clear();
+    delta.added = mc::net::play_chunk_view_coordinates(ncx, ncz, vd);
+    runtime.chunk_view.center_cx = ncx;
+    runtime.chunk_view.center_cz = ncz;
+    ++runtime.chunk_view_updates;
+    if (!send_play_chunk_delta(conn_index, runtime, true, delta, why)) {
+        return false;
+    }
+    mc::net::play_chunk_view_reset(runtime.chunk_view, ncx, ncz, vd);
+
+    // 跨维度可见性：给本人与其它玩家补发 Remove Entities（同维度过滤见 track_fanout）。
+    {
+        const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+        std::vector<std::int32_t> others;
+        for (const PlaySlotPtr& o : slots) {
+            if (o && o != runtime.slot && o->entity_id > 0) others.push_back(o->entity_id);
+        }
+        if (!others.empty()) {
+            mc::net::WriteBuffer rm;
+            mc::net::append_play_remove_entities(rm, others.data(), others.size());
+            (void)play_slot_send_frame(runtime.slot, rm);
+        }
+        mc::net::WriteBuffer rmself;
+        mc::net::append_play_remove_entities(rmself, &runtime.slot->entity_id, 1);
+        for (const PlaySlotPtr& o : slots) {
+            if (o && o != runtime.slot) (void)play_slot_send_frame(o, rmself);
+        }
+    }
+    ++runtime.dimension_switches;
+    log_net("play conn=%llu DIMENSION SWITCH: %s -> %s pos=(%.2f,%.2f,%.2f) "
+            "Respawn(0x%X) + Sync Position(0x%X) teleportId=%d + full chunks=%zu + "
+            "Teleport Entity(0x%X)->%llu other player(s) [switches=%llu]",
+            static_cast<unsigned long long>(conn_index),
+            mc::net::play_dimension_name(old_dim), mc::net::play_dimension_name(target_dim),
+            x, y, z, static_cast<unsigned>(mc::net::kPlayClientboundRespawn),
+            static_cast<unsigned>(mc::net::kPlayClientboundSyncPosition),
+            sync_session.teleport_id, delta.added.size(),
+            static_cast<unsigned>(mc::net::kPlayClientboundTeleportEntity),
+            static_cast<unsigned long long>(moved_others),
+            static_cast<unsigned long long>(runtime.dimension_switches));
+    return true;
+}
+
+extern "C" int mc_play_player_dimension(int entity_id) {
+    if (entity_id <= 0) return -1;
+    const PlaySlotPtr slot = play_slot_by_entity(entity_id);
+    if (!slot) return -1;
+    return slot->dimension.load(std::memory_order_acquire);
+}
+
+// B2：Java 命令（/execute in <dimension> run tp）→ 请求连接线程执行维度切换。
+// 在 Java tick 线程调用：写目标连接 PlaySlot 的 pending 字段；连接线程 ≤200ms 消费。
+// 返回 1 = 已登记；0 = 玩家不在线/参数非法/维度 store 未挂载。
+extern "C" int mc_play_request_dimension_tp(int entity_id, int dimension, double x,
+                                            double y, double z) {
+    if (entity_id <= 0 || dimension < 0 || dimension > 2) return 0;
+    if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) return 0;
+    if (std::fabs(x) > 30000000.0 || std::fabs(z) > 30000000.0 || y < -100.0 || y > 400.0) {
+        return 0;
+    }
+    const PlaySlotPtr slot = play_slot_by_entity(entity_id);
+    if (!slot) return 0;
+    if (mc_store_dimension_store(dimension) == nullptr) return 0;
+    slot->portal_target_dim.store(dimension, std::memory_order_relaxed);
+    slot->portal_target_x = x;
+    slot->portal_target_y = y;
+    slot->portal_target_z = z;
+    // 显式 /execute in tp 不设传送门冷却（否则回到主世界后立刻走回传送门会被 10s 冷却挡住）。
+    slot->portal_cooldown_until.store(0, std::memory_order_relaxed);
+    slot->portal_travel_pending.store(true, std::memory_order_release);
+    log_net("play command dimension tp requested: player=%d -> %s pos=(%.2f,%.2f,%.2f)",
+            entity_id, mc::net::play_dimension_name(dimension), x, y, z);
+    return 1;
 }
 
 void Acceptor::tick_world(const struct mc_worldtime* world_time) {
@@ -18500,6 +19097,24 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     break;
                 }
             }
+            // B2：传送门 / /execute in 触发的维度切换（tick 或 Java 命令线程写入目标，
+            // 连接线程在此完成 Respawn + Sync Position + 全量新区块）。
+            if (play_runtime.slot &&
+                play_runtime.slot->portal_travel_pending.exchange(false,
+                                                                  std::memory_order_acq_rel)) {
+                const int td = play_runtime.slot->portal_target_dim.load(
+                    std::memory_order_relaxed);
+                const double tx = play_runtime.slot->portal_target_x;
+                const double ty = play_runtime.slot->portal_target_y;
+                const double tz = play_runtime.slot->portal_target_z;
+                std::string sw_err;
+                if (!perform_dimension_switch(index, play_runtime, td, tx, ty, tz, sw_err)) {
+                    close_reason = "dimension switch failed: " + sw_err;
+                    log_net("play conn=%llu dimension switch failed: %s -> closing connection",
+                            static_cast<unsigned long long>(index), sw_err.c_str());
+                    break;
+                }
+            }
             // /fillbiome：群系覆盖变更后重发本连接已发送的全部区块（Level Chunk With
             // Light 0x2C + Chunk Batch）；客户端据此替换群系调色板。
             if (play_runtime.slot &&
@@ -18695,6 +19310,10 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             if (state == ConnectionState::play &&
                 previous_state != ConnectionState::play) {
                 mc::net::PlaySession play_session = mc::net::make_play_session(index);
+                // B2：进服维度（playerdata 在下方 apply_playerdata_start_state 里写入
+                // play_session.dimension；null store 时回退 overworld）。
+                mc_chunk_store* join_store = nullptr;
+                int join_dim = 0;
                 // 世界快照：宿主已接线（set_world_state/tick_world）时用真实
                 // level.dat 的 Time/DayTime + 天气；未接线时回退到会话默认值
                 // （6000/晴天），保持旧行为 —— 网络层升级不改变未接线的进服体验。
@@ -18720,6 +19339,18 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 if (pd_available) {
                     (void)apply_playerdata_start_state(play_session, pd_snapshot, index);
                 }
+                join_dim = (play_session.dimension >= 0 && play_session.dimension <= 2)
+                               ? play_session.dimension : 0;
+                join_store = mc_store_dimension_store(join_dim);
+                if (join_store == nullptr) {
+                    join_dim = 0;
+                    join_store = mc_store_current();
+                }
+                play_session.dimension = join_dim;
+                // 连接线程 TLS store = 本玩家维度：后续块交互/容器/放块/命令桥
+                // 全部自动落在该维度的权威 store。
+                mc_store_set_thread_current(join_store);
+                play_runtime.dimension = join_dim;
                 // L-P2-04：先把"本连接的玩家身份"交给 Java 侧 PlayerRegistry
                 // （每连接一个独立 McPlayer + 独立背包），**必须在首屏背包同步之前**：
                 // 背包 JNI 已按 entity_id 路由，未注册时首屏读不到该玩家的真实背包。
@@ -18819,7 +19450,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 world.thunder_level = current_weather.thunder_level;
                 std::string play_error;
                 if (!send_play_initial(client, index, codec.get(), play_session, world,
-                                       mc_store_current(), status_.description,
+                                       join_store, status_.description,
                                        play_runtime.client_state, play_error)) {
                     log_net("conn=%llu play initial sequence failed: %s, closing",
                             static_cast<unsigned long long>(index),
@@ -18852,6 +19483,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     slot->socket_handle = socket_handle;
                     slot->entity_id = play_session.entity_id;
                     slot->conn_index = index;
+                    slot->dimension.store(join_dim, std::memory_order_release);
                     slot->codec = codec;  // P2-01：广播写 socket 走同一压缩/加密流
                     if (codec && !codec->encrypted && codec->compression_enabled() &&
                         !codec->compressor.supporting_present()) {
@@ -19004,6 +19636,8 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                                                 play_runtime.position.z);
             (void)mc_playerdata_session_set_rotation(play_runtime.position.yaw,
                                                       play_runtime.position.pitch);
+            // B2：退服写回当前维度（重连时按该维度进服）。
+            (void)mc_playerdata_session_set_dimension(play_runtime.dimension);
         }
         // fix-reconnect-state（A3/A4）：退服前把**Java 真实背包 / 手持槽**回填进存档
         // 会话（下一行的 mc_playerdata_session_end 才真正落盘）。必须在

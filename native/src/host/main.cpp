@@ -21,6 +21,7 @@
 #include <windows.h>   // P1-02：env_set 需要 UTF-8 -> UTF-16（MultiByteToWideChar/_wputenv_s）
 #endif
 #include "../world/worldtime.h"
+#include "../world/worldgen.h"
 #include "../world/worldsave.h"   // N6：level.dat 退出写回（时间/天气持久化）
 #include "../world/leveldat.h"    // P0：出生点（Data.SpawnX/Y/Z）读取
 #include "../world/wire_replay.h"
@@ -2055,6 +2056,40 @@ int main(int argc, char** argv) {
         }
 
         mc_store_set_current(st);   // 供 JNI storeSet 下调用
+        // B2：为同一世界创建下界 / 末地 store（<world>/DIM-1/region、<world>/DIM1/region）。
+        // region 目录可不存在：worldgen 直接生成；写回时自动创建目录。
+        mc_store_register_dimension(0, st);
+        {
+            std::string root = opt.store_attach;
+            while (!root.empty() && (root.back() == '/' || root.back() == '\\')) {
+                root.pop_back();
+            }
+            const auto slash = root.find_last_of("/\\");
+            if (slash != std::string::npos) root = root.substr(0, slash);
+            const struct { int dim; const char* rel; } dim_specs[2] = {
+                {1, "/DIM-1/region"}, {2, "/DIM1/region"}};
+            for (const auto& spec : dim_specs) {
+                const std::string dim_region = root + spec.rel;
+                mc_chunk_store* ds = mc_store_create();
+                if (ds == nullptr) continue;
+                mc_store_set_dimension(ds, spec.dim);
+                mc_store_stats dss{};
+                const int drc = mc_store_load_region(ds, dim_region.c_str(), 0, 0, area,
+                                                     area, &dss);
+                if (drc != 0) {
+                    std::fprintf(stderr, "[dim %d] store load failed: %s\n", spec.dim,
+                                 dss.error[0] ? dss.error : "unknown");
+                    mc_store_destroy(ds);
+                    continue;
+                }
+                mc_store_bind_bridge(ds, bridge);
+                mc_store_register_dimension(spec.dim, ds);
+                std::printf("[dim %d] store attached: region=%s chunks=%llu worldgen=%d\n",
+                            spec.dim, dim_region.c_str(),
+                            static_cast<unsigned long long>(dss.chunks_loaded),
+                            mc::worldgen::env_enabled() ? 1 : 0);
+            }
+        }
         char envbuf[32];
         std::snprintf(envbuf, sizeof(envbuf), "%llu",
                       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(vb)));
@@ -3065,36 +3100,42 @@ int main(int argc, char** argv) {
         // 收尾兜底：通知环里可能还有上一个 tick 的 Java 直写记录（未 drain 即停服）
         // —— 先登记脏区块再统一落盘，避免"最后一次插件写世界"丢失。
         (void)mc_world_dirty_mark_from_ring();
-        const std::uint64_t dirty_chunks = mc_world_dirty_count();
-        if (dirty_chunks > 0) {
+        // B2：逐维度写回（0 overworld / 1 nether / 2 end）。
+        for (int dim = 0; dim < 3; ++dim) {
+            mc_chunk_store* ds = dim == 0 ? attached_store : mc_store_dimension_store(dim);
+            if (ds == nullptr) continue;
+            const std::uint64_t dirty_chunks = mc_world_dirty_count_dim(dim);
+            if (dirty_chunks == 0) continue;
             // 证据行（stderr）：本次只写这些区块（不含全量重写）。
             int dcx[32] = {0};
             int dcz[32] = {0};
-            const std::size_t dsnap = mc_world_dirty_snapshot(dcx, dcz, 32);
-            std::fprintf(stderr, "[worldsave] 脏区块清单(%zu/%llu):",
-                         dsnap, static_cast<unsigned long long>(dirty_chunks));
+            const std::size_t dsnap = mc_world_dirty_snapshot_dim(dim, dcx, dcz, 32);
+            std::fprintf(stderr, "[worldsave] 脏区块清单 dim=%d(%zu/%llu):", dim, dsnap,
+                         static_cast<unsigned long long>(dirty_chunks));
             for (std::size_t di = 0; di < dsnap; ++di) {
                 std::fprintf(stderr, " (%d,%d)", dcx[di], dcz[di]);
             }
             std::fprintf(stderr, "\n");
-            const char* src_dir = mc_store_source_dir(attached_store);
+            const char* src_dir = mc_store_source_dir(ds);
             const std::string region_dir =
                 (src_dir != nullptr && src_dir[0] != '\0') ? std::string(src_dir)
-                                                           : opt.store_attach;
+                                                           : (dim == 0 ? opt.store_attach
+                                                                       : std::string());
+            if (region_dir.empty()) continue;
             mc_ws_stats ws_stats{};
-            const int ws_rc = mc_world_dirty_flush(attached_store, region_dir.c_str(),
+            const int ws_rc = mc_world_dirty_flush(ds, region_dir.c_str(),
                                                    MC_WS_COMPRESS_ZLIB, &ws_stats);
             if (ws_rc == MC_WS_OK) {
-                std::printf("[worldsave] region 写回：dirty=%llu written=%llu "
+                std::printf("[worldsave] region 写回 dim=%d：dirty=%llu written=%llu "
                             "sections=%llu bytes=%llu dir=%s\n",
-                            static_cast<unsigned long long>(dirty_chunks),
+                            dim, static_cast<unsigned long long>(dirty_chunks),
                             static_cast<unsigned long long>(ws_stats.chunks_written),
                             static_cast<unsigned long long>(ws_stats.sections_replaced),
                             static_cast<unsigned long long>(ws_stats.bytes_out),
                             region_dir.c_str());
             } else {
-                std::fprintf(stderr, "[worldsave] region 写回失败 rc=%d dirty=%llu: %s\n",
-                             ws_rc, static_cast<unsigned long long>(dirty_chunks),
+                std::fprintf(stderr, "[worldsave] region 写回失败 dim=%d rc=%d dirty=%llu: %s\n",
+                             dim, ws_rc, static_cast<unsigned long long>(dirty_chunks),
                              ws_stats.error);
             }
         }

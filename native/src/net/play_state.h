@@ -892,6 +892,9 @@ struct PlaySession {
     float start_pitch = 0.0F;
     int center_cx = 0;                      // Set Center Chunk / 区块网格中心
     int center_cz = 0;
+    // B2：当前维度（0=overworld / 1=the_nether / 2=the_end）；Join Game 的
+    // Dimension Type / Dimension Name 与初始区块来源都由它决定。
+    int dimension = 0;
     std::int64_t world_age = kPlayDefaultWorldAge;    // Set Time.game_time
     std::int64_t world_time = kPlayDefaultWorldTime;  // 未接线时首帧 Set Time.day_time 的回退值
 };
@@ -901,6 +904,20 @@ struct PlaySession {
 // "实际发送值"，避免文案里再硬编码 63（join-game-fields 交接的残留项）。
 inline std::int32_t play_join_game_sea_level(const PlaySession& session) noexcept {
     return session.is_flat != 0 ? kPlayFlatSeaLevel : kPlayNormalSeaLevel;
+}
+
+// B2：维度名（0=overworld / 1=the_nether / 2=the_end）与 minecraft:dimension_type
+// 注册表线缆 id（core/full 顺序：overworld=0, overworld_caves=1, the_end=2,
+// the_nether=3；1.21.11 真实注册表）。
+inline constexpr const char* kPlayDimensionNames[3] = {
+    "minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"};
+inline constexpr std::int32_t kPlayDimensionTypeIds[3] = {0, 3, 2};
+inline const char* play_dimension_name(int dimension) noexcept {
+    return (dimension >= 0 && dimension <= 2) ? kPlayDimensionNames[dimension]
+                                              : kPlayDimensionNames[0];
+}
+inline std::int32_t play_dimension_type_id(int dimension) noexcept {
+    return (dimension >= 0 && dimension <= 2) ? kPlayDimensionTypeIds[dimension] : 0;
 }
 
 // 连接序号（Acceptor::connections_total）→ 会话参数。
@@ -1690,6 +1707,9 @@ struct PlayRespawnInfo {
     std::int64_t hashed_seed = 0;                     // i64（Join Game 同一 hashedSeed）
     std::int8_t is_flat = 1;                          // bool（fixture 超平坦=true）
     std::int32_t sea_level = kPlayFlatSeaLevel;       // VarInt（超平坦 -63）
+    // B2：重生/跨维度后的当前维度（Dimension Type + Dimension Name）与传送门冷却。
+    std::int32_t dimension = 0;                       // 0=overworld 1=the_nether 2=the_end
+    std::int32_t portal_cooldown = 0;                 // VarInt（0 = 无冷却）
     // Paper PlayerList#respawn 逐字：(byte)(keepInventory ? 1 : 0)。服务端默认
     // keepInventory=false → 发 0（客户端重建本地玩家状态，随后由 0x46/0x66/0x65
     // 下发权威位置/血量/经验）。不要发 3（KEEP_ALL_DATA），否则与原版不同。
@@ -2506,7 +2526,10 @@ void play_light_prop_release() noexcept;
 // R4：本函数现在**只入队**（不直接发包）。真正发包在 tick 边界的
 // play_block_updates_flush()：同 tick 同 section 的变更集 size==1 -> 0x08，
 // >=2 -> Section Blocks Update(0x52)（与 javap ChunkHolder.broadcastChanges 判据一致）。
-void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id) noexcept;
+// B2：dimension >= 0 时显式指定所属维度；-1 = 按当前 store（mc_store_current）维度。
+// flush 按维度分组、读取各自维度权威 state，并只发给同维度玩家。
+void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id,
+                                 int dimension = -1) noexcept;
 
 // ---- R4：同 tick 批量方块变更聚合 ----
 // tick 边界 flush：把待发队列按 section 分组、按 localPos 去重（后写覆盖），

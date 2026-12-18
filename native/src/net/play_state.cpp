@@ -323,6 +323,11 @@ bool append_play_join_game(WriteBuffer& out, const PlaySession& session, std::st
     // 反汇编 = bipush -63）。Paper 抓包实测平坦世界即 -63（VarInt 5 字节）。
     params.sea_level = session.is_flat ? kPlayFlatSeaLevel : kPlayNormalSeaLevel;
     params.enforces_secure_chat = 0;
+    // B2：当前维度（overworld=0 / the_nether=1 / the_end=2）→ 维度类型注册表 id 与名。
+    const int join_dim = (session.dimension >= 0 && session.dimension <= 2)
+                             ? session.dimension : 0;
+    params.dimension_type_id = play_dimension_type_id(join_dim);
+    params.dimension_index = join_dim;
 
     std::uint8_t payload[MC_NET_JOIN_GAME_MAX_BYTES] = {};
     std::size_t length = 0;
@@ -623,17 +628,23 @@ bool append_play_chunk_data(WriteBuffer& out, mc_chunk_store* store, int cx, int
         return false;
     }
     const bool stored = load_rc == MC_STORE_CHUNK_LOADED;
+    // B2：维度布局由 store 的 dimension 决定（nether/end = 16 段 / 无天空光）。
+    int dimension = store != nullptr ? mc_store_dimension(store) : 0;
+    if (dimension < 0 || dimension > 2) dimension = 0;
     mc_light_chunk* light = nullptr;
-    if (stored) {
+    if (stored && dimension == 0) {
         light = thread_light_chunk(); // 连接线程内复用，不每区块分配
         prepare_chunk_light(light, store, cx, cz);
-    } else {
+    } else if (!stored) {
         g_light_absent.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::size_t payload_len = 0;
-    const int rc = mc_net_encode_chunk_data_light(stored ? store : nullptr, light, cx, cz,
-                                                 scratch.data(), scratch.size(), &payload_len);
+    const int rc = dimension == 0
+        ? mc_net_encode_chunk_data_light(stored ? store : nullptr, light, cx, cz,
+                                         scratch.data(), scratch.size(), &payload_len)
+        : mc_net_encode_chunk_data_dim(stored ? store : nullptr, cx, cz, dimension,
+                                       scratch.data(), scratch.size(), &payload_len);
     if (rc != MC_CHUNK_ENCODE_OK) {
         // 已装载区块编码失败（stateId 越界/缓冲不足/内部错误）绝不能静默降级成
         // 空区块——那会把真实数据"假造"成 air。直接报错让调用方断开。
@@ -5149,6 +5160,7 @@ struct BlockUpdatePending {
     int x;
     int y;
     int z;
+    int dimension = 0;  // B2：所属维度（0/1/2）
     std::uint32_t state_id;
     std::uint64_t seq;  // 入队序号：同 localPos 去重时"后写覆盖"
 };
@@ -5179,9 +5191,14 @@ std::int64_t block_update_now_ms() noexcept {
 }
 }  // namespace
 
-void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id) noexcept {
+void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id,
+                                 int dimension) noexcept {
     if (play_slots_count() == 0) {
         return; // 无 PLAY 连接：连入队都不做（下次进服走整区块包）
+    }
+    if (dimension < 0 || dimension > 2) {
+        dimension = mc_store_dimension(mc_store_current());
+        if (dimension < 0 || dimension > 2) dimension = 0;
     }
     // 锻造台没有方块实体版本号，必须在合并/丢弃广播前记录曾被替换的窗口。
     mc::smithing::observe_block_update(x, y, z, state_id);
@@ -5195,6 +5212,7 @@ void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id) no
     rec.x = x;
     rec.y = y;
     rec.z = z;
+    rec.dimension = dimension;
     rec.state_id = state_id;
     rec.seq = ring.next_seq++;
 }
@@ -5240,9 +5258,10 @@ void play_block_updates_flush() noexcept {
     // Send the live state of each dirty position. Enqueue order can differ from
     // commit order when a network write races a plugin or engine write.
     const mc_chunk_store* store = mc_store_current();
-    // 按 section 分组（排序键 = SectionPos 打包值；同 section 内按入队序号）。
+    // 按 (维度, section) 分组（排序键 = 维度 + SectionPos 打包值；组内按入队序号）。
     std::sort(batch, batch + n,
               [](const BlockUpdatePending& a, const BlockUpdatePending& b) {
+                  if (a.dimension != b.dimension) return a.dimension < b.dimension;
                   const std::int64_t ka = pack_section_pos(a.x >> 4, a.y >> 4, a.z >> 4);
                   const std::int64_t kb = pack_section_pos(b.x >> 4, b.y >> 4, b.z >> 4);
                   if (ka != kb) {
@@ -5262,32 +5281,40 @@ void play_block_updates_flush() noexcept {
         return value && std::strcmp(value, "1") == 0;
     }();
     static WriteBuffer frames;
-    const auto send_batch = [] {
+    int frames_dim = 0;
+    const auto send_batch = [&frames_dim] {
         if (!frames.empty()) {
-            play_broadcast_block_frames(frames);
+            play_broadcast_block_frames_dim(frames, frames_dim);
             frames.clear();
         }
     };
-    const auto emit = [&](std::int32_t id, const WriteBuffer& payload) {
+    const auto emit = [&](int gdim, std::int32_t id, const WriteBuffer& payload) {
         constexpr std::size_t limit = 16 * 1024;
         // 包长度与包 ID 各最多五字节。大包走原路径，绝不切分单帧。
         const auto bound = payload.size() + 10;
+        if (!frames.empty() && frames_dim != gdim) send_batch();
+        frames_dim = gdim;
         if (coalesce && frames.size() + bound > limit) send_batch();
         if (!coalesce || bound > limit) {
-            (void)play_send_encoded_packet(0, id, payload.data(), payload.size());
+            (void)play_send_encoded_packet_dim(gdim, id, payload.data(), payload.size());
         } else {
             packet_append(frames, id, payload.data(), payload.size());
         }
     };
     std::size_t i = 0;
     while (i < n) {
+        const int gdim = batch[i].dimension;
+        mc_chunk_store* gstore = gdim == 0 ? const_cast<mc_chunk_store*>(store)
+                                           : mc_store_dimension_store(gdim);
+        if (gstore == nullptr) gstore = const_cast<mc_chunk_store*>(store);
         const int sx = batch[i].x >> 4;
         const int sy = batch[i].y >> 4;
         const int sz = batch[i].z >> 4;
         const std::int64_t section_key = pack_section_pos(sx, sy, sz);
         std::size_t j = i + 1;
-        while (j < n && pack_section_pos(batch[j].x >> 4, batch[j].y >> 4,
-                                         batch[j].z >> 4) == section_key) {
+        while (j < n && batch[j].dimension == gdim &&
+               pack_section_pos(batch[j].x >> 4, batch[j].y >> 4,
+                                batch[j].z >> 4) == section_key) {
             ++j;
         }
         ++generation;
@@ -5306,8 +5333,8 @@ void play_block_updates_flush() noexcept {
             state_at[local] = batch[k].state_id;  // 后写覆盖 = 最新 state
         }
         const auto current_state = [&](std::uint16_t local) {
-            if (store == nullptr) return state_at[local];
-            return mc_store_get(store, sx * 16 + (local >> 8), sy * 16 + (local & 15),
+            if (gstore == nullptr) return state_at[local];
+            return mc_store_get(gstore, sx * 16 + (local >> 8), sy * 16 + (local & 15),
                                 sz * 16 + ((local >> 4) & 15));
         };
         if (uniq == 1) {
@@ -5316,7 +5343,7 @@ void play_block_updates_flush() noexcept {
             payload.append_i64(pack_block_pos(batch[i].x, batch[i].y, batch[i].z));
             payload.append_varint(
                 static_cast<std::int32_t>(current_state(pos_at[0]) & 0x7FFFFFFFU));
-            emit(kPlayClientboundBlockUpdate, payload);
+            emit(gdim, kPlayClientboundBlockUpdate, payload);
         } else {
             // >=2 条：Section Blocks Update(0x52) = i64(SectionPos) + VarInt(count)
             //          + count × VarLong(stateId << 12 | localPos)。
@@ -5329,7 +5356,7 @@ void play_block_updates_flush() noexcept {
                     static_cast<std::uint64_t>(pos_at[r] & 0xFFFU);
                 payload.append_varlong(static_cast<std::int64_t>(packed));
             }
-            emit(kPlayClientboundSectionBlocksUpdate, payload);
+            emit(gdim, kPlayClientboundSectionBlocksUpdate, payload);
         }
         i = j;
     }
@@ -6504,15 +6531,16 @@ bool append_play_respawn(WriteBuffer& out, const PlayRespawnInfo& info, std::str
     }
     WriteBuffer payload;
     payload.reserve(64);
-    payload.append_varint(0);  // 11. Dimension Type registry id（overworld = 0，与 Join Game 同值）
-    payload.append_string("minecraft:overworld");  // 12. Dimension name
+    const int respawn_dim = (info.dimension >= 0 && info.dimension <= 2) ? info.dimension : 0;
+    payload.append_varint(play_dimension_type_id(respawn_dim));  // 11. Dimension Type registry id
+    payload.append_string(play_dimension_name(respawn_dim));     // 12. Dimension name
     payload.append_i64(info.hashed_seed);          // 13. Hashed Seed（Join Game 同一值）
     payload.append_u8(static_cast<std::uint8_t>(info.gamemode));      // 14. Game Mode
     payload.append_u8(0xFFU);                      // 15. Previous Game Mode = -1
     payload.append_u8(0U);                         // 16. Is Debug = false
     payload.append_u8(info.is_flat != 0 ? 1U : 0U);  // 17. Is Flat
     payload.append_u8(0U);                         // 18. Last Death Location 缺席
-    payload.append_varint(0);                      // 19. Portal Cooldown = 0
+    payload.append_varint(info.portal_cooldown);   // 19. Portal Cooldown
     payload.append_varint(info.sea_level);         // 20. Sea Level（超平坦 -63 → 5B VarInt）
     payload.append_u8(info.data_to_keep);          // 21. dataToKeep (KEEP_ALL_DATA=3)
     packet_append(out, kPlayClientboundRespawn, payload.data(), payload.size());

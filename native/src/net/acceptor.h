@@ -182,6 +182,11 @@ std::uint16_t resolve_port(int argc, char** argv, std::uint16_t fallback = kDefa
 
 // 内部广播：只接收由 packet_append 生成的完整连续帧，仍按连接压缩、加密。
 void play_broadcast_block_frames(const WriteBuffer& frames);
+// B2：只发给当前维度 == dimension 的在线 PLAY 连接（方块更新/多维度）。
+void play_broadcast_block_frames_dim(const WriteBuffer& frames, int dimension);
+std::uint64_t play_send_encoded_packet_dim(int dimension, std::int32_t packet_id,
+                                           const std::uint8_t* payload,
+                                           std::size_t payload_len);
 
 // P1-05：Java → C++ PLAY 发包的唯一接线点。
 //   payload 不含包 ID / 长度前缀（由本函数加帧）。

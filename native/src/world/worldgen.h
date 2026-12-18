@@ -31,6 +31,14 @@ inline constexpr int kSeaLevel = 63;
 inline constexpr int kSections = 24;
 inline constexpr std::int64_t kDefaultSeed = 0x5EEDC0DE20261216LL;
 
+// 维度：0 = overworld（y -64..319，24 段，有天空光）；1 = the_nether / 2 = the_end
+// （y 0..255，16 段，无天空光；沿用 store 的 24 段布局：store 段 4..19 对应世界 y 0..255）。
+enum class Dim : std::uint8_t {
+    Overworld = 0,
+    Nether = 1,
+    End = 2,
+};
+
 // 群系集合；wire id 运行时从 tags_data（minecraft:worldgen/biome 线缆顺序）解析，
 // 不硬编码下标（仅解析失败时回退到 vanilla 字典序常量）。
 enum class Biome : std::uint8_t {
@@ -68,7 +76,7 @@ bool env_seed(std::int64_t* out);         // MCCHAJIAN_WORLDGEN_SEED（十进制
 bool is_overworld_region(const char* region_dir); // 排除 DIM-1 / DIM1
 // flat_world = (flat_preset.data_version != 0)。种子优先级：
 //   MCCHAJIAN_WORLDGEN_SEED > level.dat WorldGenSettings.seed > kDefaultSeed。
-Config resolve_config(const char* region_dir, bool flat_world);
+Config resolve_config(const char* region_dir, bool flat_world, int dimension = 0);
 
 // ---- 群系 ------------------------------------------------------------------
 const char* biome_key(Biome biome) noexcept;  // 如 "minecraft:forest"
@@ -89,9 +97,19 @@ struct ChunkSink {
 int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                    char* err = nullptr, std::size_t err_n = 0);
 
+// B2：维度地形生成。dimension 0 = overworld（等价 generate_chunk）；1 = nether
+// （y 0..127：基岩底/顶、下界岩地形、y<=31 岩浆海、灵魂沙/沙砾/下界石英/萤石/岩浆块）；
+// 2 = the_end（y 0..255：末地石主岛 + 4 根黑曜石柱）。空气不回调。
+int generate_chunk_dim(std::int64_t seed, int dimension, int cx, int cz,
+                       const ChunkSink& sink, char* err = nullptr,
+                       std::size_t err_n = 0);
+
 // 写 chunk 包用群系：24 段 × 64 个 4×4×4 cell（下标 (ly*4+lz)*4+lx），
 // 每个水平 4×4 cell 取中心列 (cx*16+lx*4+2, cz*16+lz*4+2) 的群系线缆 id。
 void chunk_biome_cells(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64);
+// B2：维度版群系 cells（nether → nether_wastes；end → the_end；overworld 同原函数）。
+void chunk_biome_cells_dim(std::int64_t seed, int dimension, int cx, int cz,
+                           std::uint8_t* out_24x64);
 
 } // namespace mc::worldgen
 
@@ -114,6 +132,8 @@ int mc_worldgen_biome_by_key(const char* key);
 int mc_worldgen_biome_wire_id(const char* key);
 // out 指向 24*64 字节；返回 0 成功。
 int mc_worldgen_chunk_biomes(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x64);
+int mc_worldgen_chunk_biomes_dim(std::int64_t seed, int dimension, int cx, int cz,
+                                 std::uint8_t* out_24x64);
 
 // 由 bridge/store.cpp 实现：仅当 (cx,cz) 是该 store 中由 worldgen 生成的区块时，
 // 写 24*64 群系 cells 并返回 1；存档区块/未装载/非生成区块返回 0。

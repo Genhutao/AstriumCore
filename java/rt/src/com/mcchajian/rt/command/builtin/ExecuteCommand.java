@@ -83,16 +83,24 @@ public final class ExecuteCommand implements BuiltinCommand {
         return "按 as/at/positioned/rotated/facing/anchored/if/unless 修改执行上下文后递归执行命令";
     }
 
-    /** 一次执行的上下文：执行者玩家 + 可选覆盖位置/朝向 + 锚点。 */
+    /** 一次执行的上下文：执行者玩家 + 可选覆盖位置/朝向 + 锚点 + 维度（B2）。 */
     private static final class Ctx {
         final Player base;
         final Location location;
         final boolean anchoredEyes;
+        final String dimension;
 
         Ctx(final Player base, final Location location, final boolean anchoredEyes) {
+            // dimension == null：未显式 /execute in → 条件求值时查询玩家真实维度（native）。
+            this(base, location, anchoredEyes, null);
+        }
+
+        Ctx(final Player base, final Location location, final boolean anchoredEyes,
+            final String dimension) {
             this.base = base;
             this.location = location;
             this.anchoredEyes = anchoredEyes;
+            this.dimension = dimension;
         }
     }
 
@@ -132,6 +140,32 @@ public final class ExecuteCommand implements BuiltinCommand {
         while (i < args.length) {
             final String sub = CommandSupport.lower(args[i]);
             switch (sub) {
+                case "in": {
+                    if (i + 1 >= args.length) {
+                        return CommandSupport.error(sender,
+                                "Usage: in <dimension> ... (overworld, the_nether, the_end)");
+                    }
+                    final String dim = normalizeDimension(args[i + 1]);
+                    if (dim == null) {
+                        return CommandSupport.error(sender, "Unknown dimension: " + args[i + 1]
+                                + " (supported: minecraft:overworld, minecraft:the_nether, minecraft:the_end)");
+                    }
+                    final List<Ctx> next = new ArrayList<>();
+                    if (contexts == null) {
+                        if (sender instanceof Player) {
+                            next.add(new Ctx((Player) sender, null, false, dim));
+                        } else {
+                            next.add(new Ctx(null, null, false, dim));
+                        }
+                    } else {
+                        for (final Ctx ctx : contexts) {
+                            next.add(new Ctx(ctx.base, ctx.location, ctx.anchoredEyes, dim));
+                        }
+                    }
+                    contexts = next;
+                    i += 2;
+                    break;
+                }
                 case "run": {
                     if (i + 1 >= args.length) {
                         return CommandSupport.error(sender,
@@ -161,7 +195,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 return false;
                             }
                             for (final Player target : targets) {
-                                next.add(new Ctx(target, ctx.location, ctx.anchoredEyes));
+                                next.add(new Ctx(target, ctx.location, ctx.anchoredEyes, ctx.dimension));
                             }
                         }
                     }
@@ -196,7 +230,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                         + " has no valid location.");
                                 continue;
                             }
-                            next.add(new Ctx(ctx.base, loc.clone(), ctx.anchoredEyes));
+                            next.add(new Ctx(ctx.base, loc.clone(), ctx.anchoredEyes, ctx.dimension));
                         }
                     }
                     if (next.isEmpty()) {
@@ -238,7 +272,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                         targetLoc.getX(), targetLoc.getY(), targetLoc.getZ(),
                                         current == null ? 0.0f : current.getYaw(),
                                         current == null ? 0.0f : current.getPitch());
-                                next.add(new Ctx(ctx.base, placed, ctx.anchoredEyes));
+                                next.add(new Ctx(ctx.base, placed, ctx.anchoredEyes, ctx.dimension));
                             }
                         }
                         if (next.isEmpty()) {
@@ -267,7 +301,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         try {
                             final Location resolved = resolvePosition(origin, ctx,
                                     ctx.base == null ? 0.0d : ctx.base.getEyeHeight(), xs, ys, zs);
-                            next.add(new Ctx(ctx.base, resolved, ctx.anchoredEyes));
+                            next.add(new Ctx(ctx.base, resolved, ctx.anchoredEyes, ctx.dimension));
                         } catch (ConditionError ex) {
                             return CommandSupport.error(sender, ex.getMessage());
                         }
@@ -308,7 +342,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                         : new Location(current.getWorld(), current.getX(),
                                                 current.getY(), current.getZ(),
                                                 targetLoc.getYaw(), targetLoc.getPitch());
-                                next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes));
+                                next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes, ctx.dimension));
                             }
                         }
                         if (next.isEmpty()) {
@@ -340,7 +374,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                         rotated.setYaw(relativeOrAbsolute(args[i + 1], current.getYaw()));
                         final float pitch = relativeOrAbsolute(args[i + 2], current.getPitch());
                         rotated.setPitch(Math.max(-90.0f, Math.min(90.0f, pitch)));
-                        next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes));
+                        next.add(new Ctx(ctx.base, rotated, ctx.anchoredEyes, ctx.dimension));
                     }
                     contexts = next;
                     i += 3;
@@ -395,7 +429,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 final Location faced = origin.clone();
                                 faced.setYaw(rot[0]);
                                 faced.setPitch(rot[1]);
-                                next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes));
+                                next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes, ctx.dimension));
                             }
                         }
                         if (next.isEmpty()) {
@@ -431,7 +465,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                             final Location faced = origin.clone();
                             faced.setYaw(rot[0]);
                             faced.setPitch(rot[1]);
-                            next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes));
+                            next.add(new Ctx(ctx.base, faced, ctx.anchoredEyes, ctx.dimension));
                         } catch (ConditionError ex) {
                             return CommandSupport.error(sender, ex.getMessage());
                         }
@@ -456,7 +490,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                     final boolean eyes = "eyes".equals(anchor);
                     final List<Ctx> next = new ArrayList<>();
                     for (final Ctx ctx : contexts) {
-                        next.add(new Ctx(ctx.base, currentLocation(ctx), eyes));
+                        next.add(new Ctx(ctx.base, currentLocation(ctx), eyes, ctx.dimension));
                     }
                     contexts = next;
                     i += 2;
@@ -812,8 +846,24 @@ public final class ExecuteCommand implements BuiltinCommand {
                 return new ParsedCondition(new Condition() {
                     @Override
                     public boolean test(final CommandSender src, final Ctx ctx) {
-                        // 本运行时单世界（overworld）；其他维度 ID 真实为 false。
-                        return "minecraft:overworld".equals(normalized);
+                        // B2：显式 /execute in → 用上下文维度；否则查询在线玩家真实维度。
+                        final String actual;
+                        if (ctx.dimension != null) {
+                            actual = ctx.dimension;
+                        } else if (ctx.base != null) {
+                            int d = 0;
+                            try {
+                                d = com.mcchajian.rt.NativeBridge.playerDimension(
+                                        ctx.base.getEntityId());
+                            } catch (final RuntimeException | LinkageError unavailable) {
+                                d = 0;  // 纯 Java 自测/未接 native：按 overworld 处理
+                            }
+                            actual = d == 1 ? "minecraft:the_nether"
+                                    : (d == 2 ? "minecraft:the_end" : "minecraft:overworld");
+                        } else {
+                            actual = "minecraft:overworld";
+                        }
+                        return normalized.equals(actual);
                     }
 
                     @Override
@@ -1079,6 +1129,20 @@ public final class ExecuteCommand implements BuiltinCommand {
                 failed = true;
                 continue;
             }
+            if (ctx.dimension != null) {
+                final String trimmed = commandLine.trim();
+                final int sp = trimmed.indexOf(' ');
+                final String firstWord = CommandSupport.lower(
+                        sp < 0 ? trimmed : trimmed.substring(0, sp));
+                // 显式维度上下文：tp/teleport 一律走 native 维度切换（含回到 overworld，
+                // 否则 Java 单世界 /tp 只会改坐标不切维度）；非 overworld 的其它命令
+                // 明确拒绝；`in overworld` 的其它命令仍走既有 Java overworld 世界。
+                if ("tp".equals(firstWord) || "teleport".equals(firstWord) ||
+                    !"minecraft:overworld".equals(ctx.dimension)) {
+                    handled |= dispatchInDimension(sender, ctx, commandLine);
+                    continue;
+                }
+            }
             final CommandSender effective = (ctx.location == null && !ctx.anchoredEyes)
                     ? ctx.base : positionedPlayer(ctx);
             try {
@@ -1090,6 +1154,87 @@ public final class ExecuteCommand implements BuiltinCommand {
             }
         }
         return handled && !failed;
+    }
+
+    /** B2：维度 token 归一化（overworld/the_nether/the_end 或带 minecraft: 前缀）。 */
+    private static String normalizeDimension(final String token) {
+        final String t = CommandSupport.lower(token);
+        final String key = t.indexOf(':') >= 0 ? t : "minecraft:" + t;
+        if ("minecraft:overworld".equals(key) || "minecraft:the_nether".equals(key)
+                || "minecraft:the_end".equals(key)) {
+            return key;
+        }
+        return null;
+    }
+
+    private static int dimensionId(final String dimension) {
+        if ("minecraft:the_nether".equals(dimension)) {
+            return 1;
+        }
+        if ("minecraft:the_end".equals(dimension)) {
+            return 2;
+        }
+        return 0;
+    }
+
+    /**
+     * B2：非 overworld 维度上下文里的 {@code run}。本运行时 Java World 仍绑定 overworld
+     * （方块/容器命令暂只支持 overworld）；跨维度仅支持 {@code tp/teleport <target> x y z}
+     * → native Respawn + 新区块 + Sync Position。
+     */
+    private static boolean dispatchInDimension(final CommandSender sender, final Ctx ctx,
+                                               final String commandLine) {
+        final String[] parts = commandLine.trim().split("\\s+");
+        final String cmd = parts.length == 0 ? "" : CommandSupport.lower(parts[0]);
+        if (!"tp".equals(cmd) && !"teleport".equals(cmd)) {
+            return CommandSupport.error(sender,
+                    "/execute in " + ctx.dimension + " only supports 'run tp <target> <x> <y> <z>' "
+                    + "in this runtime (block/entity commands in non-overworld dimensions are not wired yet)");
+        }
+        if (parts.length < 5) {
+            return CommandSupport.error(sender,
+                    "Usage: /execute in <dimension> run tp <target> <x> <y> <z>");
+        }
+        final CommandSender resolver = ctx.base != null ? ctx.base : sender;
+        final List<Player> targets;
+        try {
+            targets = CommandSupport.playerTargets(resolver, parts[1]);
+        } catch (IllegalArgumentException ex) {
+            return CommandSupport.error(sender, ex.getMessage());
+        }
+        if (targets == null || targets.isEmpty()) {
+            return CommandSupport.error(sender, "Player not found: " + parts[1]);
+        }
+        final double x;
+        final double y;
+        final double z;
+        try {
+            x = Double.parseDouble(parts[2]);
+            y = Double.parseDouble(parts[3]);
+            z = Double.parseDouble(parts[4]);
+        } catch (NumberFormatException ex) {
+            return CommandSupport.error(sender, "Invalid coordinates for dimension teleport");
+        }
+        final int dimId = dimensionId(ctx.dimension);
+        int accepted = 0;
+        for (final Player target : targets) {
+            try {
+                if (com.mcchajian.rt.NativeBridge.dimensionTeleport(target.getEntityId(),
+                        dimId, x, y, z)) {
+                    accepted++;
+                }
+            } catch (final RuntimeException | LinkageError unavailable) {
+                return CommandSupport.error(sender,
+                        "Dimension teleport unavailable (native bridge not ready)");
+            }
+        }
+        if (accepted == 0) {
+            return CommandSupport.error(sender,
+                    "Dimension teleport rejected (player offline or dimension store unavailable)");
+        }
+        CommandSupport.send(sender, "Teleported " + accepted + " player(s) to " + ctx.dimension
+                + " at " + x + ", " + y + ", " + z);
+        return true;
     }
 
     /**

@@ -141,6 +141,11 @@ typedef struct mc_join_game_params {
     int8_t is_flat;               // 17. Is Flat
     int32_t sea_level;            // 20. Sea Level（VarInt）：普通世界 63，平坦世界 -63
     int8_t enforces_secure_chat;  // 21. Enforces Secure Chat
+    // B2：当前维度（11/12）。dimension_type_id 是 minecraft:dimension_type 注册表
+    // 线缆下标（overworld=0 / the_end=2 / the_nether=3）；dimension_index 选固定
+    // 维度名表 {overworld, the_nether, the_end}（0/1/2）。全 0 = 旧 overworld 行为。
+    int32_t dimension_type_id;
+    int32_t dimension_index;      // 0=overworld 1=the_nether 2=the_end
 } mc_join_game_params;
 
 // 编码 Join Game payload。成功返回 0，*out_len = 写出字节数。

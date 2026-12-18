@@ -3057,6 +3057,19 @@ extern "C" int mc_playerdata_session_set_game_type(int game_type) {
     return MC_PD_OK;
 }
 
+extern "C" int mc_playerdata_session_set_dimension(int dimension_id) {
+    Session& session = tls_session();
+    if (!session.active) {
+        return MC_PD_ERR_STATE;
+    }
+    if (dimension_id < 0 || dimension_id > 2) {
+        return MC_PD_ERR_ARG;
+    }
+    session.profile.has_dimension = 1;
+    session.profile.dimension_id = dimension_id;
+    return MC_PD_OK;
+}
+
 extern "C" int mc_playerdata_session_read_recipe_book(const std::uint8_t** data,
                                                         std::size_t* size) {
     if (data == nullptr || size == nullptr) {

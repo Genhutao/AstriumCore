@@ -132,6 +132,15 @@ uint64_t mc_store_cmd_ring_drain(mc_chunk_store* s);
 // 当前 store 单例（供 JNI 下调用与 host tick 提交使用）
 void            mc_store_set_current(mc_chunk_store* s);
 mc_chunk_store* mc_store_current(void);
+
+// ---------------------------------------------------- B2：多维度 store（0 overworld / 1 nether / 2 end）
+// mc_store_current() 返回**当前线程**的 store：连接线程按玩家所在维度设置 TLS；
+// 未设置 TLS 时回退全局当前 store（宿主 tick / Java 桥默认 overworld）。
+void            mc_store_set_thread_current(mc_chunk_store* s);
+int             mc_store_dimension(const mc_chunk_store* s);          // 0/1/2；空或非法 = -1
+void            mc_store_set_dimension(mc_chunk_store* s, int dim);   // 创建后/装载前设置
+void            mc_store_register_dimension(int dim, mc_chunk_store* s);
+mc_chunk_store* mc_store_dimension_store(int dim);
 uint64_t mc_store_hash(const mc_chunk_store* s);
 int      mc_store_has_chunk(const mc_chunk_store* s, int cx, int cz);
 

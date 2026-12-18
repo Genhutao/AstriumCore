@@ -50,6 +50,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../bridge/biome_overrides.h" // /fillbiome：群系覆盖 + 区块重发 + biomes.dat
 #include "../world/light.h"   // P1-12：worldLightAt 的逐区块 BFS 光照（mc_light_*）
 #include "../net/acceptor.h"
+#include "../net/dimension_bridge.h"  // B2：/execute in ... run tp → 维度切换请求
 #include "../net/play_state.h"  // P0：World.save() 落盘期间持 store 写锁
 #include "attrs.h" // P1-12：mc_attrs_biome / mc_attrs_biome_name（群系数据）
 #include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
@@ -2163,6 +2164,21 @@ jint JNICALL mc_jni_worldFillBiome(JNIEnv* env, jclass, jint min_x, jint min_y, 
     return static_cast<jint>(st);
 }
 
+jint JNICALL mc_jni_playerDimension(JNIEnv*, jclass, jint entity_id) {
+    return static_cast<jint>(mc_play_player_dimension(static_cast<int>(entity_id)));
+}
+
+// B2：/execute in <dimension> run tp —— 登记跨维度传送请求（连接线程消费）。
+jboolean JNICALL mc_jni_dimensionTeleport(JNIEnv*, jclass, jint entity_id, jint dimension,
+                                          jdouble x, jdouble y, jdouble z) {
+    const int rc = mc_play_request_dimension_tp(static_cast<int>(entity_id),
+                                                static_cast<int>(dimension),
+                                                static_cast<double>(x),
+                                                static_cast<double>(y),
+                                                static_cast<double>(z));
+    return rc == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
 #if defined(_MSC_VER)
 #pragma optimize("", off) // 恢复宿主 Debug 目标的默认 /Od（后续代码保持原行为）
 #endif
@@ -2911,6 +2927,9 @@ bool JvmHost::bind_bridge(std::string& error) {
         // /fillbiome 群系覆盖（key -> wire id；区域覆盖 + 重发 + 侧车）
         {const_cast<char*>("worldBiomeWireId"), const_cast<char*>("(Ljava/lang/String;)I"), to_jni_fn(&mc_jni_worldBiomeWireId)},
         {const_cast<char*>("worldFillBiome"), const_cast<char*>("(IIIIIII[I)I"), to_jni_fn(&mc_jni_worldFillBiome)},
+        // B2：/execute in <dimension> run tp → 跨维度传送
+        {const_cast<char*>("dimensionTeleport"), const_cast<char*>("(IIDDD)Z"), to_jni_fn(&mc_jni_dimensionTeleport)},
+        {const_cast<char*>("playerDimension"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_playerDimension)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
