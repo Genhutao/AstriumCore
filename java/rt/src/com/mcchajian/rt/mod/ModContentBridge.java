@@ -373,6 +373,13 @@ public final class ModContentBridge {
             } catch (Throwable t) {
                 System.out.println(PREFIX + "registry-sync failed: " + t);
             }
+            // 第 34 轮：模组方块真实多变体 state（属性组合 → 15-bit state；在标签扫描之后，工具
+            // 类型表已就绪）。默认 state 已随注册镜像，这里只扩展变体并登记属性/硬度/工具需求。
+            try {
+                RealShadowRuntime.mirrorBlockStatesIntoWorldLayer();
+            } catch (Throwable t) {
+                System.out.println(PREFIX + "block-states failed: " + t);
+            }
         } catch (Throwable t) {
             Throwable cause = t;
             while (cause.getCause() != null && cause.getCause() != cause) {

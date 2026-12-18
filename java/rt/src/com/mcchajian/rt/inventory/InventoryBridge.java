@@ -1606,6 +1606,43 @@ public final class InventoryBridge {
      *         → 调用方回退到旧的"方块自身物品"掉落路径（不静默丢掉落）。
      */
     public static int[] evaluateBlockDrop(final int blockState) {
+        return evaluateBlockDrop(blockState, 0);
+    }
+
+    /** 主手物品 → 方块破坏/战利品工具上下文（原版 Material 名或模组物品 id + 附魔）。 */
+    public static com.mcchajian.rt.command.LootTables.ToolInfo heldToolInfo(final int entityId) {
+        try {
+            final PlayerInventoryImpl inventory = inventoryOf(entityId);
+            if (inventory == null) {
+                return null;
+            }
+            synchronized (inventory) {
+                final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
+                if (stack == null || stack.isEmpty()) {
+                    return null;
+                }
+                final int fortune = stack.getEnchantmentLevel(
+                        org.bukkit.enchantments.Enchantment.FORTUNE);
+                final int silk = stack.getEnchantmentLevel(
+                        org.bukkit.enchantments.Enchantment.SILK_TOUCH);
+                if (stack.isModItem()) {
+                    return new com.mcchajian.rt.command.LootTables.ToolInfo(null,
+                            stack.getModItemId(), fortune, silk);
+                }
+                return new com.mcchajian.rt.command.LootTables.ToolInfo(
+                        stack.getType().name().toLowerCase(java.util.Locale.ROOT), null,
+                        fortune, silk);
+            }
+        } catch (final RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /**
+     * 生存破块真实方块战利品表（第 31/34 轮）：按被破坏方块旧 state 解析方块 id + 真实属性，
+     * 并带入破坏者主手工具上下文（shears / 时运 / 精准采集 / 工具类型）。
+     */
+    public static int[] evaluateBlockDrop(final int blockState, final int entityId) {
         try {
             if (!BlockRegistry.hasTable()) {
                 return null;
@@ -1615,8 +1652,14 @@ public final class InventoryBridge {
             if (blockId == null || blockId.isEmpty()) {
                 return null;
             }
+            final java.util.Map<String, String> props =
+                    com.mcchajian.rt.command.builtin.BlockStates.statePropsOf(blockState);
+            final boolean propsKnown =
+                    com.mcchajian.rt.command.builtin.BlockStates.statePropsKnown(blockState);
+            final com.mcchajian.rt.command.LootTables.ToolInfo tool =
+                    entityId > 0 ? heldToolInfo(entityId) : null;
             final java.util.List<ItemStack> loot = com.mcchajian.rt.command.LootTables
-                    .evaluateBlock(blockId);
+                    .evaluateBlock(blockId, props, tool, propsKnown);
             if (loot == null) {
                 return null;
             }

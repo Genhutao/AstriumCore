@@ -2171,7 +2171,7 @@ public final class RealShadowRuntime {
         if (byId.putIfAbsent(id, entry) == null) {
             CONTENT.add(entry);
             if ("block".equals(kind)) {
-                mirrorBlockToWorldLayer(id);
+                mirrorBlockToWorldLayer(id, value);
             } else if ("entity_type".equals(kind)) {
                 mirrorEntityTypeToWorldLayer(id, value);
             } else if (isDynamicRegistry(data.registryId)) {
@@ -2212,13 +2212,255 @@ public final class RealShadowRuntime {
      * 与其按模组逐个猜，不如显式用一个明确默认值。注册失败（重名/索引耗尽）不抛异常：该方块
      * 仍在 Java 注册表里，只是世界层不可用，边界文案会如实说明。
      */
-    private static void mirrorBlockToWorldLayer(final String id) {
+    // ---- 第 34 轮：模组方块真实多变体 state / 属性 / 硬度 / 工具需求 -------------------
+    private static final Map<String, Object> RUNTIME_BLOCK_VALUE = new ConcurrentHashMap<>();
+    private static final Map<Integer, String> RUNTIME_STATE_PROPS = new ConcurrentHashMap<>();
+    private static final Map<Integer, Map<String, String>> RUNTIME_STATE_PROP_MAP =
+            new ConcurrentHashMap<>();
+    private static final Map<String, Map<String, Integer>> RUNTIME_BLOCK_STATE_BY_TOKEN =
+            new ConcurrentHashMap<>();
+    private static final Map<String, Map<String, String>> RUNTIME_BLOCK_DEFAULT_PROPS =
+            new ConcurrentHashMap<>();
+    private static final Map<String, Integer> RUNTIME_BLOCK_STATE_COUNT =
+            new ConcurrentHashMap<>();
+    private static final Map<Integer, Float> RUNTIME_STATE_HARDNESS = new ConcurrentHashMap<>();
+    private static final Map<Integer, Boolean> RUNTIME_STATE_REQUIRES_TOOL =
+            new ConcurrentHashMap<>();
+    private static final Map<String, String> RUNTIME_BLOCK_TOOL_TYPE =
+            new ConcurrentHashMap<>();
+
+    /** 工具类型登记（由 ModRegistrySync 从 data/<ns>/tags/block/mineable/<tool> 读取）。 */
+    public static void setRuntimeBlockToolType(final String blockId, final String tool) {
+        if (blockId != null && tool != null && !tool.isEmpty()) {
+            RUNTIME_BLOCK_TOOL_TYPE.put(blockId, tool);
+        }
+    }
+
+    /** 模组方块的正确工具类型（pickaxe/axe/shovel/hoe）；无标签返回 null。 */
+    public static String runtimeBlockToolType(final String blockId) {
+        return blockId == null ? null : RUNTIME_BLOCK_TOOL_TYPE.get(blockId);
+    }
+
+    /** 运行时 state 的属性 token（"k=v,k2=v2"，按 key 排序）；未知返回 null。 */
+    public static String runtimeBlockStateProps(final int state) {
+        final String token = RUNTIME_STATE_PROPS.get(Integer.valueOf(state));
+        if (token != null) {
+            return token;
+        }
+        final String id = RUNTIME_BLOCK_BY_STATE.get(Integer.valueOf(state));
+        if (id != null) {
+            final Map<String, String> def = RUNTIME_BLOCK_DEFAULT_PROPS.get(id);
+            if (def != null) {
+                return tokenOf(def);
+            }
+        }
+        return null;
+    }
+
+    /** 运行时 state 的属性表（只读）；未知返回 null。 */
+    public static Map<String, String> runtimeBlockStatePropsMap(final int state) {
+        final Map<String, String> props = RUNTIME_STATE_PROP_MAP.get(Integer.valueOf(state));
+        if (props != null) {
+            return props;
+        }
+        final String id = RUNTIME_BLOCK_BY_STATE.get(Integer.valueOf(state));
+        if (id != null) {
+            return RUNTIME_BLOCK_DEFAULT_PROPS.get(id);
+        }
+        return null;
+    }
+
+    /** 运行时 state 的硬度（真实 BlockState.destroySpeed）；未知返回 -1。 */
+    public static float runtimeBlockStateHardness(final int state) {
+        final Float h = RUNTIME_STATE_HARDNESS.get(Integer.valueOf(state));
+        return h == null ? -1.0f : h.floatValue();
+    }
+
+    /** 运行时 state 是否要求正确工具才能掉落（requiresCorrectToolForDrops）；未知 false。 */
+    public static boolean runtimeBlockStateRequiresTool(final int state) {
+        return Boolean.TRUE.equals(RUNTIME_STATE_REQUIRES_TOOL.get(Integer.valueOf(state)));
+    }
+
+    /**
+     * 模组方块 + 属性 token → 精确 state id：默认 state 属性为基准合并显式属性后查表；
+     * 未知属性/未知值回退默认 state（保持既有"接受未识别属性"行为，不破坏模板放置）。
+     */
+    public static int runtimeBlockStateFor(final String rawId, final String propsToken) {
+        if (rawId == null) {
+            return 0;
+        }
+        final String id = rawId.toLowerCase(java.util.Locale.ROOT);
+        final int def = runtimeBlockDefaultState(id);
+        if (def <= 0) {
+            return 0;
+        }
+        if (propsToken == null || propsToken.trim().isEmpty()) {
+            return def;
+        }
+        final Map<String, Integer> byToken = RUNTIME_BLOCK_STATE_BY_TOKEN.get(id);
+        final Map<String, String> defaults = RUNTIME_BLOCK_DEFAULT_PROPS.get(id);
+        if (byToken == null || defaults == null) {
+            return def;
+        }
+        final Map<String, String> merged = new java.util.TreeMap<>(defaults);
+        for (final String rawPart : propsToken.split(",", -1)) {
+            final String part = rawPart.trim();
+            if (part.isEmpty()) {
+                continue;
+            }
+            final int eq = part.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            final String key = part.substring(0, eq).trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            final String value = part.substring(eq + 1).trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            if (!defaults.containsKey(key)) {
+                return def;
+            }
+            merged.put(key, value);
+        }
+        final Integer exact = byToken.get(tokenOf(merged));
+        return exact != null ? exact.intValue() : def;
+    }
+
+    private static String tokenOf(final Map<String, String> props) {
+        final StringBuilder sb = new StringBuilder();
+        for (final Map.Entry<String, String> e : new java.util.TreeMap<>(props).entrySet()) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    private static Object invokeNoArg(final Object target, final String... names) {
+        for (final String name : names) {
+            try {
+                final Method m = target.getClass().getMethod(name);
+                m.setAccessible(true);
+                return m.invoke(target);
+            } catch (final Throwable ignored) {
+                // try next
+            }
+        }
+        return null;
+    }
+
+    private static Object staticField(final Class<?> type, final String... names) {
+        for (final String name : names) {
+            try {
+                final java.lang.reflect.Field f = type.getField(name);
+                return f.get(null);
+            } catch (final Throwable ignored) {
+                // try next
+            }
+        }
+        return null;
+    }
+
+    /** 真实 BlockState → 属性表（Property name -> value name；排序）。 */
+    private static Map<String, String> statePropsOf(final Object state) {
+        final Map<String, String> out = new java.util.TreeMap<>();
+        if (state == null) {
+            return out;
+        }
+        Object values = invokeNoArg(state, "method_11656");
+        if (!(values instanceof Map)) {
+            values = staticField(state.getClass(), "field_24738");
+        }
+        if (!(values instanceof Map)) {
+            return out;
+        }
+        for (final Object entryObj : ((Map<?, ?>) values).entrySet()) {
+            final Map.Entry<?, ?> entry = (Map.Entry<?, ?>) entryObj;
+            final Object prop = entry.getKey();
+            final Object val = entry.getValue();
+            String name = null;
+            try {
+                name = String.valueOf(prop.getClass().getMethod("method_11899").invoke(prop));
+            } catch (final Throwable ignored) {
+                // fall through
+            }
+            if (name == null || name.isEmpty() || "null".equals(name)) {
+                continue;
+            }
+            String text = null;
+            try {
+                final Method m = prop.getClass().getMethod("method_11901", Comparable.class);
+                text = String.valueOf(m.invoke(prop, val));
+            } catch (final Throwable ignored) {
+                text = String.valueOf(val).toLowerCase(java.util.Locale.ROOT);
+            }
+            out.put(name.toLowerCase(java.util.Locale.ROOT),
+                    text == null ? "" : text.toLowerCase(java.util.Locale.ROOT));
+        }
+        return out;
+    }
+
+    private static float stateHardnessOf(final Object state) {
+        final Object v = staticField(state.getClass(), "field_23172");
+        if (v instanceof Number) {
+            return ((Number) v).floatValue();
+        }
+        final Object fromMethod = invokeNoArg(state, "method_26214");
+        return fromMethod instanceof Number ? ((Number) fromMethod).floatValue() : 1.0f;
+    }
+
+    private static boolean stateRequiresToolOf(final Object state) {
+        final Object v = staticField(state.getClass(), "field_25184");
+        if (v instanceof Boolean) {
+            return ((Boolean) v).booleanValue();
+        }
+        final Object fromMethod = invokeNoArg(state, "method_29291");
+        return fromMethod instanceof Boolean && ((Boolean) fromMethod).booleanValue();
+    }
+
+    private static int stateLightOf(final Object state) {
+        final Object v = staticField(state.getClass(), "field_23167");
+        return v instanceof Number ? ((Number) v).intValue() : 0;
+    }
+
+    private static void registerRuntimeState(final String blockId, final int stateId,
+                                             final Map<String, String> props,
+                                             final Object stateObj) {
+        // 变体 state 同样映射回模组方块 id（isAir / 破坏掉落查表 / if block 任意变体匹配用）。
+        RUNTIME_BLOCK_BY_STATE.put(Integer.valueOf(stateId), blockId);
+        RUNTIME_STATE_PROPS.put(Integer.valueOf(stateId), tokenOf(props));
+        RUNTIME_STATE_PROP_MAP.put(Integer.valueOf(stateId),
+                java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(props)));
+        RUNTIME_BLOCK_STATE_BY_TOKEN
+                .computeIfAbsent(blockId, k -> new ConcurrentHashMap<String, Integer>())
+                .putIfAbsent(tokenOf(props), Integer.valueOf(stateId));
+        RUNTIME_STATE_HARDNESS.put(Integer.valueOf(stateId),
+                Float.valueOf(stateHardnessOf(stateObj)));
+        RUNTIME_STATE_REQUIRES_TOOL.put(Integer.valueOf(stateId),
+                Boolean.valueOf(stateRequiresToolOf(stateObj)));
+    }
+
+    private static void mirrorBlockToWorldLayer(final String id, final Object value) {
         if (id == null || !id.contains(":")) {
             return;  // 运行时表只接受带命名空间的完整 id
         }
+        if (value != null) {
+            RUNTIME_BLOCK_VALUE.put(id, value);
+        }
         try {
             final int flags = 0x2 | 0x4;  // MC_REG_FLAG_SOLID | MC_REG_FLAG_DIGGABLE
-            final int index = NativeBridge.regRegisterRuntimeBlock(id, flags, 0, 0);
+            int light = 0;
+            try {
+                if (value != null) {
+                    final Object def = invokeNoArg(value, "getField_10646", "method_9564");
+                    if (def != null) {
+                        light = Math.max(0, Math.min(15, stateLightOf(def)));
+                    }
+                }
+            } catch (final Throwable ignored) {
+                light = 0;
+            }
+            final int index = NativeBridge.regRegisterRuntimeBlock(id, flags, light, 0);
             if (index > 0) {
                 RUNTIME_BLOCK_INDEX.put(id, Integer.valueOf(index));
                 try {
@@ -2235,6 +2477,107 @@ public final class RealShadowRuntime {
             // 桥不可用（无 native / 早期启动阶段）时静默跳过：这不是错误，只是世界层不可用，
             // worldBoundary() 会如实反映。
         }
+    }
+
+    /**
+     * 第 34 轮：为已镜像的模组方块登记真实多变体 state（属性组合 → 独立 15-bit state id）。
+     * 每方块至多 15 个额外变体（含默认 state 共 16）；全局 state 空间不足时由 native 截断，
+     * 未分配到的组合回退默认 state。默认 state 的属性/硬度/requiresCorrectToolForDrops 始终登记。
+     */
+    public static synchronized void mirrorBlockStatesIntoWorldLayer() {
+        int withVariants = 0;
+        int extraStates = 0;
+        final StringBuilder variantSummary = new StringBuilder();
+        final StringBuilder propsSummary = new StringBuilder();
+        final boolean diag = System.getenv("MCCHAJIAN_BLOCK_STATES_DIAG") != null;
+        for (final Map.Entry<String, Object> e : RUNTIME_BLOCK_VALUE.entrySet()) {
+            final String id = e.getKey();
+            final Object block = e.getValue();
+            final int index = runtimeBlockIndex(id);
+            if (index <= 0 || block == null) {
+                continue;
+            }
+            try {
+                Object def = invokeNoArg(block, "getField_10646", "method_9564");
+                Object stateDef = invokeNoArg(block, "getField_10647", "method_9595");
+                if (def == null || stateDef == null) {
+                    continue;
+                }
+                final Map<String, String> defProps = statePropsOf(def);
+                final int defState = NativeBridge.regRuntimeDefaultState(index);
+                if (defState <= 0) {
+                    continue;
+                }
+                RUNTIME_BLOCK_DEFAULT_PROPS.put(id, java.util.Collections.unmodifiableMap(defProps));
+                RUNTIME_BLOCK_STATE_COUNT.put(id, Integer.valueOf(1));
+                registerRuntimeState(id, defState, defProps, def);
+                if (!defProps.isEmpty() && propsSummary.length() < 700) {
+                    if (propsSummary.length() > 0) {
+                        propsSummary.append("; ");
+                    }
+                    propsSummary.append(id).append("[").append(tokenOf(defProps)).append("]");
+                }
+                final Object possibleObj = invokeNoArg(stateDef, "method_11662");
+                if (!(possibleObj instanceof List)) {
+                    continue;
+                }
+                final List<?> possible = (List<?>) possibleObj;
+                final int want = Math.min(Math.max(0, possible.size() - 1), 15);
+                if (want <= 0) {
+                    continue;
+                }
+                final int packed = NativeBridge.regExtendRuntimeBlockStates(index, want);
+                final int first = packed & 0xFFFF;
+                final int alloc = (packed >>> 16) & 0xFFFF;
+                if (first <= 0 || alloc <= 0) {
+                    continue;
+                }
+                int assigned = 0;
+                for (final Object st : possible) {
+                    if (assigned >= alloc) {
+                        break;
+                    }
+                    if (st == def) {
+                        continue;
+                    }
+                    final Map<String, String> props = statePropsOf(st);
+                    if (props.equals(defProps)) {
+                        continue;  // 与默认 state 属性相同（不应出现）：不重复分配
+                    }
+                    registerRuntimeState(id, first + assigned, props, st);
+                    assigned++;
+                }
+                RUNTIME_BLOCK_STATE_COUNT.put(id, Integer.valueOf(1 + assigned));
+                if (assigned > 0) {
+                    withVariants++;
+                    extraStates += assigned;
+                    if (variantSummary.length() < 500) {
+                        if (variantSummary.length() > 0) {
+                            variantSummary.append("; ");
+                        }
+                        variantSummary.append(id).append(":").append(1 + assigned)
+                                .append("/").append(possible.size());
+                    }
+                }
+                if (diag) {
+                    System.out.println("[block-states] " + id + " states=" + (1 + assigned)
+                            + "/" + possible.size() + " default=[" + tokenOf(defProps) + "]"
+                            + " hardness=" + stateHardnessOf(def)
+                            + " requires_tool=" + stateRequiresToolOf(def)
+                            + " light=" + stateLightOf(def)
+                            + " tool=" + RUNTIME_BLOCK_TOOL_TYPE.get(id));
+                }
+            } catch (final Throwable t) {
+                // 单方块属性反射失败：保留默认 state（不阻断后续方块）。
+                if (diag) {
+                    System.out.println("[block-states] " + id + " mirror failed: " + t);
+                }
+            }
+        }
+        System.out.println("[block-states] mirrored blocks=" + RUNTIME_BLOCK_VALUE.size()
+                + " with_variants=" + withVariants + " extra_states=" + extraStates
+                + (variantSummary.length() > 0 ? " variants=[" + variantSummary + "]" : "")
+                + (propsSummary.length() > 0 ? " props=[" + propsSummary + "]" : ""));
     }
 
     /**

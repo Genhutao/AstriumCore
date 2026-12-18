@@ -40,6 +40,8 @@ int mc_reg_runtime_tag_add(const char* registry_id, const char* tag_id,
                            const char* const* entries, int entry_count, int replace);
 std::uint32_t mc_reg_runtime_tag_count(void);
 std::uint32_t mc_reg_runtime_extra_registry_count(void);
+std::uint32_t mc_reg_runtime_extend_states(uint32_t block_index, uint32_t count);
+std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 }
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "tick_control.h"          // /tick：冻结/单步/冲刺/目标速率
@@ -1433,6 +1435,20 @@ jint JNICALL mc_jni_regRuntimeTagCount(JNIEnv*, jclass) {
 
 jint JNICALL mc_jni_regRuntimeExtraRegistryCount(JNIEnv*, jclass) {
     return static_cast<jint>(mc_reg_runtime_extra_registry_count());
+}
+
+// 运行时方块变体 state 扩展（第 34 轮）：返回 (alloc << 16) | first_state。
+jint JNICALL mc_jni_regExtendRuntimeBlockStates(JNIEnv*, jclass, jint block_index,
+                                                jint count) {
+    if (block_index <= 0 || count <= 0) return 0;
+    return static_cast<jint>(mc_reg_runtime_extend_states(
+        static_cast<std::uint32_t>(block_index), static_cast<std::uint32_t>(count)));
+}
+
+jint JNICALL mc_jni_regRuntimeBlockStateCount(JNIEnv*, jclass, jint block_index) {
+    if (block_index <= 0) return 0;
+    return static_cast<jint>(
+        mc_reg_runtime_state_count(static_cast<std::uint32_t>(block_index)));
 }
 
 // ---------------------------------------------------------------------------
@@ -2832,6 +2848,10 @@ bool JvmHost::bind_bridge(std::string& error) {
          to_jni_fn(&mc_jni_regRuntimeTagCount)},
         {const_cast<char*>("regRuntimeExtraRegistryCount"), const_cast<char*>("()I"),
          to_jni_fn(&mc_jni_regRuntimeExtraRegistryCount)},
+        {const_cast<char*>("regExtendRuntimeBlockStates"), const_cast<char*>("(II)I"),
+         to_jni_fn(&mc_jni_regExtendRuntimeBlockStates)},
+        {const_cast<char*>("regRuntimeBlockStateCount"), const_cast<char*>("(I)I"),
+         to_jni_fn(&mc_jni_regRuntimeBlockStateCount)},
         {const_cast<char*>("regFindRuntimeBlock"), const_cast<char*>("(Ljava/lang/String;)I"),
          to_jni_fn(&mc_jni_regFindRuntimeBlock)},
         {const_cast<char*>("regRuntimeDefaultState"), const_cast<char*>("(I)I"),

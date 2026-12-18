@@ -1209,7 +1209,7 @@ struct InventoryJni {
     jmethodID consume = nullptr;
     jmethodID network_item_id = nullptr;
     jmethodID network_item_id_of_state = nullptr;  // (I)I state → 网络 item id（掉落物实体用）
-    jmethodID evaluate_block_drop = nullptr;       // (I)[I 破块真实方块战利品表（第 31 轮）
+    jmethodID evaluate_block_drop = nullptr;       // (II)[I 破块真实方块战利品表（第 31/34 轮 entity）
     jmethodID held_loot_context = nullptr;         // (I)I 主手抢夺/smelts_loot 上下文（第 33 轮）
     jmethodID item_count = nullptr;
     // P0/P1 drop：本地槽 DataComponentPatch 字节（(II)[B）。丢物品时随掉落物实体
@@ -1673,7 +1673,7 @@ bool inventory_jni_ensure() {
         {"consumeHeldItem", "(II)I", &jni.consume},
         {"networkItemId", "(II)I", &jni.network_item_id},
         {"networkItemIdOfState", "(I)I", &jni.network_item_id_of_state},
-        {"evaluateBlockDrop", "(I)[I", &jni.evaluate_block_drop},
+        {"evaluateBlockDrop", "(II)[I", &jni.evaluate_block_drop},
         {"heldLootContext", "(I)I", &jni.held_loot_context},
         {"itemCount", "(II)I", &jni.item_count},
         {"itemComponents", "(II)[B", &jni.item_components},
@@ -2164,8 +2164,8 @@ int inventory_held_loot_context(int entity_id) {
  * 返回对数（>=0；0 = 表真实求值为无掉落）；-1 = 无方块 id / 无表 / 表含不支持字段 / 通道不可用
  * → 调用方回退旧的"方块自身物品"掉落路径（不静默丢掉落）。
  */
-int inventory_block_drop_stacks(int block_state, int* out_ids, int* out_counts,
-                                int max_pairs) {
+int inventory_block_drop_stacks(int block_state, int actor_entity_id, int* out_ids,
+                                int* out_counts, int max_pairs) {
     InventoryJni& jni = inventory_jni();
     if (max_pairs <= 0 || out_ids == nullptr || out_counts == nullptr) {
         return -1;
@@ -2179,7 +2179,8 @@ int inventory_block_drop_stacks(int block_state, int* out_ids, int* out_counts,
         return -1;
     }
     jintArray arr = static_cast<jintArray>(env->CallStaticObjectMethod(
-        jni.cls, jni.evaluate_block_drop, static_cast<jint>(block_state)));
+        jni.cls, jni.evaluate_block_drop, static_cast<jint>(block_state),
+        static_cast<jint>(actor_entity_id)));
     if (env->ExceptionCheck() == JNI_TRUE) {
         inventory_jni_note_exception(env, "evaluateBlockDrop");
         env->ExceptionClear();
@@ -8516,7 +8517,8 @@ std::size_t sweep_block_rollback_watches() {
                 int tbl_ids[32];
                 int tbl_counts[32];
                 const int tbl_pairs =
-                    inventory_block_drop_stacks(drop_state, tbl_ids, tbl_counts, 32);
+                    inventory_block_drop_stacks(drop_state, entry.payload_entity_id,
+                                                tbl_ids, tbl_counts, 32);
                 if (tbl_pairs == 0) {
                     log_net_hot("play Block Break drop: pos=(%d,%d,%d) state=%u (%s) -> "
                             "block loot table evaluated to NO drops (explicit)",

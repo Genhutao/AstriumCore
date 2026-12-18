@@ -1478,7 +1478,7 @@ def run_slug(slug: str, args) -> dict:
     env = {k: v for k, v in os.environ.items()
            if k.upper() in ('SYSTEMROOT', 'PATH', 'JAVA_HOME', 'WINDIR', 'COMSPEC',
                             'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
-                            'MCCHAJIAN_MOBS_DIAG')}
+                            'MCCHAJIAN_MOBS_DIAG', 'MCCHAJIAN_BLOCK_STATES_DIAG')}
     env.update(ASTRIUM_LITE='1',
                MCCHAJIAN_SHADOW_CLASSES=str(shadow),
                MCCHAJIAN_SHADOW_DIR_INTERMEDIARY=str(inter),
@@ -4053,6 +4053,155 @@ def run_slug(slug: str, args) -> dict:
             hb['checks'] = {'na': True}
         result['evidence']['server_hand_break_block_loot'] = hb
         check('server.hand_break_block_loot', all(hb['checks'].values()), hb)
+
+        # 4b-sexies-quater-bis. Round 34: mod block multi-state + real block properties +
+        # block_state_property / match_tool(shears) loot conditions (big-globe only).
+        #  * bigglobe:rock has 12 real states (rocks 1..6 x waterlogged); its loot table
+        #    set_count is gated by block_state_property rocks=1/2/3/... -> breaking
+        #    rock[rocks=3,waterlogged=false] must drop 3x bigglobe:rock (count 3), and
+        #    rock[rocks=1,...] must drop 1x. /execute if block ns:block[props] checks the
+        #    exact state; without props it matches any variant of that mod block.
+        #  * bigglobe:charred_grass table uses match_tool items=[minecraft:shears] (first
+        #    alternative): breaking it while holding shears drops bigglobe:charred_grass.
+        ms = {'applicable': slug == 'big-globe'}
+        if ms['applicable']:
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+            time.sleep(0.3)
+
+            def learn_item(item_id, cmd):
+                st_i = len(bot.packets)
+                r = run_cmd(bot, '/give HeavyProbe %s 1' % item_id, 'Gave 1', timeout=5.0)
+                time.sleep(0.3)
+                ws = [w for w in decode_inventory_sync(bot.packets[st_i:])
+                      if w['item_id'] > 0]
+                rid = ws[0]['item_id'] if ws else None
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.25)
+                return rid, r['reply'][:120]
+
+            rock_id, rock_give = learn_item('bigglobe:rock', 'give rock')
+            grass_id, grass_give = learn_item('bigglobe:charred_grass', 'give grass')
+            # --- multi-state placement + exact property matching ---
+            r_set3 = run_cmd(bot, '/setblock 3 -57 0 bigglobe:rock[rocks=3,waterlogged=false]',
+                             'Changed the block at 3, -57, 0', timeout=5.0)
+            time.sleep(0.25)
+            r_if3 = run_cmd(bot, '/execute if block 3 -57 0 bigglobe:rock[rocks=3,waterlogged=false]'
+                            ' run say r42-rock3', 'r42-rock3', timeout=5.0)
+            r_if1 = run_cmd(bot, '/execute if block 3 -57 0 bigglobe:rock[rocks=1,waterlogged=false]'
+                            ' run say r42-rock1-exact', 'r42-rock1-exact', timeout=5.0)
+            r_ifany = run_cmd(bot, '/execute if block 3 -57 0 bigglobe:rock run say r42-rock-any',
+                              'r42-rock-any', timeout=5.0)
+            r_setw = run_cmd(bot, '/setblock 3 -57 2 bigglobe:rock[rocks=6,waterlogged=true]',
+                             'Changed the block at 3, -57, 2', timeout=5.0)
+            time.sleep(0.25)
+            r_ifw = run_cmd(bot, '/execute if block 3 -57 2 bigglobe:rock[rocks=6,waterlogged=true]'
+                            ' run say r42-rock6w', 'r42-rock6w', timeout=5.0)
+            # --- survival hand-break: block_state_property rocks=3 -> 3x rock ---
+            run_cmd(bot, '/gamemode survival', 'Set HeavyProbe')
+            time.sleep(0.35)
+            st_rb = len(bot.packets)
+            bot.player_action(0, 3, -57, 0, 1, 301)
+            r_rb = None
+            for _ in range(20):
+                time.sleep(0.25)
+                bot.player_action(2, 3, -57, 0, 1, 302)
+                time.sleep(0.12)
+                if any(u['pos'] == [3, -57, 0] and u['state'] == 0
+                       for u in decode_block_updates(bot.packets[st_rb:])):
+                    break
+            time.sleep(1.2)
+            rb_adds = []
+            rb_meta = []
+            for pkt in bot.packets[st_rb:]:
+                if pkt[0] == 0x01:
+                    ae = parse_add_entity(pkt[1])
+                    if ae and ae['type'] == 71 and abs(ae['x'] - 3.5) <= 3.0 \
+                            and abs(ae['z'] - 0.5) <= 3.0:
+                        rb_adds.append(ae)
+                if pkt[0] == 0x61:
+                    md = parse_item_entity_data(pkt[1])
+                    if md:
+                        rb_meta.append(md)
+            r_rb_air = run_cmd(bot, '/execute if block 3 -57 0 minecraft:air run say r42-rb-air',
+                               'r42-rb-air', timeout=5.0)
+            # --- match_tool shears: charred_grass -> charred_grass ---
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            time.sleep(0.3)
+            r_cg = run_cmd(bot, '/setblock 4 -57 0 bigglobe:charred_grass',
+                           'Changed the block at 4, -57, 0', timeout=5.0)
+            time.sleep(0.25)
+            st_sh = len(bot.packets)
+            r_sh = run_cmd(bot, '/give HeavyProbe minecraft:shears 1', 'Gave 1', timeout=5.0)
+            time.sleep(0.35)
+            sh_slot = None
+            for w in decode_inventory_sync(bot.packets[st_sh:]):
+                if w['item_id'] > 0:
+                    sh_slot = (w['slot'] - 36) if w['pid'] == 0x14 else w['slot']
+                    break
+            if sh_slot is not None and 0 <= sh_slot <= 8:
+                bot.send(0x34, struct.pack('>h', sh_slot))
+                time.sleep(0.2)
+            run_cmd(bot, '/gamemode survival', 'Set HeavyProbe')
+            time.sleep(0.35)
+            st_gb = len(bot.packets)
+            bot.player_action(0, 4, -57, 0, 1, 303)
+            for _ in range(20):
+                time.sleep(0.25)
+                bot.player_action(2, 4, -57, 0, 1, 304)
+                time.sleep(0.12)
+                if any(u['pos'] == [4, -57, 0] and u['state'] == 0
+                       for u in decode_block_updates(bot.packets[st_gb:])):
+                    break
+            time.sleep(1.2)
+            gb_adds = []
+            gb_meta = []
+            for pkt in bot.packets[st_gb:]:
+                if pkt[0] == 0x01:
+                    ae = parse_add_entity(pkt[1])
+                    if ae and ae['type'] == 71 and abs(ae['x'] - 4.5) <= 3.0 \
+                            and abs(ae['z'] - 0.5) <= 3.0:
+                        gb_adds.append(ae)
+                if pkt[0] == 0x61:
+                    md = parse_item_entity_data(pkt[1])
+                    if md:
+                        gb_meta.append(md)
+            r_gb_air = run_cmd(bot, '/execute if block 4 -57 0 minecraft:air run say r42-gb-air',
+                               'r42-gb-air', timeout=5.0)
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            ms.update({
+                'rock_id': rock_id, 'grass_id': grass_id,
+                'rock_give_reply': rock_give, 'grass_give_reply': grass_give,
+                'set3_reply': r_set3['reply'][:140], 'setw_reply': r_setw['reply'][:140],
+                'if_rock3': r_if3['reply'][:120], 'if_rock1_exact': r_if1['reply'][:120],
+                'if_rock_any': r_ifany['reply'][:120], 'if_rock6w': r_ifw['reply'][:120],
+                'break_rock3_adds': rb_adds[:5], 'break_rock3_meta': rb_meta[:6],
+                'break_rock3_air': r_rb_air['reply'][:120],
+                'set_grass_reply': r_cg['reply'][:140], 'shears_give': r_sh['reply'][:120],
+                'shears_slot': sh_slot,
+                'break_grass_adds': gb_adds[:5], 'break_grass_meta': gb_meta[:6],
+                'break_grass_air': r_gb_air['reply'][:120],
+            })
+            ms['checks'] = {
+                'rock_id': rock_id is not None,
+                'grass_id': grass_id is not None,
+                'set_rock_state_ok': 'Changed the block at 3, -57, 0' in r_set3['reply'],
+                'exact_match_rock3': 'r42-rock3' in r_if3['reply'],
+                'exact_mismatch_rock1': 'r42-rock1-exact' not in r_if1['reply'],
+                'any_state_match': 'r42-rock-any' in r_ifany['reply'],
+                'set_rock_waterlogged': 'Changed the block at 3, -57, 2' in r_setw['reply'],
+                'exact_match_rock6w': 'r42-rock6w' in r_ifw['reply'],
+                'rock3_broken': 'r42-rb-air' in r_rb_air['reply'],
+                'rock3_drop_item_rock': any(m['item_id'] == rock_id for m in rb_meta),
+                'rock3_drop_count3': any(m['item_id'] == rock_id and m['count'] == 3
+                                         for m in rb_meta),
+                'grass_broken': 'r42-gb-air' in r_gb_air['reply'],
+                'shears_drop_grass': any(m['item_id'] == grass_id for m in gb_meta),
+            }
+        else:
+            ms['checks'] = {'na': True}
+        result['evidence']['server_mod_block_states_tool_loot'] = ms
+        check('server.mod_block_states_tool_loot', all(ms['checks'].values()), ms)
 
         # 4b-sexies-quinquies. Mob kill -> real entity loot table + mod entity AI (rounds 31/33):
         # the player kills mod entities with a diamond sword (creative; 7 dmg -> 3 hits);

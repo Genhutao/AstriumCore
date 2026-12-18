@@ -576,7 +576,19 @@ public final class ExecuteCommand implements BuiltinCommand {
                             throw new ConditionError(
                                     "if block: world does not provide McBlock handles");
                         }
-                        return ((McBlock) block).rawStateId() == resolved.state;
+                        final int rawState = ((McBlock) block).rawStateId();
+                        // 第 34 轮：模组方块（运行时 state）无属性 token 时按方块类型匹配任意变体
+                        // （vanilla `if block` 语义：不带属性 = 匹配该方块的任意 state）；带属性时
+                        // 精确匹配解析出的 state。原版方块保持既有精确 state 比较（逐字不变）。
+                        if (resolved.material == null && resolved.blockId != null
+                                && blockToken.indexOf('[') < 0) {
+                            final String actualId = com.mcchajian.rt.mixin.RealShadowRuntime
+                                    .runtimeBlockIdForState(rawState);
+                            if (actualId != null && actualId.equals(resolved.blockId)) {
+                                return true;
+                            }
+                        }
+                        return rawState == resolved.state;
                     }
 
                     @Override

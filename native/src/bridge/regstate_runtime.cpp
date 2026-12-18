@@ -60,7 +60,8 @@ static_assert(kRuntimeStateBase + 1u < kRuntimeStateLimit, "need runtime state s
 struct RuntimeBlock {
     std::string name;   // 完整 id，含命名空间，如 "biomeswevegone:baobab_planks"
     uint32_t block_index = 0;
-    uint32_t state_id = 0;
+    uint32_t state_id = 0;      // 默认（首个）state
+    uint32_t state_count = 1;   // 含默认 state；第 34 轮支持多变体 state
     uint32_t flags = 0;
     uint32_t light_emit = 0;
     uint32_t light_filter = 0;
@@ -70,6 +71,8 @@ std::mutex g_mutex;
 std::vector<RuntimeBlock> g_blocks;                  // 按注册顺序
 std::unordered_map<std::string, uint32_t> g_by_name;  // name -> block_index
 std::unordered_map<uint32_t, uint32_t> g_state_to_block;
+// 下一个可用运行时 state（默认 state 与扩展变体 state 都从这里顺序分配；上界 32768）。
+uint32_t g_next_state = kRuntimeStateBase;
 
 uint32_t generated_block_count() {
     const uint32_t n = mc_reg_block_count();
@@ -123,14 +126,15 @@ uint32_t mc_reg_runtime_register_block(const char* name, uint32_t flags,
         return fail("runtime block index space exhausted (limit 8192)");
     }
     // state 必须 < 32768：否则区块包无法编码（重连/区块重载会断线）。见文件头说明。
-    if (kRuntimeStateBase + static_cast<uint32_t>(g_blocks.size()) >= kRuntimeStateLimit) {
+    if (g_next_state >= kRuntimeStateLimit) {
         return fail("runtime block state space exhausted (29671..32767 = 3097 states within"
                     " the 15-bit block-state wire/disk limit; block stays java-registry-only)");
     }
     RuntimeBlock block;
     block.name = name;
     block.block_index = index;
-    block.state_id = kRuntimeStateBase + static_cast<uint32_t>(g_blocks.size());
+    block.state_id = g_next_state++;
+    block.state_count = 1;
     block.flags = flags;
     block.light_emit = light_emit;
     block.light_filter = light_filter;
@@ -213,6 +217,37 @@ uint32_t mc_reg_runtime_default_state(uint32_t block_index) {
     return offset < g_blocks.size() ? g_blocks[offset].state_id : 0u;
 }
 
+// 为一个运行时方块追加变体 state（第 34 轮）：在 15-bit 空间内顺序分配至多 count 个 state，
+// 每个 state 都映射到同一 block_index。返回打包值：低 16 位 = 首个新 state id（0 = 未分配），
+// 高 16 位 = 实际分配个数。可用空间不足时按剩余空间截断（返回实际分配数，不失败）。
+uint32_t mc_reg_runtime_extend_states(uint32_t block_index, uint32_t count) {
+    if (count == 0u) return 0u;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const uint32_t gen = generated_block_count();
+    if (block_index < gen) return 0u;
+    const uint32_t offset = block_index - gen;
+    if (offset >= g_blocks.size()) return 0u;
+    uint32_t avail = kRuntimeStateLimit - g_next_state;
+    uint32_t alloc = count < avail ? count : avail;
+    if (alloc > 256u) alloc = 256u;
+    if (alloc == 0u) return 0u;
+    const uint32_t first = g_next_state;
+    for (uint32_t i = 0; i < alloc; ++i) {
+        g_state_to_block.emplace(first + i, block_index);
+    }
+    g_next_state += alloc;
+    g_blocks[offset].state_count += alloc;
+    return (alloc << 16) | (first & 0xFFFFu);
+}
+
+uint32_t mc_reg_runtime_state_count(uint32_t block_index) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const uint32_t gen = generated_block_count();
+    if (block_index < gen) return 0u;
+    const uint32_t offset = block_index - gen;
+    return offset < g_blocks.size() ? g_blocks[offset].state_count : 0u;
+}
+
 // state -> 运行时 block_index；不是运行时 state 返回 -1。
 int32_t mc_reg_runtime_block_of_state(uint32_t state_id) {
     if (state_id < kRuntimeStateBase) {
@@ -229,6 +264,7 @@ void mc_reg_runtime_reset(void) {
     g_blocks.clear();
     g_by_name.clear();
     g_state_to_block.clear();
+    g_next_state = kRuntimeStateBase;
 }
 
 } // extern "C"

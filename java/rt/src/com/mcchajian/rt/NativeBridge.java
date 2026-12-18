@@ -191,6 +191,15 @@ public final class NativeBridge {
     /** 不在 23 个原版同步动态注册表内的运行时注册表数（自定义动态注册表，Registry Data 追加帧）。 */
     public static native int regRuntimeExtraRegistryCount();
 
+    /**
+     * 为一个运行时方块追加变体 state（第 34 轮）：返回 {@code (alloc << 16) | first_state}；
+     * 低 16 位 = 首个新 state id（0 = 未分配），高 16 位 = 实际分配个数（15-bit state 空间内截断）。
+     */
+    public static native int regExtendRuntimeBlockStates(int blockIndex, int count);
+
+    /** 运行时方块 state 总数（含默认 state；不含变体时 = 1）；越界返回 0。 */
+    public static native int regRuntimeBlockStateCount(int blockIndex);
+
     // ==================================================================
     // 第9轮（A-4）：C++ 实体池写接口（契约 docs/contracts/entity-pool-v1.md §2.2）
     //

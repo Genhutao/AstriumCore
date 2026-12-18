@@ -214,14 +214,27 @@ public final class BlockStates {
             // 原版 id 剥掉 minecraft: 后不含 ':'，永远走不到这里，行为逐字不变。
             final int runtimeIndex = com.mcchajian.rt.NativeBridge.regFindRuntimeBlock(lower);
             if (runtimeIndex > 0) {
-                final int state = com.mcchajian.rt.NativeBridge.regRuntimeDefaultState(runtimeIndex);
+                // 第 34 轮：模组方块支持真实属性组合 → 精确 state（默认 state 属性为基准合并；
+                // 未知属性/未知值回退默认 state，保持既有模板/命令兼容）。
+                final Map<String, String> requested = parseProps(propsToken, lower);
+                final String stateToken = requested.isEmpty() ? null
+                        : joinProps(requested);
+                int state = com.mcchajian.rt.mixin.RealShadowRuntime
+                        .runtimeBlockStateFor(lower, stateToken);
+                if (state <= 0) {
+                    state = com.mcchajian.rt.NativeBridge
+                            .regRuntimeDefaultState(runtimeIndex);
+                }
                 if (state <= 0) {
                     throw new BlockStateException("Block '" + blockToken
                             + "' is registered but has no usable default state");
                 }
+                final Map<String, String> actual = com.mcchajian.rt.mixin.RealShadowRuntime
+                        .runtimeBlockStatePropsMap(state);
                 // material 只能是 null：运行时 state 无法反查 Bukkit Material，伪造一个 AIR
                 // 会让 isAir() 之类误判。SetBlockCommand 只用 state，不读 material。
-                return new Resolved(state, runtimeIndex, null, lower, Collections.<String, String>emptyMap());
+                return new Resolved(state, runtimeIndex, null, lower,
+                        actual != null ? actual : Collections.<String, String>emptyMap());
             }
             throw new BlockStateException("Unknown block type '" + blockToken + "'");
         }
@@ -287,6 +300,89 @@ public final class BlockStates {
         }
         throw new BlockStateException("Block " + blockId
                 + " does not accept the requested property values");
+    }
+
+    /** 属性表 → 规范 token（按 key 排序；供模组方块 state 查找）。 */
+    private static String joinProps(final Map<String, String> props) {
+        final StringBuilder sb = new StringBuilder();
+        for (final Map.Entry<String, String> e : new java.util.TreeMap<>(props).entrySet()) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 任意 state 的方块属性表（只读）：运行时模组 state 从 RealShadowRuntime 取；原版 state 从
+     * 真实注册表目录取。未知/不可用返回空表（调用方按"无属性上下文"处理）。
+     */
+    public static Map<String, String> statePropsOf(final int state) {
+        try {
+            final Map<String, String> runtime = com.mcchajian.rt.mixin.RealShadowRuntime
+                    .runtimeBlockStatePropsMap(state);
+            if (runtime != null) {
+                return runtime;
+            }
+        } catch (final RuntimeException | LinkageError ignored) {
+            // fall through to vanilla catalog
+        }
+        try {
+            if (!registryAvailable()) {
+                return Collections.emptyMap();
+            }
+            final Material material = BlockRegistry.materialOfState(state);
+            if (material == null || material == Material.AIR) {
+                return Collections.emptyMap();
+            }
+            final int blockIndex = BlockRegistry.blockIndexOfDirect(material);
+            if (blockIndex < 0) {
+                return Collections.emptyMap();
+            }
+            final String blockId = material.name().toLowerCase(Locale.ROOT);
+            final Catalog catalog = catalog(blockIndex, blockId);
+            final StateEntry entry = catalog.byState.get(state);
+            return entry == null ? Collections.emptyMap() : entry.props;
+        } catch (final RuntimeException | LinkageError ignored) {
+            return Collections.emptyMap();
+        }
+    }
+
+    /**
+     * 该 state 的方块属性是否<b>已知</b>（第 34 轮）：运行时模组 state 只有真实镜像了属性
+     * 组合（shadow StateDefinition 非空）才为 true；shadow StateDefinition 为空壳的模组方块
+     * 返回 false（调用方据此回退自身物品而不是把 block_state_property 当成"不匹配 → 空掉落"）。
+     * 原版 state 由注册表目录判定。
+     */
+    public static boolean statePropsKnown(final int state) {
+        try {
+            if (com.mcchajian.rt.mixin.RealShadowRuntime.runtimeBlockStatePropsMap(state) != null) {
+                return true;
+            }
+            if (com.mcchajian.rt.mixin.RealShadowRuntime.runtimeBlockIdForState(state) != null) {
+                return false;  // 运行时模组方块但无属性表（shell StateDefinition）
+            }
+        } catch (final RuntimeException | LinkageError ignored) {
+            // fall through
+        }
+        try {
+            if (!registryAvailable()) {
+                return false;
+            }
+            final Material material = BlockRegistry.materialOfState(state);
+            if (material == null || material == Material.AIR) {
+                return false;
+            }
+            final int blockIndex = BlockRegistry.blockIndexOfDirect(material);
+            if (blockIndex < 0) {
+                return false;
+            }
+            final Catalog catalog = catalog(blockIndex, material.name().toLowerCase(Locale.ROOT));
+            return catalog.byState.containsKey(state);
+        } catch (final RuntimeException | LinkageError ignored) {
+            return false;
+        }
     }
 
     /** 解析 {@code k=v,k2=v2}（允许空白；属性名/值按 vanilla 小写化）。 */
@@ -604,8 +700,13 @@ public final class BlockStates {
         if (blockId != null && !blockId.isEmpty()) {
             final String id = blockId.indexOf(':') >= 0 ? blockId : "minecraft:" + blockId;
             try {
+                // 第 34 轮：带入被破坏方块的真实 state 属性（block_state_property / match_tool /
+                // table_bonus）；命令 destroy 无工具上下文（空手语义：无时运/精准采集）。
+                final java.util.Map<String, String> props = statePropsOf(oldState);
+                final boolean propsKnown = statePropsKnown(oldState);
                 final java.util.List<org.bukkit.inventory.ItemStack> loot =
-                        com.mcchajian.rt.command.LootTables.evaluateBlock(id);
+                        com.mcchajian.rt.command.LootTables.evaluateBlock(id, props, null,
+                                propsKnown);
                 if (loot != null) {
                     int spawned = 0;
                     for (final org.bukkit.inventory.ItemStack stack : loot) {

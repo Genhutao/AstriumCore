@@ -181,6 +181,22 @@ public final class ModRegistrySync {
                 if (NativeBridge.regAddRuntimeTag(st.registry, st.tagId, arr, st.replace) == 1) {
                     tagCount++;
                 }
+                // 第 34 轮：从 minecraft:block 的 mineable/<tool> 标签收集模组方块的正确工具类型
+                // （"minecraft:mineable/pickaxe" 等 → blockId -> pickaxe），供挖掘速度/掉落判定。
+                if ("minecraft:block".equals(st.registry)
+                        && st.tagId.startsWith("minecraft:mineable/")) {
+                    final String tool = st.tagId.substring("minecraft:mineable/".length());
+                    if ("pickaxe".equals(tool) || "axe".equals(tool) || "shovel".equals(tool)
+                            || "hoe".equals(tool)) {
+                        for (final String raw : st.entries) {
+                            final String blockId = CommandFunctions.normalizeId(
+                                    raw.startsWith("#") ? raw.substring(1) : raw);
+                            if (blockId != null) {
+                                RealShadowRuntime.setRuntimeBlockToolType(blockId, tool);
+                            }
+                        }
+                    }
+                }
             }
             final List<String> customList = new ArrayList<String>(customRegistries);
             System.out.println(PREFIX + "done: sources=" + sourceCount

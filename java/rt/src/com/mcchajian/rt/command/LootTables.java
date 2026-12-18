@@ -73,6 +73,49 @@ public final class LootTables {
     private static final ThreadLocal<EntityContext> ENTITY_CONTEXT =
             new ThreadLocal<EntityContext>();
 
+    /** 破坏方块时的工具上下文（手持物品 + 附魔；由 InventoryBridge 从真实主手构造）。 */
+    public static final class ToolInfo {
+        public final String vanillaName;  // "shears" / "diamond_pickaxe"（小写 Material 名）
+        public final String modItemId;    // "ns:path"（模组物品）或 null
+        public final int fortune;
+        public final int silkTouch;
+        public final boolean shears;
+
+        public ToolInfo(final String vanillaName, final String modItemId, final int fortune,
+                        final int silkTouch) {
+            this.vanillaName = vanillaName;
+            this.modItemId = modItemId;
+            this.fortune = Math.max(0, fortune);
+            this.silkTouch = Math.max(0, silkTouch);
+            this.shears = "shears".equals(vanillaName);
+        }
+    }
+
+    /** 方块上下文：被破坏方块的 id + 真实属性（block_state_property 条件用）。 */
+    private static final class BlockContext {
+        final String blockId;
+        final java.util.Map<String, String> props;
+        final ToolInfo tool;
+        final boolean propsKnown;
+
+        BlockContext(final String blockId, final java.util.Map<String, String> props,
+                     final ToolInfo tool, final boolean propsKnown) {
+            this.blockId = blockId;
+            this.props = props == null ? java.util.Collections.<String, String>emptyMap()
+                    : props;
+            this.tool = tool;
+            this.propsKnown = propsKnown;
+        }
+    }
+
+    private static final ThreadLocal<BlockContext> BLOCK_CONTEXT =
+            new ThreadLocal<BlockContext>();
+
+    private static ToolInfo currentTool() {
+        final BlockContext ctx = BLOCK_CONTEXT.get();
+        return ctx == null ? null : ctx.tool;
+    }
+
     private LootTables() {
     }
 
@@ -95,6 +138,30 @@ public final class LootTables {
      *         表存在但含不支持字段/求值失败时抛 {@link IllegalArgumentException}
      */
     public static List<ItemStack> evaluateBlock(final String rawBlockId) {
+        return evaluateBlock(rawBlockId, null, null);
+    }
+
+    /**
+     * 方块破坏掉落（带真实方块属性与破坏工具上下文）：用于生存手持破块与 {@code /setblock|/fill
+     * ... destroy}。表不存在返回 {@code null}（调用方回退自身物品）；表存在但求值失败抛错。
+     *
+     * @param blockProps 被破坏方块 state 的真实属性（可为 null/空）
+     * @param tool       破坏工具（可为 null = 无工具上下文，如命令 destroy / 空手）
+     */
+    public static List<ItemStack> evaluateBlock(final String rawBlockId,
+                                                final java.util.Map<String, String> blockProps,
+                                                final ToolInfo tool) {
+        return evaluateBlock(rawBlockId, blockProps, tool, true);
+    }
+
+    /**
+     * @param propsKnown 被破坏方块的属性是否已知（false = 模组方块 shadow StateDefinition 为空壳：
+     *                   `block_state_property` 会明确报错，由调用方回退自身物品，不伪造属性）
+     */
+    public static List<ItemStack> evaluateBlock(final String rawBlockId,
+                                                final java.util.Map<String, String> blockProps,
+                                                final ToolInfo tool,
+                                                final boolean propsKnown) {
         final String block = CommandFunctions.normalizeId(rawBlockId);
         if (block == null) {
             return null;
@@ -108,7 +175,19 @@ public final class LootTables {
         if (!exists(tableId)) {
             return null;
         }
-        return evaluate(tableId);
+        final List<ItemStack> out = new ArrayList<ItemStack>();
+        final BlockContext prev = BLOCK_CONTEXT.get();
+        BLOCK_CONTEXT.set(new BlockContext(block, blockProps, tool, propsKnown));
+        try {
+            evaluateTable(tableId, ThreadLocalRandom.current(), out, new HashSet<String>(), 0);
+        } finally {
+            if (prev == null) {
+                BLOCK_CONTEXT.remove();
+            } else {
+                BLOCK_CONTEXT.set(prev);
+            }
+        }
+        return out;
     }
 
     /** 表是否存在（启用数据包或模组 jar 中可读到 JSON）。 */
@@ -467,8 +546,38 @@ public final class LootTables {
                     }
                 } else if ("minecraft:set_custom_data".equals(fnName)) {
                     // 自定义数据组件（如鱼的变种标签）不随掉落物携带：保留物品本体（见审计边界）。
+                } else if ("minecraft:apply_bonus".equals(fnName)) {
+                    // 时运加成：无工具/无时运（level=0）为 no-op；uniform_bonus_count 追加
+                    // 0..bonusMultiplier*level；ore_drops 按 vanilla OreDrops 公式倍增。
+                    final ToolInfo tool = currentTool();
+                    final int level = tool == null ? 0 : tool.fortune;
+                    if (level > 0) {
+                        String formula = string(fn, "formula", tableId);
+                        if (formula == null) {
+                            formula = "minecraft:uniform_bonus_count";
+                        }
+                        if ("minecraft:uniform_bonus_count".equals(formula)) {
+                            int mult = 1;
+                            if (fn.has("parameters") && fn.get("parameters").isJsonObject()) {
+                                final JsonElement bm = fn.getAsJsonObject("parameters")
+                                        .get("bonusMultiplier");
+                                if (bm != null && bm.isJsonPrimitive()) {
+                                    mult = Math.max(1, bm.getAsInt());
+                                }
+                            }
+                            count += rng.nextInt(Math.max(1, mult * level + 1));
+                        } else if ("minecraft:ore_drops".equals(formula)) {
+                            int m = rng.nextInt(level + 2) - 1;
+                            if (m < 0) {
+                                m = 0;
+                            }
+                            count *= (m + 1);
+                        } else {
+                            throw new IllegalArgumentException("Loot table " + tableId
+                                    + ": apply_bonus formula " + formula + " is not supported");
+                        }
+                    }
                 } else if ("minecraft:explosion_decay".equals(fnName)
-                        || "minecraft:apply_bonus".equals(fnName)
                         || "minecraft:copy_name".equals(fnName)
                         || "minecraft:copy_components".equals(fnName)
                         || "minecraft:copy_state".equals(fnName)) {
@@ -837,12 +946,71 @@ public final class LootTables {
             }
             return artifactConfigValue(key);
         }
+        if ("minecraft:block_state_property".equals(type)) {
+            // 第 34 轮：被破坏方块的 id + 真实 state 属性（生存破块/命令 destroy 有上下文；
+            // /loot 无方块上下文 → 明确报错而不是静默当成 false）。
+            final BlockContext ctx = BLOCK_CONTEXT.get();
+            if (ctx == null) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": minecraft:block_state_property requires a broken-block context"
+                        + " (not available for /loot give|spawn)");
+            }
+            if (!ctx.propsKnown) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": minecraft:block_state_property needs block-state properties, but"
+                        + " block " + ctx.blockId + " has no mirrored state definition"
+                        + " (shadow StateDefinition is a shell)");
+            }
+            final String wantBlock = string(cond, "block", tableId);
+            if (wantBlock != null) {
+                final String want = CommandFunctions.normalizeId(wantBlock);
+                if (want == null || !want.equals(ctx.blockId)) {
+                    return false;
+                }
+            }
+            final JsonElement propsEl = cond.get("properties");
+            if (propsEl != null && !propsEl.isJsonNull()) {
+                if (!propsEl.isJsonObject()) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": block_state_property properties is not an object");
+                }
+                for (final java.util.Map.Entry<String, JsonElement> p
+                        : propsEl.getAsJsonObject().entrySet()) {
+                    final String key = p.getKey().toLowerCase(Locale.ROOT);
+                    final String actual = ctx.props.get(key);
+                    final String want = p.getValue().isJsonPrimitive()
+                            ? p.getValue().getAsString() : null;
+                    if (actual == null || want == null
+                            || !actual.equalsIgnoreCase(want)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if ("minecraft:table_bonus".equals(type)) {
+            // 时运概率表：索引 = 时运等级（无工具/无时运 = 0 → chances[0]）。
+            final String enchant = string(cond, "enchantment", tableId);
+            final JsonArray chances = array(cond, "chances", tableId);
+            if (chances == null || chances.size() == 0) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": table_bonus needs chances");
+            }
+            final ToolInfo tool = currentTool();
+            int level = 0;
+            if (tool != null && (enchant == null || enchant.endsWith("fortune"))) {
+                level = tool.fortune;
+            }
+            final int index = Math.min(Math.max(level, 0), chances.size() - 1);
+            final double chance = number(chances.get(index), tableId, "table_bonus chances");
+            return rng.nextDouble() < chance;
+        }
         if ("minecraft:match_tool".equals(type)) {
             final JsonElement pred = cond.get("predicate");
             if (pred == null || pred.isJsonNull() || !pred.isJsonObject()) {
                 return false;
             }
-            return pred.getAsJsonObject().size() == 0;
+            return toolMatches(pred.getAsJsonObject(), tableId);
         }
         if ("minecraft:inverted".equals(type)) {
             final JsonElement term = cond.get("term");
@@ -957,6 +1125,143 @@ public final class LootTables {
             // 读失败：按默认值
         }
         return out;
+    }
+
+    /** {@code match_tool} 谓词：items（物品 id 列表）+ predicates.minecraft:enchantments。 */
+    private static boolean toolMatches(final JsonObject pred, final String tableId) {
+        if (pred.size() == 0) {
+            return true;
+        }
+        final ToolInfo tool = currentTool();
+        if (tool == null) {
+            return false;
+        }
+        for (final java.util.Map.Entry<String, JsonElement> e : pred.entrySet()) {
+            final String key = e.getKey();
+            if ("items".equals(key)) {
+                if (!toolItemMatches(e.getValue(), tool)) {
+                    return false;
+                }
+            } else if ("predicates".equals(key)) {
+                if (!e.getValue().isJsonObject()) {
+                    return false;
+                }
+                final JsonObject po = e.getValue().getAsJsonObject();
+                for (final java.util.Map.Entry<String, JsonElement> pe : po.entrySet()) {
+                    if (!"minecraft:enchantments".equals(pe.getKey())) {
+                        return false;  // 其它谓词类别（durability/components/...）无上下文
+                    }
+                    if (!toolEnchantmentsMatch(pe.getValue(), tool)) {
+                        return false;
+                    }
+                }
+            } else if ("count".equals(key) || "durability".equals(key)
+                    || "nbt".equals(key) || "components".equals(key)) {
+                return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean toolItemMatches(final JsonElement el, final ToolInfo tool) {
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            return toolItemEquals(el.getAsString(), tool);
+        }
+        if (el.isJsonArray()) {
+            for (final JsonElement item : el.getAsJsonArray()) {
+                if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()
+                        && toolItemEquals(item.getAsString(), tool)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean toolItemEquals(final String raw, final ToolInfo tool) {
+        if (raw == null || raw.startsWith("#")) {
+            return false;
+        }
+        final String id = CommandFunctions.normalizeId(raw);
+        if (id == null) {
+            return false;
+        }
+        if (id.startsWith("minecraft:")) {
+            return tool.vanillaName != null
+                    && id.equals("minecraft:" + tool.vanillaName);
+        }
+        return id.equals(tool.modItemId);
+    }
+
+    private static boolean toolEnchantmentsMatch(final JsonElement el, final ToolInfo tool) {
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            return toolEnchantMatches(el.getAsString(), 1, 255, tool);
+        }
+        if (el.isJsonArray()) {
+            for (final JsonElement item : el.getAsJsonArray()) {
+                if (toolEnchantmentsMatch(item, tool)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!el.isJsonObject()) {
+            return false;
+        }
+        final JsonObject obj = el.getAsJsonObject();
+        final JsonElement ench = obj.has("enchantments") ? obj.get("enchantments")
+                : obj.get("enchantment");
+        if (ench == null || ench.isJsonNull()) {
+            return false;
+        }
+        int min = 1;
+        int max = 255;
+        final JsonElement levels = obj.get("levels");
+        if (levels != null && levels.isJsonObject()) {
+            if (levels.getAsJsonObject().has("min")) {
+                min = levels.getAsJsonObject().get("min").getAsInt();
+            }
+            if (levels.getAsJsonObject().has("max")) {
+                max = levels.getAsJsonObject().get("max").getAsInt();
+            }
+        }
+        if (ench.isJsonPrimitive() && ench.getAsJsonPrimitive().isString()) {
+            return toolEnchantMatches(ench.getAsString(), min, max, tool);
+        }
+        if (ench.isJsonArray()) {
+            for (final JsonElement item : ench.getAsJsonArray()) {
+                if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()
+                        && toolEnchantMatches(item.getAsString(), min, max, tool)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean toolEnchantMatches(final String raw, final int min, final int max,
+                                              final ToolInfo tool) {
+        if (raw == null) {
+            return false;
+        }
+        String id = raw.trim().toLowerCase(Locale.ROOT);
+        if (id.startsWith("#")) {
+            id = id.substring(1);
+        }
+        if (id.startsWith("minecraft:")) {
+            id = id.substring("minecraft:".length());
+        }
+        final int level;
+        if ("silk_touch".equals(id)) {
+            level = tool.silkTouch;
+        } else if ("fortune".equals(id)) {
+            level = tool.fortune;
+        } else {
+            level = 0;  // 其它附魔无上下文
+        }
+        return level >= min && level <= max;
     }
 
     /**
