@@ -1,0 +1,7 @@
+AstriumCore perf report
+session: 20261219-022333-767
+window: 2400 ticks, 120.000 s, TPS 20.00
+tick wall-clock interval ms: avg=50.00 p50=46.77 p95=62.55 max=64.97 (samples=2400)
+window ticks: from 9743 to 12143 (current tick 12143)
+data source: Bootstrap.onTick wall-clock inter-tick interval (includes the native world tick, Java onTick/plugins/mod callbacks and host pacing); this is not a native-only CPU histogram and McServer.getTickTimes is not implemented.
+jfr: J:\AstriumCore\.agents\worktrees\protocol-393-play-verifier\build\heavy-scale-long\.\debug\perf-20261219-022333-767.jfr (171429 bytes)

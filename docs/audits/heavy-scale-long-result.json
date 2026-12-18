@@ -1,0 +1,1495 @@
+{
+  "pack": {
+    "roots": [
+      "big-globe",
+      "roadweaver",
+      "cc-tweaked",
+      "moderner-beta",
+      "fish-of-thieves",
+      "streams-reflowing",
+      "farmers-delight-refabricated",
+      "friends-and-foes",
+      "the-graveyard-fabric",
+      "roguelikedungeons",
+      "biomes-o-plenty",
+      "oh-the-biomes-weve-gone",
+      "decocraft",
+      "artifacts",
+      "frostiful",
+      "repurposed-structures-fabric",
+      "critters-and-companions",
+      "magic-vibe-decorations",
+      "prefab"
+    ],
+    "base_jars": [
+      "1eAoo2KR-yet_another_config_lib_v3-3.8.2+1.21.11-fabric.jar",
+      "6jk8Pote-roadweaver-fabric-2.2.0-1.21.11.jar",
+      "7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar",
+      "8BmcQJ2H-geckolib-fabric-1.21.11-5.4.6.jar",
+      "9TbXlAut-thermoo-9.1.0.jar",
+      "9s6osm5g-cloth-config-21.11.153-fabric.jar",
+      "Ae6qoBj3-frostiful-2.4.0+1.21.11.jar",
+      "BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar",
+      "DhOXUfnP-villagertradingplus-fabric-mc1.21.11-1.1.0.jar",
+      "HXF82T3G-BiomesOPlenty-fabric-1.21.11-21.11.0.31.jar",
+      "IZJSgKZe-decocraft-3.0.9-1.21.11-fabric.jar",
+      "MFpvbNGE-roguelike-dungeons-fabric-2.1.2+mc1.21.11.jar",
+      "MPAgKQOE-magic-vibe-decorations-2.3.3-fabric-1.21.11.jar",
+      "NTi7d3Xc-Oh-The-Biomes-Weve-Gone-Fabric-4.4.3.jar",
+      "P0Mu4wcQ-artifacts-fabric-14.0.3.jar",
+      "P7dR8mSH-fabric-api-0.141.7+1.21.11.jar",
+      "POQ2i9zu-friendsandfoes-fabric-5.0.7+mc1.21.11.jar",
+      "QivVPB8W-graveyard-FABRIC-4.0.0+mc1.21.11.jar",
+      "Yd4wb5wZ-crittersandcompanions-fabric-1.21.11-2.7.0.jar",
+      "codAaoxh-midnightlib-fabric-1.10.0+1.21.11.jar",
+      "g8NOG5OR-Oh-The-Trees-Youll-Grow-fabric-1.21.11-9.1.3.jar",
+      "gu7yAYhd-cc-tweaked-1.21.11-fabric-1.117.1.jar",
+      "kkmrDlKT-TerraBlender-fabric-1.21.11-21.11.0.0.jar",
+      "lhGA9TYQ-architectury-19.0.1-fabric.jar",
+      "muf0XoRe-repurposed_structures-7.6.2+1.21.11-fabric.jar",
+      "oLS8HdJ1-StreamsReflowing-1.21.11-fabric-2.17.5.jar",
+      "pTJ1ZloG-prefab-fabric-6.3.0.jar",
+      "s3dmwKy5-GlitchCore-fabric-1.21.11-21.11.0.4.jar",
+      "xkrdwmh2-moderner-beta-fabric-4.1.10+1.21.11.jar",
+      "xsng1aJf-Big Globe-5.3.2-MC1.21.11.jar",
+      "ziOp6EO8-Corgilib-Fabric-1.21.11-9.0.0.1.jar"
+    ],
+    "extra_mods": [
+      "farmersdelight",
+      "forgeconfigapiport",
+      "glitchcore",
+      "puzzleslib",
+      "resourcefullib",
+      "rocks",
+      "sereneseasons",
+      "takesapillage",
+      "toughasnails",
+      "ubesdelight",
+      "variantsandventures",
+      "villagerapi"
+    ],
+    "extra_jars": [
+      "7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar",
+      "9Tp2Becg-Villager-API-1.21.11-fabric-1.26.11.3.jar",
+      "G1hIVOrD-ResourcefulLib-fabric-1.21.11-3.11.1.jar",
+      "PYjpoAys-ubesdelight-fabric-1.21.11-0.4.11.jar",
+      "QAGBst4M-PuzzlesLib-v21.11.13-mc1.21.11-Fabric.jar",
+      "QOJOg1gE-takesapillage-fabric-1.0.13+mc1.21.11.jar",
+      "Sb5ypgDP-rocks-fabric-1.10.0+1.21.11.jar",
+      "e0bNACJD-SereneSeasons-fabric-1.21.11-21.11.0.4.jar",
+      "ge1sOdFH-ToughAsNails-fabric-1.21.11-21.11.0.4.jar",
+      "lNDRiXkY-variantsandventures-fabric-1.0.30+mc1.21.11.jar",
+      "ohNO6lps-ForgeConfigAPIPort-v21.11.1-mc1.21.11-Fabric.jar",
+      "s3dmwKy5-GlitchCore-fabric-1.21.11-21.11.0.4.jar"
+    ],
+    "all_jars": [
+      "1eAoo2KR-yet_another_config_lib_v3-3.8.2+1.21.11-fabric.jar",
+      "6jk8Pote-roadweaver-fabric-2.2.0-1.21.11.jar",
+      "7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar",
+      "8BmcQJ2H-geckolib-fabric-1.21.11-5.4.6.jar",
+      "9TbXlAut-thermoo-9.1.0.jar",
+      "9Tp2Becg-Villager-API-1.21.11-fabric-1.26.11.3.jar",
+      "9s6osm5g-cloth-config-21.11.153-fabric.jar",
+      "Ae6qoBj3-frostiful-2.4.0+1.21.11.jar",
+      "BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar",
+      "DhOXUfnP-villagertradingplus-fabric-mc1.21.11-1.1.0.jar",
+      "G1hIVOrD-ResourcefulLib-fabric-1.21.11-3.11.1.jar",
+      "HXF82T3G-BiomesOPlenty-fabric-1.21.11-21.11.0.31.jar",
+      "IZJSgKZe-decocraft-3.0.9-1.21.11-fabric.jar",
+      "MFpvbNGE-roguelike-dungeons-fabric-2.1.2+mc1.21.11.jar",
+      "MPAgKQOE-magic-vibe-decorations-2.3.3-fabric-1.21.11.jar",
+      "NTi7d3Xc-Oh-The-Biomes-Weve-Gone-Fabric-4.4.3.jar",
+      "P0Mu4wcQ-artifacts-fabric-14.0.3.jar",
+      "P7dR8mSH-fabric-api-0.141.7+1.21.11.jar",
+      "POQ2i9zu-friendsandfoes-fabric-5.0.7+mc1.21.11.jar",
+      "PYjpoAys-ubesdelight-fabric-1.21.11-0.4.11.jar",
+      "QAGBst4M-PuzzlesLib-v21.11.13-mc1.21.11-Fabric.jar",
+      "QOJOg1gE-takesapillage-fabric-1.0.13+mc1.21.11.jar",
+      "QivVPB8W-graveyard-FABRIC-4.0.0+mc1.21.11.jar",
+      "Sb5ypgDP-rocks-fabric-1.10.0+1.21.11.jar",
+      "Yd4wb5wZ-crittersandcompanions-fabric-1.21.11-2.7.0.jar",
+      "codAaoxh-midnightlib-fabric-1.10.0+1.21.11.jar",
+      "e0bNACJD-SereneSeasons-fabric-1.21.11-21.11.0.4.jar",
+      "g8NOG5OR-Oh-The-Trees-Youll-Grow-fabric-1.21.11-9.1.3.jar",
+      "ge1sOdFH-ToughAsNails-fabric-1.21.11-21.11.0.4.jar",
+      "gu7yAYhd-cc-tweaked-1.21.11-fabric-1.117.1.jar",
+      "kkmrDlKT-TerraBlender-fabric-1.21.11-21.11.0.0.jar",
+      "lNDRiXkY-variantsandventures-fabric-1.0.30+mc1.21.11.jar",
+      "lhGA9TYQ-architectury-19.0.1-fabric.jar",
+      "muf0XoRe-repurposed_structures-7.6.2+1.21.11-fabric.jar",
+      "oLS8HdJ1-StreamsReflowing-1.21.11-fabric-2.17.5.jar",
+      "ohNO6lps-ForgeConfigAPIPort-v21.11.1-mc1.21.11-Fabric.jar",
+      "pTJ1ZloG-prefab-fabric-6.3.0.jar",
+      "s3dmwKy5-GlitchCore-fabric-1.21.11-21.11.0.4.jar",
+      "xkrdwmh2-moderner-beta-fabric-4.1.10+1.21.11.jar",
+      "xsng1aJf-Big Globe-5.3.2-MC1.21.11.jar",
+      "ziOp6EO8-Corgilib-Fabric-1.21.11-9.0.0.1.jar"
+    ],
+    "missing_deps": []
+  },
+  "bots_requested": 20,
+  "checks": {
+    "pack_has_100_jars": true,
+    "mods_loaded_ge_100": true,
+    "mods_initialized_ge_100": true,
+    "no_jar_errors": true,
+    "all_bots_joined": true,
+    "players_online_reported": true,
+    "perf_started": true,
+    "perf_tps_reported": true,
+    "tps_ge_19": true,
+    "perf_p95_le_75ms": true,
+    "peak_within_1024mib": true,
+    "smoke_command_ok": true,
+    "host_clean_exit": true,
+    "no_crash_markers": true
+  },
+  "joins_ms": [
+    47.0,
+    47.0,
+    47.0,
+    63.0,
+    46.0,
+    47.0,
+    47.0,
+    63.0,
+    47.0,
+    46.0,
+    47.0,
+    63.0,
+    47.0,
+    47.0,
+    46.0,
+    63.0,
+    47.0,
+    47.0,
+    47.0,
+    46.0
+  ],
+  "list_reply": "There are 20 of a max of 20 players online: Scale0, Scale1, Scale10, Scale11, Scale12, Scale13, Scale14, Scale15, Scale16, Scale17, Scale18, Scale19, Scale2, Scale3, Scale4, Scale5, Scale6, Scale7, Scale8, Scale9",
+  "players_online_reported": 20,
+  "perf_start": "Profiling started (session 20261219-022333-767): JFR recording + tick timing sampler; run /perf stop to write debug/perf-20261219-022333-767.jfr/.txt",
+  "perf_stop": "Profiling stopped (session 20261219-022333-767): 2400 ticks, TPS 20.00, avg 50.00 ms/tick; wrote J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale-long\\.\\debug\\perf-20261219-022333-767.txt and J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale-l",
+  "perf": {
+    "started": true,
+    "stop": "Profiling stopped (session 20261219-022333-767): 2400 ticks, TPS 20.00, avg 50.00 ms/tick; wrote J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale-long\\.\\debug\\perf-20261219-022333-767.txt and J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale-l",
+    "summary": {
+      "ticks": 2400,
+      "tps": 20.0
+    },
+    "report_file": "perf-20261219-022333-767.txt",
+    "tps": 20.0,
+    "avg_interval_ms": 50.0,
+    "p50_interval_ms": 46.77,
+    "p95_interval_ms": 62.55,
+    "max_interval_ms": 64.97
+  },
+  "smoke": "\b\u0000\u0017[Server] heavy100-smoke\u0000",
+  "host": {
+    "exit_code": 0,
+    "killed": false,
+    "peak_mib": 686,
+    "elapsed_s": 622.2
+  },
+  "summary": {
+    "line": "[mod] summary discovered=115 skipped=15 loaded=100 initialized=100 failed=0 jar-errors=0 mixin-targets=260",
+    "discovered": 115,
+    "skipped": 15,
+    "loaded": 100,
+    "initialized": 100,
+    "failed": 0,
+    "jar_errors": 0,
+    "mixin_targets": 260
+  },
+  "failed_mods": [],
+  "crash_markers": [],
+  "rss_samples": [
+    {
+      "at": "join0",
+      "rss_mib": 567.8
+    },
+    {
+      "at": "join1",
+      "rss_mib": 571.1
+    },
+    {
+      "at": "join2",
+      "rss_mib": 578.4
+    },
+    {
+      "at": "join3",
+      "rss_mib": 580.8
+    },
+    {
+      "at": "join4",
+      "rss_mib": 585.9
+    },
+    {
+      "at": "join5",
+      "rss_mib": 587.4
+    },
+    {
+      "at": "join6",
+      "rss_mib": 590.2
+    },
+    {
+      "at": "join7",
+      "rss_mib": 592.4
+    },
+    {
+      "at": "join8",
+      "rss_mib": 595.1
+    },
+    {
+      "at": "join9",
+      "rss_mib": 598.1
+    },
+    {
+      "at": "join10",
+      "rss_mib": 601.4
+    },
+    {
+      "at": "join11",
+      "rss_mib": 605.2
+    },
+    {
+      "at": "join12",
+      "rss_mib": 608.3
+    },
+    {
+      "at": "join13",
+      "rss_mib": 612.3
+    },
+    {
+      "at": "join14",
+      "rss_mib": 618.4
+    },
+    {
+      "at": "join15",
+      "rss_mib": 620.9
+    },
+    {
+      "at": "join16",
+      "rss_mib": 623.3
+    },
+    {
+      "at": "join17",
+      "rss_mib": 627.7
+    },
+    {
+      "at": "join18",
+      "rss_mib": 630.7
+    },
+    {
+      "at": "join19",
+      "rss_mib": 634.6
+    },
+    {
+      "at": "t+0s",
+      "rss_mib": 635.4
+    },
+    {
+      "at": "t+2s",
+      "rss_mib": 636.0
+    },
+    {
+      "at": "t+4s",
+      "rss_mib": 637.3
+    },
+    {
+      "at": "t+6s",
+      "rss_mib": 637.3
+    },
+    {
+      "at": "t+8s",
+      "rss_mib": 637.3
+    },
+    {
+      "at": "t+10s",
+      "rss_mib": 637.3
+    },
+    {
+      "at": "t+12s",
+      "rss_mib": 637.3
+    },
+    {
+      "at": "t+14s",
+      "rss_mib": 637.5
+    },
+    {
+      "at": "t+16s",
+      "rss_mib": 637.5
+    },
+    {
+      "at": "t+18s",
+      "rss_mib": 637.5
+    },
+    {
+      "at": "t+20s",
+      "rss_mib": 637.5
+    },
+    {
+      "at": "t+22s",
+      "rss_mib": 637.5
+    },
+    {
+      "at": "t+24s",
+      "rss_mib": 637.5
+    },
+    {
+      "at": "t+26s",
+      "rss_mib": 637.6
+    },
+    {
+      "at": "t+28s",
+      "rss_mib": 637.6
+    },
+    {
+      "at": "t+30s",
+      "rss_mib": 637.6
+    },
+    {
+      "at": "t+32s",
+      "rss_mib": 637.6
+    },
+    {
+      "at": "t+34s",
+      "rss_mib": 637.6
+    },
+    {
+      "at": "t+36s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+38s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+40s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+42s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+44s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+46s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+48s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+50s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+52s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+54s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+56s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+58s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+60s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+62s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+64s",
+      "rss_mib": 637.7
+    },
+    {
+      "at": "t+66s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+68s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+70s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+72s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+74s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+76s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+78s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+80s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+82s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+84s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+86s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+88s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+90s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+92s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+94s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+96s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+98s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+100s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+102s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+104s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+106s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+108s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+110s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+112s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+114s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+116s",
+      "rss_mib": 637.8
+    },
+    {
+      "at": "t+118s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+120s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+122s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+124s",
+      "rss_mib": 637.9
+    },
+    {
+      "at": "t+126s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+128s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+130s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+132s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+134s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+136s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+138s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+140s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+142s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+144s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+146s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+148s",
+      "rss_mib": 638.5
+    },
+    {
+      "at": "t+150s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+152s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+154s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+156s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+158s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+160s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+162s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+164s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+166s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+168s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+170s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+172s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+174s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+176s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+178s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+180s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+182s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+184s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+186s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+188s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+190s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+192s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+194s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+196s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+198s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+200s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+202s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+204s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+206s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+208s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+210s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+212s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+214s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+216s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+218s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+220s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+222s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+224s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+226s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+228s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+230s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+232s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+234s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+236s",
+      "rss_mib": 638.6
+    },
+    {
+      "at": "t+238s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+240s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+242s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+244s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+246s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+248s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+250s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+252s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+254s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+256s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+258s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+260s",
+      "rss_mib": 638.7
+    },
+    {
+      "at": "t+262s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+264s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+266s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+268s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+270s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+272s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+274s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+276s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+278s",
+      "rss_mib": 640.4
+    },
+    {
+      "at": "t+280s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+282s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+284s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+286s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+288s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+290s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+292s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+294s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+296s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+298s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+300s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+302s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+304s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+306s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+308s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+310s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+312s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+314s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+316s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+318s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+320s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+322s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+324s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+326s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+328s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+330s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+332s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+334s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+336s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+338s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+340s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+342s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+344s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+346s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+348s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+350s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+352s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+354s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+356s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+358s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+360s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+362s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+364s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+366s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+368s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+370s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+372s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+374s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+376s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+378s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+380s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+382s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+384s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+386s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+388s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+390s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+392s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+394s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+396s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+398s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+400s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+402s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+404s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+406s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+408s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+410s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+412s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+414s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+416s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+418s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+420s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+422s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+424s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+426s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+428s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+430s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+432s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+434s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+436s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+438s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+440s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+442s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+444s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+446s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+448s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+450s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+452s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+454s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+456s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+458s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+460s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+462s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+464s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+466s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+468s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+470s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+472s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+474s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+476s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+478s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+480s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+482s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+484s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+486s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+488s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+490s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+492s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+494s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+496s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+498s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+500s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+502s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+504s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+506s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+508s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+510s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+512s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+514s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+516s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+518s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+520s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+522s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+524s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+526s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+528s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+530s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+532s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+534s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+536s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+538s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+540s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+542s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+544s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+546s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+548s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+550s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+552s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+554s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+556s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+558s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+560s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+562s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+564s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+566s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+568s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+570s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+572s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+574s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+576s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+578s",
+      "rss_mib": 640.6
+    },
+    {
+      "at": "t+580s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+582s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+584s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+586s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+588s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+590s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+592s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+594s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+596s",
+      "rss_mib": 640.7
+    },
+    {
+      "at": "t+598s",
+      "rss_mib": 640.7
+    }
+  ],
+  "log_tail": "-v1,fabric-data-attachment-api-v1,fabric-object-builder-api-v1,fabric-registry-sync-v0,fabric-recipe-api-v1,fabric-particles-v1,fabric-events-interaction-v0,fabric-networking-api-v1,fabric-message-api-v1,fabric-convention-tags-v2,fabric-api-lookup-api-v1,fabric-lifecycle-events-v1,fabric-game-rule-api-v1,fabric-entity-events-v1,fabric-dimensions-v1,fabric-crash-report-info-v1,fabric-convention-tags-v1,fabric-command-api-v2,fabric-block-view-api-v2,fabric-block-api-v1,fabric-biome-api-v1,frostiful,thermoo,cardinal-components-entity,cardinal-components-base,fabric-api-base,expandability,artifacts,streamsreflowing,forgeconfigapiport,magic_vibe_decorations,roguelike,variantsandventures,architectury,terrablender,decocraft,computercraft,ohthetreesyoullgrow,resourcefullib,villagertradingplus,fishofthieves,villagerapi,geckolib,farmersdelight,roadweaver,yet_another_config_lib_v3,fabric-api,com_electronwill_night-config_toml,io_netty_netty-handler-proxy,io_netty_netty-codec-socks,com_electronwill_night-config_core,cc_tweaked_cobalt,com_teamresourceful_yabn,com_teamresourceful_bytecodecs,net_jodah_typetools,com_moulberry_mixinconstraints,mm_kilt,cloth-config,cloth-basic-math,org_quiltmc_parsers_json,com_twelvemonkeys_imageio_imageio-webp,com_twelvemonkeys_imageio_imageio-metadata,com_twelvemonkeys_imageio_imageio-core,org_quiltmc_parsers_gson,com_twelvemonkeys_common_common-lang,com_twelvemonkeys_common_common-io,com_twelvemonkeys_common_common-image\n[mod] ERROR 清理嵌套 jar 缓存失败: java.nio.file.FileSystemException: J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale-long\\mcchajian-fabric-18366020306707579093\\nested-18328753561738425190.jar: 另一个程序正在使用此文件，进程无法访问。\n[host] ticks=40 events_pushed=12155 commands_drained=607\n[host] plugin-requested shutdown complete\n",
+  "full_run": {
+    "last_sync_ticks": 12140,
+    "sync_tick_samples": 607,
+    "events_pushed": 12155,
+    "perf_window_note": "perf TickTimings ring = 2400 ticks (120 s); soak duration measured by elapsed_s + Set Time ticks + RSS samples"
+  }
+}

@@ -381,9 +381,23 @@ def main() -> int:
         keys = ['discovered', 'skipped', 'loaded', 'initialized', 'failed', 'jar_errors',
                 'mixin_targets']
         summary = {'line': m.group(0), **{k: int(v) for k, v in zip(keys, m.groups())}}
+    # Full-run tick counters from the host log: /perf's TickTimings sampler keeps a
+    # 2400-tick (120 s) ring, so for a >120 s soak the perf report only covers the tail;
+    # Set Time sync lines / shutdown stats prove the whole run kept ticking.
+    sync_ticks = [int(m.group(2)) for m in re.finditer(
+        r'Set Time\(0x6F\) game_time=(\d+)[^\r\n]*?ticks=(\d+) seq=0', text)]
+    events_pushed = [int(m.group(1)) for m in re.finditer(
+        r'events_pushed=(\d+)', text)]
     result.update({
         'host': {'exit_code': rc, 'killed': killed, 'peak_mib': (peak // 1048576) if peak else None,
                  'elapsed_s': round(time.monotonic() - t_start, 1)},
+        'full_run': {
+            'last_sync_ticks': max(sync_ticks) if sync_ticks else None,
+            'sync_tick_samples': len(sync_ticks),
+            'events_pushed': max(events_pushed) if events_pushed else None,
+            'perf_window_note': 'perf TickTimings ring = 2400 ticks (120 s); soak '
+                                'duration is measured by elapsed_s + Set Time ticks + RSS samples',
+        },
         'summary': summary,
         'failed_mods': re.findall(r'\[mod\] FAILED id=([^ ]+) reason=([^\r\n]{0,300})', text)[:10],
         'crash_markers': [ln for ln in text.splitlines() if any(
