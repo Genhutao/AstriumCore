@@ -71,6 +71,8 @@ public final class MixinScanner {
             "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
     static final String SPONGE_CALLBACK_INFO_RETURNABLE =
             "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;";
+    static final String CALLBACK_INFO_RETURNABLE_DESC =
+            "Lcom/mcchajian/rt/mixin/CallbackInfoReturnable;";
 
     /** Runtime CallbackInfo descriptor used for handler signature validation. */
     static final String CALLBACK_INFO_DESC = "Lcom/mcchajian/rt/mixin/CallbackInfo;";
@@ -629,34 +631,32 @@ public final class MixinScanner {
                 return;
             }
             // 第 57 轮：允许「目标方法实参前缀 + 一个 CallbackInfo」的 handler（CallbackInfo 可在
-            // 任意位置）；参数类型/个数在变换期按目标方法描述符校验（不匹配则按既有跳过策略）。
+            // 任意位置）；第 58 轮：CallbackInfoReturnable（自研或 Sponge）同形，用于返回值改写。
+            // 参数类型/个数/返回值类型在变换期按目标方法描述符校验（不匹配则按既有跳过策略）。
             int callbackCount = 0;
             int targetArgCount = 0;
             for (final Type arg : args) {
                 final String desc = arg.getDescriptor();
-                if (CALLBACK_INFO_DESC.equals(desc) || SPONGE_CALLBACK_INFO.equals(desc)) {
+                if (CALLBACK_INFO_DESC.equals(desc) || SPONGE_CALLBACK_INFO.equals(desc)
+                        || SPONGE_CALLBACK_INFO_RETURNABLE.equals(desc)
+                        || CALLBACK_INFO_RETURNABLE_DESC.equals(desc)) {
                     ++callbackCount;
-                } else if (SPONGE_CALLBACK_INFO_RETURNABLE.equals(desc)) {
-                    throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable",
-                            location, "return-value override via CallbackInfoReturnable is not "
-                                    + "implemented; use a void target (@Inject at HEAD/RETURN/"
-                                    + "TAIL with CallbackInfo)");
                 } else {
                     ++targetArgCount;
                 }
             }
             if (callbackCount == 1) {
-                return;  // 纯 CallbackInfo 或 目标实参前缀 + CallbackInfo；变换期校验
+                return;  // 纯 CallbackInfo/CIR 或 目标实参前缀 + 回调；变换期校验
             }
             if (callbackCount > 1) {
                 throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
-                        "handler declares " + callbackCount + " CallbackInfo parameters; expected "
-                                + "at most one: " + handlerDesc);
+                        "handler declares " + callbackCount + " CallbackInfo/CIR parameters; "
+                                + "expected at most one: " + handlerDesc);
             }
             throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
-                    "v1 supports ()V, (CallbackInfo)V, or (target args..., CallbackInfo)V; handler "
-                            + "with " + targetArgCount + " argument(s) and no CallbackInfo: "
-                            + handlerDesc);
+                    "v1 supports ()V, (CallbackInfo)V, (CallbackInfoReturnable)V, or (target args...,"
+                            + " CallbackInfo/CallbackInfoReturnable)V; handler with "
+                            + targetArgCount + " argument(s) and no callback: " + handlerDesc);
         }
 
         private void validateModifyVariableHandler(String handlerDesc, String location) {

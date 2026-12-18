@@ -75,6 +75,10 @@ public final class MixinTransformer {
     private static final String CTOR_DESC = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V";
     private static final String INVOKE_DESC = "(I" + CI_DESC + ")V";
     private static final String INVOKE_ARGS_DESC = "(I[Ljava/lang/Object;)V";
+    private static final String CIR_CLASS = "com/mcchajian/rt/mixin/CallbackInfoReturnable";
+    private static final String CIR_DESC = "L" + CIR_CLASS + ";";
+    private static final String SPONGE_CIR_DESC_LOCAL =
+            "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;";
     private static final String MODIFY_DESC = "(ILjava/lang/Object;)Ljava/lang/Object;";
 
     private MixinTransformer() {
@@ -921,7 +925,8 @@ public final class MixinTransformer {
             checkInjectable(application, spec, method, "HEAD");
             final InjectShape shape = resolveInjectShape(application, spec, method, "HEAD");
             InsnList hooks = new InsnList();
-            hooks.add(buildHeadHook(method, spec, shape));
+            hooks.add(shape.returnable ? buildCIRHeadHook(method, spec, shape)
+                    : buildHeadHook(method, spec, shape));
             stagedMethods.add(method);
             stagedHooks.add(hooks);
             applied++;
@@ -982,7 +987,8 @@ public final class MixinTransformer {
                 hooks = new InsnList();
                 stagedHooks.put(site, hooks);
             }
-            hooks.add(buildReturnHook(method, spec, shape, label));
+            hooks.add(shape.returnable ? buildCIRReturnHook(method, spec, shape)
+                    : buildReturnHook(method, spec, shape, label));
             applied++;
         }
         if (applied == 0) {
@@ -1033,7 +1039,8 @@ public final class MixinTransformer {
                     hooks = new InsnList();
                     stagedHooks.put(site, hooks);
                 }
-                hooks.add(buildReturnHook(method, spec, shape, label));
+                hooks.add(shape.returnable ? buildCIRReturnHook(method, spec, shape)
+                        : buildReturnHook(method, spec, shape, label));
                 applied++;
             }
         }
@@ -1258,14 +1265,19 @@ public final class MixinTransformer {
      */
     private static final class InjectShape {
         final boolean simple;            // 0 参或仅 CallbackInfo：走既有 MixinDispatch.invoke
+        final boolean returnable;        // CallbackInfoReturnable handler（第 58 轮）
+        final Type returnType;           // 目标方法返回类型（returnable 时非 void）
         final Type[] handlerArgs;
-        final int[] paramKind;           // -1 = CallbackInfo；>=0 = 目标参数下标
+        final int[] paramKind;           // -1 = CallbackInfo；-2 = CallbackInfoReturnable；>=0 = 目标参数
         final int[] targetArgSlots;      // 目标参数在方法局部变量表中的槽位
         final Type[] targetArgs;
 
-        InjectShape(final boolean simple, final Type[] handlerArgs, final int[] paramKind,
+        InjectShape(final boolean simple, final boolean returnable, final Type returnType,
+                    final Type[] handlerArgs, final int[] paramKind,
                     final int[] targetArgSlots, final Type[] targetArgs) {
             this.simple = simple;
+            this.returnable = returnable;
+            this.returnType = returnType;
             this.handlerArgs = handlerArgs;
             this.paramKind = paramKind;
             this.targetArgSlots = targetArgSlots;
@@ -1281,21 +1293,27 @@ public final class MixinTransformer {
         final Type[] targetArgs = Type.getArgumentTypes(method.desc);
         final int[] kind = new int[handlerArgs.length];
         int callbackIndex = -1;
+        boolean returnable = false;
         int targetIndex = 0;
         for (int j = 0; j < handlerArgs.length; j++) {
             final String desc = handlerArgs[j].getDescriptor();
             if (CI_DESC.equals(desc) || SPONGE_CI_DESC.equals(desc)) {
                 if (callbackIndex >= 0) {
                     throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
-                            "multiple CallbackInfo parameters in handler " + spec.handlerDesc()
+                            "multiple CallbackInfo/CIR parameters in handler " + spec.handlerDesc()
                                     + " (at " + at + ")");
                 }
                 callbackIndex = j;
                 kind[j] = -1;
-            } else if (SPONGE_CIR_DESC.equals(desc)) {
-                throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable", location,
-                        "CallbackInfoReturnable handler is not implemented (at " + at + "): "
-                                + spec.handlerDesc());
+            } else if (CIR_DESC.equals(desc) || SPONGE_CIR_DESC_LOCAL.equals(desc)) {
+                if (callbackIndex >= 0) {
+                    throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
+                            "multiple CallbackInfo/CIR parameters in handler " + spec.handlerDesc()
+                                    + " (at " + at + ")");
+                }
+                callbackIndex = j;
+                returnable = true;
+                kind[j] = -2;
             } else {
                 if (targetIndex >= targetArgs.length) {
                     throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
@@ -1309,6 +1327,18 @@ public final class MixinTransformer {
                                     + " parameter (" + targetArgs[targetIndex].getDescriptor()
                                     + ") at " + at);
                 }
+                if (isShadowBoundaryType(handlerArgs[j])) {
+                    // 第 58 轮实测边界：mixin 类由 MixinRegistry 的 URLClassLoader（父链到 app）
+                    // 加载，其 net.minecraft.* 参数类型解析为 app 侧副本；而目标方法实参是
+                    // ShadowClassLoader 定义的影子实例（同名不同类型身份）→ 反射调用
+                    // IllegalArgumentException / handler 内 ClassCastException。此类
+                    // 跨 classloader 参数在变换期明确跳过（不半应用），只放行 JDK/共享库类型。
+                    throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
+                            "target argument " + targetIndex + " type " + desc
+                                    + " crosses the shadow/app classloader boundary (at " + at
+                                    + "); only primitives/JDK/shared-library target args are "
+                                    + "supported in v1: " + spec.handlerDesc());
+                }
                 kind[j] = targetIndex;
                 targetIndex++;
             }
@@ -1318,14 +1348,29 @@ public final class MixinTransformer {
                     "handler has target arguments but no CallbackInfo (at " + at + "): "
                             + spec.handlerDesc());
         }
+        final Type returnType = Type.getReturnType(method.desc);
+        if (returnable && returnType.getSort() == Type.VOID) {
+            throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable", location,
+                    "CallbackInfoReturnable handler targets void method " + method.name + method.desc
+                            + " (at " + at + "): " + spec.handlerDesc());
+        }
+        if (returnable && isShadowBoundaryType(returnType)) {
+            // 同上：CIR handler 在 app-loader mixin 类里会把影子返回值当 app 侧类型使用
+            // （getReturnValue()/setReturnValue 强转）→ 变换期跳过，避免运行期 ClassCastException。
+            throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable", location,
+                    "target return type " + returnType.getDescriptor()
+                            + " crosses the shadow/app classloader boundary (at " + at
+                            + "); CIR override is only supported for primitives/JDK/shared-library "
+                            + "return types: " + spec.handlerDesc());
+        }
         final int[] slots = new int[targetArgs.length];
         int slot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
         for (int i = 0; i < targetArgs.length; i++) {
             slots[i] = slot;
             slot += targetArgs[i].getSize();
         }
-        final boolean simple = targetIndex == 0;
-        return new InjectShape(simple, handlerArgs, kind, slots, targetArgs);
+        final boolean simple = targetIndex == 0 && !returnable;
+        return new InjectShape(simple, returnable, returnType, handlerArgs, kind, slots, targetArgs);
     }
 
     /** 发出注入点对 handler 的派发：简单形态走 invoke(id, ci)，带目标实参走 invokeArgs(id, Object[])。 */
@@ -1356,8 +1401,134 @@ public final class MixinTransformer {
             }
             code.add(new InsnNode(Opcodes.AASTORE));
         }
-        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeArgs",
-                INVOKE_ARGS_DESC, false));
+        if (shape.returnable) {
+            code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeReturnable",
+                    INVOKE_ARGS_DESC, false));
+        } else {
+            code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeArgs",
+                    INVOKE_ARGS_DESC, false));
+        }
+    }
+
+    /** 第 58 轮：HEAD 处的 CallbackInfoReturnable 注入——handler 设置返回值即提前返回。 */
+    private static InsnList buildCIRHeadHook(final MethodNode method, final InjectSpec spec,
+                                             final InjectShape shape) {
+        final InsnList code = new InsnList();
+        final int cirSlot = method.maxLocals;
+        method.maxLocals += 1;
+        emitCIR(code, method, cirSlot);
+        emitDispatch(code, method, spec, shape, cirSlot);
+        final LabelNode notReturned = new LabelNode();
+        code.add(new VarInsnNode(Opcodes.ALOAD, cirSlot));
+        code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CIR_CLASS, "isReturned", "()Z", false));
+        code.add(new JumpInsnNode(Opcodes.IFEQ, notReturned));
+        emitLoadCIRValue(code, cirSlot, shape.returnType);
+        code.add(new InsnNode(returnOpcode(shape.returnType)));
+        code.add(notReturned);
+        if (spec.cancellable()) {
+            final LabelNode continueLabel = new LabelNode();
+            code.add(new VarInsnNode(Opcodes.ALOAD, cirSlot));
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CALLBACK_INFO, "isCancelled",
+                    "()Z", false));
+            code.add(new JumpInsnNode(Opcodes.IFEQ, continueLabel));
+            emitDefaultReturn(code, shape.returnType);
+            code.add(continueLabel);
+        }
+        return code;
+    }
+
+    /**
+     * 第 58 轮：RETURN/TAIL 处的 CallbackInfoReturnable 注入——栈顶已有返回值；
+     * 存入临时局部变量 → 以其初始化 CIR → 调 handler → 取最终值（原值或改写值）重新压栈，
+     * 落在原创 return 指令前（净效果 [oldRet] -> [newRet]，可与其它 RETURN hook 组合）。
+     */
+    private static InsnList buildCIRReturnHook(final MethodNode method, final InjectSpec spec,
+                                               final InjectShape shape) {
+        final InsnList code = new InsnList();
+        final Type rt = shape.returnType;
+        final int cirSlot = method.maxLocals;
+        method.maxLocals += 1;
+        final int valueSlot = method.maxLocals;
+        method.maxLocals += rt.getSize();
+        code.add(new VarInsnNode(storeOpcode(rt), valueSlot));
+        emitCIR(code, method, cirSlot);
+        // 以当前返回值初始化 CIR（同时让 Sponge 适配器 getReturnValue() 看到当前值）
+        code.add(new VarInsnNode(Opcodes.ALOAD, cirSlot));
+        code.add(new VarInsnNode(loadOpcode(rt), valueSlot));
+        if (isPrimitive(rt)) {
+            box(code, rt);
+        }
+        code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CIR_CLASS, "setReturnValue",
+                "(Ljava/lang/Object;)V", false));
+        emitDispatch(code, method, spec, shape, cirSlot);
+        emitLoadCIRValue(code, cirSlot, rt);
+        code.add(new VarInsnNode(storeOpcode(rt), valueSlot));
+        code.add(new VarInsnNode(loadOpcode(rt), valueSlot));
+        return code;
+    }
+
+    /** 影子树（net.minecraft.* 等）类型在 shadow 与 app classloader 中同名不同身份，不能跨 handler 边界。 */
+    private static boolean isShadowBoundaryType(final Type type) {
+        if (type == null) {
+            return false;
+        }
+        if (type.getSort() == Type.ARRAY) {
+            return isShadowBoundaryType(type.getElementType());
+        }
+        if (type.getSort() != Type.OBJECT) {
+            return false;
+        }
+        final String name = type.getInternalName();
+        return name.startsWith("net/minecraft/") || name.startsWith("net/minecraftforge/")
+                || name.startsWith("net/neoforged/");
+    }
+
+    private static void emitCIR(final InsnList code, final MethodNode method, final int cirSlot) {
+        code.add(new TypeInsnNode(Opcodes.NEW, CIR_CLASS));
+        code.add(new InsnNode(Opcodes.DUP));
+        if ((method.access & Opcodes.ACC_STATIC) != 0) {
+            code.add(new InsnNode(Opcodes.ACONST_NULL));
+        } else {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        }
+        code.add(new LdcInsnNode(method.name));
+        code.add(new LdcInsnNode(method.desc));
+        code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, CIR_CLASS, "<init>", CTOR_DESC, false));
+        code.add(new VarInsnNode(Opcodes.ASTORE, cirSlot));
+    }
+
+    private static void emitLoadCIRValue(final InsnList code, final int cirSlot,
+                                         final Type returnType) {
+        code.add(new VarInsnNode(Opcodes.ALOAD, cirSlot));
+        code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CIR_CLASS, "getReturnValue",
+                "()Ljava/lang/Object;", false));
+        if (returnType.getSort() == Type.OBJECT || returnType.getSort() == Type.ARRAY) {
+            code.add(new TypeInsnNode(Opcodes.CHECKCAST, returnType.getInternalName()));
+        } else {
+            unbox(code, returnType);
+        }
+    }
+
+    private static int returnOpcode(final Type type) {
+        switch (type.getSort()) {
+            case Type.BOOLEAN:
+            case Type.BYTE:
+            case Type.CHAR:
+            case Type.SHORT:
+            case Type.INT:
+                return Opcodes.IRETURN;
+            case Type.LONG:
+                return Opcodes.LRETURN;
+            case Type.FLOAT:
+                return Opcodes.FRETURN;
+            case Type.DOUBLE:
+                return Opcodes.DRETURN;
+            case Type.OBJECT:
+            case Type.ARRAY:
+                return Opcodes.ARETURN;
+            default:
+                return Opcodes.RETURN;
+        }
     }
 
     private static void emitCallbackInfo(InsnList code, MethodNode method, int callbackSlot) {

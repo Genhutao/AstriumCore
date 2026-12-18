@@ -110,20 +110,33 @@ final class SpongeApiClassLoader extends ClassLoader {
         final String superInternal = returnable ? CALLBACK_INFO : "java/lang/Object";
         w.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, internal, null,
                 superInternal, null);
-        w.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "delegate",
-                "L" + RUNTIME_CALLBACK + ";", null, null).visitEnd();
+        if (!returnable) {
+            w.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "delegate",
+                    "L" + RUNTIME_CALLBACK + ";", null, null).visitEnd();
+        }
         // public <init>(com.mcchajian.rt.mixin.CallbackInfo)
         final MethodVisitor ctor = w.visitMethod(Opcodes.ACC_PUBLIC, "<init>",
                 "(L" + RUNTIME_CALLBACK + ";)V", null, null);
         ctor.visitCode();
         ctor.visitVarInsn(Opcodes.ALOAD, 0);
-        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternal, "<init>", "()V", false);
-        ctor.visitVarInsn(Opcodes.ALOAD, 0);
-        ctor.visitVarInsn(Opcodes.ALOAD, 1);
-        ctor.visitFieldInsn(Opcodes.PUTFIELD, internal, "delegate", "L" + RUNTIME_CALLBACK + ";");
-        ctor.visitInsn(Opcodes.RETURN);
-        ctor.visitMaxs(2, 2);
-        ctor.visitEnd();
+        if (returnable) {
+            // 第 58 轮：CIR 继承 Sponge CallbackInfo，经其 (CallbackInfo) 构造把 delegate 交给
+            // 基类，cancel()/isCancelled()/getTarget() 等委托方法由基类统一提供。
+            ctor.visitVarInsn(Opcodes.ALOAD, 1);
+            ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, CALLBACK_INFO, "<init>",
+                    "(L" + RUNTIME_CALLBACK + ";)V", false);
+            ctor.visitInsn(Opcodes.RETURN);
+            ctor.visitMaxs(2, 2);
+            ctor.visitEnd();
+        } else {
+            ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternal, "<init>", "()V", false);
+            ctor.visitVarInsn(Opcodes.ALOAD, 0);
+            ctor.visitVarInsn(Opcodes.ALOAD, 1);
+            ctor.visitFieldInsn(Opcodes.PUTFIELD, internal, "delegate", "L" + RUNTIME_CALLBACK + ";");
+            ctor.visitInsn(Opcodes.RETURN);
+            ctor.visitMaxs(2, 2);
+            ctor.visitEnd();
+        }
         // 委托方法（只在基类生成一次）
         if (!returnable) {
             delegateVoid(w, internal, "cancel", "()V", "cancel");
@@ -142,9 +155,27 @@ final class SpongeApiClassLoader extends ClassLoader {
                         null, null);
                 set.visitCode();
                 set.visitVarInsn(Opcodes.ALOAD, 0);
-                set.visitVarInsn(Opcodes.ALOAD, 1);
-                // 基本类型装箱：调用 java/lang/Boolean.valueOf 等
+                // 第 58 轮修复：基本类型重载必须按参数类型加载（ILOAD/LLOAD/FLOAD/DLOAD），
+                // 旧实现一律 ALOAD 1 会在 J/D 等重载上产生 "Bad local variable type"。
                 final char arg = desc.charAt(1);
+                switch (arg) {
+                    case 'J':
+                        set.visitVarInsn(Opcodes.LLOAD, 1);
+                        break;
+                    case 'F':
+                        set.visitVarInsn(Opcodes.FLOAD, 1);
+                        break;
+                    case 'D':
+                        set.visitVarInsn(Opcodes.DLOAD, 1);
+                        break;
+                    case 'L':
+                        set.visitVarInsn(Opcodes.ALOAD, 1);
+                        break;
+                    default:
+                        set.visitVarInsn(Opcodes.ILOAD, 1);
+                        break;
+                }
+                // 基本类型装箱：调用 java/lang/Boolean.valueOf 等
                 switch (arg) {
                     case 'Z':
                         set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf",

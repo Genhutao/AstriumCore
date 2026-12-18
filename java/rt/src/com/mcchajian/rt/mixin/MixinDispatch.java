@@ -161,6 +161,90 @@ public final class MixinDispatch {
         }
     }
 
+    /**
+     * 第 58 轮：带返回值改写（CallbackInfoReturnable）的 {@code @Inject} handler 派发。
+     * {@code args} 与 {@link #invokeArgs} 同形，其中回调对象是自研
+     * {@link CallbackInfoReturnable}；若 handler 形参是 Sponge 的
+     * {@code CallbackInfoReturnable}，就地适配包装，调用后把 {@code hasReturnValue/returnValue}
+     * 回写到自研 CIR（HEAD 的 {@code isReturned}、RETURN 的最终值由注入字节码读取）。
+     * 对 RETURN 注入点，自研 CIR 预先带当前返回值；包装的 Sponge CIR 也会先 setReturnValue，
+     * 使 handler 的 {@code getReturnValue()} 看到当前值。
+     */
+    public static void invokeReturnable(int id, Object[] args) {
+        final Handler handler = handler(id);
+        final Object[] original = args == null ? NO_ARGS : args;
+        CallbackInfoReturnable cir = null;
+        for (final Object value : original) {
+            if (value instanceof CallbackInfoReturnable) {
+                cir = (CallbackInfoReturnable) value;
+                break;
+            }
+        }
+        if (cir == null) {
+            throw new MixinException("invokeReturnable without CallbackInfoReturnable for "
+                    + handler.mixinFqn + "#" + handler.handlerName);
+        }
+        Object[] call = original;
+        Object wrapper = null;
+        final Class<?>[] paramTypes = handler.method.getParameterTypes();
+        for (int i = 0; i < paramTypes.length && i < call.length; i++) {
+            if (call[i] instanceof CallbackInfoReturnable && !paramTypes[i].isInstance(call[i])) {
+                if (call == original) {
+                    call = original.clone();
+                }
+                try {
+                    final java.lang.reflect.Constructor<?> ctor =
+                            paramTypes[i].getConstructor(CallbackInfo.class);
+                    ctor.setAccessible(true);
+                    wrapper = ctor.newInstance(cir);
+                    call[i] = wrapper;
+                } catch (ReflectiveOperationException e) {
+                    throw new MixinException("cannot adapt CallbackInfoReturnable for mixin handler "
+                            + handler.mixinFqn + "#" + handler.handlerName + " (param "
+                            + paramTypes[i].getName() + "): " + e, e);
+                }
+                break;
+            }
+        }
+        if (wrapper != null && cir.isReturned()) {
+            try {
+                final java.lang.reflect.Method set = wrapper.getClass().getMethod(
+                        "setReturnValue", Object.class);
+                set.invoke(wrapper, cir.getReturnValue());
+            } catch (ReflectiveOperationException e) {
+                throw new MixinException("cannot seed Sponge CallbackInfoReturnable for "
+                        + handler.mixinFqn + "#" + handler.handlerName + ": " + e, e);
+            }
+        }
+        try {
+            handler.method.invoke(handler.instance, call);
+        } catch (InvocationTargetException e) {
+            throw rethrow(e.getCause());
+        } catch (IllegalAccessException e) {
+            throw new MixinException("cannot invoke mixin handler " + handler.mixinFqn + "#"
+                    + handler.handlerName + ": " + e, e);
+        } catch (IllegalArgumentException e) {
+            throw new MixinException("mixin handler argument mismatch " + handler.mixinFqn + "#"
+                    + handler.handlerName + " " + handler.handlerDesc + ": " + e, e);
+        }
+        if (wrapper != null) {
+            try {
+                final java.lang.reflect.Field has = wrapper.getClass().getDeclaredField(
+                        "hasReturnValue");
+                final java.lang.reflect.Field value = wrapper.getClass().getDeclaredField(
+                        "returnValue");
+                has.setAccessible(true);
+                value.setAccessible(true);
+                if (has.getBoolean(wrapper)) {
+                    cir.setReturnValue(value.get(wrapper));
+                }
+            } catch (ReflectiveOperationException e) {
+                throw new MixinException("cannot read Sponge CallbackInfoReturnable result for "
+                        + handler.mixinFqn + "#" + handler.handlerName + ": " + e, e);
+            }
+        }
+    }
+
     /** Invokes a {@code @ModifyVariable} handler and returns its (boxed) replacement value. */
     public static Object modify(int id, Object value) {
         Handler handler = handler(id);

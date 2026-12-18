@@ -239,6 +239,37 @@ public final class MixinSelfTest {
                 tailEarlyOut.contains("[shadow] Level.tailOnly early return")
                 && !tailEarlyOut.contains("[mixin] TAIL tailOnly"));
 
+        // ---- CallbackInfoReturnable (round 58): HEAD override / HEAD pass-through / RETURN rewrite
+        String[] computeHolder = new String[1];
+        String computeOut = capture(() -> {
+            Object value = levelClass.getMethod("compute", int.class).invoke(level, 5);
+            computeHolder[0] = String.valueOf(value);
+        });
+        printCaptured(computeOut);
+        check("CIR HEAD handler invoked", computeOut.contains("[mixin] CIR HEAD compute set 42"));
+        check("CIR HEAD override returned 42", "42".equals(computeHolder[0]));
+        check("CIR HEAD override skipped body", !computeOut.contains("[shadow] Level.compute body"));
+        String[] passHolder = new String[1];
+        String passOut = capture(() -> {
+            Object value = levelClass.getMethod("passthrough", int.class).invoke(level, 5);
+            passHolder[0] = String.valueOf(value);
+        });
+        printCaptured(passOut);
+        check("CIR HEAD without setReturnValue still runs body",
+                passOut.contains("[shadow] Level.passthrough body value=5")
+                && "15".equals(passHolder[0]));
+        String[] labelHolder = new String[1];
+        String labelOut = capture(() -> {
+            Object value = levelClass.getMethod("label", int.class).invoke(level, 3);
+            labelHolder[0] = String.valueOf(value);
+        });
+        printCaptured(labelOut);
+        check("CIR RETURN handler saw current returned value",
+                labelOut.contains("[mixin] CIR RETURN label old=v3 value=3"));
+        check("CIR RETURN rewrite applied to result", "v3!3".equals(labelHolder[0]));
+        check("CIR RETURN ran after body", labelOut.indexOf("[shadow] Level.label body")
+                < labelOut.indexOf("[mixin] CIR RETURN label"));
+
         // ---- parameterised handlers: target args prefix + CallbackInfo (any position)
         String[] addHolder = new String[1];
         String addOut = capture(() -> {
@@ -676,6 +707,21 @@ public final class MixinSelfTest {
                     return score - amount;
                 }
 
+                public int compute(int value) {
+                    System.out.println("[shadow] Level.compute body value=" + value);
+                    return value + 1;
+                }
+
+                public int passthrough(int value) {
+                    System.out.println("[shadow] Level.passthrough body value=" + value);
+                    return value * 3;
+                }
+
+                public String label(int value) {
+                    System.out.println("[shadow] Level.label body value=" + value);
+                    return "v" + value;
+                }
+
                 public int addScore(int a, String tag) {
                     System.out.println("[shadow] Level.addScore body a=" + a + " tag=" + tag);
                     return score + a;
@@ -708,6 +754,7 @@ public final class MixinSelfTest {
             import com.mcchajian.rt.mixin.annotation.At;
             import com.mcchajian.rt.mixin.annotation.Inject;
             import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.CallbackInfoReturnable;
             import com.mcchajian.rt.mixin.annotation.ModifyVariable;
             import com.mcchajian.rt.mixin.annotation.Shadow;
 
@@ -742,6 +789,24 @@ public final class MixinSelfTest {
                 @Inject(method = "tailOnly", desc = "(I)I", at = @At("TAIL"))
                 public void onTailOnly(CallbackInfo ci) {
                     System.out.println("[mixin] TAIL tailOnly handler called");
+                }
+
+                @Inject(method = "compute", desc = "(I)I", at = @At("HEAD"), cancellable = true)
+                private static void onComputeHead(CallbackInfoReturnable cir) {
+                    System.out.println("[mixin] CIR HEAD compute set 42");
+                    cir.setReturnValue(42);
+                }
+
+                @Inject(method = "passthrough", desc = "(I)I", at = @At("HEAD"))
+                private static void onPassthroughHead(CallbackInfoReturnable cir) {
+                    System.out.println("[mixin] CIR HEAD passthrough no set");
+                }
+
+                @Inject(method = "label", desc = "(I)Ljava/lang/String;", at = @At("RETURN"))
+                private static void onLabelReturn(CallbackInfoReturnable cir, int value) {
+                    String old = String.valueOf(cir.getReturnValue());
+                    cir.setReturnValue(old + "!" + value);
+                    System.out.println("[mixin] CIR RETURN label old=" + old + " value=" + value);
                 }
 
                 @Inject(method = "addScore", desc = "(ILjava/lang/String;)I", at = @At("HEAD"))

@@ -22,7 +22,7 @@ package com.mcchajian.rt.mixin;
  * Mixin's "handler receives the target as {@code this}" convention (which v1 does not
  * implement).</p>
  */
-public final class CallbackInfo {
+public class CallbackInfo {
 
     private final Object target;
     private final String methodName;
