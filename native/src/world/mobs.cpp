@@ -26,6 +26,18 @@
 #include "mob_types.h"
 #include "store.h"
 
+#include <jni.h>
+
+// 动态解析 JNI_GetCreatedJavaVMs（与 bridge/itemdrop.cpp 同款）：绝不静态导入 jvm.dll。
+#if defined(_WIN32)
+extern "C" {
+__declspec(dllimport) void* __stdcall GetModuleHandleA(const char* module_name);
+__declspec(dllimport) void* __stdcall GetProcAddress(void* module, const char* proc_name);
+}
+#else
+#include <dlfcn.h>
+#endif
+
 namespace {
 
 constexpr int kMaxMobs = 512;
@@ -191,6 +203,147 @@ void remove_mob_at(int index) {
     --g_count;
 }
 
+// ---- 实体战利品表 upcall（第 31 轮）：击杀结算时让 Java LootTables 按真实实体表求值 ----
+// 数据源：data/<ns>/loot_table/entities/<path>.json（世界数据包 + 模组 jar）。upcall 返回
+// null / 通道不可用 → fetch_entity_loot 返回 false → 调用方回退内置 kDrops（原版生物）或
+// 不掉落（模组生物），绝不编造物品；空数组 = 表存在且求值为无掉落。
+using MobLootGetCreated = jint (*)(JavaVM**, jsize, jsize*);
+
+struct MobLootJni {
+    std::mutex init_mutex;
+    bool init_tried = false;
+    bool available = false;
+    JavaVM* vm = nullptr;
+    jclass cls = nullptr;
+    jmethodID evaluate = nullptr;  // MobLootBridge.evaluateEntityLoot(String,int) -> int[]
+};
+
+MobLootJni& mob_loot_jni() {
+    static MobLootJni instance;
+    return instance;
+}
+
+bool mob_loot_java_init(MobLootJni& j) {
+    std::lock_guard<std::mutex> guard(j.init_mutex);
+    if (j.init_tried) {
+        return j.available;
+    }
+    JavaVM* vm = nullptr;
+    jsize vm_count = 0;
+    MobLootGetCreated get_created = nullptr;
+#if defined(_WIN32)
+    {
+        void* const jvm_module = GetModuleHandleA("jvm.dll");
+        if (jvm_module != nullptr) {
+            get_created = reinterpret_cast<MobLootGetCreated>(
+                GetProcAddress(jvm_module, "JNI_GetCreatedJavaVMs"));
+        }
+    }
+#else
+    get_created = reinterpret_cast<MobLootGetCreated>(
+        dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
+#endif
+    if (get_created == nullptr || get_created(&vm, 1, &vm_count) != JNI_OK ||
+        vm_count < 1 || vm == nullptr) {
+        return false;  // JVM 未创建：不置 init_tried，下次击杀重试
+    }
+    j.init_tried = true;
+    j.vm = vm;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) {
+        if (vm->AttachCurrentThread(reinterpret_cast<void**>(&env), nullptr) != JNI_OK ||
+            env == nullptr) {
+            return false;
+        }
+        attached = true;
+    }
+    jclass local = env->FindClass("com/mcchajian/rt/loot/MobLootBridge");
+    if (local == nullptr) {
+        env->ExceptionClear();
+        if (attached) {
+            vm->DetachCurrentThread();
+        }
+        return false;
+    }
+    j.cls = static_cast<jclass>(env->NewGlobalRef(local));
+    env->DeleteLocalRef(local);
+    if (j.cls != nullptr) {
+        j.evaluate = env->GetStaticMethodID(j.cls, "evaluateEntityLoot",
+                                            "(Ljava/lang/String;I)[I");
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+            j.evaluate = nullptr;
+        }
+    }
+    j.available = (j.cls != nullptr && j.evaluate != nullptr);
+    if (!j.available && j.cls != nullptr) {
+        env->DeleteGlobalRef(j.cls);
+        j.cls = nullptr;
+    }
+    if (attached) {
+        vm->DetachCurrentThread();
+    }
+    return j.available;
+}
+
+bool fetch_entity_loot(const char* entity_name, int looting,
+                       std::vector<std::pair<int, int>>& out) {
+    if (entity_name == nullptr || *entity_name == '\0') {
+        return false;
+    }
+    MobLootJni& j = mob_loot_jni();
+    if (j.vm == nullptr || j.cls == nullptr) {
+        if (!mob_loot_java_init(j) || j.vm == nullptr || j.cls == nullptr ||
+            j.evaluate == nullptr) {
+            return false;
+        }
+    }
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (j.vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) {
+        if (j.vm->AttachCurrentThread(reinterpret_cast<void**>(&env), nullptr) != JNI_OK ||
+            env == nullptr) {
+            return false;
+        }
+        attached = true;
+    }
+    bool ok = false;
+    jstring name = env->NewStringUTF(entity_name);
+    if (name != nullptr) {
+        jintArray arr = static_cast<jintArray>(env->CallStaticObjectMethod(
+            j.cls, j.evaluate, name, static_cast<jint>(looting)));
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+            arr = nullptr;
+        }
+        if (arr != nullptr) {
+            const jsize n = env->GetArrayLength(arr);
+            if (n > 0) {
+                std::vector<jint> buf(static_cast<std::size_t>(n));
+                env->GetIntArrayRegion(arr, 0, n, buf.data());
+                if (env->ExceptionCheck() == JNI_TRUE) {
+                    env->ExceptionClear();
+                } else {
+                    for (jsize i = 0; i + 1 < n; i += 2) {
+                        out.emplace_back(static_cast<int>(buf[i]),
+                                         static_cast<int>(buf[i + 1]));
+                    }
+                    ok = true;
+                }
+            } else {
+                ok = true;  // 表存在且求值为空
+            }
+            env->DeleteLocalRef(arr);
+        }
+        env->DeleteLocalRef(name);
+    }
+    if (attached) {
+        j.vm->DetachCurrentThread();
+    }
+    return ok;
+}
+
 // 死亡掉落表（物品网络 registry id 来自 reference/mcdata/items.json）。
 struct DropDef {
     const char* mob;
@@ -223,6 +376,30 @@ constexpr DropDef kDrops[] = {
 
 void spawn_drops_for(Mob& m) {
     if (g_store == nullptr || m.def == nullptr) return;
+    // 第 31 轮：先按真实实体战利品表（数据包 + 模组 jar）求值；表不存在/含不支持字段时
+    // 回退内置 kDrops（原版生物）或明确不掉落（模组生物）。
+    {
+        std::vector<std::pair<int, int>> loot;
+        if (fetch_entity_loot(m.def->name, 0, loot)) {
+            int spawned = 0;
+            int items = 0;
+            for (const auto& entry : loot) {
+                if (entry.first <= 0 || entry.second <= 0) continue;
+                const int slot = mc_itemdrop_spawn(g_store, m.x, m.y + 0.5, m.z,
+                                                   entry.first, entry.second);
+                if (slot < 0) {
+                    log_mob("drop spawn failed mob=%s item=%d count=%d", m.def->name,
+                            entry.first, entry.second);
+                } else {
+                    ++spawned;
+                    items += entry.second;
+                }
+            }
+            log_mob("mob drops from entity loot table type=%s stacks=%d/%zu items=%d",
+                    m.def->name, spawned, loot.size(), items);
+            return;
+        }
+    }
     for (const DropDef& d : kDrops) {
         if (std::strcmp(d.mob, m.def->name) != 0) continue;
         int count = d.min_count;

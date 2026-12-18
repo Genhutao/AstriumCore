@@ -1209,6 +1209,7 @@ struct InventoryJni {
     jmethodID consume = nullptr;
     jmethodID network_item_id = nullptr;
     jmethodID network_item_id_of_state = nullptr;  // (I)I state → 网络 item id（掉落物实体用）
+    jmethodID evaluate_block_drop = nullptr;       // (I)[I 破块真实方块战利品表（第 31 轮）
     jmethodID item_count = nullptr;
     // P0/P1 drop：本地槽 DataComponentPatch 字节（(II)[B）。丢物品时随掉落物实体
     // 一起编码（0x61 Set Entity Data 的 ItemStack 组件段），自定义名/附魔不丢。
@@ -1671,6 +1672,7 @@ bool inventory_jni_ensure() {
         {"consumeHeldItem", "(II)I", &jni.consume},
         {"networkItemId", "(II)I", &jni.network_item_id},
         {"networkItemIdOfState", "(I)I", &jni.network_item_id_of_state},
+        {"evaluateBlockDrop", "(I)[I", &jni.evaluate_block_drop},
         {"itemCount", "(II)I", &jni.item_count},
         {"itemComponents", "(II)[B", &jni.item_components},
         {"placeHeldBlock", "(I)J", &jni.place_held_block},
@@ -2147,6 +2149,59 @@ int inventory_network_item_id_of_state(int block_state) {
     return static_cast<int>(inventory_call1(
         inventory_jni().network_item_id_of_state, block_state,
         "networkItemIdOfState", -1));
+}
+
+/**
+ * 生存破块真实方块战利品表（第 31 轮）：state → Java LootTables 求值 → 交替 {itemId,count}。
+ * 返回对数（>=0；0 = 表真实求值为无掉落）；-1 = 无方块 id / 无表 / 表含不支持字段 / 通道不可用
+ * → 调用方回退旧的"方块自身物品"掉落路径（不静默丢掉落）。
+ */
+int inventory_block_drop_stacks(int block_state, int* out_ids, int* out_counts,
+                                int max_pairs) {
+    InventoryJni& jni = inventory_jni();
+    if (max_pairs <= 0 || out_ids == nullptr || out_counts == nullptr) {
+        return -1;
+    }
+    if (!inventory_jni_ensure() || jni.evaluate_block_drop == nullptr) {
+        return -1;
+    }
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) {
+        return -1;
+    }
+    jintArray arr = static_cast<jintArray>(env->CallStaticObjectMethod(
+        jni.cls, jni.evaluate_block_drop, static_cast<jint>(block_state)));
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        inventory_jni_note_exception(env, "evaluateBlockDrop");
+        env->ExceptionClear();
+        inventory_detach(jni, attached);
+        return -1;
+    }
+    int pairs = -1;
+    if (arr != nullptr) {
+        const jsize n = env->GetArrayLength(arr);
+        if (n >= 0 && (n % 2) == 0) {
+            std::vector<jint> buf(static_cast<std::size_t>(n > 0 ? n : 1));
+            if (n > 0) {
+                env->GetIntArrayRegion(arr, 0, n, buf.data());
+            }
+            if (env->ExceptionCheck() == JNI_TRUE) {
+                inventory_jni_note_exception(env, "evaluateBlockDrop.region");
+                env->ExceptionClear();
+            } else {
+                pairs = 0;
+                for (jsize i = 0; i + 1 < n && pairs < max_pairs; i += 2) {
+                    out_ids[pairs] = static_cast<int>(buf[i]);
+                    out_counts[pairs] = static_cast<int>(buf[i + 1]);
+                    ++pairs;
+                }
+            }
+        }
+        env->DeleteLocalRef(arr);
+    }
+    inventory_detach(jni, attached);
+    return pairs;
 }
 
 /**
@@ -8417,8 +8472,37 @@ std::size_t sweep_block_rollback_watches() {
                     continue;
                 }
                 const int drop_state = static_cast<int>(entry.restore_state);
-                const int item_id = inventory_network_item_id_of_state(drop_state);
                 const std::string drop_name = inventory_material_name(drop_state);
+                // 第 31 轮：先走真实方块战利品表（数据包 + 模组 jar；/setblock destroy 同源）。
+                // pairs==0 = 表真实求值为无掉落；pairs<0 = 无表/含不支持字段 → 回退旧路径。
+                int tbl_ids[32];
+                int tbl_counts[32];
+                const int tbl_pairs =
+                    inventory_block_drop_stacks(drop_state, tbl_ids, tbl_counts, 32);
+                if (tbl_pairs == 0) {
+                    log_net_hot("play Block Break drop: pos=(%d,%d,%d) state=%u (%s) -> "
+                            "block loot table evaluated to NO drops (explicit)",
+                            entry.x, entry.y, entry.z, entry.restore_state,
+                            drop_name.empty() ? "?" : drop_name.c_str());
+                } else if (tbl_pairs > 0) {
+                    int queued = 0;
+                    int total = 0;
+                    for (int pi = 0; pi < tbl_pairs; ++pi) {
+                        if (tbl_ids[pi] <= 0 || tbl_counts[pi] <= 0) {
+                            continue;
+                        }
+                        queue_itemdrop_spawn(entry.x, entry.y, entry.z, tbl_ids[pi],
+                                             tbl_counts[pi]);
+                        ++queued;
+                        total += tbl_counts[pi];
+                    }
+                    log_net_hot("play Block Break drop CONFIRMED from block loot table: "
+                            "pos=(%d,%d,%d) state=%u (%s) -> %d stack(s) / %d item(s) queued "
+                            "(itemdrop sidecar; tick 线程统一生成 + Add Entity 广播)",
+                            entry.x, entry.y, entry.z, entry.restore_state,
+                            drop_name.empty() ? "?" : drop_name.c_str(), queued, total);
+                } else {
+                const int item_id = inventory_network_item_id_of_state(drop_state);
                 if (item_id > 0) {
                     queue_itemdrop_spawn(entry.x, entry.y, entry.z, item_id,
                                          entry.drop_amount);
@@ -8437,6 +8521,7 @@ std::size_t sweep_block_rollback_watches() {
                             "spawned (不伪造掉落物)",
                             entry.x, entry.y, entry.z, entry.restore_state,
                             drop_name.empty() ? "?" : drop_name.c_str(), item_id);
+                }
                 }
                 // task-193：容器内容物（hopper/dispenser/brewing 等）在破坏确认后同样
                 // 生成掉落物实体；已取消（A-7 回滚）走不到这里 → 不会复制内容物。

@@ -1595,6 +1595,54 @@ public final class InventoryBridge {
         return packed;
     }
 
+    /**
+     * 生存手持破块的真实战利品表求值（第 31 轮）：按被破坏方块的旧 state 解析方块 id
+     * （运行时模组方块 / 原版 Material），查 {@code data/<ns>/loot_table/blocks/<path>.json}
+     * （世界数据包 + 模组 jar）。
+     *
+     * @param blockState 被破坏方块的 state
+     * @return 交替的 {@code {itemId, count, ...}}（网络 item id：模组物品为运行时 id）；空数组 =
+     *         表求值为无掉落；{@code null} = 无方块 id / 无表 / 表含不支持条件函数 / 注册表未挂载
+     *         → 调用方回退到旧的"方块自身物品"掉落路径（不静默丢掉落）。
+     */
+    public static int[] evaluateBlockDrop(final int blockState) {
+        try {
+            if (!BlockRegistry.hasTable()) {
+                return null;
+            }
+            final String blockId = com.mcchajian.rt.command.builtin.BlockStates
+                    .blockIdOfState(blockState);
+            if (blockId == null || blockId.isEmpty()) {
+                return null;
+            }
+            final java.util.List<ItemStack> loot = com.mcchajian.rt.command.LootTables
+                    .evaluateBlock(blockId);
+            if (loot == null) {
+                return null;
+            }
+            final int[] out = new int[loot.size() * 2];
+            int n = 0;
+            for (final ItemStack stack : loot) {
+                if (stack == null || stack.isEmpty() || stack.getAmount() <= 0) {
+                    continue;
+                }
+                final int itemId = stack.isModItem()
+                        ? stack.getModItemRuntimeId()
+                        : ItemRegistryIds.idOf(stack.getType());
+                if (itemId <= 0) {
+                    continue;
+                }
+                out[n++] = itemId;
+                out[n++] = stack.getAmount();
+            }
+            return java.util.Arrays.copyOf(out, n);
+        } catch (final RuntimeException | LinkageError ex) {
+            System.out.println("[loot] hand-break block table fallback for state=" + blockState
+                    + ": " + ex.getMessage());
+            return null;
+        }
+    }
+
     /** state → 方块名（掉落日志用）；注册表未挂载/越界返回 {@code ""}。 */
     public static String materialNameOfState(final int blockState) {
         final String modBlockId = com.mcchajian.rt.mixin.RealShadowRuntime

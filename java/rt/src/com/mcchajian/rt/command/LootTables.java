@@ -52,6 +52,22 @@ public final class LootTables {
     private static final int MAX_DEPTH = 8;
     private static final int MAX_ITEMS = 512;
 
+    /** 实体战利品求值上下文（击杀掉落路径）：非 null 表示正在求值实体表。 */
+    private static final class EntityContext {
+        final String entityType;
+        final boolean killedByPlayer;
+        final int looting;
+
+        EntityContext(final String entityType, final boolean killedByPlayer, final int looting) {
+            this.entityType = entityType;
+            this.killedByPlayer = killedByPlayer;
+            this.looting = looting;
+        }
+    }
+
+    private static final ThreadLocal<EntityContext> ENTITY_CONTEXT =
+            new ThreadLocal<EntityContext>();
+
     private LootTables() {
     }
 
@@ -316,7 +332,7 @@ public final class LootTables {
                     throw new IllegalArgumentException("Loot table " + tableId
                             + ": minecraft:item entry has no name");
                 }
-                emitItemEntry(entry, resolveItem(name, tableId), tableId, out);
+                emitItemEntry(entry, resolveItem(name, tableId), tableId, rng, out);
                 return;
             }
             case "minecraft:block": {
@@ -331,7 +347,7 @@ public final class LootTables {
                 if (base == null) {
                     return;
                 }
-                emitItemEntry(entry, base, tableId, out);
+                emitItemEntry(entry, base, tableId, rng, out);
                 return;
             }
             case "minecraft:empty":
@@ -401,7 +417,8 @@ public final class LootTables {
      * 方块实体上下文下为 no-op），再按最大堆叠拆栈。其它函数仍明确报错。
      */
     private static void emitItemEntry(final JsonObject entry, final ItemStack base,
-                                      final String tableId, final List<ItemStack> out) {
+                                      final String tableId, final java.util.Random rng,
+                                      final List<ItemStack> out) {
         int count = 1;
         final JsonArray functions = array(entry, "functions", tableId);
         if (functions != null) {
@@ -411,6 +428,10 @@ public final class LootTables {
                             + ": function is not an object");
                 }
                 final JsonObject fn = fnEl.getAsJsonObject();
+                // 函数自带 conditions（如 furnace_smelt 的"着火/抢夺熔炼"条件）不满足 → 跳过该函数。
+                if (!conditionsPass(fn, tableId, rng)) {
+                    continue;
+                }
                 String fnName = string(fn, "function", tableId);
                 if (fnName == null) {
                     fnName = string(fn, "name", tableId);
@@ -428,6 +449,19 @@ public final class LootTables {
                     if (count > limit) {
                         count = limit;
                     }
+                } else if ("minecraft:enchanted_count_increase".equals(fnName)) {
+                    // 抢夺附魔加成：无抢夺上下文（looting=0）不加；有抢夺时按 count 区间随机
+                    // 追加 0..max（近似 vanilla，仅影响 looting>0 的路径）。
+                    final EntityContext ctx = ENTITY_CONTEXT.get();
+                    if (ctx != null && ctx.looting > 0) {
+                        final int extraMax = numberProvider(fn.get("count"), 1, tableId,
+                                "enchanted_count_increase.count");
+                        if (extraMax > 0) {
+                            count += rng.nextInt(extraMax + 1);
+                        }
+                    }
+                } else if ("minecraft:set_custom_data".equals(fnName)) {
+                    // 自定义数据组件（如鱼的变种标签）不随掉落物携带：保留物品本体（见审计边界）。
                 } else if ("minecraft:explosion_decay".equals(fnName)
                         || "minecraft:apply_bonus".equals(fnName)
                         || "minecraft:copy_name".equals(fnName)
@@ -453,6 +487,60 @@ public final class LootTables {
             out.add(stack);
             remaining -= part;
         }
+    }
+
+    /**
+     * 实体击杀掉落：按真实实体战利品表 {@code data/<ns>/loot_table/entities/<path>.json}
+     * （世界数据包 + 模组 jar；兼容旧 {@code entity/}）求值。
+     *
+     * @param rawType         实体类型 id（如 {@code graveyard:ghoul}；也接受 {@code zombie}）
+     * @param killedByPlayer  是否玩家击杀（{@code minecraft:killed_by_player} 条件）
+     * @param looting         抢夺等级（{@code random_chance_with_enchanted_bonus} /
+     *                        {@code enchanted_count_increase}；0 = 无抢夺附魔）
+     * @return 掉落物品栈；表不存在返回 {@code null}（调用方回退原生掉落表）；表存在但含
+     *         不支持条件/函数时抛 {@link IllegalArgumentException}
+     */
+    public static List<ItemStack> evaluateEntity(final String rawType,
+                                                 final boolean killedByPlayer,
+                                                 final int looting) {
+        final String type = CommandFunctions.normalizeId(rawType);
+        if (type == null) {
+            return null;
+        }
+        final String table = entityTableId(type);
+        if (table == null) {
+            return null;
+        }
+        final List<ItemStack> out = new ArrayList<ItemStack>();
+        final EntityContext prev = ENTITY_CONTEXT.get();
+        ENTITY_CONTEXT.set(new EntityContext(type, killedByPlayer, Math.max(0, looting)));
+        try {
+            evaluateTable(table, ThreadLocalRandom.current(), out, new HashSet<String>(), 0);
+        } finally {
+            if (prev == null) {
+                ENTITY_CONTEXT.remove();
+            } else {
+                ENTITY_CONTEXT.set(prev);
+            }
+        }
+        return out;
+    }
+
+    /** 实体类型 → 表 id（entities/ 优先，兼容 entity/）；表不存在返回 null。 */
+    private static String entityTableId(final String entityType) {
+        final int colon = entityType.indexOf(':');
+        if (colon <= 0) {
+            return null;
+        }
+        final String ns = entityType.substring(0, colon);
+        final String path = entityType.substring(colon + 1);
+        for (final String dir : new String[] {"entities", "entity"}) {
+            final String id = ns + ":" + dir + "/" + path;
+            if (exists(id)) {
+                return id;
+            }
+        }
+        return null;
     }
 
     /**
@@ -567,6 +655,76 @@ public final class LootTables {
         if ("minecraft:survives_explosion".equals(type)) {
             return true;
         }
+        if ("minecraft:killed_by_player".equals(type)) {
+            final EntityContext ctx = ENTITY_CONTEXT.get();
+            return ctx != null && ctx.killedByPlayer;
+        }
+        if ("minecraft:random_chance_with_enchanted_bonus".equals(type)) {
+            final EntityContext ctx = ENTITY_CONTEXT.get();
+            final int looting = ctx == null ? 0 : ctx.looting;
+            final double chance;
+            if (looting <= 0) {
+                final JsonElement un = cond.get("unenchanted_chance");
+                if (un == null || un.isJsonNull()) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": random_chance_with_enchanted_bonus has no unenchanted_chance");
+                }
+                chance = number(un, tableId, "unenchanted_chance");
+            } else {
+                final JsonElement en = cond.get("enchanted_chance");
+                if (en == null || en.isJsonNull()) {
+                    throw new IllegalArgumentException("Loot table " + tableId
+                            + ": random_chance_with_enchanted_bonus has no enchanted_chance");
+                }
+                chance = enchantedChance(en, looting, tableId);
+            }
+            return rng.nextDouble() < chance;
+        }
+        if ("minecraft:entity_properties".equals(type)) {
+            final EntityContext ctx = ENTITY_CONTEXT.get();
+            if (ctx == null) {
+                return false;
+            }
+            final JsonElement pred = cond.get("predicate");
+            if (pred == null || pred.isJsonNull()) {
+                return false;
+            }
+            if (!pred.isJsonObject()) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": entity_properties predicate is not an object");
+            }
+            final JsonObject po = pred.getAsJsonObject();
+            if (po.size() == 0) {
+                return true;
+            }
+            if (po.size() == 1 && po.has("type")) {
+                final JsonElement t = po.get("type");
+                if (t.isJsonPrimitive() && t.getAsJsonPrimitive().isString()) {
+                    return ctx.entityType.equals(CommandFunctions.normalizeId(t.getAsString()));
+                }
+                if (t.isJsonArray()) {
+                    for (final JsonElement el : t.getAsJsonArray()) {
+                        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()
+                                && ctx.entityType.equals(
+                                        CommandFunctions.normalizeId(el.getAsString()))) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            // 无火焰/装备/攻击者/组件/type_specific 上下文：带其它谓词一律不匹配
+            //（如 is_on_fire / direct_attacker equipment / type_specific trophy）。
+            return false;
+        }
+        if ("artifacts:config_value".equals(type)) {
+            final String key = string(cond, "value", tableId);
+            if (key == null) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": artifacts:config_value condition has no value");
+            }
+            return artifactConfigValue(key);
+        }
         if ("minecraft:match_tool".equals(type)) {
             final JsonElement pred = cond.get("predicate");
             if (pred == null || pred.isJsonNull() || !pred.isJsonObject()) {
@@ -606,6 +764,87 @@ public final class LootTables {
         }
         throw new IllegalArgumentException("Loot table " + tableId
                 + ": condition type " + type + " is not supported");
+    }
+
+    /** 附魔加成概率：数字 或 {type:"linear", base, per_level_above_first}（等级 1 = base）。 */
+    private static double enchantedChance(final JsonElement el, final int looting,
+                                          final String tableId) {
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
+            return el.getAsDouble();
+        }
+        if (!el.isJsonObject()) {
+            throw new IllegalArgumentException("Loot table " + tableId
+                    + ": enchanted_chance must be a number or linear provider");
+        }
+        final JsonObject obj = el.getAsJsonObject();
+        final String type = string(obj, "type", tableId);
+        if (type == null || "minecraft:linear".equals(type) || "linear".equals(type)) {
+            final JsonElement baseEl = obj.get("base");
+            if (baseEl == null) {
+                throw new IllegalArgumentException("Loot table " + tableId
+                        + ": linear enchanted_chance needs base");
+            }
+            double value = number(baseEl, tableId, "enchanted_chance.base");
+            final JsonElement perEl = obj.get("per_level_above_first");
+            if (perEl != null && !perEl.isJsonNull()) {
+                value += number(perEl, tableId, "enchanted_chance.per_level_above_first")
+                        * Math.max(0, looting - 1);
+            }
+            return value;
+        }
+        throw new IllegalArgumentException("Loot table " + tableId
+                + ": enchanted_chance type " + type + " is not supported");
+    }
+
+    /** artifacts 配置表缓存（config/artifacts/items.toml：section.key -> bool）。 */
+    private static volatile java.util.Map<String, Boolean> artifactConfigCache;
+
+    /**
+     * artifacts 模组配置条件（{@code artifacts:config_value}）：读取服务端工作目录下
+     * {@code config/artifacts/items.toml}（{@code [item]} + {@code generateAsLoot = true}）。
+     * 文件或键缺失时按模组生成默认值 true 处理（实测生成的 items.toml 47/47 项均为 true）。
+     */
+    private static boolean artifactConfigValue(final String dotted) {
+        java.util.Map<String, Boolean> cfg = artifactConfigCache;
+        if (cfg == null) {
+            cfg = loadArtifactConfig();
+            artifactConfigCache = cfg;
+        }
+        final Boolean value = cfg.get(dotted.toLowerCase(Locale.ROOT));
+        return value == null || value.booleanValue();
+    }
+
+    private static java.util.Map<String, Boolean> loadArtifactConfig() {
+        final java.util.Map<String, Boolean> out = new java.util.HashMap<String, Boolean>();
+        final Path file = java.nio.file.Paths.get("config", "artifacts", "items.toml");
+        if (!Files.isRegularFile(file)) {
+            return out;
+        }
+        String section = "";
+        try {
+            for (final String raw : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                final String line = raw.trim();
+                if (line.isEmpty() || line.startsWith("#")) {
+                    continue;
+                }
+                if (line.startsWith("[") && line.endsWith("]")) {
+                    section = line.substring(1, line.length() - 1).trim()
+                            .toLowerCase(Locale.ROOT);
+                    continue;
+                }
+                final int eq = line.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                final String key = line.substring(0, eq).trim().toLowerCase(Locale.ROOT);
+                final String val = line.substring(eq + 1).trim().toLowerCase(Locale.ROOT);
+                final String full = section.isEmpty() ? key : section + "." + key;
+                out.put(full, "true".equals(val));
+            }
+        } catch (final IOException ignored) {
+            // 读失败：按默认值
+        }
+        return out;
     }
 
     private static JsonArray array(final JsonObject obj, final String key, final String tableId) {

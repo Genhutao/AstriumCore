@@ -1357,6 +1357,49 @@ public final class CommandExecutionSelfTest {
             writeText(pack.resolve("data/r19test/loot_table/baditem.json"),
                     "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\","
                             + "\"name\":\"minecraft:not_an_item\"}]}]}\n");
+            // Entity loot table (round 31): killed_by_player / random_chance_with_enchanted_bonus
+            // / entity_properties(type) / entity_properties(flags -> no context) conditions.
+            writeText(pack.resolve("data/r19test/loot_table/entities/lootmob.json"),
+                    "{\"type\":\"minecraft:entity\",\"pools\":["
+                            + "{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\","
+                            + "\"name\":\"minecraft:rotten_flesh\",\"functions\":["
+                            + "{\"function\":\"minecraft:set_count\",\"count\":{"
+                            + "\"type\":\"minecraft:uniform\",\"min\":1,\"max\":1}},"
+                            + "{\"function\":\"minecraft:enchanted_count_increase\","
+                            + "\"count\":{\"type\":\"minecraft:uniform\",\"min\":0,"
+                            + "\"max\":1},\"enchantment\":\"minecraft:looting\"}]}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:killed_by_player\"},{\"condition\":"
+                            + "\"minecraft:random_chance_with_enchanted_bonus\","
+                            + "\"unenchanted_chance\":1.0,\"enchanted_chance\":{"
+                            + "\"type\":\"minecraft:linear\",\"base\":1.0,"
+                            + "\"per_level_above_first\":0.0},\"enchantment\":"
+                            + "\"minecraft:looting\"}],\"entries\":[{\"type\":"
+                            + "\"minecraft:item\",\"name\":\"minecraft:bone\"}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:random_chance_with_enchanted_bonus\","
+                            + "\"unenchanted_chance\":0.0,\"enchanted_chance\":{"
+                            + "\"type\":\"minecraft:linear\",\"base\":1.0,"
+                            + "\"per_level_above_first\":0.0},\"enchantment\":"
+                            + "\"minecraft:looting\"}],\"entries\":[{\"type\":"
+                            + "\"minecraft:item\",\"name\":\"minecraft:arrow\"}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:entity_properties\",\"entity\":\"this\","
+                            + "\"predicate\":{\"type\":\"r19test:lootmob\"}}],"
+                            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":"
+                            + "\"minecraft:emerald\"}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:entity_properties\",\"entity\":\"this\","
+                            + "\"predicate\":{\"flags\":{\"is_on_fire\":true}}}],"
+                            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":"
+                            + "\"minecraft:coal\"}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:random_chance_with_enchanted_bonus\","
+                            + "\"unenchanted_chance\":0.0,\"enchanted_chance\":{"
+                            + "\"type\":\"minecraft:linear\",\"base\":0.0,"
+                            + "\"per_level_above_first\":0.0},\"enchantment\":"
+                            + "\"minecraft:looting\"}],\"entries\":[{\"type\":"
+                            + "\"minecraft:item\",\"name\":\"minecraft:diamond\"}]}]}\n");
 
             // /function：真实读取数据包并逐行分发；命令计数含嵌套子树。
             clear(allowed);
@@ -1557,6 +1600,55 @@ public final class CommandExecutionSelfTest {
                     LootTables.evaluate("r19test:zerochance");
             check("loot.evaluate random_chance=0 yields nothing", lootD.isEmpty(),
                     "n=" + lootD.size());
+            // Entity loot table (round 31).
+            check("loot.entity unknown type -> null", LootTables.evaluateEntity(
+                    "r19test:nope", true, 0) == null
+                    && LootTables.evaluateEntity("minecraft:zombie", true, 0) == null,
+                    "missing tables return null");
+            final java.util.List<org.bukkit.inventory.ItemStack> entKill =
+                    LootTables.evaluateEntity("r19test:lootmob", true, 0);
+            final java.util.Set<org.bukkit.Material> entKillTypes =
+                    new java.util.HashSet<org.bukkit.Material>();
+            for (final org.bukkit.inventory.ItemStack s : entKill) {
+                entKillTypes.add(s.getType());
+            }
+            check("loot.entity killed_by_player + type match + unchanted chance",
+                    entKill != null && entKillTypes.contains(org.bukkit.Material.ROTTEN_FLESH)
+                            && entKillTypes.contains(org.bukkit.Material.BONE)
+                            && entKillTypes.contains(org.bukkit.Material.EMERALD)
+                            && !entKillTypes.contains(org.bukkit.Material.ARROW)
+                            && !entKillTypes.contains(org.bukkit.Material.COAL)
+                            && !entKillTypes.contains(org.bukkit.Material.DIAMOND),
+                    "types=" + entKillTypes);
+            final java.util.List<org.bukkit.inventory.ItemStack> entPassive =
+                    LootTables.evaluateEntity("r19test:lootmob", false, 0);
+            final java.util.Set<org.bukkit.Material> entPassiveTypes =
+                    new java.util.HashSet<org.bukkit.Material>();
+            for (final org.bukkit.inventory.ItemStack s : entPassive) {
+                entPassiveTypes.add(s.getType());
+            }
+            check("loot.entity killed_by_player=false skips bone pool",
+                    entPassiveTypes.contains(org.bukkit.Material.ROTTEN_FLESH)
+                            && entPassiveTypes.contains(org.bukkit.Material.EMERALD)
+                            && !entPassiveTypes.contains(org.bukkit.Material.BONE)
+                            && !entPassiveTypes.contains(org.bukkit.Material.ARROW),
+                    "types=" + entPassiveTypes);
+            final java.util.List<org.bukkit.inventory.ItemStack> entLoot =
+                    LootTables.evaluateEntity("r19test:lootmob", true, 1);
+            final java.util.Set<org.bukkit.Material> entLootTypes =
+                    new java.util.HashSet<org.bukkit.Material>();
+            int fleshAmount = 0;
+            for (final org.bukkit.inventory.ItemStack s : entLoot) {
+                entLootTypes.add(s.getType());
+                if (s.getType() == org.bukkit.Material.ROTTEN_FLESH) {
+                    fleshAmount = s.getAmount();
+                }
+            }
+            check("loot.entity looting=1 enables enchanted_chance arrow + count increase",
+                    entLootTypes.contains(org.bukkit.Material.ARROW)
+                            && entLootTypes.contains(org.bukkit.Material.BONE)
+                            && fleshAmount >= 1 && fleshAmount <= 2,
+                    "types=" + entLootTypes + " flesh=" + fleshAmount);
             try {
                 LootTables.evaluate("r19test:badfun");
                 check("loot.unsupported function explicit", false, "no error thrown");

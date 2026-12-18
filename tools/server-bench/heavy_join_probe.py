@@ -1027,6 +1027,36 @@ def parse_add_entity(body: bytes):
         return None
 
 
+def decode_remove_entities(body: bytes):
+    """Remove Entities (0x4B): VarInt count + VarInt entity ids."""
+    try:
+        n, off = fp.read_vi(body, 0)
+        ids = []
+        for _ in range(n):
+            v, off = fp.read_vi(body, off)
+            ids.append(v)
+        return ids
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def parse_item_entity_data(body: bytes):
+    """Set Entity Data (0x61) item entry: entity id, index(8), serializer(7), count, item id.
+
+    Returns None for any other metadata entry (e.g. player health index 9 / float)."""
+    try:
+        eid, off = fp.read_vi(body, 0)
+        idx, off = fp.read_vi(body, off)
+        ser, off = fp.read_vi(body, off)
+        if idx != 8 or ser != 7:
+            return None
+        count, off = fp.read_vi(body, off)
+        item_id, off = fp.read_vi(body, off)
+        return {'id': eid, 'count': count, 'item_id': item_id}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # ---- mod item runtime ids (protocol 774 slots) -------------------------------------
 # Vanilla item registry ids are 1..1504; mod items get runtime ids starting at 1505
 # (Java ModItemRegistry, deterministic sorted order of the mod item ids).
@@ -3773,6 +3803,225 @@ def run_slug(slug: str, args) -> dict:
         check('server.loot_mod_block_tables',
               all(mod_block_table['checks'].values()) if mod_block_table.get('checks') else True,
               mod_block_table)
+
+        # 4b-sexies-quater. Survival hand-break -> real block loot table (round 31):
+        # big-globe:budding_quartz's table drops bigglobe:rough_quartz; breaking it by hand
+        # in survival must spawn that drop and the pickup must yield rough_quartz, not the
+        # block's own item (the old native path dropped state -> same-name item).
+        hb = {'applicable': slug == 'big-globe'}
+        if hb['applicable']:
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+            time.sleep(0.3)
+            st_rq = len(bot.packets)
+            r_give_rq = run_cmd(bot, '/give HeavyProbe bigglobe:rough_quartz 1', 'Gave 1',
+                                timeout=5.0)
+            time.sleep(0.35)
+            rq_wire = [w for w in decode_inventory_sync(bot.packets[st_rq:])
+                       if w['item_id'] > 0 and w['count'] >= 1]
+            rq_id = rq_wire[0]['item_id'] if rq_wire else None
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+            time.sleep(0.35)
+            r_gm2 = run_cmd(bot, '/gamemode survival', 'Set HeavyProbe')
+            time.sleep(0.35)
+            st_g = len(bot.packets)
+            r_give_bq = run_cmd(bot, '/give HeavyProbe bigglobe:budding_quartz 2', 'Gave 2',
+                                timeout=5.0)
+            time.sleep(0.35)
+            give_wire = decode_inventory_sync(bot.packets[st_g:])
+            bq_hits = [w for w in give_wire if w['item_id'] > 0]
+            bq_id = bq_hits[0]['item_id'] if bq_hits else None
+            slot = None
+            if bq_hits:
+                w0 = bq_hits[0]
+                slot = (w0['slot'] - 36) if w0['pid'] == 0x14 else w0['slot']
+            hb.update({'rough_quartz_id': rq_id, 'budding_quartz_id': bq_id,
+                       'rq_give_reply': r_give_rq['reply'][:140],
+                       'give_reply': r_give_bq['reply'][:180],
+                       'hotbar_slot': slot, 'gamemode': r_gm2['reply'][:140]})
+            placed = {}
+            consumed = []
+            if slot is not None and 0 <= slot <= 8:
+                bot.send(0x34, struct.pack('>h', slot))
+                time.sleep(0.2)
+                st_p = len(bot.packets)
+                bot.use_item_on(1, -60, 1, 1, 201)
+                deadline = time.monotonic() + 2.5
+                seen = st_p
+                while time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    newp = bot.packets[seen:]
+                    for upd in decode_block_updates(newp):
+                        if upd['pos'] == [1, -59, 1]:
+                            placed = {'x': 1, 'y': -59, 'z': 1, 'state': upd['state']}
+                    for pkt in newp:
+                        if pkt[0] in (0x14, 0x12, 0x6A):
+                            consumed += decode_inventory_sync([pkt])
+                    seen = len(bot.packets)
+                    if placed and consumed:
+                        break
+            obs = run_cmd(bot, '/execute if block 1 -59 1 bigglobe:budding_quartz'
+                          ' run say r38-placed-bq', 'r38-placed-bq', timeout=5.0)
+            hb['placed'] = placed
+            hb['observe_placed'] = obs['reply'][:180]
+            st_d = len(bot.packets)
+            bot.player_action(0, 1, -59, 1, 1, 202)
+            time.sleep(0.15)
+            bot.player_action(2, 1, -59, 1, 1, 203)
+            time.sleep(2.0)
+            drops = []
+            syncs = []
+            for pkt in bot.packets[st_d:]:
+                if pkt[0] == 0x01:
+                    ae = parse_add_entity(pkt[1])
+                    if (ae and ae['type'] == 71 and abs(ae['x'] - 1.5) <= 3.0
+                            and abs(ae['z'] - 1.5) <= 3.0):
+                        drops.append(ae)
+                if pkt[0] in (0x14, 0x12, 0x6A):
+                    syncs += decode_inventory_sync([pkt])
+            broken_obs = run_cmd(bot, '/execute if block 1 -59 1 minecraft:air'
+                                 ' run say r38-broken-air', 'r38-broken-air', timeout=5.0)
+            bq_after = [w for w in syncs if w['item_id'] == bq_id and w['count'] > 0]
+            rq_after = [w for w in syncs if w['item_id'] == rq_id and w['count'] > 0]
+            hb.update({'drops': drops[:5], 'sync_bq': bq_after[:5], 'sync_rq': rq_after[:5],
+                       'broken_observe': broken_obs['reply'][:140]})
+            hb['checks'] = {
+                'rough_quartz_id': rq_id is not None,
+                'budding_quartz_id': bq_id is not None,
+                'give': 'Gave 2' in r_give_bq['reply'],
+                'placed': bool(placed) and 'r38-placed-bq' in obs['reply'],
+                'broken_air': 'r38-broken-air' in broken_obs['reply'],
+                'drop_item_entity': bool(drops),
+                'picked_rough_quartz': bool(rq_after),
+                'not_own_item_regained': not any(w['count'] >= 2 for w in bq_after),
+            }
+        else:
+            hb['checks'] = {'na': True}
+        result['evidence']['server_hand_break_block_loot'] = hb
+        check('server.hand_break_block_loot', all(hb['checks'].values()), hb)
+
+        # 4b-sexies-quinquies. Mob kill -> real entity loot table (round 31): the player
+        # kills mod entities with a diamond sword (creative; 7 dmg -> 3 hits); the dropped
+        # item entities' Set Entity Data(0x61) item entries and the /mod-content runtime
+        # item ids prove which items the entity loot table produced:
+        #  * the-graveyard-fabric: 3x graveyard:ghoul -> data/graveyard/loot_table/entities/
+        #    ghoul.json pool 1: minecraft:rotten_flesh (1-2) or graveyard:corruption (0-1);
+        #    pool 2 (killed_by_player + 2.5% chance) bone.
+        #  * artifacts: artifacts:mimic -> artifacts:entities/mimic -> artifacts:artifact
+        #    (nested) -> artifacts:items/<item> gated by artifacts:config_value
+        #    (config/artifacts/items.toml generateAsLoot = true) -> one of the 49 artifact
+        #    runtime item ids reported by /mod-content.
+        kk = {'applicable': slug in ('the-graveyard-fabric', 'artifacts')}
+        if kk['applicable']:
+            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+            time.sleep(0.3)
+            rotten_id = fp.item_id('ROTTEN_FLESH')
+            bone_id = fp.item_id('BONE')
+            sword_id = fp.item_id('DIAMOND_SWORD')
+            corruption_id = None
+            if slug == 'the-graveyard-fabric':
+                st_c = len(bot.packets)
+                r_gc = run_cmd(bot, '/give HeavyProbe graveyard:corruption 1', 'Gave 1',
+                               timeout=5.0)
+                time.sleep(0.35)
+                cw = [w for w in decode_inventory_sync(bot.packets[st_c:])
+                      if w['item_id'] > 0]
+                corruption_id = cw[0]['item_id'] if cw else None
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.35)
+                mob_type = 'graveyard:ghoul'
+                spawns = ((1.5, 0.5), (-0.5, 0.5), (0.5, 1.5))
+                allowed = {x for x in (rotten_id, corruption_id, bone_id) if x}
+                kk.update({'corruption_id': corruption_id, 'rotten_flesh_id': rotten_id,
+                           'bone_id': bone_id, 'corruption_give_reply': r_gc['reply'][:140]})
+            else:
+                # artifacts owns every runtime mod item in this pack: 49 items allocated
+                # contiguously from MOD_ITEM_ID_FLOOR (verified in /mod-content: item (49),
+                # sampled runtime ids 1505..1550). The mimic table drops one of them.
+                art_count = 0
+                mmc = re.search(r'item \((\d+)\)', str(mod_content.get('reply', '')))
+                if mmc:
+                    art_count = int(mmc.group(1))
+                mob_type = 'artifacts:mimic'
+                spawns = ((1.5, 0.5),)
+                allowed = set(range(MOD_ITEM_ID_FLOOR, MOD_ITEM_ID_FLOOR + art_count)) \
+                    if art_count else set()
+                kk.update({'artifact_item_count': art_count,
+                           'allowed_range': [MOD_ITEM_ID_FLOOR,
+                                             MOD_ITEM_ID_FLOOR + art_count - 1]
+                           if art_count else []})
+            bot.send(0x34, struct.pack('>h', 0))
+            time.sleep(0.15)
+            bot.creative_slot(36, 1, 936)  # diamond sword in hotbar 0
+            time.sleep(0.55)
+            mobs = []
+            for gx, gz in spawns:
+                st_s = len(bot.packets)
+                r_s = run_cmd(bot, '/summon %s %.1f -59 %.1f' % (mob_type, gx, gz),
+                              'Summoned new', timeout=6.0)
+                mm = re.search(r'network entity id (\d+)', r_s['reply'])
+                nid = int(mm.group(1)) if mm else None
+                ae = wait_summon_add_entity(bot, st_s, nid, timeout=2.5)
+                mobs.append({'net_id': nid, 'add': ae is not None,
+                             'reply': r_s['reply'][:120], 'x': gx, 'z': gz})
+                time.sleep(0.2)
+            st_kill = len(bot.packets)
+            kills = []
+            for g in mobs:
+                nid = g['net_id']
+                removed = False
+                if nid is not None:
+                    for hit in range(12):
+                        bot.send(0x19, fp.vi(nid) + fp.vi(1) + b'\x00')
+                        time.sleep(0.62)
+                        for p in bot.packets[st_kill:]:
+                            if p[0] == 0x4B and nid in decode_remove_entities(p[1]):
+                                removed = True
+                        if removed:
+                            break
+                kills.append({'net_id': nid, 'removed': removed})
+            time.sleep(1.8)
+            k_drops = []
+            k_meta = []
+            k_sync = []
+            for pkt in bot.packets[st_kill:]:
+                if pkt[0] == 0x01:
+                    ae = parse_add_entity(pkt[1])
+                    if ae and ae['type'] == 71:
+                        k_drops.append(ae)
+                if pkt[0] == 0x61:
+                    md = parse_item_entity_data(pkt[1])
+                    if md:
+                        k_meta.append(md)
+                if pkt[0] in (0x14, 0x12, 0x6A):
+                    k_sync += decode_inventory_sync([pkt])
+            dropped_ids = sorted({m['item_id'] for m in k_meta})
+            picked = sorted({w['item_id'] for w in k_sync
+                             if w['item_id'] in allowed and w['count'] > 0})
+            ignore = {sword_id} if sword_id else set()
+            unexpected = sorted({w['item_id'] for w in k_sync
+                                 if w['item_id'] > 0 and w['item_id'] not in allowed
+                                 and w['item_id'] not in ignore})
+            kk.update({'entity': mob_type, 'mobs': mobs, 'kills': kills,
+                       'drop_entities': k_drops[:10], 'drop_item_meta': k_meta[:10],
+                       'dropped_item_ids': dropped_ids, 'picked_ids': picked,
+                       'unexpected_picked_ids': unexpected,
+                       'pickup_sync': [w for w in k_sync if w['item_id'] in allowed][:10]})
+            kk['checks'] = {
+                'summoned_all': all(g['add'] for g in mobs),
+                'killed_all': all(k['removed'] for k in kills),
+                'item_entity_dropped': len(k_drops) >= 1,
+                'item_meta_decoded': len(k_meta) >= 1,
+                'allowed_ids_known': bool(allowed),
+                'drops_from_table': (len(dropped_ids) >= 1
+                                     and all(i in allowed for i in dropped_ids)),
+                'no_unexpected_items': not unexpected,
+            }
+        else:
+            kk['checks'] = {'na': True}
+        result['evidence']['server_mob_entity_loot'] = kk
+        check('server.mob_entity_loot', all(kk['checks'].values()), kk)
 
 
         # 4b-quattuor. Entity persistence: summon a zombie + up to two mod entities at
