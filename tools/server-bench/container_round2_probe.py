@@ -657,8 +657,9 @@ def run_gui_protocol(host, region, out, args, ck):
     x, y, z = 0, -59, 0
 
     # ---------------- host 1: hopper GUI + click transactions + tick sync ----
-    host1_seconds = args.seconds + 20
-    host2_seconds = args.seconds + 12
+    # B1a：新增 barrel/shulker 测试段使 host1/host2 各多约 8-10s，放宽保持时间余量。
+    host1_seconds = args.seconds + 28
+    host2_seconds = args.seconds + 30
     port = free_port()
     proc = start_host(host, out, world, port, host1_seconds, ops, classes, 'host1.log')
     bot = None
@@ -792,6 +793,41 @@ def run_gui_protocol(host, region, out, args, ck):
         if wh.get('window_id'):
             bot.container_close(wh['window_id'])
             time.sleep(0.3)
+
+        # ---- B1a: barrel (generic_9x3 / container.barrel) + shulker box (MenuType 20) ----
+        bot.command('setblock 5 -59 0 barrel')
+        bot.command('setblock 5 -59 1 shulker_box')
+        time.sleep(0.8)
+        bot.creative_slot(36, 4, STONE)
+        time.sleep(0.4)
+        wb = open_window(bot, 5, -59, 0, 6)
+        ck.check('barrel.open_window_type2',
+                 wb.get('type') == 2 and 'container.barrel' in wb.get('title', '') and
+                 wb.get('count') == 63 and wb.get('slots', {}).get(54) == (STONE, 4),
+                 f"type={wb.get('type')} title={wb.get('title')!r} count={wb.get('count')} "
+                 f"hotbar0_menu54={wb.get('slots', {}).get(54)}")
+        if wb.get('window_id'):
+            ci, slots = click_wait(bot, wb['window_id'], 54, 0, 0)
+            ci, slots = click_wait(bot, wb['window_id'], 0, 0, 0)
+            ck.check('barrel.click_place_slot0', slots.get(0) == (STONE, 4),
+                     f'barrel_slot0={slots.get(0)}')
+            bot.container_close(wb['window_id'])
+            time.sleep(0.35)
+        bot.creative_slot(36, 3, STONE)
+        time.sleep(0.4)
+        wsb = open_window(bot, 5, -59, 1, 7)
+        ck.check('shulker.open_window_type20',
+                 wsb.get('type') == 20 and 'container.shulkerBox' in wsb.get('title', '') and
+                 wsb.get('count') == 63 and wsb.get('slots', {}).get(54) == (STONE, 3),
+                 f"type={wsb.get('type')} title={wsb.get('title')!r} count={wsb.get('count')} "
+                 f"hotbar0_menu54={wsb.get('slots', {}).get(54)}")
+        if wsb.get('window_id'):
+            ci, slots = click_wait(bot, wsb['window_id'], 54, 0, 0)
+            ci, slots = click_wait(bot, wsb['window_id'], 0, 0, 0)
+            ck.check('shulker.click_place_slot0', slots.get(0) == (STONE, 3),
+                     f'shulker_slot0={slots.get(0)}')
+            bot.container_close(wsb['window_id'])
+            time.sleep(0.35)
         bot.close()
         bot = None
     finally:
@@ -891,6 +927,85 @@ def run_gui_protocol(host, region, out, args, ck):
         if wdr.get('window_id'):
             bot.container_close(wdr['window_id'])
             time.sleep(0.25)
+
+        # ---- B1a: barrel/shulker restart persistence + hopper<-barrel + break drops ----
+        wbr = open_window(bot, 5, -59, 0, 50)
+        ck.check('barrel.restart_persists',
+                 wbr.get('type') == 2 and 'container.barrel' in wbr.get('title', '') and
+                 wbr.get('slots', {}).get(0) == (STONE, 4),
+                 f"type={wbr.get('type')} title={wbr.get('title')!r} "
+                 f"slot0={wbr.get('slots', {}).get(0)}")
+        if wbr.get('window_id'):
+            bot.container_close(wbr['window_id'])
+            time.sleep(0.3)
+        wsr = open_window(bot, 5, -59, 1, 51)
+        ck.check('shulker.restart_persists',
+                 wsr.get('type') == 20 and 'container.shulkerBox' in wsr.get('title', '') and
+                 wsr.get('slots', {}).get(0) == (STONE, 3),
+                 f"type={wsr.get('type')} title={wsr.get('title')!r} "
+                 f"slot0={wsr.get('slots', {}).get(0)}")
+        if wsr.get('window_id'):
+            bot.container_close(wsr['window_id'])
+            time.sleep(0.3)
+
+        # hopper under barrel pulls from it (hopper at 0,-59,0; barrel at 0,-58,0)
+        bot.command('setblock 0 -59 0 hopper')
+        bot.command('setblock 0 -58 0 barrel')
+        time.sleep(0.8)
+        bot.creative_slot(36, 2, STONE)
+        time.sleep(0.4)
+        whb = open_window(bot, 0, -58, 0, 52)
+        hb_ok = whb.get('type') == 2 and whb.get('window_id') is not None
+        if hb_ok:
+            ci, slots = click_wait(bot, whb['window_id'], 54, 0, 0)
+            ci, slots = click_wait(bot, whb['window_id'], 0, 0, 0)
+            hb_ok = slots.get(0) == (STONE, 2)
+            bot.container_close(whb['window_id'])
+            time.sleep(0.3)
+        time.sleep(1.8)
+        whp = open_window(bot, 0, -59, 0, 53)
+        hopper_slots = [whp.get('slots', {}).get(i) for i in range(5)]
+        pulled_to_hopper = [s for s in hopper_slots if s and s[0] == STONE]
+        ck.check('barrel.hopper_pulls_from_barrel',
+                 hb_ok and len(pulled_to_hopper) >= 1,
+                 f'barrel_filled={hb_ok} hopper_slots={hopper_slots}')
+        if whp.get('window_id'):
+            bot.container_close(whp['window_id'])
+            time.sleep(0.3)
+
+        # survival break: barrel drops barrel item + contents; shulker box likewise
+        bot.command('gamemode survival')
+        time.sleep(0.5)
+
+        def break_and_count(bx, by, bz, seq):
+            st = len(bot.packets)
+            bot.player_action(0, bx, by, bz, 1, seq)
+            time.sleep(0.15)
+            bot.player_action(2, bx, by, bz, 1, seq + 1)
+            end = time.time() + 3.0
+            broke = False
+            while time.time() < end and not broke:
+                for p in bot.packets[st:]:
+                    if p[0] == 0x08:
+                        px, py, pz = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])
+                        st_v, _ = read_vi(p[1], 8)
+                        if (px, py, pz) == (bx, by, bz) and st_v == 0:
+                            broke = True
+                            break
+                time.sleep(0.06)
+            time.sleep(1.6)
+            return broke, len([t for t in add_entity_types(bot, st) if t == 71])
+
+        brk_b, cnt_b = break_and_count(5, -59, 0, 60)
+        ck.check('barrel.survival_break_drops_contents',
+                 brk_b and cnt_b >= 2,
+                 f'broke={brk_b} item_entities(type71)={cnt_b} (block item + contents)')
+        brk_s, cnt_s = break_and_count(5, -59, 1, 62)
+        ck.check('shulker.survival_break_drops_contents',
+                 brk_s and cnt_s >= 2,
+                 f'broke={brk_s} item_entities(type71)={cnt_s} (block item + contents)')
+        bot.command('gamemode creative')
+        time.sleep(0.5)
 
         # brewing stand block break drop (managed break path): place via /setblock,
         # break in survival, expect the brewing_stand item entity.

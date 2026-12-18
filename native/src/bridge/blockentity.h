@@ -97,7 +97,10 @@ enum class Kind {
     hopper,
     dispenser,
     dropper,
-    brewing_stand
+    brewing_stand,
+    // 第 45 轮（B1a）：木桶与潜影盒（27 槽容器；追加在末尾以保持既有 Kind 数值稳定）。
+    barrel,
+    shulker_box
 };
 enum class Status { ok, absent, stale, invalid, unreadable, loot_pending };
 using Revision = std::uint64_t;

@@ -3233,9 +3233,13 @@ PlayBlockInteractionKind play_classify_block_interaction(std::uint32_t state) {
     if (name == nullptr || name[0] == '\0') {
         return PlayBlockInteractionKind::none;
     }
-    // 箱子（27 槽容器 GUI）：chest / trapped_chest（MenuType.GENERIC_9X3）。
+    // 箱子族（27 槽容器 GUI）：chest / trapped_chest / barrel / shulker_box
+    // （MenuType.GENERIC_9X3 / SHULKER_BOX；B1a 把木桶与潜影盒从 container_other 提升为真实容器）。
     if (interaction_name_is(name, "chest") ||
-        interaction_name_is(name, "trapped_chest")) {
+        interaction_name_is(name, "trapped_chest") ||
+        interaction_name_is(name, "barrel") ||
+        interaction_name_is(name, "shulker_box") ||
+        interaction_name_ends_with(name, "_shulker_box")) {
         return PlayBlockInteractionKind::chest;
     }
     // P1（5.5）：工作台 —— CraftingMenu（10 容器槽 + 36 玩家槽 = 46 窗口槽）。
@@ -3261,7 +3265,7 @@ PlayBlockInteractionKind play_classify_block_interaction(std::uint32_t state) {
     }
     // 其它容器/交互方块：交互消费（GUI 未实现，明确只消费、不放置物品）。
     static const char* const kContainerNames[] = {
-        "barrel",           "ender_chest",       "dispenser",
+        "ender_chest",      "dispenser",
         "dropper",          "hopper",            "brewing_stand",
         "enchanting_table", "anvil",
         "chipped_anvil",    "damaged_anvil",     "smithing_table",
@@ -3275,10 +3279,6 @@ PlayBlockInteractionKind play_classify_block_interaction(std::uint32_t state) {
         if (interaction_name_is(name, container)) {
             return PlayBlockInteractionKind::container_other;
         }
-    }
-    if (interaction_name_is(name, "shulker_box") ||
-        interaction_name_ends_with(name, "_shulker_box")) {
-        return PlayBlockInteractionKind::container_other;
     }
     return PlayBlockInteractionKind::none;
 }

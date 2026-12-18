@@ -354,6 +354,8 @@ const char* entity_id(Kind kind) {
     switch (kind) {
         case Kind::chest: return "minecraft:chest";
         case Kind::trapped_chest: return "minecraft:trapped_chest";
+        case Kind::barrel: return "minecraft:barrel";
+        case Kind::shulker_box: return "minecraft:shulker_box";
         case Kind::furnace: return "minecraft:furnace";
         case Kind::blast_furnace: return "minecraft:blast_furnace";
         case Kind::smoker: return "minecraft:smoker";
@@ -371,6 +373,11 @@ bool furnace(Kind kind) {
 }
 
 bool hopper_kind(Kind kind) { return kind == Kind::hopper; }
+// 第 45 轮：木桶可被漏斗进出；潜影盒按 vanilla 规则不可被漏斗交互。
+bool hopper_container(Kind kind) { return kind != Kind::none && kind != Kind::shulker_box; }
+bool single_chest_window_kind(Kind kind) {
+    return kind == Kind::barrel || kind == Kind::shulker_box;
+}
 bool dispenser_kind(Kind kind) {
     return kind == Kind::dispenser || kind == Kind::dropper;
 }
@@ -386,7 +393,9 @@ int container_slots(Kind kind) {
         case Kind::dispenser:
         case Kind::dropper: return 9;
         case Kind::chest:
-        case Kind::trapped_chest: return kMaxSlots;
+        case Kind::trapped_chest:
+        case Kind::barrel:
+        case Kind::shulker_box: return kMaxSlots;
         case Kind::none: return 0;
     }
     return 0;
@@ -838,7 +847,16 @@ Entry load(const mc_chunk_store* store, Position pos, Kind kind) {
         auto* entity = mc_nbt_at(list, i);
         if (!same_position(entity, pos)) continue;
         const char* id = mc_nbt_get_string(mc_nbt_find(entity, "id"));
-        if (found || id == nullptr || std::strcmp(id, entity_id(kind)) != 0) {
+        bool id_ok = id != nullptr && std::strcmp(id, entity_id(kind)) == 0;
+        if (!id_ok && id != nullptr && kind == Kind::shulker_box) {
+            // 存档里潜影盒 BE id 是具体颜色变体（minecraft:red_shulker_box 等）。
+            const char* short_id = id;
+            if (std::strncmp(short_id, "minecraft:", 10) == 0) short_id += 10;
+            const std::size_t n = std::strlen(short_id);
+            id_ok = std::strcmp(short_id, "shulker_box") == 0 ||
+                    (n > 12 && std::strcmp(short_id + n - 12, "_shulker_box") == 0);
+        }
+        if (found || !id_ok) {
             entry.status = Status::unreadable;
             return entry;
         }
@@ -993,7 +1011,13 @@ Position chest_partner(Position pos, int dx, int dz, bool left) {
 // 仅沿 type 指向的方向查找，不扫描周围的同名方块。left 顺时针找 right；
 // right 逆时针找 left。相邻 single、同侧、异向、异类和未加载的邻块都不拼接。
 ChestLayout chest_layout_locked(const mc_chunk_store* store, Position pos, Kind kind) {
-    if (!chest_kind(kind) || !loaded(store, pos)) return {};
+    if (!loaded(store, pos)) return {};
+    if (!chest_kind(kind)) {
+        // 第 45 轮：木桶/潜影盒复用箱子单窗口布局（永不拼接双箱）。
+        if (!single_chest_window_kind(kind)) return {};
+        if (kind_of_state(mc_store_get(store, pos.x, pos.y, pos.z)) != kind) return {};
+        return ChestLayout{kind, pos, std::nullopt};
+    }
     const auto state = mc_store_get(store, pos.x, pos.y, pos.z);
     if (kind_of_state(state) != kind) return {};
     const ChestLayout single{kind, pos, std::nullopt};
@@ -1198,10 +1222,22 @@ Kind kind_of_state(std::uint32_t state) {
         {mc_reg_find_block("dispenser"), Kind::dispenser},
         {mc_reg_find_block("dropper"), Kind::dropper},
         {mc_reg_find_block("brewing_stand"), Kind::brewing_stand},
+        {mc_reg_find_block("barrel"), Kind::barrel},
     };
     const auto block = mc_reg_block_of_state_exact(state);
     for (const auto& type : kinds) {
         if (type.index >= 0 && block == static_cast<std::uint32_t>(type.index)) return type.kind;
+    }
+    // 潜影盒 17 种颜色变体（shulker_box / <color>_shulker_box）共用同一 BE 类型。
+    if (block < mc_reg_block_count()) {
+        const char* name = mc_reg_block_name(block);
+        if (name != nullptr) {
+            const std::size_t len = std::strlen(name);
+            if (std::strcmp(name, "shulker_box") == 0 ||
+                (len > 12 && std::strcmp(name + len - 12, "_shulker_box") == 0)) {
+                return Kind::shulker_box;
+            }
+        }
     }
     return Kind::none;
 }
@@ -1902,7 +1938,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                         if (dy == -1 && compost::level(dest) >= 0) {
                             moved = transfer_compost_locked(store, pos, *ep, dest_pos, dest, true,
                                                             fills, out);
-                        } else if (kind_of_state(dest) != Kind::none) {
+                        } else if (hopper_container(kind_of_state(dest))) {
                             Entry* dep = ensure_entry_locked(store, dest_pos);
                             if (dep && transfer_container_locked(store, pos, *ep, dest_pos, *dep,
                                                                 true, dy)) {
@@ -1918,7 +1954,7 @@ int tick_containers(mc_chunk_store* store, std::vector<ContainerTickChange>& out
                         if (compost::level(src) >= 0) {
                             if (transfer_compost_locked(store, pos, *ep, src_pos, src, false,
                                                         fills, out)) moved = true;
-                        } else if (kind_of_state(src) != Kind::none) {
+                        } else if (hopper_container(kind_of_state(src))) {
                             Entry* sep = ensure_entry_locked(store, src_pos);
                             if (sep && transfer_container_locked(store, pos, *ep, src_pos, *sep,
                                                                 false, -1)) {

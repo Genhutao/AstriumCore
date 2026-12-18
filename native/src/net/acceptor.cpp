@@ -11166,24 +11166,37 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
 
     WriteBuffer frame;
     constexpr std::int32_t kGeneric9x6 = 5;  // MenuType.java: generic_9x1..generic_9x6
-    const auto type = contents.second ? kGeneric9x6 : mc::net::kPlayMenuTypeGeneric9x3;
-    mc::net::append_play_open_window(frame, window_id, type,
-                                      contents.second ? "container.chestDouble" : "container.chest");
+    // B1a：木桶 = generic_9x3 / container.barrel；潜影盒 = MenuType 20 / container.shulkerBox。
+    const bool barrel = kind == mc::containers::Kind::barrel;
+    const bool shulker = kind == mc::containers::Kind::shulker_box;
+    constexpr std::int32_t kShulkerBoxMenuType = 20;  // MenuType.java 注册序号：SHULKER_BOX
+    const auto type = contents.second ? kGeneric9x6
+        : (shulker ? kShulkerBoxMenuType : mc::net::kPlayMenuTypeGeneric9x3);
+    const char* const title = contents.second ? "container.chestDouble"
+        : (barrel ? "container.barrel"
+                  : (shulker ? "container.shulkerBox" : "container.chest"));
+    mc::net::append_play_open_window(frame, window_id, type, title);
     if (!append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv)) return false;
     // 774 Block Action 用原版注册顺序，不是 mc_reg_* 内部按名称排序的索引。
-    constexpr std::int32_t kTrappedChestBlockRegistryId = 468;
-    const auto block_id = kind == mc::containers::Kind::trapped_chest
-        ? kTrappedChestBlockRegistryId : mc::net::kPlayChestBlockRegistryId;
-    const auto action = [&](mc::containers::Position p) {
-        mc::net::append_play_block_action(frame, p.x, p.y, p.z, 1, 1, block_id);
-    };
-    action(contents.chest.layout.first);
-    if (contents.chest.layout.second) action(*contents.chest.layout.second);
-    // 开箱音效（本轮补包 sound_effect 0x73）：Paper 抓包实测顺序是
-    // `block_place → sound_effect(block.chest.open, 0.5, 方块中心) → open_window`，
-    // 所以声音帧在 Open Window 帧**之前**发出；位置 = 箱子方块中心，广播给所有 PLAY
-    // 连接（vanilla 的箱子开合音是位置音，附近玩家都能听到）。
-    (void)broadcast_play_sound_effect(mc::net::kPlaySoundRegistryBlockChestOpen, use.x,
+    // 只有箱子族发 Block Action（开/关动画）；木桶与潜影盒不发（vanilla 只有声音/动画实体）。
+    std::int32_t block_id = 0;
+    if (mc::containers::chest_kind(kind)) {
+        constexpr std::int32_t kTrappedChestBlockRegistryId = 468;
+        block_id = kind == mc::containers::Kind::trapped_chest
+            ? kTrappedChestBlockRegistryId : mc::net::kPlayChestBlockRegistryId;
+        const auto action = [&](mc::containers::Position p) {
+            mc::net::append_play_block_action(frame, p.x, p.y, p.z, 1, 1, block_id);
+        };
+        action(contents.chest.layout.first);
+        if (contents.chest.layout.second) action(*contents.chest.layout.second);
+    }
+    // 开箱音效（sound_effect 0x73）：Paper 抓包实测顺序是
+    // `block_place → sound_effect → open_window`；按容器种类取真实注册表 id
+    // （箱子 block.chest.open / 木桶 block.barrel.open / 潜影盒 block.shulker_box.open）。
+    const auto open_sound = barrel ? mc::net::kPlaySoundRegistryBlockBarrelOpen
+        : (shulker ? mc::net::kPlaySoundRegistryBlockShulkerBoxOpen
+                   : mc::net::kPlaySoundRegistryBlockChestOpen);
+    (void)broadcast_play_sound_effect(open_sound, use.x,
                                       use.y, use.z, 0.5f, 1.0f,
                                       mc::net::kPlaySoundSourceBlocks);
     const bool sent = play_slot_send_frame(runtime.slot, frame);
@@ -11669,6 +11682,7 @@ bool handle_play_container_close(std::uint64_t conn_index,
         log_net("container close deferred: cannot return cursor; preserving the open transaction");
         return true;
     }
+    const auto closed_container_kind = runtime.stored_window_kind;
     const std::int32_t kind = runtime.open_window_kind;
     runtime.open_window_kind = kOpenWindowNone;
     runtime.open_window_id = 0;
@@ -11693,15 +11707,23 @@ bool handle_play_container_close(std::uint64_t conn_index,
                     window_id, menu_window_label(kind));
         return true;
     }
+    // B1a：按被关闭容器类型取真实关箱音（箱子/木桶/潜影盒）；未知类型回退箱子音。
+    const auto close_sound =
+        closed_container_kind == mc::containers::Kind::barrel
+            ? mc::net::kPlaySoundRegistryBlockBarrelClose
+            : (closed_container_kind == mc::containers::Kind::shulker_box
+                   ? mc::net::kPlaySoundRegistryBlockShulkerBoxClose
+                   : mc::net::kPlaySoundRegistryBlockChestClose);
     const std::uint64_t sent = broadcast_play_sound_effect(
-        mc::net::kPlaySoundRegistryBlockChestClose, runtime.open_window_x,
+        close_sound, runtime.open_window_x,
         runtime.open_window_y, runtime.open_window_z, 0.5f, 1.0f,
         mc::net::kPlaySoundSourceBlocks);
-    log_net_hot("play conn=%llu Container Close(0x%X) windowId=%d (chest) -> "
-                "Sound Effect(0x%X) block.chest.close pos=(%d,%d,%d) -> %llu player(s)",
+    log_net_hot("play conn=%llu Container Close(0x%X) windowId=%d (chest-family kind=%d) -> "
+                "Sound Effect(0x%X) close_sound=%d pos=(%d,%d,%d) -> %llu player(s)",
                 static_cast<unsigned long long>(conn_index),
                 static_cast<unsigned>(mc::net::kPlayServerboundContainerClose), window_id,
-                static_cast<unsigned>(mc::net::kPlayClientboundSoundEffect),
+                static_cast<int>(closed_container_kind),
+                static_cast<unsigned>(mc::net::kPlayClientboundSoundEffect), close_sound,
                 runtime.open_window_x, runtime.open_window_y, runtime.open_window_z,
                 static_cast<unsigned long long>(sent));
     return !return_chest_cursor || inventory_send_container_sync(runtime.slot, conn_index, "chest close");

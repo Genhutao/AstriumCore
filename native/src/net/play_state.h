@@ -449,6 +449,11 @@ inline constexpr std::int32_t kPlaySoundSourceUi = 10;
 inline constexpr std::int32_t kPlaySoundRegistryBlockGrassBreak = 722;   // block.grass.break
 inline constexpr std::int32_t kPlaySoundRegistryBlockChestOpen = 329;    // block.chest.open
 inline constexpr std::int32_t kPlaySoundRegistryBlockChestClose = 327;   // block.chest.close
+// B1a：木桶/潜影盒开合音（SoundRegistryIds.java 注册表 id：140/141、1403/1404）。
+inline constexpr std::int32_t kPlaySoundRegistryBlockBarrelClose = 140;  // block.barrel.close
+inline constexpr std::int32_t kPlaySoundRegistryBlockBarrelOpen = 141;   // block.barrel.open
+inline constexpr std::int32_t kPlaySoundRegistryBlockShulkerBoxClose = 1403; // block.shulker_box.close
+inline constexpr std::int32_t kPlaySoundRegistryBlockShulkerBoxOpen = 1404;  // block.shulker_box.open
 inline constexpr std::int32_t kPlaySoundRegistryBlockStoneBreak = 1535;  // block.stone.break
 inline constexpr std::int32_t kPlaySoundRegistryBlockStonePlace = 1540;  // block.stone.place
 inline constexpr std::int32_t kPlaySoundRegistryPlayerAttackStrong = 1244;  // entity.player.attack.strong
