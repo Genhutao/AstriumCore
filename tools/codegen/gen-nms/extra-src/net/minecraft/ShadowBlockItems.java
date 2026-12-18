@@ -124,6 +124,22 @@ final class ShadowBlockItems {
 
     static class_2689 definition(class_2248 owner) {
         if (owner instanceof class_4481 && owner.field_10646 == null) owner.method_9564();
+        // B3：shadow 方块子类构造器只建 shell（field_10647 非空但 field_12315 == null，
+        // 且不调用 createBlockStateDefinition）→ 按真实 1.21.11 方块类属性表补建
+        // StateDefinition + 默认 state（原生 hive 已由 method_9564 初始化者不重复建）。
+        if (owner.field_10647 == null || owner.field_10647.field_12315 == null) {
+            if (!(owner instanceof class_4481 && owner.field_10646 != null)) {
+                try {
+                    initialize(owner, null);
+                } catch (final Throwable t) {
+                    // 保持旧 shell 行为，不阻断方块注册；诊断开关下打印原因。
+                    if (System.getenv("MCCHAJIAN_BLOCK_STATES_DIAG") != null) {
+                        System.out.println("[block-states] EX " + owner.getClass().getName() + ": " + t);
+                        t.printStackTrace(System.out);
+                    }
+                }
+            }
+        }
         if (owner.field_10647 == null) return shell(owner);
         var def = owner.field_10647;
         if (def.field_12317 == null) def.setField_12317(owner);
@@ -167,9 +183,47 @@ final class ShadowBlockItems {
         }
     }
 
+    /** True if the mod side of the hierarchy (below net.minecraft.*) declares createBlockStateDefinition. */
+    private static boolean declaresStateDefinition(final Class<?> c) {
+        for (Class<?> cur = c; cur != null && !cur.getName().startsWith("net.minecraft."); cur = cur.getSuperclass()) {
+            try {
+                cur.getDeclaredMethod("method_9515", class_2689.class_2690.class);
+                return true;
+            } catch (final NoSuchMethodException ignored) {
+                // keep walking up the mod-side hierarchy
+            }
+        }
+        return false;
+    }
+
     static void initialize(class_2248 owner, class_2680 nativeDefault) {
         var builder = new class_2689.class_2690(owner);
-        owner.method_9515(builder);
+        if (nativeDefault != null) {
+            owner.method_9515(builder);  // 原生 hive 专用路径（class_4481 真实 body）
+        } else {
+            final boolean shadowClass = owner.getClass().getName().startsWith("net.minecraft.");
+            boolean applied = false;
+            if (!shadowClass && declaresStateDefinition(owner.getClass())) {
+                // 模组自定义方块类：调用它自己的 createBlockStateDefinition 覆盖；
+                // 若其内部调用 super（shadow 子类 native 分发）抛错，回退到真实 schema。
+                try {
+                    owner.method_9515(builder);
+                } catch (final Throwable t) {
+                    builder.field_12319.clear();
+                }
+            }
+            if (builder.field_12319.isEmpty()) {
+                applied = ShadowVanillaBlockSchemas.apply(owner, builder);
+            }
+            // 无 schema 的 shadow 类（如抽象基类）保持空壳：不调用会抛 UOE 的 native 空实现。
+            if (!applied && builder.field_12319.isEmpty() && !shadowClass) {
+                try {
+                    owner.method_9515(builder);
+                } catch (final Throwable t) {
+                    builder.field_12319.clear();
+                }
+            }
+        }
         ImmutableSortedMap<String, class_2769> properties = ImmutableSortedMap.copyOf(builder.field_12319);
         var def = owner.field_10647;
         def.setField_12316(def.field_12316 = properties);
@@ -198,7 +252,15 @@ final class ShadowBlockItems {
             states.add(state);
         }
         def.setField_12315(states.build());
-        owner.method_9590(any(def));
+        class_2680 defaultState = nativeDefault;
+        if (defaultState == null) {
+            try {
+                defaultState = ShadowVanillaBlockSchemas.pickDefault(owner, def);
+            } catch (final Throwable ignored) {
+                defaultState = null;
+            }
+        }
+        owner.method_9590(defaultState != null ? defaultState : any(def));
     }
 
     static String describe(class_2688 state) {

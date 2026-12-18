@@ -599,7 +599,11 @@ extern "C" int mc_store_load_region(mc_chunk_store* s, const char* region_dir,
     }
 
     // /fillbiome：按 region 目录推导并加载群系覆盖侧车（<world>/biomes.dat）。
-    mc::biomeoverrides::set_region_dir(region_dir);
+    // B2 修正：附加载的 DIM-1/DIM1 store 不得覆盖全局群系覆盖路径（fillbiome 目前只支持
+    // overworld；否则 /fillbiome 会尝试写 <world>/DIM1/biomes.dat.tmp 并失败）。
+    if (s->dimension == 0) {
+        mc::biomeoverrides::set_region_dir(region_dir);
+    }
 
     s->min_cx = cx0;
     s->min_cz = cz0;

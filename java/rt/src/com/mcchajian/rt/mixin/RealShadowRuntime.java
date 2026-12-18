@@ -2481,8 +2481,9 @@ public final class RealShadowRuntime {
 
     /**
      * 第 34 轮：为已镜像的模组方块登记真实多变体 state（属性组合 → 独立 15-bit state id）。
-     * 每方块至多 15 个额外变体（含默认 state 共 16）；全局 state 空间不足时由 native 截断，
-     * 未分配到的组合回退默认 state。默认 state 的属性/硬度/requiresCorrectToolForDrops 始终登记。
+     * 第 47 轮：每方块额外变体上限 15 → 79（含默认共 80 state，覆盖楼梯 80 / 门 64 / 活板门 64 等）；
+     * 运行时 state 空间 29671..32767（3097 槽），全局不足时由 native 截断，未分配组合回退默认 state。
+     * big-globe 106 方块中 39 个多状态块共需 735 额外 state（原上限 15 时仅 347，楼梯 16/80）。
      */
     public static synchronized void mirrorBlockStatesIntoWorldLayer() {
         int withVariants = 0;
@@ -2498,9 +2499,18 @@ public final class RealShadowRuntime {
                 continue;
             }
             try {
-                Object def = invokeNoArg(block, "getField_10646", "method_9564");
-                Object stateDef = invokeNoArg(block, "getField_10647", "method_9595");
+                // B3：先取 StateDefinition（method_9595 会触发 shadow 方块子类的属性表补建 +
+                // 默认 state 设置），再取 defaultBlockState；旧顺序先读 getField_10646 对
+                // 未初始化默认态的 shadow 子类直接返回 null → 整块被跳过（永远 1 state）。
+                Object stateDef = invokeNoArg(block, "method_9595");
+                if (stateDef == null) stateDef = invokeNoArg(block, "getField_10647");
+                Object def = invokeNoArg(block, "method_9564");
+                if (def == null) def = invokeNoArg(block, "getField_10646");
                 if (def == null || stateDef == null) {
+                    if (diag) {
+                        System.out.println("[block-states] " + id + " SKIP cls=" + block.getClass().getName()
+                                + " def=" + (def != null) + " stateDef=" + (stateDef != null));
+                    }
                     continue;
                 }
                 final Map<String, String> defProps = statePropsOf(def);
@@ -2519,10 +2529,18 @@ public final class RealShadowRuntime {
                 }
                 final Object possibleObj = invokeNoArg(stateDef, "method_11662");
                 if (!(possibleObj instanceof List)) {
+                    if (diag) {
+                        System.out.println("[block-states] " + id + " NO-STATES cls=" + block.getClass().getName()
+                                + " stateDefClass=" + stateDef.getClass().getName() + " props=" + defProps.size());
+                    }
                     continue;
                 }
                 final List<?> possible = (List<?>) possibleObj;
-                final int want = Math.min(Math.max(0, possible.size() - 1), 15);
+                final int want = Math.min(Math.max(0, possible.size() - 1), 79);
+                if (diag && want <= 0) {
+                    System.out.println("[block-states] " + id + " ONE-STATE cls=" + block.getClass().getName()
+                            + " props=" + defProps.size() + " default=[" + tokenOf(defProps) + "]");
+                }
                 if (want <= 0) {
                     continue;
                 }

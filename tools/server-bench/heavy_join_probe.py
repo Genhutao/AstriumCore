@@ -4097,6 +4097,43 @@ def run_slug(slug: str, args) -> dict:
             time.sleep(0.25)
             r_ifw = run_cmd(bot, '/execute if block 3 -57 2 bigglobe:rock[rocks=6,waterlogged=true]'
                             ' run say r42-rock6w', 'r42-rock6w', timeout=5.0)
+            # --- round 47: real vanilla-class state schema on mod blocks ---
+            # charred_stairs is a shadow StairBlock (80 real states); charred_log is a
+            # RotatedPillarBlock (axis, default y); charred_door is a DoorBlock (64 states,
+            # default facing=north,half=lower,hinge=left,open=false,powered=false).
+            r_st = run_cmd(bot, '/setblock 5 -57 0 bigglobe:charred_stairs[facing=east,half=top,'
+                            'shape=outer_right,waterlogged=true]',
+                           'Changed the block at 5, -57, 0', timeout=5.0)
+            time.sleep(0.25)
+            r_st_ok = run_cmd(bot, '/execute if block 5 -57 0 bigglobe:charred_stairs[facing=east,'
+                              'half=top,shape=outer_right,waterlogged=true] run say r47-stair-exact',
+                              'r47-stair-exact', timeout=5.0)
+            r_st_bad = run_cmd(bot, '/execute if block 5 -57 0 bigglobe:charred_stairs[facing=east,'
+                               'half=top,shape=straight,waterlogged=true] run say r47-stair-bad',
+                               'r47-stair-bad', timeout=5.0)
+            r_st_any = run_cmd(bot, '/execute if block 5 -57 0 bigglobe:charred_stairs'
+                               ' run say r47-stair-any', 'r47-stair-any', timeout=5.0)
+            r_lg = run_cmd(bot, '/setblock 5 -57 2 bigglobe:charred_log',
+                           'Changed the block at 5, -57, 2', timeout=5.0)
+            time.sleep(0.25)
+            r_lg_ok = run_cmd(bot, '/execute if block 5 -57 2 bigglobe:charred_log[axis=y]'
+                              ' run say r47-log-default', 'r47-log-default', timeout=5.0)
+            r_lg_bad = run_cmd(bot, '/execute if block 5 -57 2 bigglobe:charred_log[axis=x]'
+                               ' run say r47-log-bad', 'r47-log-bad', timeout=5.0)
+            r_dr = run_cmd(bot, '/setblock 5 -57 4 bigglobe:charred_door',
+                           'Changed the block at 5, -57, 4', timeout=5.0)
+            time.sleep(0.25)
+            r_dr_ok = run_cmd(bot, '/execute if block 5 -57 4 bigglobe:charred_door[facing=north,'
+                              'half=lower,hinge=left,open=false,powered=false] run say r47-door-default',
+                              'r47-door-default', timeout=5.0)
+            try:
+                _hlog = (out / 'host.log').read_text(encoding='utf-8', errors='replace')
+                _mm = re.search(r'\[block-states\] mirrored blocks=(\d+) with_variants=(\d+) '
+                                r'extra_states=(\d+)', _hlog)
+                mirror = ({'blocks': int(_mm.group(1)), 'variants': int(_mm.group(2)),
+                           'extra_states': int(_mm.group(3))} if _mm else None)
+            except Exception:
+                mirror = None
             # --- survival hand-break: block_state_property rocks=3 -> 3x rock ---
             run_cmd(bot, '/gamemode survival', 'Set HeavyProbe')
             time.sleep(0.35)
@@ -4181,6 +4218,12 @@ def run_slug(slug: str, args) -> dict:
                 'shears_slot': sh_slot,
                 'break_grass_adds': gb_adds[:5], 'break_grass_meta': gb_meta[:6],
                 'break_grass_air': r_gb_air['reply'][:120],
+                'schema_stair_set': r_st['reply'][:140],
+                'schema_stair_exact': r_st_ok['reply'][:140],
+                'schema_stair_mismatch': r_st_bad['reply'][:140],
+                'schema_log_default': r_lg_ok['reply'][:140],
+                'schema_door_default': r_dr_ok['reply'][:140],
+                'schema_mirror': mirror,
             })
             ms['checks'] = {
                 'rock_id': rock_id is not None,
@@ -4197,6 +4240,17 @@ def run_slug(slug: str, args) -> dict:
                                          for m in rb_meta),
                 'grass_broken': 'r42-gb-air' in r_gb_air['reply'],
                 'shears_drop_grass': any(m['item_id'] == grass_id for m in gb_meta),
+                # round 47: shadow block subclasses use real vanilla StateDefinition schema
+                'stair_high_state_set': 'Changed the block at 5, -57, 0' in r_st['reply'],
+                'stair_high_state_exact': 'r47-stair-exact' in r_st_ok['reply'],
+                'stair_high_state_mismatch': 'r47-stair-bad' not in r_st_bad['reply'],
+                'stair_any_state': 'r47-stair-any' in r_st_any['reply'],
+                'log_default_axis_y': ('r47-log-default' in r_lg_ok['reply']
+                                       and 'r47-log-bad' not in r_lg_bad['reply']),
+                'door_default_state': 'r47-door-default' in r_dr_ok['reply'],
+                'mirror_39_variants_735_extra': bool(
+                    mirror and mirror['blocks'] == 106 and mirror['variants'] >= 39
+                    and mirror['extra_states'] >= 735),
             }
         else:
             ms['checks'] = {'na': True}
@@ -4393,10 +4447,16 @@ def run_slug(slug: str, args) -> dict:
                 kk['checks']['hostile_ai_chase'] = chase_ok
                 kk['checks']['hostile_ai_attack_attempted'] = ai['attack_logs_after'] >= 1
             if slug == 'fish-of-thieves':
-                # water_creature (MobCategory) -> passive: does not chase; it stays away
-                # from the bot (wanders at 0.06/tick, <= ~2 blocks in 1.7s from 6 blocks).
-                stayed = len(moved) >= 1 and all(
-                    m.get('dist') is not None and m.get('dist', 0) >= 3.5 for m in moved)
+                # water_creature (MobCategory) -> passive: no chase / no melee; only random
+                # swim. 0.06/tick over the ~2.3 s window can drift up to ~3 blocks toward the
+                # bot by chance (observed closer_by 2.87 in one run, 1.7 in another), while a
+                # chasing mob from 6 blocks covers >4 blocks; so assert no attack attempt and
+                # closer_by <= 3.5 instead of an absolute distance threshold (round 47: old
+                # dist >= 3.5 flaked when the random wander went straight at the bot once).
+                stayed = (len(moved) >= 1
+                          and all(m.get('closer_by') is not None and m.get('closer_by') <= 3.5
+                                  for m in moved)
+                          and ai['attack_logs_after'] == 0)
                 passive_ai = {'mob_type': mob_type, 'stayed_away': stayed, **ai}
                 kk['checks']['passive_ai_no_chase'] = stayed
                 kk['checks']['pondie_dropped'] = (pondie_id is not None
