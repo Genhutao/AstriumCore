@@ -1,0 +1,409 @@
+{
+  "pack": {
+    "roots": [
+      "big-globe",
+      "roadweaver",
+      "cc-tweaked",
+      "moderner-beta",
+      "fish-of-thieves",
+      "streams-reflowing",
+      "farmers-delight-refabricated",
+      "friends-and-foes",
+      "the-graveyard-fabric",
+      "roguelikedungeons",
+      "biomes-o-plenty",
+      "oh-the-biomes-weve-gone",
+      "decocraft",
+      "artifacts",
+      "frostiful",
+      "repurposed-structures-fabric",
+      "critters-and-companions",
+      "magic-vibe-decorations",
+      "prefab"
+    ],
+    "base_jars": [
+      "1eAoo2KR-yet_another_config_lib_v3-3.8.2+1.21.11-fabric.jar",
+      "6jk8Pote-roadweaver-fabric-2.2.0-1.21.11.jar",
+      "7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar",
+      "8BmcQJ2H-geckolib-fabric-1.21.11-5.4.6.jar",
+      "9TbXlAut-thermoo-9.1.0.jar",
+      "9s6osm5g-cloth-config-21.11.153-fabric.jar",
+      "Ae6qoBj3-frostiful-2.4.0+1.21.11.jar",
+      "BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar",
+      "DhOXUfnP-villagertradingplus-fabric-mc1.21.11-1.1.0.jar",
+      "HXF82T3G-BiomesOPlenty-fabric-1.21.11-21.11.0.31.jar",
+      "IZJSgKZe-decocraft-3.0.9-1.21.11-fabric.jar",
+      "MFpvbNGE-roguelike-dungeons-fabric-2.1.2+mc1.21.11.jar",
+      "MPAgKQOE-magic-vibe-decorations-2.3.3-fabric-1.21.11.jar",
+      "NTi7d3Xc-Oh-The-Biomes-Weve-Gone-Fabric-4.4.3.jar",
+      "P0Mu4wcQ-artifacts-fabric-14.0.3.jar",
+      "P7dR8mSH-fabric-api-0.141.7+1.21.11.jar",
+      "POQ2i9zu-friendsandfoes-fabric-5.0.7+mc1.21.11.jar",
+      "QivVPB8W-graveyard-FABRIC-4.0.0+mc1.21.11.jar",
+      "Yd4wb5wZ-crittersandcompanions-fabric-1.21.11-2.7.0.jar",
+      "codAaoxh-midnightlib-fabric-1.10.0+1.21.11.jar",
+      "g8NOG5OR-Oh-The-Trees-Youll-Grow-fabric-1.21.11-9.1.3.jar",
+      "gu7yAYhd-cc-tweaked-1.21.11-fabric-1.117.1.jar",
+      "kkmrDlKT-TerraBlender-fabric-1.21.11-21.11.0.0.jar",
+      "lhGA9TYQ-architectury-19.0.1-fabric.jar",
+      "muf0XoRe-repurposed_structures-7.6.2+1.21.11-fabric.jar",
+      "oLS8HdJ1-StreamsReflowing-1.21.11-fabric-2.17.5.jar",
+      "pTJ1ZloG-prefab-fabric-6.3.0.jar",
+      "s3dmwKy5-GlitchCore-fabric-1.21.11-21.11.0.4.jar",
+      "xkrdwmh2-moderner-beta-fabric-4.1.10+1.21.11.jar",
+      "xsng1aJf-Big Globe-5.3.2-MC1.21.11.jar",
+      "ziOp6EO8-Corgilib-Fabric-1.21.11-9.0.0.1.jar"
+    ],
+    "extra_mods": [
+      "farmersdelight",
+      "forgeconfigapiport",
+      "glitchcore",
+      "puzzleslib",
+      "resourcefullib",
+      "rocks",
+      "sereneseasons",
+      "takesapillage",
+      "toughasnails",
+      "ubesdelight",
+      "variantsandventures",
+      "villagerapi"
+    ],
+    "extra_jars": [
+      "7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar",
+      "9Tp2Becg-Villager-API-1.21.11-fabric-1.26.11.3.jar",
+      "G1hIVOrD-ResourcefulLib-fabric-1.21.11-3.11.1.jar",
+      "PYjpoAys-ubesdelight-fabric-1.21.11-0.4.11.jar",
+      "QAGBst4M-PuzzlesLib-v21.11.13-mc1.21.11-Fabric.jar",
+      "QOJOg1gE-takesapillage-fabric-1.0.13+mc1.21.11.jar",
+      "Sb5ypgDP-rocks-fabric-1.10.0+1.21.11.jar",
+      "e0bNACJD-SereneSeasons-fabric-1.21.11-21.11.0.4.jar",
+      "ge1sOdFH-ToughAsNails-fabric-1.21.11-21.11.0.4.jar",
+      "lNDRiXkY-variantsandventures-fabric-1.0.30+mc1.21.11.jar",
+      "ohNO6lps-ForgeConfigAPIPort-v21.11.1-mc1.21.11-Fabric.jar",
+      "s3dmwKy5-GlitchCore-fabric-1.21.11-21.11.0.4.jar"
+    ],
+    "all_jars": [
+      "1eAoo2KR-yet_another_config_lib_v3-3.8.2+1.21.11-fabric.jar",
+      "6jk8Pote-roadweaver-fabric-2.2.0-1.21.11.jar",
+      "7vxePowz-FarmersDelight-1.21.11-3.6.16+refabricated.jar",
+      "8BmcQJ2H-geckolib-fabric-1.21.11-5.4.6.jar",
+      "9TbXlAut-thermoo-9.1.0.jar",
+      "9Tp2Becg-Villager-API-1.21.11-fabric-1.26.11.3.jar",
+      "9s6osm5g-cloth-config-21.11.153-fabric.jar",
+      "Ae6qoBj3-frostiful-2.4.0+1.21.11.jar",
+      "BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar",
+      "DhOXUfnP-villagertradingplus-fabric-mc1.21.11-1.1.0.jar",
+      "G1hIVOrD-ResourcefulLib-fabric-1.21.11-3.11.1.jar",
+      "HXF82T3G-BiomesOPlenty-fabric-1.21.11-21.11.0.31.jar",
+      "IZJSgKZe-decocraft-3.0.9-1.21.11-fabric.jar",
+      "MFpvbNGE-roguelike-dungeons-fabric-2.1.2+mc1.21.11.jar",
+      "MPAgKQOE-magic-vibe-decorations-2.3.3-fabric-1.21.11.jar",
+      "NTi7d3Xc-Oh-The-Biomes-Weve-Gone-Fabric-4.4.3.jar",
+      "P0Mu4wcQ-artifacts-fabric-14.0.3.jar",
+      "P7dR8mSH-fabric-api-0.141.7+1.21.11.jar",
+      "POQ2i9zu-friendsandfoes-fabric-5.0.7+mc1.21.11.jar",
+      "PYjpoAys-ubesdelight-fabric-1.21.11-0.4.11.jar",
+      "QAGBst4M-PuzzlesLib-v21.11.13-mc1.21.11-Fabric.jar",
+      "QOJOg1gE-takesapillage-fabric-1.0.13+mc1.21.11.jar",
+      "QivVPB8W-graveyard-FABRIC-4.0.0+mc1.21.11.jar",
+      "Sb5ypgDP-rocks-fabric-1.10.0+1.21.11.jar",
+      "Yd4wb5wZ-crittersandcompanions-fabric-1.21.11-2.7.0.jar",
+      "codAaoxh-midnightlib-fabric-1.10.0+1.21.11.jar",
+      "e0bNACJD-SereneSeasons-fabric-1.21.11-21.11.0.4.jar",
+      "g8NOG5OR-Oh-The-Trees-Youll-Grow-fabric-1.21.11-9.1.3.jar",
+      "ge1sOdFH-ToughAsNails-fabric-1.21.11-21.11.0.4.jar",
+      "gu7yAYhd-cc-tweaked-1.21.11-fabric-1.117.1.jar",
+      "kkmrDlKT-TerraBlender-fabric-1.21.11-21.11.0.0.jar",
+      "lNDRiXkY-variantsandventures-fabric-1.0.30+mc1.21.11.jar",
+      "lhGA9TYQ-architectury-19.0.1-fabric.jar",
+      "muf0XoRe-repurposed_structures-7.6.2+1.21.11-fabric.jar",
+      "oLS8HdJ1-StreamsReflowing-1.21.11-fabric-2.17.5.jar",
+      "ohNO6lps-ForgeConfigAPIPort-v21.11.1-mc1.21.11-Fabric.jar",
+      "pTJ1ZloG-prefab-fabric-6.3.0.jar",
+      "s3dmwKy5-GlitchCore-fabric-1.21.11-21.11.0.4.jar",
+      "xkrdwmh2-moderner-beta-fabric-4.1.10+1.21.11.jar",
+      "xsng1aJf-Big Globe-5.3.2-MC1.21.11.jar",
+      "ziOp6EO8-Corgilib-Fabric-1.21.11-9.0.0.1.jar"
+    ],
+    "missing_deps": []
+  },
+  "bots_requested": 20,
+  "checks": {
+    "pack_has_100_jars": true,
+    "mods_loaded_ge_100": true,
+    "mods_initialized_ge_100": true,
+    "no_jar_errors": true,
+    "all_bots_joined": true,
+    "players_online_reported": true,
+    "perf_started": true,
+    "perf_tps_reported": true,
+    "tps_ge_19": true,
+    "perf_p95_le_75ms": true,
+    "peak_within_1024mib": true,
+    "smoke_command_ok": true,
+    "host_clean_exit": true,
+    "no_crash_markers": true
+  },
+  "joins_ms": [
+    47.0,
+    47.0,
+    46.0,
+    63.0,
+    47.0,
+    47.0,
+    47.0,
+    62.0,
+    47.0,
+    47.0,
+    47.0,
+    47.0,
+    62.0,
+    47.0,
+    47.0,
+    47.0,
+    62.0,
+    47.0,
+    47.0,
+    47.0
+  ],
+  "list_reply": "There are 20 of a max of 20 players online: Scale0, Scale1, Scale10, Scale11, Scale12, Scale13, Scale14, Scale15, Scale16, Scale17, Scale18, Scale19, Scale2, Scale3, Scale4, Scale5, Scale6, Scale7, Scale8, Scale9",
+  "players_online_reported": 20,
+  "perf_start": "Profiling started (session 20261219-014613-149): JFR recording + tick timing sampler; run /perf stop to write debug/perf-20261219-014613-149.jfr/.txt",
+  "perf_stop": "Profiling stopped (session 20261219-014613-149): 1211 ticks, TPS 20.11, avg 49.72 ms/tick; wrote J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale\\.\\debug\\perf-20261219-014613-149.txt and J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale\\.\\debu",
+  "perf": {
+    "started": true,
+    "stop": "Profiling stopped (session 20261219-014613-149): 1211 ticks, TPS 20.11, avg 49.72 ms/tick; wrote J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale\\.\\debug\\perf-20261219-014613-149.txt and J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale\\.\\debu",
+    "summary": {
+      "ticks": 1211,
+      "tps": 20.11
+    },
+    "report_file": "perf-20261219-014613-149.txt",
+    "tps": 20.11,
+    "avg_interval_ms": 49.72,
+    "p50_interval_ms": 46.82,
+    "p95_interval_ms": 62.58,
+    "max_interval_ms": 64.74
+  },
+  "smoke": "\b\u0000\u0017[Server] heavy100-smoke\u0000",
+  "host": {
+    "exit_code": 0,
+    "killed": false,
+    "peak_mib": 693,
+    "elapsed_s": 81.8
+  },
+  "summary": {
+    "line": "[mod] summary discovered=115 skipped=15 loaded=100 initialized=100 failed=0 jar-errors=0 mixin-targets=260",
+    "discovered": 115,
+    "skipped": 15,
+    "loaded": 100,
+    "initialized": 100,
+    "failed": 0,
+    "jar_errors": 0,
+    "mixin_targets": 260
+  },
+  "failed_mods": [],
+  "crash_markers": [],
+  "rss_samples": [
+    {
+      "at": "join0",
+      "rss_mib": 556.9
+    },
+    {
+      "at": "join1",
+      "rss_mib": 563.3
+    },
+    {
+      "at": "join2",
+      "rss_mib": 574.3
+    },
+    {
+      "at": "join3",
+      "rss_mib": 582.3
+    },
+    {
+      "at": "join4",
+      "rss_mib": 587.0
+    },
+    {
+      "at": "join5",
+      "rss_mib": 589.2
+    },
+    {
+      "at": "join6",
+      "rss_mib": 591.9
+    },
+    {
+      "at": "join7",
+      "rss_mib": 594.2
+    },
+    {
+      "at": "join8",
+      "rss_mib": 596.9
+    },
+    {
+      "at": "join9",
+      "rss_mib": 599.9
+    },
+    {
+      "at": "join10",
+      "rss_mib": 602.9
+    },
+    {
+      "at": "join11",
+      "rss_mib": 605.9
+    },
+    {
+      "at": "join12",
+      "rss_mib": 608.8
+    },
+    {
+      "at": "join13",
+      "rss_mib": 611.9
+    },
+    {
+      "at": "join14",
+      "rss_mib": 616.9
+    },
+    {
+      "at": "join15",
+      "rss_mib": 619.0
+    },
+    {
+      "at": "join16",
+      "rss_mib": 622.6
+    },
+    {
+      "at": "join17",
+      "rss_mib": 625.7
+    },
+    {
+      "at": "join18",
+      "rss_mib": 629.3
+    },
+    {
+      "at": "join19",
+      "rss_mib": 633.1
+    },
+    {
+      "at": "t+0s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+2s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+4s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+6s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+8s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+10s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+12s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+14s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+16s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+18s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+20s",
+      "rss_mib": 641.2
+    },
+    {
+      "at": "t+22s",
+      "rss_mib": 641.3
+    },
+    {
+      "at": "t+24s",
+      "rss_mib": 641.3
+    },
+    {
+      "at": "t+26s",
+      "rss_mib": 641.3
+    },
+    {
+      "at": "t+28s",
+      "rss_mib": 641.3
+    },
+    {
+      "at": "t+30s",
+      "rss_mib": 641.3
+    },
+    {
+      "at": "t+32s",
+      "rss_mib": 641.3
+    },
+    {
+      "at": "t+34s",
+      "rss_mib": 641.3
+    },
+    {
+      "at": "t+36s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+38s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+40s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+42s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+44s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+46s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+48s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+50s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+52s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+54s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+56s",
+      "rss_mib": 641.4
+    },
+    {
+      "at": "t+58s",
+      "rss_mib": 641.4
+    }
+  ],
+  "log_tail": "ng-fluids-v1,fabric-data-attachment-api-v1,fabric-object-builder-api-v1,fabric-registry-sync-v0,fabric-recipe-api-v1,fabric-particles-v1,fabric-events-interaction-v0,fabric-networking-api-v1,fabric-message-api-v1,fabric-convention-tags-v2,fabric-api-lookup-api-v1,fabric-lifecycle-events-v1,fabric-game-rule-api-v1,fabric-entity-events-v1,fabric-dimensions-v1,fabric-crash-report-info-v1,fabric-convention-tags-v1,fabric-command-api-v2,fabric-block-view-api-v2,fabric-block-api-v1,fabric-biome-api-v1,frostiful,thermoo,cardinal-components-entity,cardinal-components-base,fabric-api-base,expandability,artifacts,streamsreflowing,forgeconfigapiport,magic_vibe_decorations,roguelike,variantsandventures,architectury,terrablender,decocraft,computercraft,ohthetreesyoullgrow,resourcefullib,villagertradingplus,fishofthieves,villagerapi,geckolib,farmersdelight,roadweaver,yet_another_config_lib_v3,fabric-api,com_electronwill_night-config_toml,io_netty_netty-handler-proxy,io_netty_netty-codec-socks,com_electronwill_night-config_core,cc_tweaked_cobalt,com_teamresourceful_yabn,com_teamresourceful_bytecodecs,net_jodah_typetools,com_moulberry_mixinconstraints,mm_kilt,cloth-config,cloth-basic-math,org_quiltmc_parsers_json,com_twelvemonkeys_imageio_imageio-webp,com_twelvemonkeys_imageio_imageio-metadata,com_twelvemonkeys_imageio_imageio-core,org_quiltmc_parsers_gson,com_twelvemonkeys_common_common-lang,com_twelvemonkeys_common_common-io,com_twelvemonkeys_common_common-image\n[mod] ERROR 清理嵌套 jar 缓存失败: java.nio.file.FileSystemException: J:\\AstriumCore\\.agents\\worktrees\\protocol-393-play-verifier\\build\\heavy-scale\\mcchajian-fabric-8291952569375582997\\nested-6617455316754633589.jar: 另一个程序正在使用此文件，进程无法访问。\n[host] ticks=40 events_pushed=1358 commands_drained=67\n[host] plugin-requested shutdown complete\n"
+}
