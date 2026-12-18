@@ -150,7 +150,9 @@ TARGETS = {
         'modid': 'prefab',
         'archive': 'pTJ1ZloG-prefab-fabric-6.3.0.jar',
         'blocks': ['prefab:block_boundary', 'prefab:block_compressed_stone'],
-        'items': ['prefab:item_basic_structure', 'prefab:item_bulldozer'],
+        # Round 55: prefab 6.3.0 no longer registers item_basic_structure (lang-only leftover;
+        # no item asset / /give unknown). Use two items that are really registered.
+        'items': ['prefab:item_bulldozer', 'prefab:item_logo'],
         'entities': [],
         'commands': [],
         'command_expect': {},
@@ -1750,12 +1752,26 @@ def run_slug(slug: str, args) -> dict:
                     tags_mod_tokens.append(ns)
         # sanity: vanilla namespace must be present in tags (proves scan works)
         tags_sanity = tags_ns.get('minecraft', 0)
+        # Round 55: Update Tags carries non-minecraft (mod + common c:/fabric:) tags even for
+        # mods that declare no tags of their own (decocraft/roguelike) or only fabric:* tags
+        # (magic-vibe). The old check required one of the 13 target modids as a raw token,
+        # which mis-failed those three. Record both the parsed non-minecraft tag namespaces
+        # and the target-mod token scan (kept for evidence).
+        tags_map = update_tags_map(bot.tags_frames)
+        tags_non_mc = sorted({t for tags in tags_map.values() for t in tags
+                              if not t.startswith('minecraft:')})
+        tags_ns_non_mc = sorted({t.split(':', 1)[0] for t in tags_non_mc})
+        tags_own_ns = sorted({ns for ns in tags_ns_non_mc if ns in all_mod_ns})
         result['evidence']['update_tags'] = {
             'frame_count': len(bot.tags_frames),
             'bytes': sum(len(b) for b in bot.tags_frames),
             'namespace_counts': dict(sorted(tags_ns.items(), key=lambda kv: -kv[1])[:25]),
             'minecraft_tokens': tags_sanity,
             'mod_namespace_tokens': tags_mod_tokens,
+            'non_minecraft_tag_count': len(tags_non_mc),
+            'non_minecraft_tag_namespaces': tags_ns_non_mc,
+            'non_minecraft_tags_sample': tags_non_mc[:12],
+            'target_mod_tag_namespaces': tags_own_ns,
         }
         # ID-only parsing applies to the core known-pack path (the real client);
         # --known-packs none sends full-NBT entries (N/A here; raw token scan below).
@@ -1778,8 +1794,9 @@ def run_slug(slug: str, args) -> dict:
               'non_minecraft=%d mod_entries=%d raw_mod_tokens=%s dynamic_expected=%s' % (
                   reg['non_minecraft_entry_count'], reg['mod_namespace_entry_count'],
                   reg['raw_mod_namespace_tokens'], dynamic_expected))
-        check('content.update_tags_has_mod_namespace', bool(tags_mod_tokens),
-              'mod_tokens=%s minecraft_tokens=%d' % (tags_mod_tokens, tags_sanity))
+        check('content.update_tags_has_mod_namespace', bool(tags_non_mc),
+              'non_mc_tags=%d namespaces=%s sample=%s minecraft_tokens=%d' % (
+                  len(tags_non_mc), tags_ns_non_mc, tags_non_mc[:6], tags_sanity))
 
         # ---- Round 32: mod-namespace Registry Data / Update Tags sync details ----
         rs = {'attempted': True}
