@@ -134,6 +134,17 @@ if (Test-Path $genClasses) {
     Write-Host ("[java-build] gen-classes merged: {0} file(s)" -f $copied)
 }
 
+# ---- 运行时资源（java/rt/resources/vanilla-data.zip = 内置原版战利品表）----
+# 宿主 classpath 是 java/rt/build/classes，资源随类目录一起换入；CommandFunctions 以
+# /vanilla-data.zip 资源定位。缺失时不阻断（只是没有内置原版表）。
+$rtResources = Join-Path $Root 'java\rt\resources'
+if (Test-Path $rtResources) {
+    Get-ChildItem -Path $rtResources -File | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $rtStage $_.Name)
+    }
+    Write-Host '[java-build] rt resources copied'
+}
+
 Write-Host '[java-build] ok'
 # ---- 原子换入：旧的改名→新的改名→删旧（窗口仅数毫秒）----
 # 换入必须是"目录替换"而不是"目录嵌套"：Move-Item 在目标已存在时会把源移进目标里。

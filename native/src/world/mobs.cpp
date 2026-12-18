@@ -225,9 +225,11 @@ MobLootJni& mob_loot_jni() {
 
 bool mob_loot_java_init(MobLootJni& j) {
     std::lock_guard<std::mutex> guard(j.init_mutex);
-    if (j.init_tried) {
-        return j.available;
+    if (j.available) {
+        return true;
     }
+    // 注意：失败不置 init_tried（旧实现一旦首次 FindClass 瞬时失败就永久禁用实体掉落，
+    // 表现为整局模组实体不掉落——heavy graveyard 偶发 flake 的根因）。
     JavaVM* vm = nullptr;
     jsize vm_count = 0;
     MobLootGetCreated get_created = nullptr;
@@ -247,7 +249,6 @@ bool mob_loot_java_init(MobLootJni& j) {
         vm_count < 1 || vm == nullptr) {
         return false;  // JVM 未创建：不置 init_tried，下次击杀重试
     }
-    j.init_tried = true;
     j.vm = vm;
     JNIEnv* env = nullptr;
     bool attached = false;
@@ -261,10 +262,43 @@ bool mob_loot_java_init(MobLootJni& j) {
     jclass local = env->FindClass("com/mcchajian/rt/loot/MobLootBridge");
     if (local == nullptr) {
         env->ExceptionClear();
+        // 附加的原生线程（无 Java 调用帧）上 FindClass 可能找不到应用类：退回系统类加载器。
+        jclass clClass = env->FindClass("java/lang/ClassLoader");
+        if (clClass != nullptr) {
+            jmethodID getSys = env->GetStaticMethodID(
+                clClass, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+            jmethodID load = env->GetMethodID(clClass, "loadClass",
+                                              "(Ljava/lang/String;)Ljava/lang/Class;");
+            if (getSys != nullptr && load != nullptr) {
+                jobject cl = env->CallStaticObjectMethod(clClass, getSys);
+                if (env->ExceptionCheck() == JNI_TRUE) {
+                    env->ExceptionClear();
+                    cl = nullptr;
+                }
+                if (cl != nullptr) {
+                    jstring jname = env->NewStringUTF("com/mcchajian/rt/loot/MobLootBridge");
+                    if (jname != nullptr) {
+                        jobject loaded = env->CallObjectMethod(cl, load, jname);
+                        if (env->ExceptionCheck() == JNI_TRUE) {
+                            env->ExceptionClear();
+                            loaded = nullptr;
+                        }
+                        if (loaded != nullptr) {
+                            local = static_cast<jclass>(loaded);
+                        }
+                        env->DeleteLocalRef(jname);
+                    }
+                    env->DeleteLocalRef(cl);
+                }
+            }
+            env->DeleteLocalRef(clClass);
+        }
+    }
+    if (local == nullptr) {
         if (attached) {
             vm->DetachCurrentThread();
         }
-        return false;
+        return false;  // 瞬时失败：下次击杀重试
     }
     j.cls = static_cast<jclass>(env->NewGlobalRef(local));
     env->DeleteLocalRef(local);
@@ -281,6 +315,7 @@ bool mob_loot_java_init(MobLootJni& j) {
         env->DeleteGlobalRef(j.cls);
         j.cls = nullptr;
     }
+    j.init_tried = j.available;
     if (attached) {
         vm->DetachCurrentThread();
     }

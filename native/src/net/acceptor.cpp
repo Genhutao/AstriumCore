@@ -1222,6 +1222,7 @@ struct InventoryJni {
     jmethodID network_item_id = nullptr;
     jmethodID network_item_id_of_state = nullptr;  // (I)I state → 网络 item id（掉落物实体用）
     jmethodID evaluate_block_drop = nullptr;       // (II)[I 破块真实方块战利品表（第 31/34 轮 entity）
+    jmethodID break_ticks = nullptr;               // (II)I 真实挖掘耗时 tick（第 48 轮：硬度+工具）
     jmethodID held_loot_context = nullptr;         // (I)I 主手抢夺/smelts_loot 上下文（第 33 轮）
     jmethodID item_count = nullptr;
     // P0/P1 drop：本地槽 DataComponentPatch 字节（(II)[B）。丢物品时随掉落物实体
@@ -1729,6 +1730,7 @@ bool inventory_jni_ensure() {
         {"networkItemId", "(II)I", &jni.network_item_id},
         {"networkItemIdOfState", "(I)I", &jni.network_item_id_of_state},
         {"evaluateBlockDrop", "(II)[I", &jni.evaluate_block_drop},
+        {"breakTicks", "(II)I", &jni.break_ticks},
         {"heldLootContext", "(I)I", &jni.held_loot_context},
         {"itemCount", "(II)I", &jni.item_count},
         {"itemComponents", "(II)[B", &jni.item_components},
@@ -2266,6 +2268,34 @@ int inventory_block_drop_stacks(int block_state, int actor_entity_id, int* out_i
     }
     inventory_detach(jni, attached);
     return pairs;
+}
+
+/**
+ * 第 48 轮（B3-2）：主手挖掘该方块的真实预期耗时（tick）。
+ * 返回 >=0：预期 tick（0 = 瞬间破坏）；-1 = 不可破坏（hardness < 0）；
+ * -2 = 未知/通道不可用（调用方回退旧 1.8 s 动画近似）。
+ */
+int inventory_block_break_ticks(int block_state, int actor_entity_id) {
+    InventoryJni& jni = inventory_jni();
+    if (!inventory_jni_ensure() || jni.break_ticks == nullptr) {
+        return -2;
+    }
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) {
+        return -2;
+    }
+    const jint ticks = env->CallStaticIntMethod(
+        jni.cls, jni.break_ticks, static_cast<jint>(block_state),
+        static_cast<jint>(actor_entity_id));
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        inventory_jni_note_exception(env, "breakTicks");
+        env->ExceptionClear();
+        inventory_detach(jni, attached);
+        return -2;
+    }
+    inventory_detach(jni, attached);
+    return static_cast<int>(ticks);
 }
 
 /**
@@ -10463,6 +10493,7 @@ struct PlayRuntime {
     std::int32_t dig_anim_z = 0;
     std::int32_t dig_anim_stage = -1;          // 最近一次已广播的 stage（-1 = 尚未发）
     std::chrono::steady_clock::time_point dig_anim_start{};  // START 到达时刻
+    std::int64_t dig_anim_total_ms = 1800;     // 第 48 轮：真实预期耗时 ms（硬度+工具；0 未知回退 1800）
     std::uint64_t dig_anim_packets = 0;        // 已广播的 0x05 包数（诊断）
     // P1-14：放块耗时分段（只在**真正写入成功**的放块上采样；断开连接时汇总打印）。
     // 分段口径：jni = 主手事务（1 次 JNI：读物品+解析 state+扣 1）；
@@ -14116,25 +14147,24 @@ bool handle_play_pick_item_from_entity(std::uint64_t conn_index,
 // ---------------------------------------------------------------------------
 //  block_destruction(0x05) 破坏进度动画（N5 增量）—— 连接线程局部推进
 //
-//  vanilla 的进度来自"方块硬度 + 工具"的逐 tick 累积；native 侧不重算方块硬度
-//  （超出本包范围），按 **经过时间** 近似：START 之后每 200 ms 推进 1 个 stage，
-//  封顶 9（客户端把 stage/10.0 画成裂纹），≈1.8 s 走完 = 徒手破石的时间量级。
+//  第 48 轮（B3-2）：进度按 **真实方块硬度 + 主手工具** 计算（Java BlockHarvest.breakTicks，
+//  公式 ceil(hardness * (canHarvest ? 30 : 100) / speed)）：START 时记下预期耗时
+//  dig_anim_total_ms → stage = elapsed * 10 / total_ms（封顶 9，客户端把 stage/10.0 画成裂纹）。
+//  未知/通道不可用时回退旧 1.8 s 近似（每 180 ms 一档）。挖石徒手 7.5 s → 铁镐 0.75 s，
+//  钻石镐挖黑曜石 9.4 s → 进度速度真实反映硬度与工具。
 //
 //  只在**破坏者自己的连接线程**里调用（连接循环每 ≤200 ms 走一次，期间客户端的移动
-//  包会让它更频繁）；步长取 200 ms = 循环的保底唤醒周期，因此空闲挖掘时 stage 逐 1
-//  递增（0,1,2,…,9），不会因一次循环跨两档而跳号。stage 单调递增，变化时才广播，
-//  避免刷包。收尾：STOP/ABORT → stage=-1（见 handle_play_player_action）。
-//  创造模式全程不进来（调用点已判 gamemode==0）。
+//  包会让它更频繁）；stage 单调递增，变化时才广播，避免刷包。收尾：STOP/ABORT →
+//  stage=-1（见 handle_play_player_action）。创造模式全程不进来（调用点已判 gamemode==0）。
 // ---------------------------------------------------------------------------
-constexpr std::int64_t kPlayBreakStageMs = 200;
-
 void tick_play_break_animation(PlayRuntime& runtime, std::uint64_t conn_index) {
     if (!runtime.dig_anim_active || runtime.slot == nullptr) {
         return;
     }
     const std::chrono::milliseconds elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - runtime.dig_anim_start);
-    std::int32_t stage = static_cast<std::int32_t>(elapsed.count() / kPlayBreakStageMs);
+    const std::int64_t total_ms = runtime.dig_anim_total_ms > 0 ? runtime.dig_anim_total_ms : 1800;
+    std::int32_t stage = static_cast<std::int32_t>(elapsed.count() * 10 / total_ms);
     if (stage > 9) {
         stage = 9;
     }
@@ -14668,15 +14698,30 @@ bool handle_play_player_action(std::uint64_t conn_index,
             runtime.dig_anim_z = action.z;
             runtime.dig_anim_start = std::chrono::steady_clock::now();
             runtime.dig_anim_stage = 0;
+            // 第 48 轮（B3-2）：真实硬度 + 工具 → 预期耗时，驱动 0x05 进度阶段。
+            int expected_ticks = -2;
+            mc_chunk_store* anim_store = mc_store_current();
+            if (anim_store != nullptr) {
+                const std::uint32_t anim_state =
+                    mc_store_get(anim_store, action.x, action.y, action.z);
+                if (anim_state != 0U) {
+                    expected_ticks = inventory_block_break_ticks(
+                        static_cast<int>(anim_state), runtime.slot->entity_id);
+                }
+            }
+            runtime.dig_anim_total_ms = expected_ticks > 0
+                ? static_cast<std::int64_t>(expected_ticks) * 50
+                : (expected_ticks == 0 ? 50 : 1800);
             const std::uint64_t anim_sent = broadcast_play_block_destruction(
                 runtime.slot->entity_id, action.x, action.y, action.z, 0);
             ++runtime.dig_anim_packets;
             log_net_hot("play conn=%llu Block Destruction(0x%X) pos=(%d,%d,%d) "
-                    "stage=0 -> %llu other player(s) (dig START)",
+                    "stage=0 -> %llu other player(s) (dig START; expected_ticks=%d total_ms=%lld)",
                     static_cast<unsigned long long>(conn_index),
                     static_cast<unsigned>(mc::net::kPlayClientboundBlockDestruction),
                     action.x, action.y, action.z,
-                    static_cast<unsigned long long>(anim_sent));
+                    static_cast<unsigned long long>(anim_sent), expected_ticks,
+                    static_cast<long long>(runtime.dig_anim_total_ms));
         }
         return true;
     }

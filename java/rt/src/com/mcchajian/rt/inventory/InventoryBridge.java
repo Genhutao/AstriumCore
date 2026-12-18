@@ -1700,6 +1700,44 @@ public final class InventoryBridge {
         return evaluateBlockDrop(blockState, 0);
     }
 
+    /** 主手物品栈（不复制；调用方只在同步块内读取）；无背包/空手/异常返回 null。 */
+    private static ItemStack heldItemOf(final int entityId) {
+        try {
+            final PlayerInventoryImpl inventory = inventoryOf(entityId);
+            if (inventory == null) {
+                return null;
+            }
+            synchronized (inventory) {
+                final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
+                return stack == null || stack.isEmpty() ? null : stack;
+            }
+        } catch (final RuntimeException | LinkageError ex) {
+            return null;
+        }
+    }
+
+    /**
+     * 第 48 轮（B3-2）：主手挖掘该方块的真实预期耗时（tick）；供 0x05 挖掘进度动画按
+     * 真实硬度 + 工具速度推进。{@code -1} = 不可破坏；{@code -2} = 未知/不可用（native 回退
+     * 旧 1.8 s 近似）。
+     */
+    public static int breakTicks(final int blockState, final int entityId) {
+        try {
+            if (!BlockRegistry.hasTable()) {
+                return -2;
+            }
+            final String blockId = com.mcchajian.rt.command.builtin.BlockStates
+                    .blockIdOfState(blockState);
+            if (blockId == null || blockId.isEmpty()) {
+                return -2;
+            }
+            final ItemStack held = entityId > 0 ? heldItemOf(entityId) : null;
+            return BlockHarvest.breakTicks(blockId, blockState, BlockHarvest.heldOf(held));
+        } catch (final RuntimeException | LinkageError ex) {
+            return -2;
+        }
+    }
+
     /** 主手物品 → 方块破坏/战利品工具上下文（原版 Material 名或模组物品 id + 附魔）。 */
     public static com.mcchajian.rt.command.LootTables.ToolInfo heldToolInfo(final int entityId) {
         try {
@@ -1742,6 +1780,15 @@ public final class InventoryBridge {
                     .blockIdOfState(blockState);
             if (blockId == null || blockId.isEmpty()) {
                 return null;
+            }
+            // 第 48 轮（B3-2）：真实正确工具门控——requiresCorrectToolForDrops 且主手工具
+            // 不对时**不掉落**（返回空数组而非 null：不落回"方块自身物品"的旧回退路径）。
+            // 模组方块（含无战利品表者）同样门控；entityId <= 0 的旧无操作者调用不门控。
+            if (entityId > 0
+                    && BlockHarvest.requiresCorrectTool(blockId, blockState)
+                    && !BlockHarvest.isCorrectTool(blockId, blockState,
+                            BlockHarvest.heldOf(heldItemOf(entityId)))) {
+                return new int[0];
             }
             final java.util.Map<String, String> props =
                     com.mcchajian.rt.command.builtin.BlockStates.statePropsOf(blockState);

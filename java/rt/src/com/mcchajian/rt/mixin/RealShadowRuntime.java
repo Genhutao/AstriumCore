@@ -2228,6 +2228,8 @@ public final class RealShadowRuntime {
             new ConcurrentHashMap<>();
     private static final Map<String, String> RUNTIME_BLOCK_TOOL_TYPE =
             new ConcurrentHashMap<>();
+    private static final Map<String, Integer> RUNTIME_BLOCK_TOOL_TIER =
+            new ConcurrentHashMap<>();
 
     /** 工具类型登记（由 ModRegistrySync 从 data/<ns>/tags/block/mineable/<tool> 读取）。 */
     public static void setRuntimeBlockToolType(final String blockId, final String tool) {
@@ -2239,6 +2241,19 @@ public final class RealShadowRuntime {
     /** 模组方块的正确工具类型（pickaxe/axe/shovel/hoe）；无标签返回 null。 */
     public static String runtimeBlockToolType(final String blockId) {
         return blockId == null ? null : RUNTIME_BLOCK_TOOL_TYPE.get(blockId);
+    }
+
+    /** 工具层级登记（第 48 轮：needs_stone_tool=1 / needs_iron_tool=2 / needs_diamond_tool=3）。 */
+    public static void setRuntimeBlockToolTier(final String blockId, final int tier) {
+        if (blockId != null && tier > 0) {
+            RUNTIME_BLOCK_TOOL_TIER.put(blockId, Integer.valueOf(tier));
+        }
+    }
+
+    /** 模组方块的所需工具层级（0 = 无层级要求；1 石 / 2 铁 / 3 钻石）。 */
+    public static int runtimeBlockToolTier(final String blockId) {
+        final Integer t = blockId == null ? null : RUNTIME_BLOCK_TOOL_TIER.get(blockId);
+        return t == null ? 0 : t.intValue();
     }
 
     /** 运行时 state 的属性 token（"k=v,k2=v2"，按 key 排序）；未知返回 null。 */
@@ -2539,7 +2554,10 @@ public final class RealShadowRuntime {
                 final int want = Math.min(Math.max(0, possible.size() - 1), 79);
                 if (diag && want <= 0) {
                     System.out.println("[block-states] " + id + " ONE-STATE cls=" + block.getClass().getName()
-                            + " props=" + defProps.size() + " default=[" + tokenOf(defProps) + "]");
+                            + " props=" + defProps.size() + " default=[" + tokenOf(defProps) + "]"
+                            + " hardness=" + stateHardnessOf(def)
+                            + " requires_tool=" + stateRequiresToolOf(def)
+                            + " tool=" + RUNTIME_BLOCK_TOOL_TYPE.get(id));
                 }
                 if (want <= 0) {
                     continue;

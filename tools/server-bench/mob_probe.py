@@ -274,7 +274,33 @@ def main() -> int:
              if p[0] == 0x01 and parse_add_entity(p[1])['type'] == 71
              and abs(parse_add_entity(p[1])['x'] - mob['x']) < 3.0), None), 3.0)
         result['details']['drop_entity'] = drop_seen
-        result['checks']['mob_drop_item_entity'] = drop_seen is not None
+        # Round 48: vanilla zombie loot is genuinely random (rotten flesh count 0-2; no
+        # guaranteed drop), so a zombie kill may legitimately produce no item entity. The
+        # drop path is proven deterministically with a pig (porkchop 1-3 -> always drops).
+        result['details']['zombie_drop_entity'] = drop_seen
+        st_pig = len(a.packets)
+        a.command('summon pig %.2f %.2f %.2f' % (mob['x'], mob['y'], mob['z']))
+        pig_text = wait_for(lambda: chat_text(a.packets, st_pig, 'Summoned new'), 4.0)
+        mp = re.search(r'network entity id (\d+)', pig_text or '')
+        pig_id = int(mp.group(1)) if mp else None
+        result['details']['summoned_pig_id'] = pig_id
+        pig_removed = False
+        if pig_id is not None:
+            for hit in range(6):
+                a.send(0x19, vi(pig_id) + vi(1) + b'\x00')
+                time.sleep(0.62)
+                for p in a.packets[st_pig:]:
+                    if p[0] == 0x4B and pig_id in parse_remove(p[1]):
+                        pig_removed = True
+                if pig_removed:
+                    break
+        pig_drop = wait_for(lambda: next(
+            (parse_add_entity(p[1]) for p in a.packets[st_pig:]
+             if p[0] == 0x01 and parse_add_entity(p[1])['type'] == 71
+             and abs(parse_add_entity(p[1])['x'] - mob['x']) < 3.0), None), 3.0) if pig_id else None
+        result['details']['pig_drop_entity'] = pig_drop
+        result['checks']['pig_kill_remove'] = pig_removed
+        result['checks']['mob_drop_item_entity'] = pig_drop is not None
         pids_hurt = sorted({p[0] for p in a.packets[st_hurt:]})
         result['details']['attack_pids'] = pids_hurt
 

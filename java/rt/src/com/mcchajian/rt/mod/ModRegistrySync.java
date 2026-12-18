@@ -197,6 +197,26 @@ public final class ModRegistrySync {
                         }
                     }
                 }
+                // 第 48 轮（B3-2）：needs_<tier>_tool 标签 → 模组方块所需工具层级
+                // （1 石 / 2 铁 / 3 钻石；铜按石级），与 mineable/<tool> 一起驱动工具门控。
+                if ("minecraft:block".equals(st.registry)
+                        && st.tagId.startsWith("minecraft:needs_")
+                        && st.tagId.endsWith("_tool")) {
+                    final String mat = st.tagId.substring("minecraft:needs_".length(),
+                            st.tagId.length() - "_tool".length());
+                    final int tier = ("diamond".equals(mat) || "netherite".equals(mat)) ? 3
+                            : "iron".equals(mat) ? 2
+                            : ("stone".equals(mat) || "copper".equals(mat)) ? 1 : 0;
+                    if (tier > 0) {
+                        for (final String raw : st.entries) {
+                            final String blockId = CommandFunctions.normalizeId(
+                                    raw.startsWith("#") ? raw.substring(1) : raw);
+                            if (blockId != null) {
+                                RealShadowRuntime.setRuntimeBlockToolTier(blockId, tier);
+                            }
+                        }
+                    }
+                }
             }
             final List<String> customList = new ArrayList<String>(customRegistries);
             System.out.println(PREFIX + "done: sources=" + sourceCount

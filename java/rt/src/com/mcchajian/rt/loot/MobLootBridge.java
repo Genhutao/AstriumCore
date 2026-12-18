@@ -29,7 +29,11 @@ public final class MobLootBridge {
             final java.util.List<ItemStack> stacks = LootTables.evaluateEntity(entityTypeId,
                     true, looting, (flags & 1) != 0, (flags & 2) != 0);
             if (stacks == null) {
+                System.out.println("[loot] entity " + entityTypeId + " -> null (no table)");
                 return null;
+            }
+            if (stacks.isEmpty()) {
+                System.out.println("[loot] entity " + entityTypeId + " -> empty (table evaluated to no drops)");
             }
             final int[] out = new int[stacks.size() * 2];
             int n = 0;

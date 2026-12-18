@@ -1643,11 +1643,15 @@ public final class CommandExecutionSelfTest {
                     LootTables.evaluate("r19test:zerochance");
             check("loot.evaluate random_chance=0 yields nothing", lootD.isEmpty(),
                     "n=" + lootD.size());
-            // Entity loot table (round 31).
+            // Entity loot table (round 31). Round 48 bundles vanilla loot tables
+            // (java/rt/resources/vanilla-data.zip): unknown ids still return null, while
+            // minecraft:zombie now resolves to the real vanilla entity table.
             check("loot.entity unknown type -> null", LootTables.evaluateEntity(
-                    "r19test:nope", true, 0) == null
-                    && LootTables.evaluateEntity("minecraft:zombie", true, 0) == null,
+                    "r19test:nope", true, 0) == null,
                     "missing tables return null");
+            check("loot.entity bundled vanilla zombie table",
+                    LootTables.evaluateEntity("minecraft:zombie", true, 0) != null,
+                    "vanilla-data.zip entity tables");
             final java.util.List<org.bukkit.inventory.ItemStack> entKill =
                     LootTables.evaluateEntity("r19test:lootmob", true, 0);
             final java.util.Set<org.bukkit.Material> entKillTypes =

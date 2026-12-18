@@ -242,7 +242,46 @@ public final class CommandFunctions {
                 // 坏 jar 跳过；不影响其它来源。
             }
         }
-        return null;
+        // 3) 内置原版数据包（第 48 轮）：java/rt/resources/vanilla-data.zip 随 --classes
+        // 目录发布，含 data/minecraft/loot_table/**（1324 张原版表）。世界数据包与模组 jar
+        // 优先；仅当前两者都没有时使用，保证原版方块/实体掉落真实求值（石头→圆石、
+        // 钻石矿→钻石、僵尸→腐肉…），不再回退"方块自身物品"。
+        return readBundledVanilla(ns, relativePath);
+    }
+
+    private static volatile ZipFile VANILLA_BUNDLE;
+    private static volatile boolean VANILLA_BUNDLE_TRIED;
+
+    private static String readBundledVanilla(final String ns, final String relativePath) {
+        ZipFile z = VANILLA_BUNDLE;
+        if (!VANILLA_BUNDLE_TRIED) {
+            synchronized (CommandFunctions.class) {
+                if (!VANILLA_BUNDLE_TRIED) {
+                    try {
+                        final java.net.URL url = CommandFunctions.class.getResource("/vanilla-data.zip");
+                        if (url != null && "file".equals(url.getProtocol())) {
+                            VANILLA_BUNDLE = new ZipFile(Paths.get(url.toURI()).toFile());
+                        }
+                    } catch (final Throwable ignored) {
+                        // 无内置包（如隔离单测）：保持旧行为。
+                    }
+                    VANILLA_BUNDLE_TRIED = true;
+                    z = VANILLA_BUNDLE;
+                }
+            }
+        }
+        if (z == null) {
+            return null;
+        }
+        final ZipEntry entry = z.getEntry("data/" + ns + "/" + relativePath);
+        if (entry == null) {
+            return null;
+        }
+        try (InputStream in = z.getInputStream(entry)) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (final IOException ignored) {
+            return null;
+        }
     }
 
     /** 读取启用数据包/模组 jar 中的资源文本（/datapack 启停真实生效）；不存在返回 null。 */
