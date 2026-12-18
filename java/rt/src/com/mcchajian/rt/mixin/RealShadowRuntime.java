@@ -2091,11 +2091,17 @@ public final class RealShadowRuntime {
             if ("entity_type".equals(kind)) {
                 final int netId = runtimeEntityTypeId(id);
                 if (netId > 0) {
+                    final float[] attrs = RUNTIME_ENTITY_ATTRS.get(id);
+                    final String hpText = attrs == null ? "max_health=20.0 attack_damage=3.0 (default: no"
+                            + " FabricDefaultAttributeRegistry entry)"
+                            : ("max_health=" + attrs[0] + " attack_damage=" + attrs[1]
+                               + " (FabricDefaultAttributeRegistry / DefaultAttributes)");
                     return "world-layer-available: /summon spawns it as a runtime mob type (network"
-                            + " entity_type id " + netId + "; default 0.6x1.8 hitbox, 20 HP, passive"
-                            + " wander; mod AI/drops/trades not implemented; entities are not"
-                            + " persisted across restarts; client static entity_type registry is"
-                            + " core-pack-bound)";
+                            + " entity_type id " + netId + "; hitbox " + RUNTIME_ENTITY_HITBOX.getOrDefault(id,
+                            "0.6x1.8") + "; " + hpText + "; Monster category chases/melees, other"
+                            + " categories wander; loot tables + persistence implemented; custom AI"
+                            + " goals/equipment/trades/breeding/natural spawn not implemented; client"
+                            + " static entity_type registry is core-pack-bound)";
                 }
                 return "java-registry-only: not mirrored into the C++ runtime mob type table"
                         + " (rejected: invalid name/params or table full); /summon not available";
@@ -2756,10 +2762,17 @@ public final class RealShadowRuntime {
      *
      * <p>第 33 轮：从真实 {@code EntityType} 读取碰撞箱（{@code field_18070} EntityDimensions →
      * {@code comp_2185} 宽 / {@code comp_2186} 高）与 {@code MobCategory}（{@code field_6094} →
-     * {@code method_6133()} 名称；{@code "monster"} 视为敌对（AI 追击/近战/自然刷怪），其余被动。
-     * 最大血量仍为 20 HP（未读取模组 {@code createAttributes} 的 MAX_HEALTH）；无模组自定义 AI/
-     * 装备/交易/繁殖。network id 从原版 157 个实体类型之后分配。
+     * {@code method_6133()} 名称；{@code "monster"} 视为敌对（AI 追击/近战），其余被动。
+     * 第 51 轮：最大血量/攻击伤害在模组初始化完成后由 {@link #mirrorEntityAttributesIntoWorldLayer}
+     * 从 Fabric API 的 {@code DefaultAttributes} 注册表读取并回填（注册实体类型时属性往往尚未登记，
+     * 所以这里先按 20 HP/3.0 登记，收尾再 set attributes）；无模组自定义 AI 目标/装备/交易/繁殖。
+     * network id 从原版 157 个实体类型之后分配。
      */
+    private static final Map<String, float[]> RUNTIME_ENTITY_ATTRS =
+            new ConcurrentHashMap<String, float[]>();
+    private static final Map<String, String> RUNTIME_ENTITY_HITBOX =
+            new ConcurrentHashMap<String, String>();
+
     private static void mirrorEntityTypeToWorldLayer(final String id, final Object value) {
         if (id == null || !id.contains(":")) {
             return;
@@ -2799,10 +2812,138 @@ public final class RealShadowRuntime {
                     hostile);
             if (netId > 0) {
                 RUNTIME_ENTITY_TYPE_ID.put(id, Integer.valueOf(netId));
+                RUNTIME_ENTITY_HITBOX.put(id, String.format(java.util.Locale.ROOT,
+                        "%.2fx%.2f", width, height));
             }
         } catch (Throwable t) {
             // 桥不可用时跳过：worldBoundary() 会如实反映。
         }
+    }
+
+    /**
+     * 第 51 轮：模组实体真实属性（Fabric {@code FabricDefaultAttributeRegistry.register} 写入
+     * {@code DefaultAttributes} 静态注册表）。在模组全部 initialize 完成后调用（此时属性注册
+     * 才完整；实体类型注册时属性通常还没登记）：
+     *   - 读 {@code net.minecraft.class_5135.method_26873(EntityType)} → AttributeSupplier；
+     *   - 遍历 supplier 的 {@code field_23713}（holder → AttributeInstance），按属性描述 id
+     *     （{@code attribute.name.max_health} / {@code attack_damage} / {@code movement_speed}）
+     *     取 AttributeInstance 的 base value（{@code field_23704}）；
+     *   - max_health / attack_damage 经 {@code NativeBridge.regRegisterRuntimeMobAttributes}
+     *     回填 C++ 运行时生物类型表（真实 /summon 血量、近战伤害）；movement_speed 仅记录日志
+     *     （native 追击速度仍为固定常量，边界如实注明）。
+     */
+    public static void mirrorEntityAttributesIntoWorldLayer() {
+        final Map<String, ContentEntry> entities = contentByRegistry("minecraft:entity_type");
+        if (entities.isEmpty()) {
+            return;
+        }
+        int total = 0;
+        int updated = 0;
+        final java.util.List<String> samples = new java.util.ArrayList<String>();
+        for (final Map.Entry<String, ContentEntry> e : entities.entrySet()) {
+            final String id = e.getKey();
+            if (id == null || id.startsWith("minecraft:") || e.getValue() == null
+                    || e.getValue().value == null) {
+                continue;
+            }
+            ++total;
+            final Object value = e.getValue().value;
+            final float[] attrs;
+            try {
+                attrs = readDefaultAttributes(value);
+            } catch (Throwable t) {
+                samples.add(id + ":read-failed:" + t.getClass().getSimpleName());
+                continue;
+            }
+            if (attrs == null) {
+                continue;
+            }
+            try {
+                final int rc = NativeBridge.regRegisterRuntimeMobAttributes(id, attrs[0], attrs[1]);
+                if (rc > 0) {
+                    RUNTIME_ENTITY_ATTRS.put(id, attrs);
+                    ++updated;
+                    if (samples.size() < 12) {
+                        samples.add(id + ":hp=" + attrs[0] + ",atk=" + attrs[1]
+                                + ",spd=" + attrs[2]);
+                    }
+                }
+            } catch (Throwable t) {
+                samples.add(id + ":native-failed:" + t.getClass().getSimpleName());
+            }
+        }
+        System.out.println("[mod] entity attributes mirrored entities=" + total
+                + " updated=" + updated + " samples=" + samples);
+    }
+
+    /** 读 Fabric DefaultAttributes 注册表：返回 {max_health, attack_damage, movement_speed}；无条目返回 null。 */
+    private static float[] readDefaultAttributes(final Object entityType) throws Exception {
+        final ClassLoader loader = entityType.getClass().getClassLoader();
+        final Class<?> entityTypeClass = Class.forName("net.minecraft.class_1299", false, loader);
+        final Class<?> defaultAttributes = Class.forName("net.minecraft.class_5135", false, loader);
+        final java.lang.reflect.Method lookup = defaultAttributes.getMethod("method_26873",
+                entityTypeClass);
+        final Object supplier = lookup.invoke(null, entityType);
+        if (supplier == null) {
+            return null;
+        }
+        final Object rawMap = supplier.getClass().getField("field_23713").get(supplier);
+        if (!(rawMap instanceof Map<?, ?>)) {
+            return null;
+        }
+        float maxHealth = 20.0f;
+        float attackDamage = 3.0f;
+        float movementSpeed = 0.25f;
+        boolean found = false;
+        for (final Map.Entry<?, ?> entry : ((Map<?, ?>) rawMap).entrySet()) {
+            final Object holder = entry.getKey();
+            final Object instance = entry.getValue();
+            if (holder == null || instance == null) {
+                continue;
+            }
+            String desc = "";
+            try {
+                final Object attribute = holder.getClass().getMethod("comp_349").invoke(holder);
+                if (attribute != null) {
+                    final Object field = attribute.getClass().getField("field_23699").get(attribute);
+                    if (field != null) {
+                        desc = String.valueOf(field);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // 退化为 holder.method_55840()（注册表 id）
+            }
+            if (desc.isEmpty()) {
+                try {
+                    desc = String.valueOf(holder.getClass().getMethod("method_55840").invoke(holder));
+                } catch (Throwable ignored) {
+                    continue;
+                }
+            }
+            double base;
+            try {
+                base = instance.getClass().getField("field_23704").getDouble(instance);
+            } catch (Throwable t) {
+                continue;
+            }
+            if (desc.endsWith("max_health")) {
+                if (base >= 1.0 && base <= 1024.0) {
+                    maxHealth = (float) base;
+                    found = true;
+                }
+            } else if (desc.endsWith("attack_damage")) {
+                if (base >= 0.0 && base <= 2048.0) {
+                    attackDamage = (float) base;
+                    found = true;
+                }
+            } else if (desc.endsWith("movement_speed")) {
+                if (base > 0.0 && base <= 10.0) {
+                    movementSpeed = (float) base;
+                    found = true;
+                }
+            }
+        }
+        return found ? new float[] {maxHealth, attackDamage, movementSpeed} : null;
     }
 
     /** 该模组实体类型已镜像进 C++ 运行时生物类型表的 network id；未镜像返回 -1。 */

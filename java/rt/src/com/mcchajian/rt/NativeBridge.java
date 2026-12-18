@@ -390,6 +390,14 @@ public final class NativeBridge {
     public static native int regRegisterRuntimeMobType(String entityTypeId, float width,
                                                        float height, float maxHealth, int hostile);
 
+    /**
+     * 第 51 轮：回填已登记模组实体类型的真实属性（Fabric {@code DefaultAttributes}）。
+     * {@code (Ljava/lang/String;FF)I} —— {@code >0} 成功（1）；{@code <=0} 失败/未找到。
+     * 在模组 initialize 收尾时调用（属性注册晚于实体类型注册）。
+     */
+    public static native int regRegisterRuntimeMobAttributes(String entityTypeId,
+                                                             float maxHealth, float attackDamage);
+
     // ==================================================================
     //  /tick：世界 tick 冻结 / 单步 / 冲刺 / 目标速率（native/src/host/tick_control.*）
     // ==================================================================

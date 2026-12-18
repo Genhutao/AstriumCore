@@ -38,6 +38,8 @@ __declspec(dllimport) void* __stdcall GetProcAddress(void* module, const char* p
 #include <dlfcn.h>
 #endif
 
+extern "C" float runtime_attack_damage_for(const mc_mob_type_def* def);
+
 namespace {
 
 constexpr int kMaxMobs = 512;
@@ -66,6 +68,7 @@ struct Mob {
     int age_ticks = 0;
     int attack_cooldown = 0;
     int hurt_ticks = 0;
+    float attack_damage = 3.0f;  // 第 51 轮：运行时模组类型取真实 attack_damage；原版 3.0
     int wander_ticks = 0;
     double wander_dx = 0.0, wander_dz = 0.0;
     std::int32_t target_player = 0;
@@ -92,6 +95,7 @@ std::vector<mc_mob_attack_event> g_attacks;
 struct RuntimeMobType {
     mc_mob_type_def def;
     std::string name;
+    float attack_damage = 3.0f;  // 第 51 轮：Fabric DefaultAttributes attack_damage（默认 3.0）
 };
 std::deque<RuntimeMobType> g_runtime_types;
 std::mutex g_runtime_types_mutex;
@@ -513,6 +517,7 @@ int summon_impl(const char* type, double x, double y, double z, bool raw) {
     m.wire_id = wire;
     m.pool_slot = slot;
     m.def = def;
+    m.attack_damage = runtime_attack_damage_for(def);
     m.x = x;
     m.y = y;
     m.z = z;
@@ -811,6 +816,7 @@ int mc_mobs_load(const char* world_dir) {
         m.wire_id = wire;
         m.pool_slot = slot;
         m.def = def;
+        m.attack_damage = runtime_attack_damage_for(def);
         m.x = x;
         m.y = y;
         m.z = z;
@@ -878,6 +884,36 @@ int mc_mobs_register_runtime_type(const char* name, float width, float height,
             entry.name.c_str(), net, static_cast<double>(width), static_cast<double>(height),
             static_cast<double>(max_health), static_cast<int>(hostile_flag));
     return net;
+}
+
+int mc_mobs_set_runtime_type_attributes(const char* name, float max_health,
+                                        float attack_damage) {
+    if (name == nullptr || *name == '\0' || std::strchr(name, ':') == nullptr) return 0;
+    if (!(max_health >= 1.0f) || !(max_health <= 1024.0f) || !std::isfinite(max_health) ||
+        !(attack_damage >= 0.0f) || !(attack_damage <= 2048.0f) ||
+        !std::isfinite(attack_damage)) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_runtime_types_mutex);
+    for (auto& r : g_runtime_types) {
+        if (r.name != name) continue;
+        r.def.max_health = max_health;
+        r.attack_damage = attack_damage;
+        log_mob("runtime mob attributes name=%s hp=%.2f attack=%.2f", name,
+                static_cast<double>(max_health), static_cast<double>(attack_damage));
+        return 1;
+    }
+    return 0;
+}
+
+// 运行时模组类型的近战伤害（查不到=原版/未回填 → 3.0，与 kAttackDamageMilli 一致）。
+float runtime_attack_damage_for(const mc_mob_type_def* def) {
+    if (def == nullptr) return static_cast<float>(kAttackDamageMilli) / 1000.0f;
+    std::lock_guard<std::mutex> lock(g_runtime_types_mutex);
+    for (const auto& r : g_runtime_types) {
+        if (&r.def == def || r.name == def->name) return r.attack_damage;
+    }
+    return static_cast<float>(kAttackDamageMilli) / 1000.0f;
 }
 
 // 先原版后运行时（acceptor 的受伤音效/显示名/碰撞箱查询走这里）。
@@ -1111,7 +1147,9 @@ void mc_mobs_tick(std::uint64_t tick_index, struct mc_chunk_store* store,
                 ev.wire_id = m.wire_id;
                 ev.pool_slot = m.pool_slot;
                 ev.target_player_entity_id = target_id;
-                ev.damage = static_cast<double>(kAttackDamageMilli) / 1000.0;
+                ev.damage = static_cast<double>(m.attack_damage > 0.0f
+                        ? m.attack_damage
+                        : static_cast<float>(kAttackDamageMilli) / 1000.0f);
                 ev.x = m.x;
                 ev.y = m.y;
                 ev.z = m.z;

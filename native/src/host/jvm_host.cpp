@@ -2099,6 +2099,24 @@ int JNICALL mc_jni_regRegisterRuntimeMobType(JNIEnv* env, jclass, jstring name, 
     MC_JNI_GUARD_END(env, "mc_jni_regRegisterRuntimeMobType", -1)
 }
 
+// 第 51 轮：运行时模组实体真实属性回填（maxHealth, attackDamage）-> 1 已更新 / 0 未找到。
+int JNICALL mc_jni_regRegisterRuntimeMobAttributes(JNIEnv* env, jclass, jstring name,
+                                                   jfloat max_health, jfloat attack_damage) {
+    MC_JNI_GUARD_BEGIN
+    if (name == nullptr) {
+        return 0;
+    }
+    const char* utf = env->GetStringUTFChars(name, nullptr);
+    if (utf == nullptr) {
+        return 0;
+    }
+    const int rc = mc_mobs_set_runtime_type_attributes(
+            utf, static_cast<float>(max_health), static_cast<float>(attack_damage));
+    env->ReleaseStringUTFChars(name, utf);
+    return rc;
+    MC_JNI_GUARD_END(env, "mc_jni_regRegisterRuntimeMobAttributes", 0)
+}
+
 // /tick 控制（native/src/host/tick_control.*）：查询 + 写状态；真实节拍由宿主 hold tick 循环执行。
 jint JNICALL mc_jni_worldTickFrozen(JNIEnv*, jclass) {
     return mcchajian::host::tickctl::frozen() ? 1 : 0;
@@ -2913,6 +2931,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldSummon"), const_cast<char*>("(Ljava/lang/String;DDD)I"), to_jni_fn(&mc_jni_worldSummon)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
+        {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},
         // /tick 世界 tick 控制
         {const_cast<char*>("worldTickFrozen"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldTickFrozen)},
         {const_cast<char*>("worldTickRate"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldTickRate)},

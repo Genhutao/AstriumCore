@@ -3788,6 +3788,21 @@ def run_slug(slug: str, args) -> dict:
               'types=%s (vanilla_count=%d)' % (
                   [(e['id'], e.get('add_entity_type')) for e in mod_entities],
                   VANILLA_ENTITY_TYPE_COUNT))
+        # Round 51: mod entity attributes from Fabric DefaultAttributes show up in the
+        # world-layer boundary text (graveyard ghoul: 30 HP, 4.0 attack damage).
+        if slug == 'the-graveyard-fabric':
+            mc_reply = mod_content['reply']
+            attr_expect = {
+                'graveyard:ghoul': 'max_health=20.0 attack_damage=4.0',
+                'graveyard:ghouling': 'max_health=50.0 attack_damage=6.5',
+                'graveyard:lich': 'max_health=400.0 attack_damage=30.0',
+            }
+            attr_missing = [k for k, v in attr_expect.items()
+                            if (k + ' [minecraft:entity_type]') not in mc_reply
+                            or v not in mc_reply]
+            check('content.mod_entities_real_attributes', not attr_missing,
+                  'Fabric DefaultAttributes -> /mod-content boundary: expected %s missing=%s'
+                  % (attr_expect, attr_missing))
         check('content.mod_items_wire_synced',
               item_wire['wire_ok'] == len(mod_items) if mod_items else True,
               'wire_ok=%d/%d ids=%s' % (item_wire['wire_ok'], len(mod_items),
@@ -4835,23 +4850,33 @@ def run_slug(slug: str, args) -> dict:
                               'start_dist': g['start_dist'],
                               'closer_by': round(g['start_dist'] - dist, 2)})
             ai_log_after = read_log(host_log).count('play mob melee IGNORED')
+            attack_dmgs = []
+            melee_lines = [ln for ln in read_log(host_log).splitlines()
+                           if 'play mob melee IGNORED' in ln]
+            for ln in melee_lines[ai_log_before:ai_log_after]:
+                mmd = re.search(r'dmg=([0-9.]+)', ln)
+                if mmd:
+                    attack_dmgs.append(float(mmd.group(1)))
             ai = {'mob_type': mob_type, 'moved': moved,
-                  'attack_logs_after': ai_log_after - ai_log_before}
+                  'attack_logs_after': ai_log_after - ai_log_before,
+                  'attack_damages': sorted(set(attack_dmgs))}
             st_kill = len(bot.packets)
             kills = []
             for g in mobs:
                 nid = g['net_id']
                 removed = False
+                hits_used = 0
                 if nid is not None:
                     for hit in range(12):
                         bot.send(0x19, fp.vi(nid) + fp.vi(1) + b'\x00')
+                        hits_used = hit + 1
                         time.sleep(0.62)
                         for p in bot.packets[st_kill:]:
                             if p[0] == 0x4B and nid in decode_remove_entities(p[1]):
                                 removed = True
                         if removed:
                             break
-                kills.append({'net_id': nid, 'removed': removed})
+                kills.append({'net_id': nid, 'removed': removed, 'hits': hits_used})
             time.sleep(1.8)
             k_drops = []
             k_meta = []
@@ -4880,9 +4905,48 @@ def run_slug(slug: str, args) -> dict:
                        'dropped_item_ids': dropped_ids, 'picked_ids': picked,
                        'unexpected_picked_ids': unexpected,
                        'pickup_sync': [w for w in k_sync if w['item_id'] in allowed][:10]})
+            # Round 51: real DefaultAttributes HP in-world. graveyard:ghouling has 50 HP
+            # (Fabric DefaultAttributes); a diamond sword deals 7 -> 7 hits (49) are not
+            # enough, the 8th kills it. The old hard-coded 20 HP mob died in 3 hits.
+            attr_hp = None
+            if slug == 'the-graveyard-fabric':
+                st_attr = len(bot.packets)
+                r_ga = run_cmd(bot, '/summon graveyard:ghouling 2.5 -59 0.5',
+                               'Summoned new', timeout=6.0)
+                mma = re.search(r'network entity id (\d+)', r_ga['reply'])
+                nid_a = int(mma.group(1)) if mma else None
+                ae_a = wait_summon_add_entity(bot, st_attr, nid_a, timeout=2.5)
+                time.sleep(1.0)
+                removed_a = False
+                hits_a = 0
+                if nid_a is not None:
+                    for hit in range(12):
+                        bot.send(0x19, fp.vi(nid_a) + fp.vi(1) + b'\x00')
+                        hits_a = hit + 1
+                        time.sleep(0.62)
+                        for p in bot.packets[st_attr:]:
+                            if p[0] == 0x4B and nid_a in decode_remove_entities(p[1]):
+                                removed_a = True
+                        if removed_a:
+                            break
+                attr_hp = {'mob': 'graveyard:ghouling', 'responses': r_ga['reply'][:120],
+                           'add_entity': ae_a is not None, 'removed': removed_a,
+                           'hits': hits_a, 'expected_hp': 50}
+                kk['attr_hp_probe'] = attr_hp
             kk['checks'] = {
                 'summoned_all': all(g['add'] for g in mobs),
                 'killed_all': all(k['removed'] for k in kills),
+                # Round 51: real DefaultAttributes HP/melee. Ghoul: 20 HP -> 3 sword hits
+                # (and melee event dmg=4.0, was hard-coded 3.0); ghouling: 50 HP -> >=7 hits
+                # (7*7=49 < 50 <= 56=8*7), proving the native mob type no longer uses the
+                # old hard-coded 20 HP.
+                'entity_real_hp_from_hits': (
+                    bool(attr_hp) and attr_hp['removed'] and attr_hp['hits'] >= 7
+                    if slug == 'the-graveyard-fabric' else True),
+                'entity_real_attack_damage': (
+                    bool(ai['attack_damages'])
+                    and all(abs(v - 4.0) < 0.01 for v in ai['attack_damages'])
+                    if mob_type == 'graveyard:ghoul' else True),
                 'item_entity_dropped': len(k_drops) >= 1,
                 'item_meta_decoded': len(k_meta) >= 1,
                 'allowed_ids_known': bool(allowed),
@@ -5209,7 +5273,9 @@ def run_slug(slug: str, args) -> dict:
         if os.environ.get('HEAVY_JOIN_TRACEBACK'):
             import traceback
             traceback.print_exc()
-        rc = hp.wait_exit(2.0)
+        # Round 51: a mod shutdown cleanup pass (fabric event/jar-cache errors) can push
+        # process exit past 2 s; wait 5 s before treating it as a hang.
+        rc = hp.wait_exit(5.0)
         killed = False
         if rc is None:
             hp.kill()

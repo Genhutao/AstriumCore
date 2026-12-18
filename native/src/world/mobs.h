@@ -125,6 +125,11 @@ int  mc_mobs_probe_run(struct mc_chunk_store* store);
 struct mc_mob_type_def;
 int  mc_mobs_register_runtime_type(const char* name, float width, float height,
                                    float max_health, int32_t hostile);
+// 第 51 轮：回填已登记运行时模组实体类型的真实属性（Fabric DefaultAttributes）。
+// max_health 更新 def.max_health（后续 /summon 与存档恢复用真实血量）；attack_damage 用
+// 于该类型每次近战事件伤害（默认 3.0）；返回 1=已更新，0=未找到/参数非法。
+int  mc_mobs_set_runtime_type_attributes(const char* name, float max_health,
+                                         float attack_damage);
 // 先查原版 157 类型表，再查运行时模组类型表；未找到返回 nullptr。
 const struct mc_mob_type_def* mc_mobs_type_by_id(int32_t net_type);
 

@@ -380,6 +380,14 @@ public final class ModContentBridge {
             } catch (Throwable t) {
                 System.out.println(PREFIX + "block-states failed: " + t);
             }
+            // 第 51 轮：模组实体真实属性（max_health/attack_damage ← Fabric DefaultAttributes）。
+            // 必须在全部模组 initialize 之后（属性注册晚于实体类型注册），且早于
+            // native mc_mobs_load（用真实 max_health 夹取恢复血量）。
+            try {
+                RealShadowRuntime.mirrorEntityAttributesIntoWorldLayer();
+            } catch (Throwable t) {
+                System.out.println(PREFIX + "entity-attributes failed: " + t);
+            }
         } catch (Throwable t) {
             Throwable cause = t;
             while (cause.getCause() != null && cause.getCause() != cause) {
