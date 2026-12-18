@@ -6584,6 +6584,63 @@ std::unordered_map<std::int32_t, PendingCombatHealthSync>& combat_pending_health
     return pending;
 }
 
+// ---------------------------------------------------------------------------
+//  B1c：生存/效果结算（药水效果、摔落/火焰/岩浆/溺水/饥饿/虚空、自然回血）
+//
+//  权威：玩家血量/食物/饱和度在 C++ 实体池与 Java 真实状态；效果在 ext 侧车
+//  （mc_ext_state，Java 写、seqlock）。本 tick 只做"效果/环境 → 真实扣血/回血"，
+//  不模拟移动（速度等客户端权威效果仍由客户端预测）。
+// ---------------------------------------------------------------------------
+struct SurvivalEffects {
+    int strength = -1;
+    int jump_boost = -1;
+    int regeneration = -1;
+    int resistance = -1;
+    int fire_resistance = -1;
+    int water_breathing = -1;
+    int weakness = -1;
+    int poison = -1;
+    int wither = -1;
+    int slow_falling = -1;
+};
+
+// ext 侧车效果表（1024 位活跃位图；MOB_EFFECT 注册表 id：
+// 4 strength / 7 jump_boost / 9 regeneration / 10 resistance / 11 fire_resistance /
+// 12 water_breathing / 17 weakness / 18 poison / 19 wither / 27 slow_falling）。
+SurvivalEffects survival_collect_effects(const mc_ext_state* ext, std::uint64_t now,
+                                         std::uint32_t entity_id) {
+    SurvivalEffects out;
+    if (ext == nullptr || entity_id == 0) return out;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const std::uint64_t s1 = ext->header.effect_seq;
+        if ((s1 & 1u) != 0u) continue;
+        SurvivalEffects tmp;
+        for (int i = 0; i < static_cast<int>(MC_EFFECT_CAPACITY); ++i) {
+            if ((ext->header.active_effect_bitmap[i >> 3] & (1u << (i & 7))) == 0u) continue;
+            const mc_effect_slot& slot = ext->effects[i];
+            if (!slot.active || slot.entity_id != entity_id) continue;
+            if (slot.expire_tick != 0 && slot.expire_tick <= now) continue;
+            const int amp = static_cast<int>(slot.amplifier);
+            switch (slot.effect_id) {
+                case 4: tmp.strength = amp; break;
+                case 7: tmp.jump_boost = amp; break;
+                case 9: tmp.regeneration = amp; break;
+                case 10: tmp.resistance = amp; break;
+                case 11: tmp.fire_resistance = amp; break;
+                case 12: tmp.water_breathing = amp; break;
+                case 17: tmp.weakness = amp; break;
+                case 18: tmp.poison = amp; break;
+                case 19: tmp.wither = amp; break;
+                case 27: tmp.slow_falling = amp; break;
+                default: break;
+            }
+        }
+        const std::uint64_t s2 = ext->header.effect_seq;
+        if (s1 == s2) return tmp;
+    }
+    return out;
+}
+
 // 玩家主手物品 → 近战伤害（vanilla 1.21.11 基础值；空手 1.0，武器按材质/种类）。
 // 数据源 = Java 真实背包主手物品（heldItemDebug 文本：`slot=0 DIAMOND_SWORD x1 ...`）。
 // 只在真实攻击结算时查询一次；非武器/空手 = 空手伤害 1.0。
@@ -6612,6 +6669,19 @@ float player_attack_damage_for(std::int32_t attacker_entity_id) {
     } else if (held.find("TRIDENT") != std::string::npos) {
         return 9.0f;
     }
+    // B1c：力量（+3/级）/虚弱（-4/级）实际改变近战伤害（vanilla 属性修饰符数值）；
+    // 下限 0.5 与玩家基础攻击属性下限同义。
+    const std::uint64_t now = mcchajian::bridge::hot::host_tick(mc_bridge_current());
+    const SurvivalEffects fx = survival_collect_effects(
+        mcchajian::bridge::hot::ext_state(), now,
+        static_cast<std::uint32_t>(attacker_entity_id));
+    if (fx.strength >= 0) {
+        damage += 3.0f * static_cast<float>(fx.strength + 1);
+    }
+    if (fx.weakness >= 0) {
+        damage -= 4.0f * static_cast<float>(fx.weakness + 1);
+    }
+    if (damage < 0.5f) damage = 0.5f;
     return damage;
 }
 
@@ -12260,9 +12330,11 @@ bool handle_play_use_item(std::uint64_t conn_index,
     std::string java_why;
     const bool java_ok = play_use_item_via_bridge(runtime.slot->entity_id, result, java_why);
     const bool eat = java_ok && result.rfind("EAT_OK:", 0) == 0;
-    if (eat) {
+    const bool drink = java_ok && result.rfind("DRINK_OK:", 0) == 0;
+    if (eat || drink) {
         PlayPlayerState stats;
-        std::string stats_text = result.substr(std::strlen("EAT_OK:"));
+        const std::size_t prefix = eat ? std::strlen("EAT_OK:") : std::strlen("DRINK_OK:");
+        std::string stats_text = result.substr(prefix);
         std::string stats_why;
         if (parse_player_state_text(stats_text, stats, stats_why)) {
             mc::net::WriteBuffer frame;
@@ -12270,23 +12342,27 @@ bool handle_play_use_item(std::uint64_t conn_index,
                                             stats.saturation);
             // fix-ui-packets：Entity Event(0x22) event=9 —— Paper
             // ServerPlayer#completeUsingItem 在物品使用完成时给本人发同一条
-            // ClientboundEntityEventPacket(this, (byte)9)；食物吃完成 = 该触发点。
+            // ClientboundEntityEventPacket(this, (byte)9)；食物/药水饮用完成 = 该触发点。
             // 与 Set Health 同帧（顺序：血量 → 事件），客户端据此收尾使用动画。
+            // B1c：饮用（药水/牛奶桶）同帧；持续效果由 Java ext 侧车在 effects_net_tick
+            // 差分下发 0x82（新效果）/0x4C（移除），瞬时治疗/伤害已体现在 Set Health。
             mc::net::append_play_entity_status(frame, runtime.slot->entity_id,
                                                 mc::net::kPlayEntityEventCompleteUsingItem);
             (void)play_slot_send_frame(runtime.slot, frame);
-            // 主手真实扣减 1 个 → 只同步被消耗的那一格（Set Player Inventory 0x6A）。
+            // 主手真实扣减 1 个 / 替换为玻璃瓶/桶 → 同步被消耗的那一格（0x6A）。
             (void)inventory_send_held_slot_sync(runtime.slot, conn_index,
-                                                "use_item: food consumed");
+                                                eat ? "use_item: food consumed"
+                                                    : "use_item: drink consumed");
             ++runtime.use_item_applied;
             log_net("play conn=%llu Use Item(0x%X) hand=%d seq=%d yaw=%.1f pitch=%.1f "
-                    "-> EAT APPLIED: health=%.2f food=%d sat=%.2f "
+                    "-> %s APPLIED: health=%.2f food=%d sat=%.2f "
                     "(Block Changed Ack(0x%X) seq=%d + Set Health(0x%X) + Set Player "
                     "Inventory(0x%X) held slot) [use_item_applied=%llu]",
                     static_cast<unsigned long long>(conn_index),
                     static_cast<unsigned>(mc::net::kPlayServerboundUseItem), use.hand,
                     use.sequence, static_cast<double>(use.yaw),
-                    static_cast<double>(use.pitch), static_cast<double>(stats.health),
+                    static_cast<double>(use.pitch), eat ? "EAT" : "DRINK",
+                    static_cast<double>(stats.health),
                     stats.food, static_cast<double>(stats.saturation),
                     static_cast<unsigned>(mc::net::kPlayClientboundBlockChangedAck),
                     use.sequence,
@@ -12295,12 +12371,13 @@ bool handle_play_use_item(std::uint64_t conn_index,
                     static_cast<unsigned long long>(runtime.use_item_applied));
             return true;
         }
-        // 状态串解析失败：吃到一半但不伪造数值 → 归入明确拒绝并记录。
+        // 状态串解析失败：已消耗但不伪造数值 → 归入明确拒绝并记录。
         ++runtime.use_item_rejected;
-        log_net("play conn=%llu Use Item(0x%X) food consumed but stats text invalid "
+        log_net("play conn=%llu Use Item(0x%X) %s consumed but stats text invalid "
                 "(no fabricated Set Health; explicit reject logged)",
                 static_cast<unsigned long long>(conn_index),
-                static_cast<unsigned>(mc::net::kPlayServerboundUseItem));
+                static_cast<unsigned>(mc::net::kPlayServerboundUseItem),
+                eat ? "food" : "drink");
         return true;
     }
     // EMPTY = 主手无物品（vanilla 也没有效果），其余 = 明确不支持。
@@ -12322,8 +12399,9 @@ bool handle_play_use_item(std::uint64_t conn_index,
         mc::net::WriteBuffer notice;
         mc::net::append_play_system_chat(
             notice,
-            "Item use not implemented in this runtime (no item behavior data): "
-            "bucket/projectile/bow/pearl/potion unsupported; food is supported",
+            "Item use not implemented in this runtime: bucket placement/projectile/"
+            "bow/crossbow/pearl/spyglass unsupported; food, potion, milk and honey "
+            "bottle are supported",
             true);
         (void)play_slot_send_frame(runtime.slot, notice);
     }
@@ -17494,6 +17572,360 @@ static void play_container_tick() {
     }
 }
 
+// ---------------------------------------------------------------------------
+//  B1c：每 tick 生存结算（效果 + 环境 + 自然回血）。只在有在线玩家时运行；
+//  无玩家时一次 empty 判断返回（零输出、零成本）。所有扣血/回血都以 C++ 实体池
+//  与 Java 真实状态为源，不伪造数值；环境伤害经 Set Health(0x66) + Damage Event
+//  (0x19) + Entity Event(0x22, hurt=2) 同步，死亡由 player_death_watch_tick 发 0x42。
+// ---------------------------------------------------------------------------
+struct SurvivalTrack {
+    std::uint64_t next_regen = 0;
+    std::uint64_t next_poison = 0;
+    std::uint64_t next_wither = 0;
+    std::uint64_t next_starve = 0;
+    std::uint64_t next_fire = 0;
+    std::uint64_t next_lava = 0;
+    std::uint64_t next_drown = 0;
+    std::uint64_t next_void = 0;
+    std::uint64_t next_natural = 0;
+    std::uint64_t next_stats = 0;
+    int air = 300;
+    int food = 20;
+    double last_x = 0.0;
+    double last_y = 0.0;
+    double last_z = 0.0;
+    double fall = 0.0;
+    bool has_last = false;
+    std::uint64_t fall_damage_count = 0;
+    std::uint64_t env_damage_count = 0;
+};
+
+std::unordered_map<std::int32_t, SurvivalTrack>& survival_tracks() {
+    static std::unordered_map<std::int32_t, SurvivalTrack> tracks;
+    return tracks;
+}
+
+std::string survival_block_name(mc_chunk_store* store, int x, int y, int z) {
+    if (store == nullptr) return {};
+    const std::uint32_t state = mc::net::play_store_read_block(store, x, y, z);
+    const auto block = mc_reg_block_of_state_exact(state);
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    return name != nullptr ? std::string(name) : std::string();
+}
+
+bool survival_is_water(const std::string& n) {
+    return n == "water" || n == "bubble_column" || n == "flowing_water";
+}
+
+bool survival_is_lava(const std::string& n) {
+    return n == "lava" || n == "flowing_lava";
+}
+
+bool survival_is_fire(const std::string& n) {
+    return n == "fire" || n == "soul_fire";
+}
+
+bool survival_is_solid(const std::string& n) {
+    if (n.empty() || n == "air" || n == "cave_air" || n == "void_air" ||
+        survival_is_water(n) || survival_is_lava(n) || survival_is_fire(n)) {
+        return false;
+    }
+    return true;
+}
+
+// 回血后同步 Set Health(0x66)：读取 Java 真实状态（血量已从 C++ 池直读），不伪造数值。
+void survival_sync_health(const PlaySlotPtr& slot, const char* why) {
+    if (!slot) return;
+    PlayPlayerState stats;
+    std::string text;
+    std::string stats_why;
+    if (!play_player_stats_via_bridge(slot->entity_id, text, stats_why) ||
+        !parse_player_state_text(text, stats, stats_why)) {
+        return;
+    }
+    mc::net::WriteBuffer frame;
+    mc::net::append_play_set_health(frame, stats.health, stats.food, stats.saturation);
+    (void)play_slot_send_frame(slot, frame);
+    log_net_hot("play survival heal: player=%d %s health=%.2f food=%d", slot->entity_id, why,
+                static_cast<double>(stats.health), stats.food);
+}
+
+// 对玩家施加一次环境/效果伤害：C++ 池扣血 → Set Health + Damage Event + Hurt 事件。
+void survival_apply_damage(const PlaySlotPtr& slot, int pool_slot, double amount, int dtype,
+                           const char* cause, double resistance_mult) {
+    if (!slot || pool_slot < 0 || !(amount > 0.0)) return;
+    const double before = mc_entity_health(pool_slot);
+    if (!(before > 0.0)) return;
+    const double mult = std::max(0.0, std::min(1.0, resistance_mult));
+    const double dmg = amount * mult;
+    const double after = std::max(0.0, before - dmg);
+    mc_entity_set_health(pool_slot, after);
+    PlayPlayerState stats;
+    std::string text;
+    std::string why;
+    const bool stats_ok = play_player_stats_via_bridge(slot->entity_id, text, why) &&
+                          parse_player_state_text(text, stats, why);
+    mc::net::WriteBuffer frame;
+    if (stats_ok) {
+        mc::net::append_play_set_health(frame, stats.health, stats.food, stats.saturation);
+    } else {
+        mc::net::append_play_set_health(frame, static_cast<float>(after), 20, 5.0f);
+    }
+    mc::net::append_play_damage_event(frame, slot->entity_id, dtype, 0, 0);
+    mc::net::append_play_entity_status(frame, slot->entity_id, 2 /* hurt */);
+    (void)play_slot_send_frame(slot, frame);
+    if (after <= 0.0) {
+        auto& watch = player_death_watch()[slot->entity_id];
+        watch.last_attacker_id = 0;
+        watch.last_attacker_name.clear();
+    }
+    log_net_hot("play survival damage: player=%d cause=%s dmg=%.2f (mult=%.2f) health "
+                "%.2f -> %.2f type=%d", slot->entity_id, cause, dmg, mult, before, after,
+                dtype);
+}
+
+void survival_tick() {
+    const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+    if (slots.empty()) {
+        if (!survival_tracks().empty()) survival_tracks().clear();
+        return;
+    }
+    const std::uint64_t now = mcchajian::bridge::hot::host_tick(mc_bridge_current());
+    mc_ext_state* const ext = mcchajian::bridge::hot::ext_state();
+    mc_chunk_store* const store = mc_store_current();
+    auto& tracks = survival_tracks();
+    for (const PlaySlotPtr& slot : slots) {
+        if (!slot || slot->entity_id <= 0) continue;
+        const std::int32_t entity_id = slot->entity_id;
+        SurvivalTrack& t = tracks[entity_id];
+        // 模式：Java 版本化回同步优先；创造/旁观免疫环境与效果伤害。
+        std::int32_t gm = slot->gamemode;
+        const std::int64_t packed = server_sync_pull_gamemode(entity_id);
+        if (packed >= 0) {
+            const std::int32_t version = static_cast<std::int32_t>((packed >> 8) & 0x7FFFFFFF);
+            const std::int32_t pulled = static_cast<std::int32_t>(packed & 0xFF);
+            if (version > 0 && pulled >= 0 && pulled <= 3) {
+                gm = pulled;
+                slot->gamemode = pulled;
+            }
+        }
+        const int pool_slot = host_player_slot(entity_id);
+        if (pool_slot < 0) continue;
+        const bool dead = mc_entity_is_dead(pool_slot) == 1;
+        double health = mc_entity_health(pool_slot);
+        if (dead || !(health > 0.0) || gm == 1 || gm == 3) {
+            t.next_regen = t.next_poison = t.next_wither = t.next_starve = 0;
+            t.next_fire = t.next_lava = t.next_drown = t.next_void = t.next_natural = 0;
+            t.air = 300;
+            t.fall = 0.0;
+            t.has_last = false;
+            continue;
+        }
+        const PlayPosition pos = play_slot_position(slot);
+        const int bx = static_cast<int>(std::floor(pos.x));
+        const int by = static_cast<int>(std::floor(pos.y));
+        const int bz = static_cast<int>(std::floor(pos.z));
+        const std::string feet = survival_block_name(store, bx, by, bz);
+        const std::string head = survival_block_name(store, bx, by + 1, bz);
+        const std::string below = survival_block_name(store, bx, by - 1, bz);
+        const bool feet_water = survival_is_water(feet) || survival_is_water(head);
+        const bool feet_lava = survival_is_lava(feet) || survival_is_lava(head);
+        const bool feet_fire = survival_is_fire(feet) || survival_is_fire(head);
+        const bool ground = survival_is_solid(below);
+        const SurvivalEffects fx = survival_collect_effects(ext, now, entity_id);
+        const double resistance = fx.resistance >= 0
+            ? std::max(0.2, 1.0 - 0.2 * static_cast<double>(fx.resistance + 1))
+            : 1.0;
+
+        // 每秒刷新一次 Java 真实食物值（饥饿/自然回血数据源）。
+        if (t.next_stats <= now) {
+            PlayPlayerState stats;
+            std::string text;
+            std::string why;
+            if (play_player_stats_via_bridge(entity_id, text, why) &&
+                parse_player_state_text(text, stats, why)) {
+                t.food = stats.food;
+            }
+            t.next_stats = now + 20;
+        }
+
+        // ---- 效果：再生 / 中毒 / 凋零 ----
+        if (fx.regeneration >= 0) {
+            const std::uint64_t interval = 50ull >> std::min<std::uint32_t>(static_cast<std::uint32_t>(fx.regeneration), 5u);
+            if (t.next_regen == 0) t.next_regen = now + interval;
+            if (now >= t.next_regen) {
+                if (health < 20.0) {
+                    mc_entity_set_health(pool_slot, std::min(20.0, health + 1.0));
+                    health = mc_entity_health(pool_slot);
+                    survival_sync_health(slot, "regeneration");
+                }
+                t.next_regen = now + interval;
+            }
+        } else {
+            t.next_regen = 0;
+        }
+        if (fx.poison >= 0) {
+            const std::uint64_t interval = 25ull >> std::min<std::uint32_t>(static_cast<std::uint32_t>(fx.poison), 5u);
+            if (t.next_poison == 0) t.next_poison = now + interval;
+            if (now >= t.next_poison) {
+                if (health > 1.0) {
+                    const double dmg = std::min(1.0, health - 1.0);
+                    survival_apply_damage(slot, pool_slot, dmg, 27 /* magic */, "poison", 1.0);
+                    health = mc_entity_health(pool_slot);
+                }
+                t.next_poison = now + interval;
+            }
+        } else {
+            t.next_poison = 0;
+        }
+        if (fx.wither >= 0) {
+            const std::uint64_t interval = 40ull >> std::min<std::uint32_t>(static_cast<std::uint32_t>(fx.wither), 5u);
+            if (t.next_wither == 0) t.next_wither = now + interval;
+            if (now >= t.next_wither) {
+                survival_apply_damage(slot, pool_slot, 1.0, 48 /* wither */, "wither", 1.0);
+                health = mc_entity_health(pool_slot);
+                t.next_wither = now + interval;
+            }
+        } else {
+            t.next_wither = 0;
+        }
+
+        // ---- 自然回血 / 饥饿 ----
+        if (t.food >= 18 && health < 20.0) {
+            if (t.next_natural == 0) t.next_natural = now + 80;
+            if (now >= t.next_natural) {
+                mc_entity_set_health(pool_slot, std::min(20.0, health + 1.0));
+                health = mc_entity_health(pool_slot);
+                survival_sync_health(slot, "natural");
+                t.next_natural = now + 80;
+            }
+        } else {
+            t.next_natural = 0;
+        }
+        if (t.food <= 0 && health > 1.0) {
+            if (t.next_starve == 0) t.next_starve = now + 80;
+            if (now >= t.next_starve) {
+                survival_apply_damage(slot, pool_slot, 1.0, 40 /* starve */, "starve", 1.0);
+                health = mc_entity_health(pool_slot);
+                t.next_starve = now + 80;
+            }
+        } else {
+            t.next_starve = 0;
+        }
+
+        // ---- 摔落伤害（按真实位置变化累计；落地结算，水/传送重置） ----
+        if (!t.has_last) {
+            t.last_x = pos.x;
+            t.last_y = pos.y;
+            t.last_z = pos.z;
+            t.has_last = true;
+            t.fall = 0.0;
+        } else {
+            const double dx = std::abs(pos.x - t.last_x);
+            const double dz = std::abs(pos.z - t.last_z);
+            const double dy = pos.y - t.last_y;
+            const bool teleported = dx > 8.0 || dz > 8.0 || dy > 8.0;
+            if (teleported || feet_water || feet_lava) {
+                t.fall = 0.0;
+            } else if (dy < -0.001) {
+                t.fall += -dy;
+            } else if (dy > 0.001) {
+                t.fall = 0.0;  // 上升（跳起/台阶）重新累计
+            }
+            if (ground && !feet_water && t.fall > 0.0) {
+                double safe = 3.0;
+                if (fx.jump_boost >= 0) safe += static_cast<double>(fx.jump_boost + 1);
+                if (fx.slow_falling >= 0) safe = 1.0e9;
+                const double dmg = std::floor(t.fall - safe);
+                if (dmg >= 1.0) {
+                    ++t.fall_damage_count;
+                    survival_apply_damage(slot, pool_slot, dmg, 10 /* fall */, "fall",
+                                          resistance);
+                    health = mc_entity_health(pool_slot);
+                    log_net_hot("play survival fall: player=%d distance=%.2f safe=%.1f "
+                                "dmg=%.0f -> health=%.2f", entity_id, t.fall, safe, dmg,
+                                health);
+                }
+                t.fall = 0.0;
+            }
+            t.last_x = pos.x;
+            t.last_y = pos.y;
+            t.last_z = pos.z;
+        }
+
+        // ---- 溺水（空气 300 tick；耗尽后每 20 tick 2 点伤害；水下呼吸/含水重置） ----
+        if (feet_water) {
+            if (fx.water_breathing >= 0) {
+                t.air = 300;
+                t.next_drown = 0;
+            } else {
+                t.air -= 1;
+                if (t.air <= 0) {
+                    if (t.next_drown == 0) t.next_drown = now + 20;
+                    if (now >= t.next_drown) {
+                        survival_apply_damage(slot, pool_slot, 2.0, 6 /* drown */, "drown",
+                                              1.0);
+                        health = mc_entity_health(pool_slot);
+                        t.next_drown = now + 20;
+                    }
+                }
+            }
+        } else {
+            t.air = std::min(300, t.air + 5);
+            t.next_drown = 0;
+        }
+
+        // ---- 火焰 / 岩浆（火抗免疫；水/岩浆重置节奏） ----
+        if (feet_fire && fx.fire_resistance < 0) {
+            if (t.next_fire == 0) t.next_fire = now + 10;
+            if (now >= t.next_fire) {
+                survival_apply_damage(slot, pool_slot, 1.0, 21 /* in_fire */, "fire",
+                                      resistance);
+                health = mc_entity_health(pool_slot);
+                t.next_fire = now + 10;
+            }
+        } else {
+            t.next_fire = 0;
+        }
+        if (feet_lava && fx.fire_resistance < 0) {
+            if (t.next_lava == 0) t.next_lava = now + 10;
+            if (now >= t.next_lava) {
+                survival_apply_damage(slot, pool_slot, 4.0, 24 /* lava */, "lava",
+                                      resistance);
+                health = mc_entity_health(pool_slot);
+                t.next_lava = now + 10;
+            }
+        } else {
+            t.next_lava = 0;
+        }
+        if (feet_water) {
+            t.next_fire = 0;
+            t.next_lava = 0;
+        }
+
+        // ---- 虚空 ----
+        if (pos.y < -70.0) {
+            if (t.next_void == 0) t.next_void = now + 10;
+            if (now >= t.next_void) {
+                survival_apply_damage(slot, pool_slot, 4.0, 32 /* out_of_world */, "void",
+                                      1.0);
+                health = mc_entity_health(pool_slot);
+                t.next_void = now + 10;
+            }
+        } else {
+            t.next_void = 0;
+        }
+    }
+    // 离线玩家回收（避免长进程持续累积）。
+    for (auto it = tracks.begin(); it != tracks.end();) {
+        if (!play_slot_by_entity(it->first)) {
+            it = tracks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
@@ -17532,6 +17964,9 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     // 事件生产者修复：真实客户端攻击实体（Use Entity 0x19）→ C++ 战斗结算 →
     // EV_ENTITY_DAMAGE 入环（下一行 jvm.tick 派发 EntityDamageEvent）。无攻击时零成本。
     combat_net_tick();
+    // B1c：生存结算（药水效果/摔落/火/岩浆/溺水/饥饿/虚空/自然回血）→ 真实扣血/回血
+    // + Set Health/Damage Event/Hurt；死亡由下一行 death watch 统一发 0x42。
+    survival_tick();
     // 战斗反馈：玩家死亡迁移检测 → ClientboundPlayerCombatKillPacket(0x42)
     // （覆盖 C++ 致死与 Java 侧致死两条路径；每 tick 一次，无在线玩家零成本）。
     player_death_watch_tick();

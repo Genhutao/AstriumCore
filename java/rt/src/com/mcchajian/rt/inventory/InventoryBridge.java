@@ -692,6 +692,26 @@ public final class InventoryBridge {
         }
     }
 
+    /**
+     * B1c：药水物品的 `potion_contents` → 真实基础药水效果列表
+     * （{@code PotionType.getPotionEffects()}，无 potion_contents 返回空列表）。供
+     * {@code Bootstrap.networkPlayerUseItem} 的饮用路径使用。
+     */
+    public static java.util.List<org.bukkit.potion.PotionEffect> potionEffects(
+            final ItemStack held) {
+        try {
+            final org.bukkit.inventory.meta.ItemMeta meta = held == null ? null : held.getItemMeta();
+            if (!(meta instanceof ItemMetaImpl impl) || impl.potionContents == null) {
+                return java.util.List.of();
+            }
+            final org.bukkit.potion.PotionType potion = impl.potionContents.potion();
+            return potion == null ? java.util.List.of() : potion.getPotionEffects();
+        } catch (final RuntimeException | LinkageError failure) {
+            System.err.println("[play] potionEffects failed: " + failure);
+            return java.util.List.of();
+        }
+    }
+
     // ------------------------------------------------------------------
     //  B1b：铁砧回调（native AnvilWindow 同步调用；见 AnvilRules）
     // ------------------------------------------------------------------

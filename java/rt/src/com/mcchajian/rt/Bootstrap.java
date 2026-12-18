@@ -2483,12 +2483,36 @@ public final class Bootstrap {
             if (player == null) {
                 return "NO_PLAYER";
             }
-            final org.bukkit.inventory.ItemStack held =
-                    player.getInventory().getItemInMainHand();
-            if (held == null || held.getType() == Material.AIR || held.getAmount() <= 0) {
+            final org.bukkit.inventory.PlayerInventory inv = player.getInventory();
+            final org.bukkit.inventory.ItemStack held = inv.getItemInMainHand();
+            if (held == null || held.getType() == org.bukkit.Material.AIR || held.getAmount() <= 0) {
                 return "EMPTY";
             }
             final String material = held.getType().name();
+            final boolean creative = player.getGameMode() == org.bukkit.GameMode.CREATIVE;
+            // ---- B1c：药水 / 牛奶桶（饮用） ----
+            if (held.getType() == org.bukkit.Material.POTION) {
+                final java.util.List<org.bukkit.potion.PotionEffect> effects =
+                        com.mcchajian.rt.inventory.InventoryBridge.potionEffects(held);
+                for (final org.bukkit.potion.PotionEffect eff : effects) {
+                    applyDrinkEffect(player, eff);
+                }
+                replaceDrinkHeld(inv, player, creative,
+                        new org.bukkit.inventory.ItemStack(org.bukkit.Material.GLASS_BOTTLE, 1));
+                final String stats = networkPlayerStats(entityId);
+                return stats == null ? "SUPPORTED_NO_STATS:" + material : "DRINK_OK:" + stats;
+            }
+            if (held.getType() == org.bukkit.Material.MILK_BUCKET) {
+                final java.util.ArrayList<org.bukkit.potion.PotionEffect> active =
+                        new java.util.ArrayList<>(player.getActivePotionEffects());
+                for (final org.bukkit.potion.PotionEffect eff : active) {
+                    player.removePotionEffect(eff.getType());
+                }
+                replaceDrinkHeld(inv, player, creative,
+                        new org.bukkit.inventory.ItemStack(org.bukkit.Material.BUCKET, 1));
+                final String stats = networkPlayerStats(entityId);
+                return stats == null ? "SUPPORTED_NO_STATS:" + material : "DRINK_OK:" + stats;
+            }
             final int itemIndex = com.mcchajian.rt.inventory.ItemComponentDefaults
                     .indexOf(held.getType());
             if (itemIndex < 0 || !com.mcchajian.rt.inventory.ItemComponentDefaults
@@ -2503,14 +2527,14 @@ public final class Bootstrap {
             final int nutrition = food.nutrition();
             final float saturationModifier = food.saturation();
             // 原子扣减主手 1 个（读+改在同一把玩家背包锁内，避免并发丢更新）。
-            final org.bukkit.inventory.PlayerInventory inv = player.getInventory();
+            final org.bukkit.inventory.PlayerInventory invRef = player.getInventory();
             final int left;
-            if (inv instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl impl) {
+            if (invRef instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl impl) {
                 left = impl.consumeMainHand(1);
             } else {
                 final org.bukkit.inventory.ItemStack next = held.clone();
                 next.setAmount(held.getAmount() - 1);
-                inv.setItemInMainHand(next.getAmount() <= 0 ? null : next);
+                invRef.setItemInMainHand(next.getAmount() <= 0 ? null : next);
                 left = Math.max(0, next.getAmount());
             }
             if (left < 0) {
@@ -2526,6 +2550,25 @@ public final class Bootstrap {
                             * (double) saturationModifier * 2.0d);
             player.setFoodLevel(newFood);
             player.setSaturation(newSaturation);
+            // B1c：蜂蜜瓶 = 食物 + 清除中毒 + 留下玻璃瓶（vanilla honey bottle 语义）。
+            if (held.getType() == org.bukkit.Material.HONEY_BOTTLE) {
+                player.removePotionEffect(org.bukkit.potion.PotionEffectType.POISON);
+                if (!creative) {
+                    final org.bukkit.inventory.PlayerInventory invH = player.getInventory();
+                    if (invH instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl implH) {
+                        final int heldSlot = invH.getHeldItemSlot();
+                        if (left == 0) {
+                            implH.setVerifiedItem(heldSlot,
+                                    new org.bukkit.inventory.ItemStack(
+                                            org.bukkit.Material.GLASS_BOTTLE, 1));
+                        } else {
+                            invH.addItem(new org.bukkit.inventory.ItemStack[] {
+                                    new org.bukkit.inventory.ItemStack(
+                                            org.bukkit.Material.GLASS_BOTTLE, 1) });
+                        }
+                    }
+                }
+            }
             final String stats = networkPlayerStats(entityId);
             if (stats == null) {
                 return "SUPPORTED_NO_STATS:" + material;
@@ -2535,6 +2578,51 @@ public final class Bootstrap {
             System.err.println("[play] networkPlayerUseItem(" + entityId + ") failed: "
                     + failure);
             return null;
+        }
+    }
+
+    /** B1c：应用一条饮用效果：瞬时效果立刻结算；持续效果写入效果模型（ext 侧车 → 0x82）。 */
+    private static void applyDrinkEffect(final com.mcchajian.rt.bukkit.McPlayer player,
+                                         final org.bukkit.potion.PotionEffect eff) {
+        final org.bukkit.potion.PotionEffectType type = eff.getType();
+        final int amplifier = eff.getAmplifier();
+        if (org.bukkit.potion.PotionEffectType.INSTANT_HEALTH.equals(type)) {
+            final double heal = 4.0d * (double) (1 << Math.max(0, Math.min(20, amplifier)));
+            final double max = player.getMaxHealth() > 0.0d ? player.getMaxHealth() : 20.0d;
+            player.setHealth(Math.min(max, player.getHealth() + heal));
+            return;
+        }
+        if (org.bukkit.potion.PotionEffectType.INSTANT_DAMAGE.equals(type)) {
+            final double dmg = 6.0d * (double) (1 << Math.max(0, Math.min(20, amplifier)));
+            player.damage(Math.max(1.0d, dmg));
+            return;
+        }
+        player.addPotionEffect(eff, true);
+    }
+
+    /** B1c：饮用后消耗主手 1 个并替换为容器（玻璃瓶/桶）；创造模式保留原物品。 */
+    private static void replaceDrinkHeld(final org.bukkit.inventory.PlayerInventory inv,
+                                         final com.mcchajian.rt.bukkit.McPlayer player,
+                                         final boolean creative,
+                                         final org.bukkit.inventory.ItemStack remainder) {
+        if (creative) {
+            return;
+        }
+        final org.bukkit.inventory.ItemStack stack = inv.getItemInMainHand();
+        if (stack == null || stack.getAmount() <= 0) {
+            return;
+        }
+        if (!(inv instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl impl)) {
+            return;
+        }
+        final int heldSlot = inv.getHeldItemSlot();
+        if (stack.getAmount() <= 1) {
+            impl.setVerifiedItem(heldSlot, remainder);
+        } else {
+            final org.bukkit.inventory.ItemStack reduced = stack.clone();
+            reduced.setAmount(stack.getAmount() - 1);
+            impl.setVerifiedItem(heldSlot, reduced);
+            inv.addItem(new org.bukkit.inventory.ItemStack[] { remainder });
         }
     }
 }
