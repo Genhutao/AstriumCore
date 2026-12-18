@@ -220,6 +220,25 @@ public final class MixinSelfTest {
                         < returnOut.indexOf("[mixin] RETURN-1"));
         check("RETURN method value unchanged (7)", "7".equals(scoreHolder[0]));
 
+        // ---- TAIL (Mixin TAIL: only before the last RETURN; early return does not run it)
+        String[] tailHolder = new String[1];
+        String tailOut = capture(() -> {
+            Object value = levelClass.getMethod("tailOnly", int.class).invoke(level, 3);
+            tailHolder[0] = String.valueOf(value);
+        });
+        printCaptured(tailOut);
+        check("TAIL hook invoked on normal return",
+                tailOut.contains("[mixin] TAIL tailOnly handler called"));
+        check("TAIL hook ran after body", tailOut.contains("[shadow] Level.tailOnly body")
+                && tailOut.indexOf("[shadow] Level.tailOnly body")
+                        < tailOut.indexOf("[mixin] TAIL tailOnly"));
+        check("TAIL method value unchanged (6)", "6".equals(tailHolder[0]));
+        String tailEarlyOut = capture(() -> levelClass.getMethod("tailOnly", int.class).invoke(level, -1));
+        printCaptured(tailEarlyOut);
+        check("TAIL hook skipped on early return (TAIL != RETURN)",
+                tailEarlyOut.contains("[shadow] Level.tailOnly early return")
+                && !tailEarlyOut.contains("[mixin] TAIL tailOnly"));
+
         // ---- cancellable HEAD on void method
         String explodeOut = capture(() -> levelClass.getMethod("explode").invoke(level));
         printCaptured(explodeOut);
@@ -639,6 +658,15 @@ public final class MixinSelfTest {
                     return score - amount;
                 }
 
+                public int tailOnly(int value) {
+                    if (value < 0) {
+                        System.out.println("[shadow] Level.tailOnly early return");
+                        return -1;
+                    }
+                    System.out.println("[shadow] Level.tailOnly body value=" + value);
+                    return value * 2;
+                }
+
                 public void explode() {
                     System.out.println("[shadow] Level.explode body (must NOT run: cancelled at HEAD)");
                 }
@@ -686,6 +714,11 @@ public final class MixinSelfTest {
                 @Inject(method = "getScore", desc = "()I", at = @At("RETURN"))
                 public void onGetScoreReturnSecond(CallbackInfo ci) {
                     System.out.println("[mixin] RETURN-2 should be skipped (cancelled by RETURN-1)");
+                }
+
+                @Inject(method = "tailOnly", desc = "(I)I", at = @At("TAIL"))
+                public void onTailOnly(CallbackInfo ci) {
+                    System.out.println("[mixin] TAIL tailOnly handler called");
                 }
 
                 @Inject(method = "explode", at = @At("HEAD"), cancellable = true)

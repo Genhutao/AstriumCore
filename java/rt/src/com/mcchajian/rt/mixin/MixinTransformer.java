@@ -49,6 +49,9 @@ import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
  *   <li>{@code @Inject(at = RETURN)}: inserts the same call immediately before every
  *       {@code xRETURN}. With {@code cancellable = true} a cancelled callback skips the
  *       remaining {@code RETURN} hooks at that site and returns the already-computed value.</li>
+ *   <li>{@code @Inject(at = TAIL)}: Mixin TAIL semantics — inserts the call before the
+ *       <em>last</em> {@code xRETURN} in the target method only (early returns do not run
+ *       it; unlike RETURN which fires before every return).</li>
  *   <li>{@code @ModifyVariable(at = HEAD, index = N)}: emits
  *       {@code localN = (T) MixinDispatch.modify(id, (Object) localN);} at method start;
  *       {@code N} must be a parameter slot.</li>
@@ -162,6 +165,8 @@ public final class MixinTransformer {
                 try {
                     if ("HEAD".equals(spec.at())) {
                         applyHead(application, spec, classNode, headHooks);
+                    } else if ("TAIL".equals(spec.at())) {
+                        applyTail(application, spec, classNode, returnHooks, returnLabels);
                     } else {
                         applyReturn(application, spec, classNode, returnHooks, returnLabels);
                     }
@@ -924,6 +929,68 @@ public final class MixinTransformer {
                 headHooks.put(method, hooks);
             }
             hooks.add(stagedHooks.get(i));
+        }
+    }
+
+    /**
+     * Mixin {@code @At("TAIL")}：只注入到目标方法**最后一个** {@code xRETURN} 之前
+     * （早期 return 不触发；与 {@code @At("RETURN")} 的每个 return 都注入不同）。
+     * hook 形态与 RETURN 相同；cancellable 在 TAIL 处 cancel 即直接走原 return 值。
+     */
+    private static void applyTail(MixinApplication application, InjectSpec spec, ClassNode classNode,
+                                  Map<ReturnSite, InsnList> returnHooks,
+                                  Map<ReturnSite, LabelNode> returnLabels) {
+        List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
+        if (matches.isEmpty()) {
+            requireFailed(application, spec, "TAIL", 0, classNode);
+            return;
+        }
+        int applied = 0;
+        Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
+        for (MethodNode method : matches) {
+            // Scanner already rejects explicit <clinit>/<init> TAIL; guard wildcard matches too.
+            if ("<clinit>".equals(method.name) || "<init>".equals(method.name)) {
+                continue;
+            }
+            checkInjectable(application, spec, method, "TAIL");
+            AbstractInsnNode lastReturn = null;
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                final int opcode = insn.getOpcode();
+                if (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN) {
+                    lastReturn = insn;
+                }
+            }
+            if (lastReturn == null) {
+                continue;
+            }
+            ReturnSite site = new ReturnSite(method, lastReturn);
+            LabelNode label = returnLabels.get(site);
+            if (label == null) {
+                label = new LabelNode();
+                returnLabels.put(site, label);
+            }
+            InsnList hooks = stagedHooks.get(site);
+            if (hooks == null) {
+                hooks = new InsnList();
+                stagedHooks.put(site, hooks);
+            }
+            hooks.add(buildReturnHook(method, spec, label));
+            applied++;
+        }
+        if (applied == 0) {
+            requireFailed(application, spec, "TAIL", 0, classNode);
+            return;
+        }
+        checkRequire(application, spec, "TAIL", applied, classNode);
+        for (Map.Entry<ReturnSite, InsnList> entry : stagedHooks.entrySet()) {
+            ReturnSite site = entry.getKey();
+            InsnList hooks = returnHooks.get(site);
+            if (hooks == null) {
+                hooks = new InsnList();
+                returnHooks.put(site, hooks);
+            }
+            hooks.add(entry.getValue());
         }
     }
 

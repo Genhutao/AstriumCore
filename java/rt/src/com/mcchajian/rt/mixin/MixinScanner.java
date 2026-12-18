@@ -23,7 +23,7 @@ import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
  * subset of the Mixin annotation surface.
  *
  * <p>Supported: class-level {@code @Mixin}, method-level {@code @Inject} with
- * {@code @At("HEAD"|"RETURN")} and {@code cancellable}, method-level
+ * {@code @At("HEAD"|"RETURN"|"TAIL")} and {@code cancellable}, method-level
  * {@code @ModifyVariable} with {@code @At("HEAD")} and an explicit {@code index}, and
  * {@code @Shadow} declarations on fields/methods.</p>
  *
@@ -404,6 +404,18 @@ public final class MixinScanner {
             String methodName = methodRef[0];
             String methodDesc = methodRef[1];
             String at = singleAt(values.get("at"), false, "@Inject.at", location);
+            if ("TAIL".equals(at)
+                    && ("<clinit>".equals(methodName) || "<init>".equals(methodName))) {
+                // 第 53 轮边界：<clinit>/<init> 的 TAIL 需要把 handler 合并进目标类再派发
+                // （shadow 类的静态字段在 ShadowMemory/目标类 <clinit> 里；独立 mixin 类的
+                // @Shadow 静态字段副本为 null，直接派发会在运行时 NPE，如 Fabric
+                // GiveGiftToHeroMixin.makeMutable）。v1 明确拒绝并在扫描期整条跳过，保持
+                // 与原行为一致（绝不半应用）。
+                throw new UnsupportedMixinFeatureException("@At(\"TAIL\") on " + methodName,
+                        location, "TAIL injection into <clinit>/<init> is not implemented in v1 "
+                                + "(needs target-merged handler dispatch; separate mixin-class "
+                                + "dispatch would read uninitialised @Shadow statics)");
+            }
             boolean cancellable = boolValue(values.get("cancellable"), false);
             int require = intValue(values.get("require"), -1);
             int expect = intValue(values.get("expect"), -1);
@@ -523,9 +535,9 @@ public final class MixinScanner {
                         "@At.args is not implemented in v1");
             }
             String upper = selector.toUpperCase(Locale.ROOT);
-            if (!"HEAD".equals(upper) && !"RETURN".equals(upper)) {
+            if (!"HEAD".equals(upper) && !"RETURN".equals(upper) && !"TAIL".equals(upper)) {
                 throw new UnsupportedMixinFeatureException("@At(\"" + selector + "\")", location,
-                        "only @At(\"HEAD\") and @At(\"RETURN\") are implemented in v1");
+                        "only @At(\"HEAD\"), @At(\"RETURN\") and @At(\"TAIL\") are implemented in v1");
             }
             if (headOnly && !"HEAD".equals(upper)) {
                 throw new UnsupportedMixinFeatureException("@ModifyVariable @At(\"" + selector + "\")",
