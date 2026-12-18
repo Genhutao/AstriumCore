@@ -1210,6 +1210,7 @@ struct InventoryJni {
     jmethodID network_item_id = nullptr;
     jmethodID network_item_id_of_state = nullptr;  // (I)I state → 网络 item id（掉落物实体用）
     jmethodID evaluate_block_drop = nullptr;       // (I)[I 破块真实方块战利品表（第 31 轮）
+    jmethodID held_loot_context = nullptr;         // (I)I 主手抢夺/smelts_loot 上下文（第 33 轮）
     jmethodID item_count = nullptr;
     // P0/P1 drop：本地槽 DataComponentPatch 字节（(II)[B）。丢物品时随掉落物实体
     // 一起编码（0x61 Set Entity Data 的 ItemStack 组件段），自定义名/附魔不丢。
@@ -1673,6 +1674,7 @@ bool inventory_jni_ensure() {
         {"networkItemId", "(II)I", &jni.network_item_id},
         {"networkItemIdOfState", "(I)I", &jni.network_item_id_of_state},
         {"evaluateBlockDrop", "(I)[I", &jni.evaluate_block_drop},
+        {"heldLootContext", "(I)I", &jni.held_loot_context},
         {"itemCount", "(II)I", &jni.item_count},
         {"itemComponents", "(II)[B", &jni.item_components},
         {"placeHeldBlock", "(I)J", &jni.place_held_block},
@@ -2149,6 +2151,12 @@ int inventory_network_item_id_of_state(int block_state) {
     return static_cast<int>(inventory_call1(
         inventory_jni().network_item_id_of_state, block_state,
         "networkItemIdOfState", -1));
+}
+
+/** 主手击杀上下文（第 33 轮）：低 8 位 = 抢夺等级，0x100 = smelts_loot（火焰附加）。 */
+int inventory_held_loot_context(int entity_id) {
+    return static_cast<int>(inventory_call1(
+        inventory_jni().held_loot_context, entity_id, "heldLootContext", 0));
 }
 
 /**
@@ -6616,6 +6624,10 @@ void combat_net_tick() {
                 const double mz = mc_mobs_wire_z(static_cast<std::uint32_t>(target_id));
                 double mob_hp = 0.0;
                 int killed = 0, out_slot = -1;
+                // 第 33 轮：主手抢夺/火焰附加（smelts_loot）→ 本次攻击的实体战利品上下文。
+                const int loot_ctx = inventory_held_loot_context(attacker_id);
+                mc_mobs_set_attack_loot_context(loot_ctx & 0xFF,
+                                                (loot_ctx & 0x100) != 0 ? 1 : 0);
                 const int rc = mc_mobs_player_attack(
                     bridge, static_cast<std::uint32_t>(target_id), attacker_slot,
                     static_cast<double>(player_damage), ax, ay, az,
@@ -6951,6 +6963,32 @@ void settle_mob_attack_on_player(const mc_mob_attack_event& ev) {
     mc_bridge* const bridge = mc_bridge_current();
     const PlaySlotPtr victim = play_slot_by_entity(ev.target_player_entity_id);
     if (!victim) return;
+    // 第 33 轮（原版语义）：创造/旁观模式玩家不受生物近战伤害（不扣血、不发 Damage Event/
+    // hurt 动画/击退）。生物侧仍会追击并尝试攻击（mobs 的 attack 日志照常），但结算忽略。
+    // 模式以 Java McPlayer.getGameMode() 的版本化回同步为准（/gamemode 由 Java 侧执行，
+    // PlaySlot::gamemode 只在方块动作前刷新；生物攻击可能发生在两次动作之间）；version=0
+    // （Java 从未显式改过模式）时沿用会话 Join Game 模式。
+    std::int32_t mob_gamemode = victim->gamemode;
+    if (victim->entity_id > 0) {
+        const std::int64_t packed = server_sync_pull_gamemode(victim->entity_id);
+        if (packed >= 0) {
+            const std::int32_t version =
+                static_cast<std::int32_t>((packed >> 8) & 0x7FFFFFFF);
+            const std::int32_t pulled = static_cast<std::int32_t>(packed & 0xFF);
+            if (version > 0 && pulled >= 0 && pulled <= 3) {
+                mob_gamemode = pulled;
+                victim->gamemode = pulled;
+            }
+        }
+    }
+    if (mob_gamemode == 1 || mob_gamemode == 3) {
+        log_net("play mob melee IGNORED: victim=%d is in %s mode (vanilla: creative/"
+                "spectator players are not attacked by mobs); attacker wire=%u dmg=%.2f",
+                ev.target_player_entity_id,
+                mob_gamemode == 1 ? "creative" : "spectator", ev.wire_id,
+                ev.damage);
+        return;
+    }
     const int victim_slot = host_player_slot(ev.target_player_entity_id);
     if (victim_slot < 0 || ev.pool_slot < 0) return;
     const double health_before = mc_entity_health(victim_slot);

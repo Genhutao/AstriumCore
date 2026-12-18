@@ -23,10 +23,11 @@ public final class MobLootBridge {
      * @param looting      抢夺等级（当前近战路径恒为 0）
      * @return 交替的 {@code {itemId, count, ...}}；{@code null} = 无表/不支持
      */
-    public static int[] evaluateEntityLoot(final String entityTypeId, final int looting) {
+    public static int[] evaluateEntityLoot(final String entityTypeId, final int looting,
+            final int flags) {
         try {
             final java.util.List<ItemStack> stacks = LootTables.evaluateEntity(entityTypeId,
-                    true, looting);
+                    true, looting, (flags & 1) != 0, (flags & 2) != 0);
             if (stacks == null) {
                 return null;
             }

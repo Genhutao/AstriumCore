@@ -270,7 +270,7 @@ bool mob_loot_java_init(MobLootJni& j) {
     env->DeleteLocalRef(local);
     if (j.cls != nullptr) {
         j.evaluate = env->GetStaticMethodID(j.cls, "evaluateEntityLoot",
-                                            "(Ljava/lang/String;I)[I");
+                                            "(Ljava/lang/String;II)[I");
         if (env->ExceptionCheck() == JNI_TRUE) {
             env->ExceptionClear();
             j.evaluate = nullptr;
@@ -287,7 +287,11 @@ bool mob_loot_java_init(MobLootJni& j) {
     return j.available;
 }
 
-bool fetch_entity_loot(const char* entity_name, int looting,
+// 玩家攻击战利品上下文（一次性，下一次 mc_mobs_player_attack 消费）。
+int g_pending_loot_looting = 0;
+int g_pending_loot_smelts = 0;
+
+bool fetch_entity_loot(const char* entity_name, int looting, int smelts_loot,
                        std::vector<std::pair<int, int>>& out) {
     if (entity_name == nullptr || *entity_name == '\0') {
         return false;
@@ -312,7 +316,8 @@ bool fetch_entity_loot(const char* entity_name, int looting,
     jstring name = env->NewStringUTF(entity_name);
     if (name != nullptr) {
         jintArray arr = static_cast<jintArray>(env->CallStaticObjectMethod(
-            j.cls, j.evaluate, name, static_cast<jint>(looting)));
+            j.cls, j.evaluate, name, static_cast<jint>(looting),
+            static_cast<jint>(smelts_loot != 0 ? 2 : 0)));
         if (env->ExceptionCheck() == JNI_TRUE) {
             env->ExceptionClear();
             arr = nullptr;
@@ -374,13 +379,14 @@ constexpr DropDef kDrops[] = {
     {"chicken", 949, 0, 2},        // feather
 };
 
-void spawn_drops_for(Mob& m) {
+void spawn_drops_for(Mob& m, int looting, int smelts_loot) {
     if (g_store == nullptr || m.def == nullptr) return;
     // 第 31 轮：先按真实实体战利品表（数据包 + 模组 jar）求值；表不存在/含不支持字段时
     // 回退内置 kDrops（原版生物）或明确不掉落（模组生物）。
+    // 第 33 轮：带入玩家主手抢夺等级 / smelts_loot（火焰附加）上下文。
     {
         std::vector<std::pair<int, int>> loot;
-        if (fetch_entity_loot(m.def->name, 0, loot)) {
+        if (fetch_entity_loot(m.def->name, looting, smelts_loot, loot)) {
             int spawned = 0;
             int items = 0;
             for (const auto& entry : loot) {
@@ -395,8 +401,9 @@ void spawn_drops_for(Mob& m) {
                     items += entry.second;
                 }
             }
-            log_mob("mob drops from entity loot table type=%s stacks=%d/%zu items=%d",
-                    m.def->name, spawned, loot.size(), items);
+            log_mob("mob drops from entity loot table type=%s stacks=%d/%zu items=%d "
+                    "looting=%d smelts_loot=%d",
+                    m.def->name, spawned, loot.size(), items, looting, smelts_loot);
             return;
         }
     }
@@ -793,6 +800,11 @@ int mc_mobs_load(const char* world_dir) {
     return restored;
 }
 
+void mc_mobs_set_attack_loot_context(int looting, int smelts_loot) {
+    g_pending_loot_looting = looting < 0 ? 0 : (looting > 255 ? 255 : looting);
+    g_pending_loot_smelts = smelts_loot != 0 ? 1 : 0;
+}
+
 void mc_mobs_set_spawn_fast(int enabled) {
     g_spawn_fast = enabled != 0;
     g_spawn_fast_env_read = true;
@@ -949,6 +961,11 @@ int mc_mobs_player_attack(struct mc_bridge* bridge, std::uint32_t target_wire_id
     if (out_health != nullptr) *out_health = 0.0;
     if (out_killed != nullptr) *out_killed = 0;
     if (out_slot != nullptr) *out_slot = -1;
+    // 第 33 轮：一次性消费攻击者的主手战利品上下文（抢夺 / smelts_loot）。
+    const int loot_looting = g_pending_loot_looting;
+    const int loot_smelts = g_pending_loot_smelts;
+    g_pending_loot_looting = 0;
+    g_pending_loot_smelts = 0;
     const int idx = find_mob_by_wire(target_wire_id);
     if (idx < 0) return 0;
     Mob& m = g_mobs[idx];
@@ -975,7 +992,7 @@ int mc_mobs_player_attack(struct mc_bridge* bridge, std::uint32_t target_wire_id
         // 先记下位置/类型供掉落与快照；remove 会清状态。
         const double dx = m.x, dy = m.y, dz = m.z;
         Mob dead = m;
-        spawn_drops_for(dead);
+        spawn_drops_for(dead, loot_looting, loot_smelts);
         log_mob("mob killed type=%s wire=%u pos=(%.2f,%.2f,%.2f) drops spawned",
                 dead.def ? dead.def->name : "?", dead.wire_id, dx, dy, dz);
         remove_mob_at(idx);

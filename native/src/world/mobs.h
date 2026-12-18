@@ -108,6 +108,10 @@ int  mc_mobs_player_attack(struct mc_bridge* bridge, uint32_t target_wire_id,
 // 仅测试/加速验收用：1 = 自然刷怪每 tick 尝试且忽略昼夜（默认 0 = 20 tick/次、夜晚）。
 void mc_mobs_set_spawn_fast(int enabled);
 
+// 玩家攻击战利品上下文（第 33 轮）：下一次 mc_mobs_player_attack 消费（一次性）。
+// looting = 主手抢夺等级；smelts_loot = 主手带 #minecraft:smelts_loot（火焰附加）。
+void mc_mobs_set_attack_loot_context(int looting, int smelts_loot);
+
 // 只读诊断/测试：把指定类型召唤到指定坐标（不做地面/世界检查；用于单测）。
 int  mc_mobs_summon_raw(const char* type, double x, double y, double z, double health);
 

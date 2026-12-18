@@ -178,6 +178,19 @@ public final class NativeBridge {
     /** 已追加运行时条目的注册表数（自检用）。 */
     public static native int regRuntimeRegistryTotal();
 
+    /**
+     * 登记一条运行时模组标签（第 32 轮）：registry key + tag id + 原始 values（"ns:path" 或
+     * "#ns:tag"）+ replace。返回 1 = 已登记；0 = 参数非法。由 tags_runtime 合并进 Update Tags。
+     */
+    public static native int regAddRuntimeTag(String registryId, String tagId,
+            String[] entries, boolean replace);
+
+    /** 已登记的运行时模组标签总数（自检/日志用）。 */
+    public static native int regRuntimeTagCount();
+
+    /** 不在 23 个原版同步动态注册表内的运行时注册表数（自定义动态注册表，Registry Data 追加帧）。 */
+    public static native int regRuntimeExtraRegistryCount();
+
     // ==================================================================
     // 第9轮（A-4）：C++ 实体池写接口（契约 docs/contracts/entity-pool-v1.md §2.2）
     //

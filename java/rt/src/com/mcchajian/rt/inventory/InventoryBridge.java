@@ -1643,6 +1643,33 @@ public final class InventoryBridge {
         }
     }
 
+    /**
+     * 玩家主手击杀上下文（第 33 轮）：低 8 位 = 抢夺等级（{@code minecraft:looting}），
+     * 第 8 位（0x100）= 主手带 {@code #minecraft:smelts_loot} 附魔（1.21.11 = 火焰附加）。
+     * 无背包/空手/异常返回 0。
+     */
+    public static int heldLootContext(final int entityId) {
+        try {
+            final PlayerInventoryImpl inventory = inventoryOf(entityId);
+            if (inventory == null) {
+                return 0;
+            }
+            synchronized (inventory) {
+                final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
+                if (stack == null || stack.isEmpty()) {
+                    return 0;
+                }
+                final int looting = Math.max(0, Math.min(255,
+                        stack.getEnchantmentLevel(org.bukkit.enchantments.Enchantment.LOOTING)));
+                final int fire = stack.getEnchantmentLevel(
+                        org.bukkit.enchantments.Enchantment.FIRE_ASPECT) > 0 ? 0x100 : 0;
+                return looting | fire;
+            }
+        } catch (final RuntimeException | LinkageError ex) {
+            return 0;
+        }
+    }
+
     /** state → 方块名（掉落日志用）；注册表未挂载/越界返回 {@code ""}。 */
     public static String materialNameOfState(final int blockState) {
         final String modBlockId = com.mcchajian.rt.mixin.RealShadowRuntime

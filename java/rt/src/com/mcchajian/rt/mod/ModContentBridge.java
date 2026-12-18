@@ -366,6 +366,13 @@ public final class ModContentBridge {
             if (!"total=0".equals(contentSummary)) {
                 System.out.println(PREFIX + "content " + contentSummary);
             }
+            // 第 32 轮：配置阶段 Registry Data / Update Tags 模组命名空间同步（动态注册表条目 +
+            // 模组标签 -> native 运行时注册表/标签表；与 /mod-content 同一批已加载模组 jar）。
+            try {
+                ModRegistrySync.syncIntoNative(primary);
+            } catch (Throwable t) {
+                System.out.println(PREFIX + "registry-sync failed: " + t);
+            }
         } catch (Throwable t) {
             Throwable cause = t;
             while (cause.getCause() != null && cause.getCause() != cause) {

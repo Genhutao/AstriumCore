@@ -1357,6 +1357,49 @@ public final class CommandExecutionSelfTest {
             writeText(pack.resolve("data/r19test/loot_table/baditem.json"),
                     "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\","
                             + "\"name\":\"minecraft:not_an_item\"}]}]}\n");
+            // Entity loot table (round 33): type_specific (fish trophy/treasured defaults),
+            // components (variant -> no context), fishofthieves:fish_variant_loot_config
+            // (config/fishofthieves.json missing -> false), flags.is_on_fire + direct_attacker
+            // mainhand smelts_loot context, and entity count functions.
+            writeText(pack.resolve("data/r19test/loot_table/entities/fishmob.json"),
+                    "{\"type\":\"minecraft:entity\",\"pools\":["
+                            + "{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\","
+                            + "\"name\":\"minecraft:cod\",\"functions\":["
+                            + "{\"function\":\"minecraft:set_count\",\"count\":3,"
+                            + "\"add\":false,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:entity_properties\",\"entity\":\"this\","
+                            + "\"predicate\":{\"type_specific\":{\"type\":"
+                            + "\"fishofthieves:treasured\",\"treasured\":false}}}]},"
+                            + "{\"function\":\"minecraft:set_count\",\"count\":9,"
+                            + "\"add\":false,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:entity_properties\",\"entity\":\"this\","
+                            + "\"predicate\":{\"type_specific\":{\"type\":"
+                            + "\"fishofthieves:trophy\",\"trophy\":true}}}]},"
+                            + "{\"function\":\"minecraft:set_count\",\"count\":7,"
+                            + "\"add\":false,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:entity_properties\",\"entity\":\"this\","
+                            + "\"predicate\":{\"type\":\"r19test:fishmob\","
+                            + "\"components\":{\"fishofthieves:pondie/variant\":"
+                            + "\"fishofthieves:charcoal\"}}}]}]}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"fishofthieves:fish_variant_loot_config\"}],\"entries\":["
+                            + "{\"type\":\"minecraft:item\",\"name\":\"minecraft:salmon\"}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:inverted\",\"term\":{\"condition\":"
+                            + "\"fishofthieves:fish_variant_loot_config\"}}],\"entries\":["
+                            + "{\"type\":\"minecraft:item\",\"name\":\"minecraft:bone\"}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:entity_properties\",\"entity\":\"direct_attacker\","
+                            + "\"predicate\":{\"equipment\":{\"mainhand\":{\"predicates\":{"
+                            + "\"minecraft:enchantments\":[{\"enchantments\":"
+                            + "\"#minecraft:smelts_loot\",\"levels\":{\"min\":1}}]}}}}}],"
+                            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":"
+                            + "\"minecraft:arrow\"}]},"
+                            + "{\"rolls\":1,\"conditions\":[{\"condition\":"
+                            + "\"minecraft:entity_properties\",\"entity\":\"this\","
+                            + "\"predicate\":{\"flags\":{\"is_on_fire\":true}}}],"
+                            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":"
+                            + "\"minecraft:coal\"}]}]}\n");
             // Entity loot table (round 31): killed_by_player / random_chance_with_enchanted_bonus
             // / entity_properties(type) / entity_properties(flags -> no context) conditions.
             writeText(pack.resolve("data/r19test/loot_table/entities/lootmob.json"),
@@ -1649,6 +1692,50 @@ public final class CommandExecutionSelfTest {
                             && entLootTypes.contains(org.bukkit.Material.BONE)
                             && fleshAmount >= 1 && fleshAmount <= 2,
                     "types=" + entLootTypes + " flesh=" + fleshAmount);
+            // Round 33: type_specific / components / fish config / fire + smelts_loot.
+            final java.util.List<org.bukkit.inventory.ItemStack> fmPlain =
+                    LootTables.evaluateEntity("r19test:fishmob", true, 0);
+            int codAmount = 0;
+            boolean fmSalmon = false, fmBone = false, fmArrow = false, fmCoal = false;
+            for (final org.bukkit.inventory.ItemStack s : fmPlain) {
+                if (s.getType() == org.bukkit.Material.COD) {
+                    codAmount = s.getAmount();
+                } else if (s.getType() == org.bukkit.Material.SALMON) {
+                    fmSalmon = true;
+                } else if (s.getType() == org.bukkit.Material.BONE) {
+                    fmBone = true;
+                } else if (s.getType() == org.bukkit.Material.ARROW) {
+                    fmArrow = true;
+                } else if (s.getType() == org.bukkit.Material.COAL) {
+                    fmCoal = true;
+                }
+            }
+            check("loot.entity type_specific/treasured default + fish config false + "
+                    + "components no-match (cod x3 + bone; no salmon/arrow/coal)",
+                    codAmount == 3 && fmBone && !fmSalmon && !fmArrow && !fmCoal,
+                    "cod=" + codAmount + " bone=" + fmBone + " salmon=" + fmSalmon
+                            + " arrow=" + fmArrow + " coal=" + fmCoal);
+            final java.util.List<org.bukkit.inventory.ItemStack> fmHot =
+                    LootTables.evaluateEntity("r19test:fishmob", true, 0, true, true);
+            int codHot = 0;
+            boolean hotSalmon = false, hotBone = false, hotArrow = false, hotCoal = false;
+            for (final org.bukkit.inventory.ItemStack s : fmHot) {
+                if (s.getType() == org.bukkit.Material.COD) {
+                    codHot = s.getAmount();
+                } else if (s.getType() == org.bukkit.Material.SALMON) {
+                    hotSalmon = true;
+                } else if (s.getType() == org.bukkit.Material.BONE) {
+                    hotBone = true;
+                } else if (s.getType() == org.bukkit.Material.ARROW) {
+                    hotArrow = true;
+                } else if (s.getType() == org.bukkit.Material.COAL) {
+                    hotCoal = true;
+                }
+            }
+            check("loot.entity fire + direct_attacker smelts_loot enable coal/arrow pools",
+                    codHot == 3 && hotBone && hotArrow && hotCoal && !hotSalmon,
+                    "cod=" + codHot + " bone=" + hotBone + " arrow=" + hotArrow
+                            + " coal=" + hotCoal + " salmon=" + hotSalmon);
             try {
                 LootTables.evaluate("r19test:badfun");
                 check("loot.unsupported function explicit", false, "no error thrown");

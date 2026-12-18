@@ -57,11 +57,16 @@ public final class LootTables {
         final String entityType;
         final boolean killedByPlayer;
         final int looting;
+        final boolean fire;
+        final boolean smeltsLoot;
 
-        EntityContext(final String entityType, final boolean killedByPlayer, final int looting) {
+        EntityContext(final String entityType, final boolean killedByPlayer, final int looting,
+                      final boolean fire, final boolean smeltsLoot) {
             this.entityType = entityType;
             this.killedByPlayer = killedByPlayer;
             this.looting = looting;
+            this.fire = fire;
+            this.smeltsLoot = smeltsLoot;
         }
     }
 
@@ -503,6 +508,18 @@ public final class LootTables {
     public static List<ItemStack> evaluateEntity(final String rawType,
                                                  final boolean killedByPlayer,
                                                  final int looting) {
+        return evaluateEntity(rawType, killedByPlayer, looting, false, false);
+    }
+
+    /**
+     * 实体击杀掉落（带完整上下文）：{@code fire} = 击杀时实体着火；{@code smeltsLoot} =
+     * 攻击者主手带 {@code #minecraft:smelts_loot} 附魔（火矢/火焰附加等，1.21.11 = 火焰附加）。
+     */
+    public static List<ItemStack> evaluateEntity(final String rawType,
+                                                 final boolean killedByPlayer,
+                                                 final int looting,
+                                                 final boolean fire,
+                                                 final boolean smeltsLoot) {
         final String type = CommandFunctions.normalizeId(rawType);
         if (type == null) {
             return null;
@@ -513,7 +530,8 @@ public final class LootTables {
         }
         final List<ItemStack> out = new ArrayList<ItemStack>();
         final EntityContext prev = ENTITY_CONTEXT.get();
-        ENTITY_CONTEXT.set(new EntityContext(type, killedByPlayer, Math.max(0, looting)));
+        ENTITY_CONTEXT.set(new EntityContext(type, killedByPlayer, Math.max(0, looting),
+                fire, smeltsLoot));
         try {
             evaluateTable(table, ThreadLocalRandom.current(), out, new HashSet<String>(), 0);
         } finally {
@@ -697,25 +715,119 @@ public final class LootTables {
             if (po.size() == 0) {
                 return true;
             }
-            if (po.size() == 1 && po.has("type")) {
-                final JsonElement t = po.get("type");
-                if (t.isJsonPrimitive() && t.getAsJsonPrimitive().isString()) {
-                    return ctx.entityType.equals(CommandFunctions.normalizeId(t.getAsString()));
-                }
-                if (t.isJsonArray()) {
-                    for (final JsonElement el : t.getAsJsonArray()) {
-                        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()
-                                && ctx.entityType.equals(
-                                        CommandFunctions.normalizeId(el.getAsString()))) {
-                            return true;
+            // 逐键 AND 求值。可用上下文：
+            //   type            击杀实体类型
+            //   flags.is_on_fire 击杀时是否着火（mob 子系统无燃烧状态 → false）
+            //   equipment        仅 direct_attacker 主手附魔 (#minecraft:smelts_loot = 火焰附加)
+            //   type_specific    fishofthieves 的 trophy / treasured（mob 无该数据 → false）
+            //   components       鱼变体等组件（不跟踪变体 → 不匹配）
+            // 其它谓词键 / 其它 entity 目标（this 火焰、非主手装备等）→ 不匹配。
+            final String entity = string(cond, "entity", tableId);
+            for (final String key : po.keySet()) {
+                final JsonElement val = po.get(key);
+                if ("type".equals(key)) {
+                    if (val.isJsonPrimitive() && val.getAsJsonPrimitive().isString()) {
+                        if (!ctx.entityType.equals(
+                                CommandFunctions.normalizeId(val.getAsString()))) {
+                            return false;
+                        }
+                    } else if (val.isJsonArray()) {
+                        boolean hit = false;
+                        for (final JsonElement el : val.getAsJsonArray()) {
+                            if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()
+                                    && ctx.entityType.equals(
+                                            CommandFunctions.normalizeId(el.getAsString()))) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if (!hit) {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else if ("flags".equals(key)) {
+                    if (entity != null && !"this".equals(entity)) {
+                        return false;
+                    }
+                    if (!val.isJsonObject()) {
+                        return false;
+                    }
+                    for (final java.util.Map.Entry<String, JsonElement> flag
+                            : val.getAsJsonObject().entrySet()) {
+                        if (!flag.getValue().isJsonPrimitive()
+                                || !flag.getValue().getAsJsonPrimitive().isBoolean()) {
+                            return false;
+                        }
+                        final boolean want = flag.getValue().getAsBoolean();
+                        final boolean actual = "is_on_fire".equals(flag.getKey()) && ctx.fire;
+                        if (actual != want) {
+                            return false;
                         }
                     }
+                } else if ("equipment".equals(key)) {
+                    // 只有 direct_attacker 的主手附魔可求值；其它装备槽/物品谓词无上下文。
+                    if (!"direct_attacker".equals(entity) || !val.isJsonObject()) {
+                        return false;
+                    }
+                    final JsonObject eq = val.getAsJsonObject();
+                    if (eq.size() == 0) {
+                        continue;
+                    }
+                    if (!eq.has("mainhand") || eq.size() != 1
+                            || !eq.get("mainhand").isJsonObject()) {
+                        return false;
+                    }
+                    final JsonObject mh = eq.getAsJsonObject("mainhand");
+                    if (mh.size() != 1 || !mh.has("predicates")
+                            || !mh.get("predicates").isJsonObject()) {
+                        return false;
+                    }
+                    final JsonObject preds = mh.getAsJsonObject("predicates");
+                    if (preds.size() != 1 || !preds.has("minecraft:enchantments")) {
+                        return false;
+                    }
+                    if (!smeltsLootMatches(preds.get("minecraft:enchantments"), ctx.smeltsLoot)) {
+                        return false;
+                    }
+                } else if ("type_specific".equals(key)) {
+                    if (!val.isJsonObject()) {
+                        return false;
+                    }
+                    final JsonObject ts = val.getAsJsonObject();
+                    final String tsType = string(ts, "type", tableId);
+                    boolean actual = false;
+                    if ("fishofthieves:trophy".equals(tsType)) {
+                        actual = false;  // 本运行时不跟踪奖杯鱼
+                    } else if ("fishofthieves:treasured".equals(tsType)) {
+                        actual = false;  // 本运行时不跟踪珍藏鱼
+                    } else {
+                        return false;
+                    }
+                    for (final java.util.Map.Entry<String, JsonElement> f
+                            : ts.entrySet()) {
+                        if ("type".equals(f.getKey())) {
+                            continue;
+                        }
+                        if (!f.getValue().isJsonPrimitive()
+                                || !f.getValue().getAsJsonPrimitive().isBoolean()) {
+                            return false;
+                        }
+                        if (f.getValue().getAsBoolean() != actual) {
+                            return false;
+                        }
+                    }
+                } else {
+                    // components（变体）/ 其它未知键：无上下文 → 不匹配
+                    return false;
                 }
-                return false;
             }
-            // 无火焰/装备/攻击者/组件/type_specific 上下文：带其它谓词一律不匹配
-            //（如 is_on_fire / direct_attacker equipment / type_specific trophy）。
-            return false;
+            return true;
+        }
+        if ("fishofthieves:fish_variant_loot_config".equals(type)) {
+            // FishOfThieves.CONFIG.general.enableFishItemDropWithVariant（默认 false）。
+            return fishConfigValue("enableFishItemDropWithVariant", false);
         }
         if ("artifacts:config_value".equals(type)) {
             final String key = string(cond, "value", tableId);
@@ -845,6 +957,96 @@ public final class LootTables {
             // 读失败：按默认值
         }
         return out;
+    }
+
+    /**
+     * direct_attacker 主手附魔谓词：{@code {"enchantments": [...]}}（每项可为 "minecraft:fire_aspect"、
+     * "#minecraft:smelts_loot" 或 {enchantments, levels} 对象）。1.21.11 smelts_loot 标签 = 火焰附加；
+     * levels 满足 min≤level≤max 才匹配。
+     */
+    private static boolean smeltsLootMatches(final JsonElement el, final boolean smeltsLoot) {
+        if (!smeltsLoot) {
+            return false;
+        }
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            return smeltsTagContains(el.getAsString());
+        }
+        if (el.isJsonArray()) {
+            for (final JsonElement item : el.getAsJsonArray()) {
+                if (smeltsLootMatches(item, true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!el.isJsonObject()) {
+            return false;
+        }
+        final JsonObject obj = el.getAsJsonObject();
+        final JsonElement ench = obj.get("enchantments");
+        final boolean contentOk;
+        if (ench != null && !ench.isJsonNull()) {
+            contentOk = smeltsLootMatches(ench, true);
+        } else if (obj.has("enchantment")) {
+            contentOk = smeltsLootMatches(obj.get("enchantment"), true);
+        } else {
+            return false;
+        }
+        if (!contentOk) {
+            return false;
+        }
+        final JsonElement levels = obj.get("levels");
+        if (levels == null || levels.isJsonNull()) {
+            return true;
+        }
+        if (levels.isJsonObject()) {
+            final JsonObject lo = levels.getAsJsonObject();
+            final double min = lo.has("min") ? lo.get("min").getAsDouble() : 1.0;
+            final double max = lo.has("max") ? lo.get("max").getAsDouble() : 255.0;
+            return min <= 1.0 && max >= 1.0;
+        }
+        return true;  // 固定等级/区间对象以外：火焰附加等级 1 是常态
+    }
+
+    private static boolean smeltsTagContains(final String raw) {
+        final String id = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        return "#minecraft:smelts_loot".equals(id) || "minecraft:smelts_loot".equals(id)
+                || "minecraft:fire_aspect".equals(id) || "fire_aspect".equals(id);
+    }
+
+    /** Fish of Thieves 配置缓存（config/fishofthieves.json: general.<key>）。 */
+    private static volatile JsonObject fishConfigCache;
+
+    private static boolean fishConfigValue(final String key, final boolean fallback) {
+        JsonObject cfg = fishConfigCache;
+        if (cfg == null) {
+            final JsonObject loaded = new JsonObject();
+            final Path file = java.nio.file.Paths.get("config", "fishofthieves.json");
+            if (Files.isRegularFile(file)) {
+                try {
+                    final JsonElement el = JsonParser.parseString(
+                            Files.readString(file, StandardCharsets.UTF_8));
+                    if (el.isJsonObject()) {
+                        final JsonElement general = el.getAsJsonObject().get("general");
+                        if (general != null && general.isJsonObject()) {
+                            for (final java.util.Map.Entry<String, JsonElement> e
+                                    : general.getAsJsonObject().entrySet()) {
+                                loaded.add(e.getKey(), e.getValue());
+                            }
+                        }
+                    }
+                } catch (final RuntimeException | IOException ignored) {
+                    // 配置不可读：按模组默认值（false）
+                }
+            }
+            cfg = loaded;
+            fishConfigCache = cfg;
+        }
+        final JsonElement v = cfg.get(key);
+        if (v != null && v.isJsonPrimitive() && v.getAsJsonPrimitive().isBoolean()) {
+            return v.getAsBoolean();
+        }
+        return fallback;
     }
 
     private static JsonArray array(final JsonObject obj, final String key, final String tableId) {

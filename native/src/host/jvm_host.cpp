@@ -36,6 +36,10 @@ int           mc_forceload_at(std::uint32_t index, int* out_cx, int* out_cz);
 extern "C" {
 int           mc_reg_runtime_registry_add(const char* registry_id, const char* entry_id);
 std::uint32_t mc_reg_runtime_registry_total(void);
+int mc_reg_runtime_tag_add(const char* registry_id, const char* tag_id,
+                           const char* const* entries, int entry_count, int replace);
+std::uint32_t mc_reg_runtime_tag_count(void);
+std::uint32_t mc_reg_runtime_extra_registry_count(void);
 }
 #include "../world/mobs.h"       // /summon -> native 生物子系统（mc_mobs_summon）
 #include "tick_control.h"          // /tick：冻结/单步/冲刺/目标速率
@@ -1374,6 +1378,61 @@ jint JNICALL mc_jni_regAddRuntimeRegistryEntry(JNIEnv* env, jclass, jstring regi
 // 已追加运行时条目的注册表数（自检用）。
 jint JNICALL mc_jni_regRuntimeRegistryTotal(JNIEnv*, jclass) {
     return static_cast<jint>(mc_reg_runtime_registry_total());
+}
+
+// 运行时模组标签登记（第 32 轮）：registry + tag + String[] 原始值 + replace。
+jint JNICALL mc_jni_regAddRuntimeTag(JNIEnv* env, jclass, jstring registry_id,
+                                     jstring tag_id, jobjectArray entries, jboolean replace) {
+    MC_JNI_GUARD_BEGIN
+    if (registry_id == nullptr || tag_id == nullptr || entries == nullptr) {
+        return 0;
+    }
+    const char* reg = env->GetStringUTFChars(registry_id, nullptr);
+    if (reg == nullptr) return 0;
+    const char* tag = env->GetStringUTFChars(tag_id, nullptr);
+    if (tag == nullptr) {
+        env->ReleaseStringUTFChars(registry_id, reg);
+        return 0;
+    }
+    const jsize count = env->GetArrayLength(entries);
+    std::vector<std::string> owned;
+    std::vector<const char*> ptrs;
+    owned.reserve(static_cast<std::size_t>(count));
+    ptrs.reserve(static_cast<std::size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        jstring item = static_cast<jstring>(env->GetObjectArrayElement(entries, i));
+        if (item == nullptr) {
+            continue;
+        }
+        const char* utf = env->GetStringUTFChars(item, nullptr);
+        if (utf != nullptr) {
+            owned.emplace_back(utf);
+            env->ReleaseStringUTFChars(item, utf);
+        }
+        env->DeleteLocalRef(item);
+    }
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+        env->ReleaseStringUTFChars(registry_id, reg);
+        env->ReleaseStringUTFChars(tag_id, tag);
+        return 0;
+    }
+    for (const std::string& s : owned) ptrs.push_back(s.c_str());
+    const int ok = mc_reg_runtime_tag_add(reg, tag, ptrs.data(),
+                                          static_cast<int>(ptrs.size()),
+                                          replace == JNI_TRUE ? 1 : 0);
+    env->ReleaseStringUTFChars(registry_id, reg);
+    env->ReleaseStringUTFChars(tag_id, tag);
+    return static_cast<jint>(ok);
+    MC_JNI_GUARD_END(env, "mc_jni_regAddRuntimeTag", 0)
+}
+
+jint JNICALL mc_jni_regRuntimeTagCount(JNIEnv*, jclass) {
+    return static_cast<jint>(mc_reg_runtime_tag_count());
+}
+
+jint JNICALL mc_jni_regRuntimeExtraRegistryCount(JNIEnv*, jclass) {
+    return static_cast<jint>(mc_reg_runtime_extra_registry_count());
 }
 
 // ---------------------------------------------------------------------------
@@ -2766,6 +2825,13 @@ bool JvmHost::bind_bridge(std::string& error) {
          to_jni_fn(&mc_jni_regAddRuntimeRegistryEntry)},
         {const_cast<char*>("regRuntimeRegistryTotal"), const_cast<char*>("()I"),
          to_jni_fn(&mc_jni_regRuntimeRegistryTotal)},
+        {const_cast<char*>("regAddRuntimeTag"),
+         const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Z)I"),
+         to_jni_fn(&mc_jni_regAddRuntimeTag)},
+        {const_cast<char*>("regRuntimeTagCount"), const_cast<char*>("()I"),
+         to_jni_fn(&mc_jni_regRuntimeTagCount)},
+        {const_cast<char*>("regRuntimeExtraRegistryCount"), const_cast<char*>("()I"),
+         to_jni_fn(&mc_jni_regRuntimeExtraRegistryCount)},
         {const_cast<char*>("regFindRuntimeBlock"), const_cast<char*>("(Ljava/lang/String;)I"),
          to_jni_fn(&mc_jni_regFindRuntimeBlock)},
         {const_cast<char*>("regRuntimeDefaultState"), const_cast<char*>("(I)I"),

@@ -2173,7 +2173,7 @@ public final class RealShadowRuntime {
             if ("block".equals(kind)) {
                 mirrorBlockToWorldLayer(id);
             } else if ("entity_type".equals(kind)) {
-                mirrorEntityTypeToWorldLayer(id);
+                mirrorEntityTypeToWorldLayer(id, value);
             } else if (isDynamicRegistry(data.registryId)) {
                 final String wireRegistry = data.registryId.contains(":") ? data.registryId
                         : "minecraft:" + data.registryId;
@@ -2247,18 +2247,38 @@ public final class RealShadowRuntime {
         // registryId 可能是裸路径（"worldgen/biome"）也可能是完整 id：统一归一化后再比。
         final String id = registryId == null ? ""
                 : (registryId.contains(":") ? registryId : "minecraft:" + registryId);
-        return "minecraft:worldgen/biome".equals(id)
-                || "minecraft:dimension_type".equals(id)
-                || "minecraft:damage_type".equals(id)
-                || "minecraft:trim_material".equals(id)
-                || "minecraft:trim_pattern".equals(id)
-                || "minecraft:worldgen/noise".equals(id)
-                || "minecraft:worldgen/density_function".equals(id)
-                || "minecraft:chat_type".equals(id)
-                || "minecraft:wolf_variant".equals(id)
-                || "minecraft:painting_variant".equals(id)
-                || "minecraft:banner_pattern".equals(id)
-                || "minecraft:enchantment".equals(id);
+        // 1.21.11 RegistrySynchronization 的 23 个同步动态注册表（第 32 轮补全其余）：
+        // 运行时 Registry.register 写进这些注册表的条目可追加进 config Registry Data。
+        switch (id) {
+            case "minecraft:worldgen/biome":
+            case "minecraft:dimension_type":
+            case "minecraft:damage_type":
+            case "minecraft:trim_material":
+            case "minecraft:trim_pattern":
+            case "minecraft:worldgen/noise":
+            case "minecraft:worldgen/density_function":
+            case "minecraft:chat_type":
+            case "minecraft:wolf_variant":
+            case "minecraft:wolf_sound_variant":
+            case "minecraft:pig_variant":
+            case "minecraft:frog_variant":
+            case "minecraft:cat_variant":
+            case "minecraft:cow_variant":
+            case "minecraft:chicken_variant":
+            case "minecraft:zombie_nautilus_variant":
+            case "minecraft:painting_variant":
+            case "minecraft:banner_pattern":
+            case "minecraft:enchantment":
+            case "minecraft:jukebox_song":
+            case "minecraft:instrument":
+            case "minecraft:test_environment":
+            case "minecraft:test_instance":
+            case "minecraft:dialog":
+            case "minecraft:timeline":
+                return true;
+            default:
+                return false;
+        }
     }
 
     /** 已追加进 config Registry Data 的动态注册表条目：registry -> 已追加条数。 */
@@ -2344,17 +2364,49 @@ public final class RealShadowRuntime {
      * 把 Java 注册表里的模组实体类型镜像进 C++ 生物子系统的运行时类型表，让 {@code /summon}
      * 真的生成它（与运行时方块表 / 运行时物品 id 同构）。
      *
-     * <p><b>诚实边界</b>：影子实体类型对象目前报不出真实碰撞箱/血量/敌对性，这里用明确默认值
-     * （0.6×1.8、20 HP、被动游荡、无模组 AI/掉落/交易/繁殖）；network id 从原版 157 个实体类型
-     * 之后分配，真实 vanilla 客户端静态注册表不认（需要客户端注册表同步，与方块/物品相同）。
-     * 实体只存活于进程内 mob 表，不写存档（重启后消失）。
+     * <p>第 33 轮：从真实 {@code EntityType} 读取碰撞箱（{@code field_18070} EntityDimensions →
+     * {@code comp_2185} 宽 / {@code comp_2186} 高）与 {@code MobCategory}（{@code field_6094} →
+     * {@code method_6133()} 名称；{@code "monster"} 视为敌对（AI 追击/近战/自然刷怪），其余被动。
+     * 最大血量仍为 20 HP（未读取模组 {@code createAttributes} 的 MAX_HEALTH）；无模组自定义 AI/
+     * 装备/交易/繁殖。network id 从原版 157 个实体类型之后分配。
      */
-    private static void mirrorEntityTypeToWorldLayer(final String id) {
+    private static void mirrorEntityTypeToWorldLayer(final String id, final Object value) {
         if (id == null || !id.contains(":")) {
             return;
         }
+        float width = 0.6f;
+        float height = 1.8f;
+        int hostile = 0;
         try {
-            final int netId = NativeBridge.regRegisterRuntimeMobType(id, 0.6f, 1.8f, 20.0f, 0);
+            if (value != null) {
+                final Object dims = value.getClass().getMethod("getField_18070").invoke(value);
+                if (dims != null) {
+                    final float w = ((Number) dims.getClass().getMethod("getComp_2185")
+                            .invoke(dims)).floatValue();
+                    final float h = ((Number) dims.getClass().getMethod("getComp_2186")
+                            .invoke(dims)).floatValue();
+                    if (w > 0.05f && w < 16.0f) {
+                        width = w;
+                    }
+                    if (h > 0.05f && h < 16.0f) {
+                        height = h;
+                    }
+                }
+                final Object cat = value.getClass().getMethod("getField_6094").invoke(value);
+                if (cat != null) {
+                    final String name = String.valueOf(cat.getClass()
+                            .getMethod("method_6133").invoke(cat));
+                    if ("monster".equals(name)) {
+                        hostile = 1;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            // 影子对象布局异常：保持默认值（明确记录在日志边界里，不编造真实数值）
+        }
+        try {
+            final int netId = NativeBridge.regRegisterRuntimeMobType(id, width, height, 20.0f,
+                    hostile);
             if (netId > 0) {
                 RUNTIME_ENTITY_TYPE_ID.put(id, Integer.valueOf(netId));
             }

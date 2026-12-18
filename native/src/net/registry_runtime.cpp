@@ -16,10 +16,14 @@
 // ============================================================================
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "registry_runtime.h"
+#include "tags_data.h"
 
 namespace {
 
@@ -28,9 +32,30 @@ struct RuntimeRegistryEntry {
     std::string entry_id;     // 如 "biomeswevegone:baobab_forest"
 };
 
+// 运行时模组标签（第 32 轮）：来自模组 jar / 数据包的 data/<ns>/tags/...；由
+// tags_runtime.cpp 合并进 Update Tags(0x0D)。entries 保留原始值（"ns:path" 或 "#ns:tag"），
+// 名称→id 与嵌套展开在 tags_runtime.cpp 用真实注册表 id 空间完成。
+struct RuntimeTag {
+    std::string tag_id;
+    std::vector<std::string> entries;
+    bool replace = false;
+};
+
 std::mutex g_mutex;
 // registry_id -> entry ids（按登记顺序，同一注册表内去重）
 std::unordered_map<std::string, std::vector<std::string>> g_entries;
+// registry_id -> tag_id -> tag
+std::map<std::string, std::map<std::string, RuntimeTag>> g_tags;
+
+bool is_core_dynamic_registry(const char* registry_id) {
+    if (registry_id == nullptr) return false;
+    const std::size_t n = mc::net::tags_generated_core_registry_count();
+    const auto* regs = mc::net::tags_generated_core_registries();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::strcmp(regs[i].key, registry_id) == 0) return true;
+    }
+    return false;
+}
 
 } // namespace
 
@@ -91,6 +116,90 @@ uint32_t mc_reg_runtime_registry_total(void) {
 void mc_reg_runtime_registry_reset(void) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_entries.clear();
+    g_tags.clear();
+}
+
+// 运行时模组标签登记（第 32 轮）：成功返回 1；参数非法返回 0。同一 (registry, tag) 重复登记
+// 按"后写覆盖"处理（数据包/模组 jar 的合并顺序由 Java 侧决定，最终只送一次）。
+int mc_reg_runtime_tag_add(const char* registry_id, const char* tag_id,
+                           const char* const* entries, int entry_count, int replace) {
+    if (registry_id == nullptr || registry_id[0] == '\0' || tag_id == nullptr ||
+        tag_id[0] == '\0' || entry_count < 0) {
+        return 0;
+    }
+    if (std::strchr(registry_id, ':') == nullptr || std::strchr(tag_id, ':') == nullptr) {
+        return 0;
+    }
+    RuntimeTag tag;
+    tag.tag_id = tag_id;
+    tag.replace = replace != 0;
+    tag.entries.reserve(static_cast<std::size_t>(entry_count));
+    for (int i = 0; i < entry_count; ++i) {
+        if (entries != nullptr && entries[i] != nullptr && entries[i][0] != '\0') {
+            tag.entries.emplace_back(entries[i]);
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_tags[registry_id][tag_id] = std::move(tag);
+    return 1;
+}
+
+uint32_t mc_reg_runtime_tag_count(void) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    uint32_t n = 0;
+    for (const auto& reg : g_tags) {
+        n += static_cast<uint32_t>(reg.second.size());
+    }
+    return n;
+}
+
+// 额外运行时注册表（不在 23 个原版同步动态注册表内的模组动态注册表，如 fish 变体）：
+// 按 key 排序枚举，供 config_state 追加 Registry Data 帧。
+uint32_t mc_reg_runtime_extra_registry_count(void) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    uint32_t n = 0;
+    for (const auto& reg : g_entries) {
+        if (!is_core_dynamic_registry(reg.first.c_str())) ++n;
+    }
+    return n;
+}
+
+const char* mc_reg_runtime_extra_registry_key(uint32_t index) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    uint32_t seen = 0;
+    for (const auto& reg : g_entries) {
+        if (is_core_dynamic_registry(reg.first.c_str())) continue;
+        if (seen == index) return reg.first.c_str();
+        ++seen;
+    }
+    return nullptr;
 }
 
 } // extern "C"
+
+namespace mc::net {
+
+void registry_runtime_tag_snapshot(std::vector<ModTagSnapshot>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const auto& reg : g_tags) {
+        for (const auto& kv : reg.second) {
+            ModTagSnapshot s;
+            s.registry_id = reg.first;
+            s.tag_id = kv.second.tag_id;
+            s.entries = kv.second.entries;
+            s.replace = kv.second.replace;
+            out.push_back(std::move(s));
+        }
+    }
+}
+
+void registry_runtime_entry_snapshot(const char* registry_id, std::vector<std::string>& out) {
+    out.clear();
+    if (registry_id == nullptr) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_entries.find(registry_id);
+    if (it != g_entries.end()) out = it->second;
+}
+
+}  // namespace mc::net

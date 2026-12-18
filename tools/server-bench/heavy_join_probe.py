@@ -83,6 +83,13 @@ TARGETS = {
     },
     'artifacts': {
         'modid': 'artifacts',
+        'sync_expect': {
+            'registry_entries': [],
+            'tags': [
+                {'registry': 'minecraft:damage_type', 'tag': 'artifacts:is_hot_floor',
+                 'entries': ['minecraft:hot_floor']},
+            ],
+        },
         'archive': 'P0Mu4wcQ-artifacts-fabric-14.0.3.jar',
         'blocks': [],
         'items': ['artifacts:anglers_hat', 'artifacts:bunny_hoppers'],
@@ -113,6 +120,15 @@ TARGETS = {
         'blocks': ['graveyard:altar', 'graveyard:acacia_coffin'],
         'items': ['graveyard:bone_dagger', 'graveyard:ghoul_spawn_egg'],
         'entities': ['graveyard:ghoul', 'graveyard:reaper'],
+        'sync_expect': {
+            'registry_entries': [('minecraft:jukebox_song', 'graveyard:incarnated_evil')],
+            'tags': [
+                {'registry': 'minecraft:worldgen/biome', 'tag': 'graveyard:has_structure/altar',
+                 'entries': ['minecraft:snowy_plains', 'minecraft:ice_spikes']},
+                {'registry': 'minecraft:worldgen/biome', 'tag': 'graveyard:acolyte_spawns',
+                 'entries': ['minecraft:plains', 'minecraft:forest']},
+            ],
+        },
         'commands': ['chronicle reset', 'horde trigger'],
         'command_expect': {'chronicle reset': 'registered_failure', 'horde trigger': 'registered'},
         'command_tokens': ['chronicle', 'horde'],
@@ -144,8 +160,18 @@ TARGETS = {
         'modid': 'friendsandfoes',
         'archive': 'POQ2i9zu-friendsandfoes-fabric-5.0.7+mc1.21.11.jar',
         'blocks': ['friendsandfoes:buttercup', 'friendsandfoes:copper_button'],
-        'items': ['friendsandfoes:crab_claw', 'friendsandfoes:copper_golem_spawn_egg'],
-        'entities': ['friendsandfoes:copper_golem', 'friendsandfoes:penguin'],
+        'items': ['friendsandfoes:crab_claw', 'friendsandfoes:penguin_spawn_egg'],
+        'entities': ['friendsandfoes:moobloom', 'friendsandfoes:penguin'],
+        'sync_expect': {
+            'registry_entries': [
+                ('minecraft:jukebox_song', 'friendsandfoes:around_the_corner')],
+            'tags': [
+                {'registry': 'minecraft:worldgen/biome',
+                 'tag': 'friendsandfoes:collections/snowy',
+                 'entries': ['minecraft:snowy_taiga', 'minecraft:snowy_slopes',
+                             'minecraft:snowy_plains']},
+            ],
+        },
         'commands': [],
         'command_expect': {},
         'command_tokens': [],
@@ -186,6 +212,15 @@ TARGETS = {
     },
     'big-globe': {
         'modid': 'bigglobe',
+        'sync_expect': {
+            'registry_entries': [
+                ('minecraft:worldgen/biome', 'bigglobe:ashen_wastes'),
+                ('minecraft:dimension_type', 'bigglobe:end')],
+            'tags': [
+                {'registry': 'minecraft:worldgen/biome', 'tag': 'bigglobe:beach',
+                 'entries': ['bigglobe:beach', 'bigglobe:overgrown_beach']},
+            ],
+        },
         'archive': 'xsng1aJf-Big Globe-5.3.2-MC1.21.11.jar',
         'blocks': ['bigglobe:charred_door', 'bigglobe:ashen_netherrack'],
         'items': ['bigglobe:charred_door', 'bigglobe:ball_of_string'],
@@ -197,6 +232,21 @@ TARGETS = {
     },
     'fish-of-thieves': {
         'modid': 'fishofthieves',
+        'sync_expect': {
+            'registry_entries': [
+                ('minecraft:pondie_variant', 'fishofthieves:bright'),
+                ('minecraft:fish_plaque_interaction', 'fishofthieves:alexsmobs/cosmic_cod'),
+                ('minecraft:worldgen/biome', 'fishofthieves:tropical_island'),
+                ('minecraft:damage_type', 'fishofthieves:mango'),
+                ('minecraft:timeline', 'fishofthieves:day')],
+            'tags': [
+                {'registry': 'minecraft:worldgen/biome',
+                 'tag': 'fishofthieves:always_drop_leeches',
+                 'entries': ['minecraft:mangrove_swamp']},
+                {'registry': 'minecraft:damage_type', 'tag': 'fishofthieves:is_mango',
+                 'entries': ['fishofthieves:mango']},
+            ],
+        },
         'archive': 'BzOTnuqM-fish_of_thieves-mc1.21.11-v21.11.2.3-fabric.jar',
         'blocks': ['fishofthieves:banana_leaves', 'fishofthieves:banana_shoots'],
         'items': ['fishofthieves:banana', 'fishofthieves:coconut'],
@@ -492,6 +542,51 @@ def parse_registry_id_only(body: bytes):
     except Exception as exc:  # noqa: BLE001
         info['error'] = repr(exc)
     return info
+
+
+def parse_update_tags_body(body: bytes):
+    """Parse a config Update Tags(0x0D) payload -> {registry: {tag: [entry ids]}}."""
+    try:
+        n, off = fp.read_vi(body, 0)
+        out = {}
+        for _ in range(n):
+            reg, off = read_mcstr(body, off)
+            nt, off = fp.read_vi(body, off)
+            tags = {}
+            for _ in range(nt):
+                tag, off = read_mcstr(body, off)
+                ne, off = fp.read_vi(body, off)
+                ids = []
+                for _ in range(ne):
+                    v, off = fp.read_vi(body, off)
+                    ids.append(v)
+                tags[tag] = ids
+            out[reg] = tags
+        return out if off == len(body) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def registry_entries_map(frames):
+    """{registry: [entries]} from config Registry Data ID-only frames."""
+    out = {}
+    for body in frames:
+        r = parse_registry_id_only(body)
+        if r['ok']:
+            out[r['registry']] = r['entries']
+    return out
+
+
+def update_tags_map(frames):
+    """{registry: {tag: [ids]}} merged over all config Update Tags frames."""
+    out = {}
+    for body in frames:
+        parsed = parse_update_tags_body(body)
+        if not parsed:
+            continue
+        for reg, tags in parsed.items():
+            out.setdefault(reg, {}).update(tags)
+    return out
 
 
 def biome_wire_ids_from_registry(frames):
@@ -1608,13 +1703,72 @@ def run_slug(slug: str, args) -> dict:
               reg['registry_count'] >= 20 and reg['total_entries'] >= 300,
               'registries=%d total_entries=%d' % (reg['registry_count'],
                                                   reg['total_entries']))
+        dynamic_expected = bool(
+            (tgt.get('sync_expect') or {}).get('registry_entries'))
         check('content.registry_data_has_mod_namespace_entries',
-              reg['mod_namespace_entry_count'] > 0 or bool(reg['raw_mod_namespace_tokens']),
-              'non_minecraft=%d mod_entries=%d raw_mod_tokens=%s' % (
+              (reg['mod_namespace_entry_count'] > 0
+               or bool(reg['raw_mod_namespace_tokens'])) if dynamic_expected else True,
+              'non_minecraft=%d mod_entries=%d raw_mod_tokens=%s dynamic_expected=%s' % (
                   reg['non_minecraft_entry_count'], reg['mod_namespace_entry_count'],
-                  reg['raw_mod_namespace_tokens']))
+                  reg['raw_mod_namespace_tokens'], dynamic_expected))
         check('content.update_tags_has_mod_namespace', bool(tags_mod_tokens),
               'mod_tokens=%s minecraft_tokens=%d' % (tags_mod_tokens, tags_sanity))
+
+        # ---- Round 32: mod-namespace Registry Data / Update Tags sync details ----
+        rs = {'attempted': True}
+        reg_entries = registry_entries_map(bot.registry_frames)
+        tag_map = update_tags_map(bot.tags_frames)
+        rs['custom_registries'] = sorted(
+            k for k in reg_entries
+            if not k.startswith('minecraft:')
+            or any(not e.startswith('minecraft:') for e in reg_entries[k]))
+        rs['mod_entries'] = {
+            reg: [e for e in ents if not e.startswith('minecraft:')]
+            for reg, ents in reg_entries.items()
+            if any(not e.startswith('minecraft:') for e in ents)}
+        rs['mod_tag_registries'] = sorted(
+            reg for reg, tags in tag_map.items()
+            if any(not t.startswith('minecraft:') for t in tags))
+        rs['mod_tags_sample'] = {
+            reg: [t for t in tags if not t.startswith('minecraft:')][:8]
+            for reg, tags in tag_map.items()
+            if any(not t.startswith('minecraft:') for t in tags)}
+        spec = tgt.get('sync_expect') or {}
+        entry_checks = {}
+        for exp_reg, exp_entry in spec.get('registry_entries', []):
+            entry_checks['entry:%s|%s' % (exp_reg, exp_entry)] = (
+                exp_entry in reg_entries.get(exp_reg, []))
+        tag_checks = {}
+        tag_ids = {}
+        for spec_t in spec.get('tags', []):
+            treg = spec_t['registry']
+            tag = spec_t['tag']
+            ids = tag_map.get(treg, {}).get(tag)
+            ok = ids is not None
+            if ok and 'entries' in spec_t:
+                want = set()
+                for e in spec_t['entries']:
+                    if e in reg_entries.get(treg, []):
+                        want.add(reg_entries[treg].index(e))
+                ok = bool(want) and want.issubset(set(ids))
+            tag_checks['tag:%s|%s' % (treg, tag)] = ok
+            tag_ids['%s|%s' % (treg, tag)] = ids[:10] if ids is not None else None
+        rs['entry_checks'] = entry_checks
+        rs['tag_checks'] = tag_checks
+        rs['tag_ids'] = tag_ids
+        result['evidence']['registry_sync'] = rs
+        entry_expected = bool(spec.get('registry_entries'))
+        check('content.registry_mod_dynamic_sync',
+              (not entry_expected or bool(rs['mod_entries']) or bool(rs['custom_registries']))
+              and all(entry_checks.values()),
+              {'mod_entries': {k: v[:5] for k, v in rs['mod_entries'].items()},
+               'custom_registries': rs['custom_registries'][:12],
+               'entry_checks': entry_checks})
+        check('content.update_tags_mod_tag_sync',
+              bool(rs['mod_tag_registries']) and all(tag_checks.values()),
+              {'mod_tag_registries': rs['mod_tag_registries'],
+               'tag_checks': tag_checks, 'tag_ids': tag_ids,
+               'mod_tags_sample': rs['mod_tags_sample']})
 
         # command tree packet (0x10): vanilla roots present, mod command tokens?
         tree = bot.command_tree_body
@@ -3900,18 +4054,24 @@ def run_slug(slug: str, args) -> dict:
         result['evidence']['server_hand_break_block_loot'] = hb
         check('server.hand_break_block_loot', all(hb['checks'].values()), hb)
 
-        # 4b-sexies-quinquies. Mob kill -> real entity loot table (round 31): the player
-        # kills mod entities with a diamond sword (creative; 7 dmg -> 3 hits); the dropped
-        # item entities' Set Entity Data(0x61) item entries and the /mod-content runtime
-        # item ids prove which items the entity loot table produced:
-        #  * the-graveyard-fabric: 3x graveyard:ghoul -> data/graveyard/loot_table/entities/
-        #    ghoul.json pool 1: minecraft:rotten_flesh (1-2) or graveyard:corruption (0-1);
-        #    pool 2 (killed_by_player + 2.5% chance) bone.
+        # 4b-sexies-quinquies. Mob kill -> real entity loot table + mod entity AI (rounds 31/33):
+        # the player kills mod entities with a diamond sword (creative; 7 dmg -> 3 hits);
+        # dropped item entities' Set Entity Data(0x61) item entries prove which items the
+        # entity loot table produced, and 0x23 Sync Entity Position + host "mob attack" logs
+        # prove the real MobCategory drives mod entity AI (monster = chase/attack; passive
+        # water_creature = no chase). Creative players are immune to mob melee (vanilla), so
+        # hostile ghouls can approach while the kill loop stays safe:
+        #  * the-graveyard-fabric: 3x graveyard:ghoul (MobCategory monster) -> ghoul.json
+        #    pool 1: minecraft:rotten_flesh (1-2) or graveyard:corruption (0-1); pool 2
+        #    (killed_by_player + 2.5% chance) bone.
+        #  * fish-of-thieves: 2x fishofthieves:pondie (MobCategory water_creature) ->
+        #    pondie.json pool 1: fishofthieves:pondie (item; furnace_smelt / variant
+        #    set_custom_data branches skipped), pool 2 5% bone_meal, pool 3 2.5% fish_bone.
         #  * artifacts: artifacts:mimic -> artifacts:entities/mimic -> artifacts:artifact
         #    (nested) -> artifacts:items/<item> gated by artifacts:config_value
         #    (config/artifacts/items.toml generateAsLoot = true) -> one of the 49 artifact
         #    runtime item ids reported by /mod-content.
-        kk = {'applicable': slug in ('the-graveyard-fabric', 'artifacts')}
+        kk = {'applicable': slug in ('the-graveyard-fabric', 'artifacts', 'fish-of-thieves')}
         if kk['applicable']:
             run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
@@ -3920,6 +4080,11 @@ def run_slug(slug: str, args) -> dict:
             bone_id = fp.item_id('BONE')
             sword_id = fp.item_id('DIAMOND_SWORD')
             corruption_id = None
+            pondie_id = None
+            fish_bone_id = None
+            bone_meal_id = fp.item_id('BONE_MEAL')
+            hostile_ai = None
+            passive_ai = None
             if slug == 'the-graveyard-fabric':
                 st_c = len(bot.packets)
                 r_gc = run_cmd(bot, '/give HeavyProbe graveyard:corruption 1', 'Gave 1',
@@ -3931,10 +4096,34 @@ def run_slug(slug: str, args) -> dict:
                 run_cmd(bot, '/clear HeavyProbe', 'Cleared')
                 time.sleep(0.35)
                 mob_type = 'graveyard:ghoul'
-                spawns = ((1.5, 0.5), (-0.5, 0.5), (0.5, 1.5))
+                # 6 / 5.5 / 6 blocks from the bot: monster AI chases into attack range.
+                spawns = ((6.5, 0.5), (-5.5, 0.5), (0.5, 6.5))
                 allowed = {x for x in (rotten_id, corruption_id, bone_id) if x}
                 kk.update({'corruption_id': corruption_id, 'rotten_flesh_id': rotten_id,
                            'bone_id': bone_id, 'corruption_give_reply': r_gc['reply'][:140]})
+            elif slug == 'fish-of-thieves':
+                st_f = len(bot.packets)
+                r_gp = run_cmd(bot, '/give HeavyProbe fishofthieves:pondie 1', 'Gave 1',
+                               timeout=5.0)
+                time.sleep(0.35)
+                fw = [w for w in decode_inventory_sync(bot.packets[st_f:])
+                      if w['item_id'] > 0]
+                pondie_id = fw[0]['item_id'] if fw else None
+                st_fb = len(bot.packets)
+                r_gb = run_cmd(bot, '/give HeavyProbe fishofthieves:fish_bone 1', 'Gave 1',
+                               timeout=5.0)
+                time.sleep(0.35)
+                fbw = [w for w in decode_inventory_sync(bot.packets[st_fb:])
+                       if w['item_id'] > 0]
+                fish_bone_id = fbw[0]['item_id'] if fbw else None
+                run_cmd(bot, '/clear HeavyProbe', 'Cleared')
+                time.sleep(0.35)
+                mob_type = 'fishofthieves:pondie'
+                spawns = ((6.5, 0.5), (-5.5, 0.5))
+                allowed = {x for x in (pondie_id, bone_meal_id, fish_bone_id) if x}
+                kk.update({'pondie_id': pondie_id, 'fish_bone_id': fish_bone_id,
+                           'pondie_give_reply': r_gp['reply'][:140],
+                           'fish_bone_give_reply': r_gb['reply'][:140]})
             else:
                 # artifacts owns every runtime mod item in this pack: 49 items allocated
                 # contiguously from MOD_ITEM_ID_FLOOR (verified in /mod-content: item (49),
@@ -3956,6 +4145,8 @@ def run_slug(slug: str, args) -> dict:
             bot.creative_slot(36, 1, 936)  # diamond sword in hotbar 0
             time.sleep(0.55)
             mobs = []
+            st_ai = len(bot.packets)
+            ai_log_before = read_log(host_log).count('play mob melee IGNORED')
             for gx, gz in spawns:
                 st_s = len(bot.packets)
                 r_s = run_cmd(bot, '/summon %s %.1f -59 %.1f' % (mob_type, gx, gz),
@@ -3964,8 +4155,35 @@ def run_slug(slug: str, args) -> dict:
                 nid = int(mm.group(1)) if mm else None
                 ae = wait_summon_add_entity(bot, st_s, nid, timeout=2.5)
                 mobs.append({'net_id': nid, 'add': ae is not None,
-                             'reply': r_s['reply'][:120], 'x': gx, 'z': gz})
+                             'reply': r_s['reply'][:120], 'x': gx, 'z': gz,
+                             'start_dist': round(((gx - 0.5) ** 2
+                                                  + (gz - 0.5) ** 2) ** 0.5, 2)})
                 time.sleep(0.2)
+            time.sleep(1.7)
+            # 0x23 Sync Entity Position for each mob -> distance toward the bot (0.5,-59,0.5).
+            mob_pos = {}
+            for pkt in bot.packets[st_ai:]:
+                if pkt[0] == 0x23:
+                    try:
+                        eid, off = fp.read_vi(pkt[1], 0)
+                        mx, my, mz = struct.unpack('>ddd', pkt[1][off:off + 24])
+                        mob_pos[eid] = (mx, mz)
+                    except Exception:  # noqa: BLE001
+                        pass
+            moved = []
+            for g in mobs:
+                p2 = mob_pos.get(g['net_id'])
+                if p2 is None:
+                    moved.append({'net_id': g['net_id'], 'moved': None})
+                    continue
+                dist = ((p2[0] - 0.5) ** 2 + (p2[1] - 0.5) ** 2) ** 0.5
+                moved.append({'net_id': g['net_id'], 'x': round(p2[0], 2),
+                              'z': round(p2[1], 2), 'dist': round(dist, 2),
+                              'start_dist': g['start_dist'],
+                              'closer_by': round(g['start_dist'] - dist, 2)})
+            ai_log_after = read_log(host_log).count('play mob melee IGNORED')
+            ai = {'mob_type': mob_type, 'moved': moved,
+                  'attack_logs_after': ai_log_after - ai_log_before}
             st_kill = len(bot.packets)
             kills = []
             for g in mobs:
@@ -4003,7 +4221,8 @@ def run_slug(slug: str, args) -> dict:
             unexpected = sorted({w['item_id'] for w in k_sync
                                  if w['item_id'] > 0 and w['item_id'] not in allowed
                                  and w['item_id'] not in ignore})
-            kk.update({'entity': mob_type, 'mobs': mobs, 'kills': kills,
+            kk.update({'entity': mob_type, 'mobs': mobs, 'kills': kills, 'ai': ai,
+                       'hostile_ai': hostile_ai, 'passive_ai': passive_ai,
                        'drop_entities': k_drops[:10], 'drop_item_meta': k_meta[:10],
                        'dropped_item_ids': dropped_ids, 'picked_ids': picked,
                        'unexpected_picked_ids': unexpected,
@@ -4018,6 +4237,23 @@ def run_slug(slug: str, args) -> dict:
                                      and all(i in allowed for i in dropped_ids)),
                 'no_unexpected_items': not unexpected,
             }
+            if slug == 'the-graveyard-fabric':
+                chase_ok = sum(1 for m in moved if m.get('closer_by', -9) >= 1.0) >= 2
+                hostile_ai = {'mob_type': mob_type, 'chased': chase_ok,
+                              'attack_attempts': ai['attack_logs_after'], **ai}
+                kk['checks']['hostile_ai_chase'] = chase_ok
+                kk['checks']['hostile_ai_attack_attempted'] = ai['attack_logs_after'] >= 1
+            if slug == 'fish-of-thieves':
+                # water_creature (MobCategory) -> passive: does not chase; it stays away
+                # from the bot (wanders at 0.06/tick, <= ~2 blocks in 1.7s from 6 blocks).
+                stayed = len(moved) >= 1 and all(
+                    m.get('dist') is not None and m.get('dist', 0) >= 3.5 for m in moved)
+                passive_ai = {'mob_type': mob_type, 'stayed_away': stayed, **ai}
+                kk['checks']['passive_ai_no_chase'] = stayed
+                kk['checks']['pondie_dropped'] = (pondie_id is not None
+                                                  and pondie_id in dropped_ids)
+            kk['hostile_ai'] = hostile_ai
+            kk['passive_ai'] = passive_ai
         else:
             kk['checks'] = {'na': True}
         result['evidence']['server_mob_entity_loot'] = kk
@@ -4311,6 +4547,9 @@ def run_slug(slug: str, args) -> dict:
     except Exception as exc:  # noqa: BLE001
         result['error'] = repr(exc)
         print('[heavy-join] ERROR: %r' % (exc,), flush=True)
+        if os.environ.get('HEAVY_JOIN_TRACEBACK'):
+            import traceback
+            traceback.print_exc()
         rc = hp.wait_exit(2.0)
         killed = False
         if rc is None:

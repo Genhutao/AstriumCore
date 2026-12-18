@@ -164,6 +164,19 @@ struct ConfigUpdateTagsStats {
 };
 ConfigUpdateTagsStats config_update_tags_stats(bool client_has_core) noexcept;
 
+// 运行时 Update Tags 统计（第 32 轮：模组命名空间标签合并）。
+struct TagsRuntimeStats {
+    bool built = false;
+    std::size_t mod_registries = 0;   // 有模组标签的注册表数
+    std::size_t mod_tags = 0;         // 合并的模组标签数
+    std::size_t skipped_entries = 0;  // 名称无法解析的条目（如静态注册表里的模组条目）
+    std::size_t skipped_tags = 0;     // 未找到嵌套 tag / 不支持的注册表
+    std::size_t frame_bytes = 0;
+};
+// 构建/追加含模组标签的 Update Tags 帧；无模组标签返回 false（调用方用原版帧）。
+bool tags_runtime_append_update_tags(WriteBuffer& out, bool client_has_core);
+TagsRuntimeStats tags_runtime_stats() noexcept;
+
 // 追加 S→C Finish Configuration(0x03)（无字段）。
 void append_config_finish(WriteBuffer& out);
 

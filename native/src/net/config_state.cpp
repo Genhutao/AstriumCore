@@ -30,6 +30,8 @@ namespace mc::net {
 extern "C" {
 std::uint32_t mc_reg_runtime_registry_count(const char* registry_id);
 const char*   mc_reg_runtime_registry_entry(const char* registry_id, std::uint32_t index);
+std::uint32_t mc_reg_runtime_extra_registry_count(void);
+const char*   mc_reg_runtime_extra_registry_key(std::uint32_t index);
 }
 
 namespace {
@@ -87,6 +89,27 @@ void append_known_pack_registry_data(WriteBuffer& out) {
         WriteBuffer payload;
         append_entries_without_data(payload, registries[i]);
         append_registry_data_frame(out, registries[i].key, payload);
+    }
+    // 第 32 轮：模组自定义同步动态注册表（不在 23 个原版注册表内，如 fish 变体）追加帧。
+    // 每个注册表一帧、entry 只发 ID（core 路径；真实模组客户端已通过模组声明该注册表）。
+    const std::uint32_t extra = mc_reg_runtime_extra_registry_count();
+    for (std::uint32_t i = 0; i < extra; ++i) {
+        const char* key = mc_reg_runtime_extra_registry_key(i);
+        if (key == nullptr) {
+            continue;
+        }
+        const std::uint32_t count = mc_reg_runtime_registry_count(key);
+        WriteBuffer payload;
+        payload.append_varint(static_cast<std::int32_t>(count));
+        for (std::uint32_t j = 0; j < count; ++j) {
+            const char* entry = mc_reg_runtime_registry_entry(key, j);
+            if (entry == nullptr) {
+                continue;
+            }
+            payload.append_string(entry);
+            payload.append_u8(0);  // Has Data = false（ID-only）
+        }
+        append_registry_data_frame(out, key, payload);
     }
 }
 
@@ -166,11 +189,14 @@ void append_config_registry_data(WriteBuffer& out, bool client_has_core) {
     }
 }
 
-void append_config_update_tags(WriteBuffer& out, bool) {
-    // tags_data 里已经是**完整包帧**（VarInt 包长 + VarInt 包 ID 0x0D + body）：
-    // 这里只做一次连续 append（memcpy），没有 VarInt/字符串/tag 遍历开销。
+void append_config_update_tags(WriteBuffer& out, bool client_has_core) {
+    // 第 32 轮：有模组标签/动态注册表条目时由 tags_runtime 构建合并帧（缓存一次）；
+    // 否则走原版预序列化帧（一次 memcpy，字节不变）。
+    if (tags_runtime_append_update_tags(out, client_has_core)) {
+        return;
+    }
     std::size_t frame_size = 0;
-    const std::uint8_t* frame = tags_generated_update_tags_frame(true, frame_size);
+    const std::uint8_t* frame = tags_generated_update_tags_frame(client_has_core, frame_size);
     out.append(frame, frame_size);
 }
 
