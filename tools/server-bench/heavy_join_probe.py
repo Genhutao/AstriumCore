@@ -4477,6 +4477,48 @@ def run_slug(slug: str, args) -> dict:
             break_creative(3, -59, 2)
             pl['door_lower_air'] = has_block(3, -59, 2, 'minecraft:air', 'dla')
             pl['door_upper_air'] = has_block(3, -58, 2, 'minecraft:air', 'dua')
+            # Round 52: mod stairs shape updates (StairsBlock.getStairsShape semantics) and
+            # revert when the neighbour stair is broken. Layout on cleared cells:
+            #  outer_left: center (2,2) facing east, front (3,2) facing north.
+            #  inner_left: back (1,2) facing north; inner_right: back facing south.
+            #  outer_right: center (3,2) facing east, front (4,2) facing south.
+            inv['stairs2'] = give_block('bigglobe:charred_stairs')
+            for cx, cz in ((1, 2), (2, 2), (3, 2), (4, 2), (1, 3), (2, 3), (3, 3)):
+                run_cmd(bot, '/setblock %d -59 %d air' % (cx, cz), 'Changed the block')
+            time.sleep(0.3)
+            place_ground(2, 2, yaw=270.0)   # center facing east
+            place_ground(3, 2, yaw=180.0)   # front at east facing north
+            time.sleep(0.5)
+            pl['stairs_outer_left'] = has_block(2, -59, 2, 'bigglobe:charred_stairs[facing=east,'
+                                                'half=bottom,shape=outer_left,waterlogged=false]', 'so1')
+            pl['stairs_outer_left_front_straight'] = has_block(
+                3, -59, 2, 'bigglobe:charred_stairs[facing=north,half=bottom,'
+                'shape=straight,waterlogged=false]', 'so2')
+            break_creative(3, -59, 2)       # remove front -> center reverts straight
+            time.sleep(0.45)
+            pl['stairs_outer_left_revert'] = has_block(
+                2, -59, 2, 'bigglobe:charred_stairs[facing=east,half=bottom,'
+                'shape=straight,waterlogged=false]', 'so3')
+            place_ground(1, 2, yaw=180.0)   # back at west facing north -> inner_left
+            time.sleep(0.5)
+            pl['stairs_inner_left'] = has_block(2, -59, 2, 'bigglobe:charred_stairs[facing=east,'
+                                                'half=bottom,shape=inner_left,waterlogged=false]', 'si1')
+            break_creative(1, -59, 2)
+            time.sleep(0.45)
+            place_ground(1, 2, yaw=0.0)     # back facing south -> inner_right
+            time.sleep(0.5)
+            pl['stairs_inner_right'] = has_block(2, -59, 2, 'bigglobe:charred_stairs[facing=east,'
+                                                 'half=bottom,shape=inner_right,waterlogged=false]', 'si2')
+            break_creative(1, -59, 2)
+            break_creative(2, -59, 2)
+            time.sleep(0.45)
+            place_ground(3, 2, yaw=270.0)   # center (3,2) facing east
+            place_ground(4, 2, yaw=0.0)     # front at east facing south -> outer_right
+            time.sleep(0.5)
+            pl['stairs_outer_right'] = has_block(3, -59, 2, 'bigglobe:charred_stairs[facing=east,'
+                                                 'half=bottom,shape=outer_right,waterlogged=false]', 'so4')
+            break_creative(4, -59, 2)
+            time.sleep(0.4)
             run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             pl['checks'] = {
@@ -4496,6 +4538,12 @@ def run_slug(slug: str, args) -> dict:
                 'fence_a_north_disconnects_on_break_slab': pl['fence_a_after_break_slab'],
                 'door_lower_removed': pl['door_lower_air'],
                 'door_upper_removed_with_lower': pl['door_upper_air'],
+                'stairs_outer_left': pl['stairs_outer_left'],
+                'stairs_outer_left_front_straight': pl['stairs_outer_left_front_straight'],
+                'stairs_outer_left_revert': pl['stairs_outer_left_revert'],
+                'stairs_inner_left': pl['stairs_inner_left'],
+                'stairs_inner_right': pl['stairs_inner_right'],
+                'stairs_outer_right': pl['stairs_outer_right'],
             }
         else:
             pl['checks'] = {'na': True}

@@ -18,7 +18,9 @@ import org.bukkit.block.BlockBehavior;
  * {@code getStateForPlacement} / {@code updateShape} 语义、基于属性名通用识别方块形状
  * （不依赖方块类）：楼梯 facing/half、柱 axis、台阶 type、活板门 facing/half、栅栏门 facing、
  * 门两格（下半 + 上半）、栅栏/墙四侧连接；放置后与破坏后对相邻模组栅栏/墙做连接重算，
- * 破坏门一半时移除另一半。
+ * 破坏门一半时移除另一半。第 52 轮：模组楼梯的 shape（straight / inner_left|right /
+ * outer_left|right）按原版 StairsBlock.updateShape 逻辑，在放置/破坏后对中心与同层 3x3
+ * 邻域内所有模组楼梯重算（可逆：拆掉相邻楼梯后恢复 straight）。
  *
  * <p>形状识别只使用真实属性表（{@link RealShadowRuntime#runtimeBlockDefaultProps}），
  * 属性值来自原版枚举序列化名；未知形状（按钮/压力板/告示牌等）回退 default state。
@@ -203,6 +205,49 @@ final class ModBlockPlacement {
                 out.add(Integer.valueOf(0));
             }
         }
+        // 1b) 第 52 轮：模组楼梯 shape。StairsBlock.getStairsShape：shape 取决于朝向
+        //     前方（facing）与后方（facing.opposite）的楼梯及一个拐角格；变化点可能影响
+        //     中心或同层 3x3 邻域内任意楼梯，统一重算（仅模组楼梯；原版楼梯形状由既有
+        //     方块刻处理，不做交叉推断）。
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                final int sx = x + dx;
+                final int sz = z + dz;
+                final int sState = (dx == 0 && dz == 0)
+                        ? newState : NativeBridge.storeGet(sx, y, sz);
+                if (sState == 0) {
+                    continue;
+                }
+                final String sId = BlockStates.blockIdOfState(sState);
+                if (sId == null || sId.startsWith("minecraft:")) {
+                    continue;
+                }
+                final Map<String, String> sProps =
+                        RealShadowRuntime.runtimeBlockStatePropsMap(sState);
+                if (sProps == null || !sProps.containsKey("shape")
+                        || !sProps.containsKey("facing") || !sProps.containsKey("half")) {
+                    continue;
+                }
+                final Map<String, String> sDef =
+                        RealShadowRuntime.runtimeBlockDefaultProps(sId);
+                if (sDef == null || !sDef.containsKey("shape")) {
+                    continue;
+                }
+                final String desiredShape = stairsShape(sState, sx, y, sz);
+                if (desiredShape == null || desiredShape.equals(sProps.get("shape"))) {
+                    continue;
+                }
+                final Map<String, String> full = new LinkedHashMap<>(sProps);
+                full.put("shape", desiredShape);
+                final int desired = stateForFull(sId, sDef, full);
+                if (desired > 0 && desired != sState) {
+                    out.add(Integer.valueOf(sx));
+                    out.add(Integer.valueOf(y));
+                    out.add(Integer.valueOf(sz));
+                    out.add(Integer.valueOf(desired));
+                }
+            }
+        }
         // 2) 四邻模组栅栏/墙：重新计算连接态（放/破方块、放/破栅栏都走这里）。
         final String[] dirs = {"north", "east", "south", "west"};
         for (final String dir : dirs) {
@@ -262,6 +307,93 @@ final class ModBlockPlacement {
             return "low";
         }
         return "none";
+    }
+
+    /**
+     * 原版 StairsBlock.getStairsShape 语义（仅模组楼梯邻居可识别；原版楼梯不参与推断）：
+     *   front = pos + facing；若 front 为同 half 楼梯且轴不同、且 canTakeShape(pos, front.facing.opposite)：
+     *       front.facing == facing.ccw ? outer_left : outer_right；
+     *   back  = pos + facing.opposite；若 back 为同 half 楼梯且轴不同、且 canTakeShape(pos, back.facing)：
+     *       back.facing == facing.ccw ? inner_left : inner_right；
+     *   否则 straight。
+     */
+    private static String stairsShape(final int state, final int x, final int y, final int z) {
+        final Map<String, String> props = RealShadowRuntime.runtimeBlockStatePropsMap(state);
+        if (props == null) {
+            return null;
+        }
+        final String facing = props.get("facing");
+        final String half = props.get("half");
+        if (facing == null || half == null) {
+            return null;
+        }
+        final String ccw = counterClockwise(facing);
+        final int front = NativeBridge.storeGet(x + dirX(facing), y, z + dirZ(facing));
+        final String frontFacing = neighbourStairFacing(front, half);
+        if (frontFacing != null && !sameAxis(frontFacing, facing)
+                && canTakeShape(x, y, z, opposite(frontFacing), facing, half)) {
+            return frontFacing.equals(ccw) ? "outer_left" : "outer_right";
+        }
+        final String backDir = opposite(facing);
+        final int back = NativeBridge.storeGet(x + dirX(backDir), y, z + dirZ(backDir));
+        final String backFacing = neighbourStairFacing(back, half);
+        if (backFacing != null && !sameAxis(backFacing, facing)
+                && canTakeShape(x, y, z, backFacing, facing, half)) {
+            return backFacing.equals(ccw) ? "inner_left" : "inner_right";
+        }
+        return "straight";
+    }
+
+    /** 相邻方块是模组楼梯且 half 相同 → 返回其 facing；否则 null。 */
+    private static String neighbourStairFacing(final int state, final String half) {
+        if (state == 0) {
+            return null;
+        }
+        final String id = BlockStates.blockIdOfState(state);
+        if (id == null || id.startsWith("minecraft:")) {
+            return null;
+        }
+        final Map<String, String> props = RealShadowRuntime.runtimeBlockStatePropsMap(state);
+        if (props == null || !props.containsKey("shape") || !props.containsKey("facing")
+                || !props.containsKey("half")) {
+            return null;
+        }
+        return half.equals(props.get("half")) ? props.get("facing") : null;
+    }
+
+    /** StairsBlock.canTakeShape：pos+dir 处不是与当前楼梯同 facing+half 的楼梯。 */
+    private static boolean canTakeShape(final int x, final int y, final int z,
+                                        final String dir, final String facing,
+                                        final String half) {
+        final int other = NativeBridge.storeGet(x + dirX(dir), y, z + dirZ(dir));
+        if (other == 0) {
+            return true;
+        }
+        final String id = BlockStates.blockIdOfState(other);
+        if (id == null || id.startsWith("minecraft:")) {
+            return true;
+        }
+        final Map<String, String> props = RealShadowRuntime.runtimeBlockStatePropsMap(other);
+        if (props == null || !props.containsKey("shape")) {
+            return true;
+        }
+        return !facing.equals(props.get("facing")) || !half.equals(props.get("half"));
+    }
+
+    private static String counterClockwise(final String dir) {
+        switch (dir) {
+            case "north": return "west";
+            case "west": return "south";
+            case "south": return "east";
+            case "east": return "north";
+            default: return dir;
+        }
+    }
+
+    private static boolean sameAxis(final String a, final String b) {
+        final boolean ax = "east".equals(a) || "west".equals(a);
+        final boolean bx = "east".equals(b) || "west".equals(b);
+        return ax == bx;
     }
 
     private static boolean connectsTo(final String modId, final int neighborState,
