@@ -135,6 +135,20 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         stackCommitted(item);
     }
 
+    /**
+     * 命令类写回（B1b）：把命令自己创建/克隆的独占栈写入并标记为容器事务可信
+     * （unverified=false）。公开 Bukkit setter 无法证明调用方不保留别名，因此会保持
+     * unverified；这里调用方显式传 clone，故可安全进入容器事务。
+     */
+    public void setVerifiedItem(final int index, final ItemStack item) {
+        synchronized (this) {
+            if (index < 0 || index >= slots.length) {
+                return;
+            }
+            setInternalItem(index, item);
+        }
+    }
+
     private void replaceInternalItem(final int index, final ItemStack item) {
         slots[index] = item;
         unverified[index] = false;

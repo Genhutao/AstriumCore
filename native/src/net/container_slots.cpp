@@ -1,5 +1,6 @@
 #include "container_slots.h"
 #include "../world/brewing_rules.h"
+#include "../world/furnace_data.h"
 #include "../world/stonecutting.h"
 #include "../world/smithing.h"
 
@@ -24,6 +25,10 @@ bool valid_top_count(const Snapshot& snapshot) noexcept {
         case MenuKind::crafting: return snapshot.top_count == 10;
         case MenuKind::stonecutter: return snapshot.top_count == 2;
         case MenuKind::smithing: return snapshot.top_count == mc::smithing::kResult + 1;
+        // B1b：附魔台 = 2 容器槽（物品 + 青金石）+ 36 玩家槽。
+        case MenuKind::enchanting: return snapshot.top_count == 2;
+        // B1b：铁砧 = 3 容器槽（左/右输入 + 派生结果）+ 36 玩家槽。
+        case MenuKind::anvil: return snapshot.top_count == 3;
         case MenuKind::furnace: return snapshot.top_count == 3;
         case MenuKind::brewing: return snapshot.top_count == BREWING_SLOT_COUNT;
         case MenuKind::hopper: return snapshot.top_count == 5;
@@ -119,6 +124,7 @@ private:
     void quick_move(int slot, SlotAddress address) noexcept;
     void take_stonecutter_result(Click click) noexcept;
     void take_smithing_result(Click click) noexcept;
+    void take_anvil_result(Click click) noexcept;
     void swap(SlotAddress address, int hotbar) noexcept;
     void return_to_inventory(Value& displaced) noexcept;
     bool crafting_result(SlotAddress address) const noexcept;
@@ -144,6 +150,19 @@ bool Planner::may_take(SlotAddress address, const Stack& stack) const noexcept {
 bool Planner::may_place(SlotAddress address, const Stack& stack) const noexcept {
     if (crafting_result(address)) return false;
     if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) return false;
+    // B1b 铁砧：左/右输入任意物品；槽 2 是派生结果，不可放置。
+    if (snapshot_.menu == MenuKind::anvil && address.owner == Owner::top) {
+        return address.index != 2;
+    }
+    // B1b 附魔台：槽 0 任何物品（单件，见 limit），槽 1 只接受青金石。
+    if (snapshot_.menu == MenuKind::enchanting && address.owner == Owner::top) {
+        if (address.index == 0) return true;
+        if (address.index == 1) {
+            static const int lapis = furnace_item_id_by_name("minecraft:lapis_lazuli");
+            return lapis > 0 && stack.item_id == lapis;
+        }
+        return false;
+    }
     if (snapshot_.menu == MenuKind::smithing && address.owner == Owner::top &&
         !mc::smithing::trim_may_place(address.index, stack.item_id)) return false;
     if (address.owner == Owner::top && snapshot_.menu == MenuKind::brewing && !rules_.may_place)
@@ -163,7 +182,9 @@ int Planner::limit(SlotAddress address, const Stack& stack) const noexcept {
     int cap = address.owner == Owner::player ? rules_.player_limit : rules_.top_limit;
     if ((address.owner == Owner::player && address.index >= 36 && address.index < 40) ||
         (address.owner == Owner::top && snapshot_.menu == MenuKind::brewing && address.index < BREWING_BOTTLES) ||
-        (address == top(1) && snapshot_.menu == MenuKind::furnace && stack.empty_bucket)) {
+        (address == top(1) && snapshot_.menu == MenuKind::furnace && stack.empty_bucket) ||
+        (snapshot_.menu == MenuKind::enchanting && address == top(0)) ||
+        (snapshot_.menu == MenuKind::anvil && address == top(0))) {
         cap = 1;
     }
     if (rules_.slot_limit != nullptr) {
@@ -332,6 +353,33 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
             else if (!mc::stonecutting::for_input(from.stack.item_id).empty()) move_range(from, 0, 1, false);
             else between_player_rows();
             return;
+        case MenuKind::anvil:
+            // 铁砧：输入槽 → 玩家；玩家物品 → 第一个可放输入槽（结果槽由 click() 单独处理）。
+            if (slot < main_begin) {
+                move_range(from, main_begin, end, true);
+                return;
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (top_[i].stack.empty() && may_place(top(i), from.stack)) {
+                    move_range(from, i, i + 1, false);
+                    if (from.stack.empty()) return;
+                }
+            }
+            between_player_rows();
+            return;
+        case MenuKind::enchanting:
+            // 附魔台：容器槽 → 玩家；玩家青金石 → 槽 1，其余物品 → 槽 0（各限 1 件）。
+            if (slot < main_begin) {
+                move_range(from, main_begin, end, true);
+                return;
+            }
+            {
+                static const int lapis = furnace_item_id_by_name("minecraft:lapis_lazuli");
+                if (lapis > 0 && from.stack.item_id == lapis) move_range(from, 1, 2, false);
+                else move_range(from, 0, 1, false);
+                if (!from.stack.empty() && rejection_ == Rejection::none) between_player_rows();
+            }
+            return;
         case MenuKind::furnace:
             if (slot < main_begin) move_range(from, main_begin, end, slot == 2);
             else if (from.stack.smeltable) move_range(from, 0, 1, false);
@@ -451,6 +499,33 @@ void Planner::take_stonecutter_result(Click click) noexcept {
     }
 }
 
+// 铁砧结果槽是派生预览（不入库存）：取走后扣左槽 1 件、右槽 1 件；材料修理多耗由
+// native 依据 Java 返回的 consumeRight 在提交后修正右槽剩余数量。
+void Planner::take_anvil_result(Click click) noexcept {
+    auto& output = top_[2];
+    if (output.stack.empty()) return;
+    const auto& left = top_[0].stack;
+    const auto& right = top_[1].stack;
+    if (left.empty() || left.count > 99 || !known(left) || !known(output.stack) ||
+        !may_take(top(0), left) || !may_take(top(2), output.stack) ||
+        (!right.empty() && (!known(right) || !may_take(top(1), right)))) {
+        rejection_ = Rejection::invalid_snapshot;
+        return;
+    }
+    if (click.type == ClickType::quick_move) {
+        move_range(output, snapshot_.top_count, menu_size(snapshot_), true);
+    } else if (click.type == ClickType::pickup) {
+        pickup(top(2), click.button);
+    } else {
+        swap(top(2), click.button);
+    }
+    if (rejection_ != Rejection::none || !output.stack.empty()) return;
+    if (--top_[0].stack.count == 0) top_[0] = {};
+    if (!top_[1].stack.empty()) {
+        if (--top_[1].stack.count == 0) top_[1] = {};
+    }
+}
+
 // 预览非库存。只在整件成功送达后扣除三份材料；空位不足、热键冲突均保留原状。
 void Planner::take_smithing_result(Click click) noexcept {
     using namespace mc::smithing;
@@ -519,6 +594,10 @@ void Planner::click(Click click) noexcept {
     const SlotAddress address = menu_address(snapshot_, click.slot);
     if (snapshot_.menu == MenuKind::smithing && address == top(mc::smithing::kResult)) {
         take_smithing_result(click);
+        return;
+    }
+    if (snapshot_.menu == MenuKind::anvil && address == top(2)) {
+        take_anvil_result(click);
         return;
     }
     if (snapshot_.menu == MenuKind::stonecutter && address == top(1)) {

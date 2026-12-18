@@ -1371,12 +1371,36 @@ struct StoredWindow {
     mc::containers::ChestBinding chest;
     container_slots::Snapshot descriptors;
     std::array<std::vector<std::uint8_t>, container_slots::kMaxTopSlots> patches;
+    // 非 BE 菜单（附魔台/铁砧等）显式指定规划器菜单类型；inventory = 沿用按 kind/槽数推断。
+    container_slots::MenuKind forced_menu = container_slots::MenuKind::inventory;
 
     int top_count() const { return storage.slot_count + (second ? second->slot_count : 0); }
     const mc::containers::Stack& top(int index) const {
         return index < storage.slot_count ? storage.slots[index]
                                           : second->slots[index - storage.slot_count];
     }
+};
+
+// B1b：附魔台窗口（无方块实体；槽 0 物品 / 槽 1 青金石 + 3 个报价）。
+struct EnchantingWindow {
+    mc::containers::Stack item;
+    mc::containers::Stack lapis;
+    std::uint64_t seed = 1;
+    std::int32_t costs[3] = {0, 0, 0};
+    std::int32_t clue[3] = {-1, -1, -1};
+    std::int32_t clue_level[3] = {-1, -1, -1};
+};
+
+// B1b：铁砧窗口（无方块实体；槽 0 左 / 槽 1 右 / 槽 2 派生结果；cost 由 Java 求值）。
+struct AnvilWindow {
+    mc::containers::Stack left;
+    mc::containers::Stack right;
+    mc::containers::Stack result;  // 派生预览（不入库存）
+    std::string rename;
+    bool has_name = false;
+    int cost = -1;
+    int consume_right = 0;
+    bool only_rename = false;
 };
 
 struct InventoryClickRequest {
@@ -1386,6 +1410,8 @@ struct InventoryClickRequest {
     std::unique_ptr<mc_itemdrop_batch> next_cursor_drop;
     StonecutterWindow* cutter = nullptr;
     SmithingWindow* smithing = nullptr;
+    EnchantingWindow* enchanting = nullptr;
+    AnvilWindow* anvil = nullptr;
     std::array<std::unique_ptr<mc_itemdrop_batch>, mc::smithing::kResult> next_smithing_drops{};
     std::unique_ptr<mc_itemdrop_batch> next_input_drop;
     std::unique_ptr<mc_itemdrop_batch> overflow_drop;
@@ -1467,7 +1493,8 @@ bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
             target.id = name;
             if (change.after.components != container_slots::Components::prototype) {
                 jbyteArray bytes = nullptr;
-                if (request.smithing && request.options.smithing_payloads) {
+                if ((request.smithing && request.options.smithing_payloads) || request.enchanting ||
+                    request.anvil) {
                     bytes = smithing_player_payload(env, request.entity_id, source.index);
                 } else if (request.options.allow_potion_payloads && jni.player_potion_payload) {
                     bytes = static_cast<jbyteArray>(env->CallStaticObjectMethod(jni.cls,
@@ -1565,6 +1592,22 @@ jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
             if (edit.slot == mc::smithing::kResult) continue;
             table.inputs[edit.slot] = std::move(edit.after);
             table.drops[edit.slot] = std::move(request->next_smithing_drops[edit.slot]);
+        }
+    } else if (request->enchanting) {
+        // B1b：附魔台无方块实体；提交前把规划后的两个容器槽（物品/青金石）写回窗口状态。
+        auto& win = *request->enchanting;
+        for (std::size_t i = 0; i < request->slot_edit_count; ++i) {
+            auto& edit = (*request->slot_edits)[i];
+            if (edit.slot == 0) win.item = std::move(edit.after);
+            else if (edit.slot == 1) win.lapis = std::move(edit.after);
+        }
+    } else if (request->anvil) {
+        // B1b：铁砧无方块实体；只写回左/右输入槽，结果槽是派生预览。
+        auto& win = *request->anvil;
+        for (std::size_t i = 0; i < request->slot_edit_count; ++i) {
+            auto& edit = (*request->slot_edits)[i];
+            if (edit.slot == 0) win.left = std::move(edit.after);
+            else if (edit.slot == 1) win.right = std::move(edit.after);
         }
     } else if (request->cutter) {
         // Java 已校验全部目标槽，且仍持有背包锁。只移动预先准备好的输入和掉落实体，
@@ -10054,6 +10097,8 @@ constexpr std::int32_t kOpenWindowDispenser = 5;
 constexpr std::int32_t kOpenWindowBrewing = 6;
 constexpr std::int32_t kOpenWindowStonecutter = 7;
 constexpr std::int32_t kOpenWindowSmithing = 8;
+constexpr std::int32_t kOpenWindowEnchanting = 9;
+constexpr std::int32_t kOpenWindowAnvil = 10;
 constexpr std::int32_t kPlayMenuTypeBrewing = 11; // MenuType.BREWING_STAND, 1.21.11
 // MenuType 注册 id（反编译 MenuType.java 注册顺序，见 play_state.h 注释）：
 //   generic_3x3 = 6（dispenser/dropper 3×3），hopper = 16。
@@ -10085,6 +10130,10 @@ std::int32_t container_window_container_slots(std::int32_t window_kind) {
             return kPlayHopperContainerSlots;
         case kOpenWindowDispenser:
             return kPlayDispenserContainerSlots;
+        case kOpenWindowEnchanting:
+            return 2;  // 槽 0 物品 + 槽 1 青金石
+        case kOpenWindowAnvil:
+            return 3;  // 槽 0 左 / 槽 1 右 / 槽 2 派生结果
         default:
             return 0;
     }
@@ -10107,6 +10156,10 @@ std::int32_t container_window_slot_count(std::int32_t window_kind) {
             return kPlayHopperWindowSlots;
         case kOpenWindowDispenser:
             return kPlayDispenserWindowSlots;
+        case kOpenWindowEnchanting:
+            return 2 + 36;
+        case kOpenWindowAnvil:
+            return 3 + 36;
         default:
             return 0;
     }
@@ -10123,6 +10176,8 @@ const char* menu_window_label(std::int32_t window_kind) {
         case kOpenWindowBrewing: return "brewing_stand";
         case kOpenWindowHopper: return "hopper";
         case kOpenWindowDispenser: return "dispenser";
+        case kOpenWindowEnchanting: return "enchanting_table";
+        case kOpenWindowAnvil: return "anvil";
         default: return "container";
     }
 }
@@ -10202,6 +10257,8 @@ struct PlayRuntime {
     StoredWindow crafting_window;
     StonecutterWindow cutter;
     SmithingWindow smithing;
+    EnchantingWindow enchanting;
+    AnvilWindow anvil;
     // Server-owned carried stack and guaranteed fallback if a transient window is
     // closed/disconnected with a full inventory. Discard the reservation on placement.
     mc::containers::Stack menu_cursor;
@@ -10853,7 +10910,10 @@ bool encode_stored_window(StoredWindow& view) {
     auto& descriptors = view.descriptors;
     // task-193：菜单类型优先按 BE kind 判定（hopper 5 槽 / dispenser·dropper 9 槽），
     // 其余沿用既有按槽数判定（furnace 3 / crafting 10 / chest 27）。
-    {
+    // B1b：附魔台等非 BE 菜单由 forced_menu 显式指定（2 槽与 furnace 无关）。
+    if (view.forced_menu != container_slots::MenuKind::inventory) {
+        descriptors.menu = view.forced_menu;
+    } else {
         const auto stored_kind = view.storage.kind;
         if (stored_kind == mc::containers::Kind::brewing_stand) {
             descriptors.menu = container_slots::MenuKind::brewing;
@@ -10965,7 +11025,8 @@ bool encode_menu_cursor(const mc::containers::Stack& cursor, StoredWindow& view)
 
 // 在提交前为临时输入、光标和快捷取出尾数预留掉落实体。失败则整个事务不生效。
 bool reserve_menu_drops(InventoryClickRequest& request) {
-    if (!request.cutter && !request.smithing && request.snapshot.menu != container_slots::MenuKind::brewing &&
+    if (!request.cutter && !request.smithing && !request.enchanting && !request.anvil &&
+        request.snapshot.menu != container_slots::MenuKind::brewing &&
         request.snapshot.menu != container_slots::MenuKind::chest) return true;
     const auto& p = request.position;
     const auto reserve = [&](auto& batch, const mc_itemdrop_batch_entry& drop) {
@@ -10997,6 +11058,16 @@ bool reserve_menu_drops(InventoryClickRequest& request) {
             if (edit.slot == 0 && edit.after.count && !reserve_stack(request.next_input_drop, edit.after))
                 return false;
         }
+        const auto& overflow = request.prepared.transaction.drop.after;
+        if (!overflow.empty() && !reserve(request.overflow_drop, {overflow.item_id, overflow.count, nullptr, 0}))
+            return false;
+    } else if (request.enchanting) {
+        // 附魔台输入槽不是独立库存（物品始终在窗口状态里）；只有交换/回退溢出会掉落。
+        const auto& overflow = request.prepared.transaction.drop.after;
+        if (!overflow.empty() && !reserve(request.overflow_drop, {overflow.item_id, overflow.count, nullptr, 0}))
+            return false;
+    } else if (request.anvil) {
+        // 铁砧同理：左/右输入存窗口状态，溢出/光标丢弃走原子预留。
         const auto& overflow = request.prepared.transaction.drop.after;
         if (!overflow.empty() && !reserve(request.overflow_drop, {overflow.item_id, overflow.count, nullptr, 0}))
             return false;
@@ -11063,6 +11134,22 @@ bool settle_menu_items(PlayRuntime& runtime) {
             if (!settle_menu_stack(runtime, table.inputs[i], table.drops[i])) return false;
         }
         table = {};
+        return true;
+    }
+    if (runtime.open_window_kind == kOpenWindowEnchanting) {
+        // B1b：附魔台关闭/失效时把槽 0 物品与槽 1 青金石退还玩家（满则掉落）。
+        std::unique_ptr<mc_itemdrop_batch> fallback;
+        if (!settle_menu_stack(runtime, runtime.enchanting.item, fallback)) return false;
+        if (!settle_menu_stack(runtime, runtime.enchanting.lapis, fallback)) return false;
+        runtime.enchanting = {};
+        return true;
+    }
+    if (runtime.open_window_kind == kOpenWindowAnvil) {
+        // B1b：铁砧关闭/失效时退还左/右输入（结果槽是派生预览，不持有物品）。
+        std::unique_ptr<mc_itemdrop_batch> fallback;
+        if (!settle_menu_stack(runtime, runtime.anvil.left, fallback)) return false;
+        if (!settle_menu_stack(runtime, runtime.anvil.right, fallback)) return false;
+        runtime.anvil = {};
         return true;
     }
     if (runtime.open_window_kind != kOpenWindowStonecutter) return true;
@@ -11345,7 +11432,41 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     std::int32_t menu_type = mc::net::kPlayMenuTypeCrafting;
     const char* title = "container.crafting";
     SmithingWindow table;
-    if (window_kind == kOpenWindowSmithing) {
+    EnchantingWindow enchanting;
+    AnvilWindow anvil_window;
+    if (window_kind == kOpenWindowAnvil) {
+        // B1b：铁砧 MenuType.ANVIL(8) / container.repair；3 容器槽 + 36 玩家槽。
+        menu_type = 8;
+        title = "container.repair";
+        contents.forced_menu = container_slots::MenuKind::anvil;
+        contents.storage.slot_count = 3;
+        contents.storage.revision = 1;
+        contents.storage.incarnation = 1;
+        if (!encode_stored_window(contents)) {
+            log_net("play conn=%llu anvil GUI: encode failed -> window NOT opened",
+                    static_cast<unsigned long long>(conn_index));
+            return false;
+        }
+    } else if (window_kind == kOpenWindowEnchanting) {
+        // B1b：附魔台 MenuType.ENCHANTMENT(13) / container.enchant；2 容器槽 + 36 玩家槽。
+        menu_type = 13;
+        title = "container.enchant";
+        contents.forced_menu = container_slots::MenuKind::enchanting;
+        contents.storage.slot_count = 2;
+        contents.storage.revision = 1;
+        contents.storage.incarnation = 1;
+        const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+        enchanting.seed = (static_cast<std::uint64_t>(ticks) ^
+                           (static_cast<std::uint64_t>(runtime.slot->entity_id) *
+                            0x9E3779B97F4A7C15ULL)) &
+                          0x7FFFFFFFULL;
+        if (enchanting.seed == 0) enchanting.seed = 1;
+        if (!encode_stored_window(contents)) {
+            log_net("play conn=%llu enchanting GUI: encode failed -> window NOT opened",
+                    static_cast<unsigned long long>(conn_index));
+            return false;
+        }
+    } else if (window_kind == kOpenWindowSmithing) {
         menu_type = mc::net::kPlayMenuTypeSmithing;
         title = "container.upgrade";
         table.store = mc_store_current();
@@ -11393,6 +11514,25 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
         }
     } else if (window_kind == kOpenWindowCrafting) {
         append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
+    } else if (window_kind == kOpenWindowAnvil) {
+        append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
+        // AnvilMenu ContainerData：仅 0 = repair cost（无结果/初始为 -1；开窗先发 0 与 vanilla 初始一致）。
+        mc::net::append_play_container_set_data(frame, window_id, 0, 0);
+    } else if (window_kind == kOpenWindowEnchanting) {
+        append_stored_window(frame, runtime.slot->entity_id, window_id, 1, contents, inv);
+        // EnchantmentMenu ContainerData：0..2 cost / 3 enchantmentSeed / 4..6 enchantClue /
+        // 7..9 levelClue（反编译 EnchantmentMenu.java 的 addDataSlot 顺序）。
+        for (int i = 0; i < 3; ++i) {
+            mc::net::append_play_container_set_data(frame, window_id, i, 0);
+        }
+        mc::net::append_play_container_set_data(
+            frame, window_id, 3, static_cast<std::int32_t>(enchanting.seed & 0x7FFFFFFFULL));
+        for (int i = 0; i < 3; ++i) {
+            mc::net::append_play_container_set_data(frame, window_id, 4 + i, -1);
+        }
+        for (int i = 0; i < 3; ++i) {
+            mc::net::append_play_container_set_data(frame, window_id, 7 + i, -1);
+        }
     } else {
         const mc::net::PlayInventoryItem carried{0, 0};
         mc::net::append_play_window_items_local_slots(
@@ -11421,6 +11561,20 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
             runtime.stored_crafting_window = false;
             runtime.cutter = {};
             runtime.smithing = std::move(table);
+        } else if (window_kind == kOpenWindowEnchanting) {
+            clear_furnace_window(runtime);
+            runtime.stored_window_kind = mc::containers::Kind::none;
+            runtime.stored_window_incarnation = 0;
+            runtime.stored_window_revision = 0;
+            runtime.stored_crafting_window = false;
+            runtime.enchanting = std::move(enchanting);
+        } else if (window_kind == kOpenWindowAnvil) {
+            clear_furnace_window(runtime);
+            runtime.stored_window_kind = mc::containers::Kind::none;
+            runtime.stored_window_incarnation = 0;
+            runtime.stored_window_revision = 0;
+            runtime.stored_crafting_window = false;
+            runtime.anvil = std::move(anvil_window);
         } else if (window_kind == kOpenWindowFurnace) {
             runtime.stored_window_kind = furnace_kind;
             runtime.stored_window_incarnation = contents.storage.incarnation;
@@ -11510,6 +11664,12 @@ bool handle_play_block_interaction(std::uint64_t conn_index, PlayRuntime& runtim
             if (name == "smithing_table") {
                 container_gui_label = "smithing_table";
                 gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowSmithing);
+            } else if (name == "enchanting_table") {
+                container_gui_label = "enchanting_table";
+                gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowEnchanting);
+            } else if (name == "anvil" || name == "chipped_anvil" || name == "damaged_anvil") {
+                container_gui_label = "anvil";
+                gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowAnvil);
             } else if (name == "stonecutter") {
                 container_gui_label = "stonecutter";
                 gui_opened = open_menu_window(runtime, conn_index, use, hit_state, kOpenWindowStonecutter);
@@ -12194,7 +12354,8 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
                       std::vector<mc::containers::SlotEdit>* out_edits = nullptr,
                       mc::containers::Stack* cursor = nullptr,
                       std::unique_ptr<mc_itemdrop_batch>* fallback = nullptr,
-                      StonecutterWindow* cutter = nullptr, SmithingWindow* smithing = nullptr) {
+                      StonecutterWindow* cutter = nullptr, SmithingWindow* smithing = nullptr,
+                      EnchantingWindow* enchanting = nullptr, AnvilWindow* anvil = nullptr) {
     if (!inventory_jni_ensure() || active_inventory_click != nullptr) {
         return false;
     }
@@ -12212,7 +12373,11 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
     request.cursor = cursor;
     request.cutter = cutter;
     request.smithing = smithing;
-    request.options.smithing_payloads = smithing && jni.container_top_payload_registered && jni.return_menu_cursor;
+    request.enchanting = enchanting;
+    request.anvil = anvil;
+    // B1b：附魔台/铁砧与锻造台同用 Java 锁内无损组件往返（物品/青金石/附魔物品/铁砧输入）。
+    request.options.smithing_payloads =
+        (smithing || enchanting || anvil) && jni.container_top_payload_registered && jni.return_menu_cursor;
     request.options.allow_drop = cutter && click.slot == 1 && click.mode == 1;
     if (view) {
         request.view = view;
@@ -12631,7 +12796,528 @@ bool sync_smithing(PlayRuntime& runtime, const mc::net::PlayWindowClick* click) 
     return true;
 }
 
+// ---------------------------------------------------------------------------
+//  B1b：附魔台（MenuType 13，2 容器槽 + 10 数据槽；无方块实体）
+// ---------------------------------------------------------------------------
+bool enchanting_offers_jni(int entity_id, int item_id, const std::vector<std::uint8_t>& payload,
+                           std::uint64_t seed, int power, int out[9]) {
+    if (out == nullptr || !inventory_jni_ensure()) return false;
+    auto& jni = inventory_jni();
+    if (jni.cls == nullptr) return false;
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) return false;
+    struct Detach {
+        InventoryJni& jni;
+        bool attached;
+        ~Detach() { inventory_detach(jni, attached); }
+    } detach{jni, attached};
+    const auto method = env->GetStaticMethodID(jni.cls, "enchantingOffers", "(II[BJI)[I");
+    if (method == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+    jbyteArray in = nullptr;
+    if (!payload.empty()) {
+        in = env->NewByteArray(static_cast<jsize>(payload.size()));
+        if (in == nullptr) return false;
+        env->SetByteArrayRegion(in, 0, static_cast<jsize>(payload.size()),
+                                reinterpret_cast<const jbyte*>(payload.data()));
+    }
+    const auto result = static_cast<jintArray>(env->CallStaticObjectMethod(
+        jni.cls, method, static_cast<jint>(entity_id), static_cast<jint>(item_id), in,
+        static_cast<jlong>(seed), static_cast<jint>(power)));
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return false;
+    }
+    if (result == nullptr || env->GetArrayLength(result) != 9) return false;
+    jint values[9] = {};
+    env->GetIntArrayRegion(result, 0, 9, values);
+    if (env->ExceptionCheck()) return false;
+    for (int i = 0; i < 9; ++i) out[i] = static_cast<int>(values[i]);
+    return true;
+}
+
+bool enchanting_apply_jni(int entity_id, int slot, int item_id,
+                          const std::vector<std::uint8_t>& payload, std::uint64_t seed, int cost,
+                          int* out_item_id, bool* out_consume_lapis,
+                          std::vector<std::uint8_t>& out_payload) {
+    if (out_item_id == nullptr || out_consume_lapis == nullptr || !inventory_jni_ensure()) {
+        return false;
+    }
+    auto& jni = inventory_jni();
+    if (jni.cls == nullptr) return false;
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) return false;
+    struct Detach {
+        InventoryJni& jni;
+        bool attached;
+        ~Detach() { inventory_detach(jni, attached); }
+    } detach{jni, attached};
+    const auto method = env->GetStaticMethodID(jni.cls, "enchantingApply", "(III[BJI)[B");
+    if (method == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+    jbyteArray in = nullptr;
+    if (!payload.empty()) {
+        in = env->NewByteArray(static_cast<jsize>(payload.size()));
+        if (in == nullptr) return false;
+        env->SetByteArrayRegion(in, 0, static_cast<jsize>(payload.size()),
+                                reinterpret_cast<const jbyte*>(payload.data()));
+    }
+    const auto result = static_cast<jbyteArray>(env->CallStaticObjectMethod(
+        jni.cls, method, static_cast<jint>(entity_id), static_cast<jint>(slot),
+        static_cast<jint>(item_id), in, static_cast<jlong>(seed), static_cast<jint>(cost)));
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return false;
+    }
+    if (result == nullptr) return false;
+    const jsize size = env->GetArrayLength(result);
+    if (size < 5) return false;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    env->GetByteArrayRegion(result, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+    if (env->ExceptionCheck()) return false;
+    *out_item_id = (static_cast<int>(bytes[0]) << 24) | (static_cast<int>(bytes[1]) << 16) |
+                   (static_cast<int>(bytes[2]) << 8) | static_cast<int>(bytes[3]);
+    *out_consume_lapis = bytes[4] != 0;
+    out_payload.assign(bytes.begin() + 5, bytes.end());
+    return *out_item_id > 0;
+}
+
+bool enchanting_is_air(mc_chunk_store* store, int x, int y, int z) {
+    const auto state = mc::net::play_store_read_block(store, x, y, z);
+    if (state == 0U) return true;
+    const auto block = mc_reg_block_of_state_exact(state);
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    return name != nullptr &&
+           (std::strcmp(name, "air") == 0 || std::strcmp(name, "cave_air") == 0 ||
+            std::strcmp(name, "void_air") == 0);
+}
+
+bool enchanting_is_bookshelf(mc_chunk_store* store, int x, int y, int z) {
+    const auto state = mc::net::play_store_read_block(store, x, y, z);
+    if (state == 0U) return false;
+    const auto block = mc_reg_block_of_state_exact(state);
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    if (name == nullptr) return false;
+    const std::size_t n = std::strlen(name);
+    return std::strcmp(name, "bookshelf") == 0 ||
+           (n > 10 && std::strcmp(name + n - 10, "_bookshelf") == 0);
+}
+
+// EnchantingTableBlock.isValidBookShelf：2 格范围内（|x|==2 或 |z|==2，y=0..1）的书架 +
+// 书架与附魔台之间的方块为空气（enchantment_power_transmitter 的常见成员）。
+int enchanting_bookshelf_power(mc_chunk_store* store, mc::containers::Position table) {
+    int count = 0;
+    for (int ox = -2; ox <= 2; ++ox) {
+        for (int oz = -2; oz <= 2; ++oz) {
+            if (std::abs(ox) != 2 && std::abs(oz) != 2) continue;
+            for (int oy = 0; oy <= 1; ++oy) {
+                if (count >= 15) return 15;
+                if (!enchanting_is_bookshelf(store, table.x + ox, table.y + oy, table.z + oz)) continue;
+                if (!enchanting_is_air(store, table.x + ox / 2, table.y + oy, table.z + oz / 2)) continue;
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+bool enchanting_view(const EnchantingWindow& win, StoredWindow& view) {
+    view.storage = mc::containers::Snapshot{};
+    view.storage.slot_count = 2;
+    view.storage.slots[0] = win.item;
+    view.storage.slots[1] = win.lapis;
+    view.forced_menu = container_slots::MenuKind::enchanting;
+    return encode_stored_window(view);
+}
+
+// 重算 3 个报价（Java EnchantingRules.offers：真实权重/成本/冲突/可附魔值）。
+void enchanting_recompute(EnchantingWindow& win, int entity_id, mc_chunk_store* store,
+                          mc::containers::Position table) {
+    for (int i = 0; i < 3; ++i) {
+        win.costs[i] = 0;
+        win.clue[i] = -1;
+        win.clue_level[i] = -1;
+    }
+    if (win.item.count <= 0 || store == nullptr) return;
+    const int item_id = furnace_item_id_by_name(win.item.id.c_str());
+    if (item_id <= 0) return;
+    const int power = enchanting_bookshelf_power(store, table);
+    int offers[9] = {};
+    if (!enchanting_offers_jni(entity_id, item_id, win.item.payload, win.seed, power, offers)) {
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        win.costs[i] = offers[i * 3];
+        win.clue[i] = offers[i * 3 + 1];
+        win.clue_level[i] = offers[i * 3 + 2];
+    }
+}
+
+bool sync_enchanting(PlayRuntime& runtime, const mc::net::PlayWindowClick* click,
+                     std::optional<int> button = std::nullopt) {
+    const mc::containers::Position pos{runtime.open_window_x, runtime.open_window_y,
+                                       runtime.open_window_z};
+    auto* store = mc_store_current();
+    if (mc::net::play_validate_block_target(runtime.position, runtime.chunk_view, store, pos.x,
+            pos.y, pos.z).status != mc::net::PlayBlockTargetStatus::ok) {
+        return close_stored_window(runtime);
+    }
+    const auto block = mc_reg_block_of_state_exact(
+        mc::net::play_store_read_block(store, pos.x, pos.y, pos.z));
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    if (name == nullptr || std::string_view(name) != "enchanting_table") {
+        return close_stored_window(runtime);
+    }
+    if (click == nullptr && !button.has_value()) return true;
+
+    const auto entity = runtime.slot->entity_id;
+    const InventoryEntityScope scope(entity);
+    auto& win = runtime.enchanting;
+
+    if (button.has_value()) {
+        const int gamemode = refresh_runtime_gamemode(runtime, runtime.slot->conn_index);
+        const int slot = *button;
+        if (gamemode != 3 && slot >= 0 && slot <= 2 && win.costs[slot] > 0 && win.item.count > 0) {
+            const bool creative = gamemode == 1;
+            if (creative || win.lapis.count >= slot + 1) {
+                const int item_id = furnace_item_id_by_name(win.item.id.c_str());
+                int result_id = 0;
+                bool consume_lapis = true;
+                std::vector<std::uint8_t> result_payload;
+                if (item_id > 0 &&
+                    enchanting_apply_jni(entity, slot, item_id, win.item.payload, win.seed,
+                                         win.costs[slot], &result_id, &consume_lapis,
+                                         result_payload)) {
+                    const char* result_name = furnace_item_name_by_id(result_id);
+                    if (result_name != nullptr) {
+                        const char* old_name = win.item.id.c_str();
+                        win.item.id = result_name;
+                        win.item.count = 1;
+                        win.item.payload = std::move(result_payload);
+                        if (consume_lapis && !creative && win.lapis.count >= slot + 1) {
+                            win.lapis.count -= slot + 1;
+                            if (win.lapis.count <= 0) win.lapis = {};
+                        }
+                        // vanilla onEnchantmentPerformed：下一次报价换新种子。
+                        win.seed = (win.seed * 0x9E3779B97F4A7C15ULL + 0x2545F4914F6CDD1DULL) &
+                                   0x7FFFFFFFULL;
+                        if (win.seed == 0) win.seed = 1;
+                        log_net_hot("play enchanting applied: slot=%d cost=%d clue=%d/%d "
+                                    "item=%s -> %s (lapis=%d seed=%llu)",
+                                    slot, win.costs[slot], win.clue[slot], win.clue_level[slot],
+                                    old_name, win.item.id.c_str(), win.lapis.count,
+                                    static_cast<unsigned long long>(win.seed));
+                    }
+                }
+            }
+        }
+        enchanting_recompute(win, entity, store, pos);
+    } else if (click != nullptr) {
+        StoredWindow contents;
+        if (!enchanting_view(win, contents)) return close_stored_window(runtime);
+        container_tx::PreparedClick prepared;
+        const bool spectator = refresh_runtime_gamemode(runtime, runtime.slot->conn_index) == 3;
+        if (!spectator && click->state_id == runtime.window_state_id && click->mode >= 0 &&
+            click->mode <= 2 &&
+            apply_menu_click(entity, *click, prepared, &contents, store, pos, false, nullptr,
+                             &runtime.menu_cursor, &runtime.cursor_drop, nullptr, nullptr,
+                             &win)) {
+            ++runtime.window_click_set_slots;
+        } else {
+            ++runtime.window_click_rejected;
+        }
+        enchanting_recompute(win, entity, store, pos);
+    }
+
+    StoredWindow contents;
+    if (!enchanting_view(win, contents)) return close_stored_window(runtime);
+    mc::net::PlayInventoryItem inventory[mc::net::kPlayInventorySyncSlots];
+    if (!inventory_read_snapshot(inventory)) return close_stored_window(runtime);
+    const auto state = (runtime.window_state_id + 1) & 0x7fff;
+    WriteBuffer frame;
+    if (!append_stored_window(frame, entity, runtime.open_window_id, state, contents, inventory,
+                              &runtime.menu_cursor)) {
+        return close_stored_window(runtime);
+    }
+    for (int i = 0; i < 3; ++i) {
+        mc::net::append_play_container_set_data(frame, runtime.open_window_id, i, win.costs[i]);
+    }
+    mc::net::append_play_container_set_data(frame, runtime.open_window_id, 3,
+                                            static_cast<std::int32_t>(win.seed & 0x7FFFFFFFULL));
+    for (int i = 0; i < 3; ++i) {
+        mc::net::append_play_container_set_data(frame, runtime.open_window_id, 4 + i, win.clue[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        mc::net::append_play_container_set_data(frame, runtime.open_window_id, 7 + i,
+                                                win.clue_level[i]);
+    }
+    if (!play_slot_send_frame(runtime.slot, frame)) return false;
+    runtime.window_state_id = state;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  B1b：铁砧（MenuType 8，3 容器槽 + 1 数据槽；无方块实体）
+// ---------------------------------------------------------------------------
+bool anvil_evaluate_jni(int left_id, const std::vector<std::uint8_t>& left_payload,
+                        int right_id, const std::vector<std::uint8_t>& right_payload,
+                        int right_count, const std::string& rename, bool has_name, bool creative,
+                        std::vector<std::uint8_t>& out) {
+    if (!inventory_jni_ensure()) return false;
+    auto& jni = inventory_jni();
+    if (jni.cls == nullptr) return false;
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) return false;
+    struct Detach {
+        InventoryJni& jni;
+        bool attached;
+        ~Detach() { inventory_detach(jni, attached); }
+    } detach{jni, attached};
+    if (env->PushLocalFrame(10) < 0) return false;
+    const auto method = env->GetStaticMethodID(jni.cls, "anvilEvaluate",
+            "(I[BI[BILjava/lang/String;ZZ)[B");
+    if (method == nullptr) {
+        env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+        return false;
+    }
+    const auto to_bytes = [&](const std::vector<std::uint8_t>& payload) -> jbyteArray {
+        if (payload.empty()) return nullptr;
+        auto* arr = env->NewByteArray(static_cast<jsize>(payload.size()));
+        if (arr == nullptr) return nullptr;
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(payload.size()),
+                                reinterpret_cast<const jbyte*>(payload.data()));
+        return arr;
+    };
+    jbyteArray left_arr = to_bytes(left_payload);
+    jbyteArray right_arr = to_bytes(right_payload);
+    const auto name = env->NewStringUTF(rename.c_str());
+    const auto result = static_cast<jbyteArray>(env->CallStaticObjectMethod(
+        jni.cls, method, static_cast<jint>(left_id), left_arr, static_cast<jint>(right_id),
+        right_arr, static_cast<jint>(right_count), name,
+        static_cast<jboolean>(has_name ? JNI_TRUE : JNI_FALSE),
+        static_cast<jboolean>(creative ? JNI_TRUE : JNI_FALSE)));
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+        return false;
+    }
+    if (result == nullptr) {
+        env->PopLocalFrame(nullptr);
+        return false;
+    }
+    const jsize size = env->GetArrayLength(result);
+    if (size < 13) {
+        env->PopLocalFrame(nullptr);
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(size));
+    env->GetByteArrayRegion(result, 0, size, reinterpret_cast<jbyte*>(out.data()));
+    env->PopLocalFrame(nullptr);
+    return !env->ExceptionCheck();
+}
+
+bool anvil_player_jni(const char* method_name, const char* signature, int entity_id, int cost) {
+    if (!inventory_jni_ensure()) return false;
+    auto& jni = inventory_jni();
+    if (jni.cls == nullptr) return false;
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (env == nullptr) return false;
+    struct Detach {
+        InventoryJni& jni;
+        bool attached;
+        ~Detach() { inventory_detach(jni, attached); }
+    } detach{jni, attached};
+    const auto method = env->GetStaticMethodID(jni.cls, method_name, signature);
+    if (method == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+    const jboolean ok = env->CallStaticBooleanMethod(jni.cls, method, static_cast<jint>(entity_id),
+                                                    static_cast<jint>(cost));
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return false;
+    }
+    return ok == JNI_TRUE;
+}
+
+int be32(const std::vector<std::uint8_t>& b, std::size_t off) {
+    return (static_cast<int>(b[off]) << 24) | (static_cast<int>(b[off + 1]) << 16) |
+           (static_cast<int>(b[off + 2]) << 8) | static_cast<int>(b[off + 3]);
+}
+
+int anvil_item_id(const mc::containers::Stack& stack) {
+    return stack.count > 0 && !stack.id.empty() ? furnace_item_id_by_name(stack.id.c_str()) : 0;
+}
+
+// 调 Java 求值并把结果/成本/消耗数写回窗口状态（result 为派生预览，不持有物品）。
+void anvil_eval(AnvilWindow& win, bool creative) {
+    win.result = {};
+    win.cost = -1;
+    win.consume_right = 0;
+    win.only_rename = false;
+    const int left_id = anvil_item_id(win.left);
+    if (left_id <= 0) return;
+    const int right_id = anvil_item_id(win.right);
+    std::vector<std::uint8_t> out;
+    if (!anvil_evaluate_jni(left_id, win.left.payload, right_id, win.right.payload,
+                            win.right.count, win.rename, win.has_name, creative, out)) {
+        return;
+    }
+    const int result_id = be32(out, 0);
+    const int cost = be32(out, 4);
+    const int consume_right = be32(out, 8);
+    if (result_id <= 0 || cost < 0) return;
+    const char* name = furnace_item_name_by_id(result_id);
+    if (name == nullptr) return;
+    win.result.id = name;
+    win.result.count = 1;
+    win.result.payload.assign(out.begin() + 13, out.end());
+    win.cost = cost;
+    win.consume_right = consume_right;
+    win.only_rename = (out[12] & 0x01) != 0;
+}
+
+bool anvil_view(AnvilWindow& win, StoredWindow& view, bool creative) {
+    anvil_eval(win, creative);
+    view.storage = mc::containers::Snapshot{};
+    view.storage.slot_count = 3;
+    view.storage.slots[0] = win.left;
+    view.storage.slots[1] = win.right;
+    view.storage.slots[2] = win.result;
+    view.forced_menu = container_slots::MenuKind::anvil;
+    return encode_stored_window(view);
+}
+
+bool send_anvil_frame(PlayRuntime& runtime, StoredWindow& contents, const AnvilWindow& win) {
+    mc::net::PlayInventoryItem inventory[mc::net::kPlayInventorySyncSlots];
+    if (!inventory_read_snapshot(inventory)) return close_stored_window(runtime);
+    const auto state = (runtime.window_state_id + 1) & 0x7fff;
+    WriteBuffer frame;
+    if (!append_stored_window(frame, runtime.slot->entity_id, runtime.open_window_id, state,
+                              contents, inventory, &runtime.menu_cursor)) {
+        return close_stored_window(runtime);
+    }
+    mc::net::append_play_container_set_data(frame, runtime.open_window_id, 0, win.cost);
+    if (!play_slot_send_frame(runtime.slot, frame)) return false;
+    runtime.window_state_id = state;
+    return true;
+}
+
+bool sync_anvil(PlayRuntime& runtime, const mc::net::PlayWindowClick* click) {
+    const mc::containers::Position pos{runtime.open_window_x, runtime.open_window_y,
+                                       runtime.open_window_z};
+    auto* store = mc_store_current();
+    if (mc::net::play_validate_block_target(runtime.position, runtime.chunk_view, store, pos.x,
+            pos.y, pos.z).status != mc::net::PlayBlockTargetStatus::ok) {
+        return close_stored_window(runtime);
+    }
+    const auto block = mc_reg_block_of_state_exact(
+        mc::net::play_store_read_block(store, pos.x, pos.y, pos.z));
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    const std::string_view block_name = name != nullptr ? name : "";
+    if (block_name != "anvil" && block_name != "chipped_anvil" &&
+        block_name != "damaged_anvil") {
+        return close_stored_window(runtime);
+    }
+    auto& win = runtime.anvil;
+    const auto entity = runtime.slot->entity_id;
+    const InventoryEntityScope scope(entity);
+    const int gamemode = refresh_runtime_gamemode(runtime, runtime.slot->conn_index);
+    const bool creative = gamemode == 1;
+    if (click == nullptr) {
+        // 重命名/重同步：重新求值并下发窗口 + 成本。
+        StoredWindow contents;
+        if (!anvil_view(win, contents, creative)) return close_stored_window(runtime);
+        return send_anvil_frame(runtime, contents, win);
+    }
+    StoredWindow contents;
+    if (!anvil_view(win, contents, creative)) return close_stored_window(runtime);
+    const bool usable = gamemode != 3 && click->state_id == runtime.window_state_id &&
+                        click->mode >= 0 && click->mode <= 2;
+    if (!usable) {
+        ++runtime.window_click_rejected;
+        return send_anvil_frame(runtime, contents, win);
+    }
+    // 取走结果前检查经验等级（vanilla AnvilMenu.mayPickup）。
+    if (click->slot == 2 && win.result.count > 0 &&
+        (win.cost < 0 || !anvil_player_jni("anvilCanTake", "(II)Z", entity, win.cost))) {
+        ++runtime.window_click_rejected;
+        return send_anvil_frame(runtime, contents, win);
+    }
+    const int pre_right_count = win.right.count;
+    const int pre_consume_right = win.consume_right;
+    container_tx::PreparedClick prepared;
+    if (apply_menu_click(entity, *click, prepared, &contents, store, pos, false, nullptr,
+                         &runtime.menu_cursor, &runtime.cursor_drop, nullptr, nullptr, nullptr,
+                         &win)) {
+        ++runtime.window_click_set_slots;
+        bool result_taken = false;
+        for (std::size_t i = 0; i < prepared.transaction.change_count; ++i) {
+            const auto& ch = prepared.transaction.changes[i];
+            if (ch.address.owner == container_slots::Owner::top && ch.address.index == 2 &&
+                ch.before.count > 0 && ch.after.count == 0) {
+                result_taken = true;
+            }
+        }
+        if (result_taken) {
+            (void)anvil_player_jni("anvilTake", "(II)Z", entity, win.cost);
+            // 材料修理可能一次消耗多件右槽材料（vanilla repairItemCountCost）。
+            const int remain = pre_right_count - pre_consume_right;
+            if (remain <= 0) {
+                win.right = {};
+            } else {
+                win.right.count = remain;
+            }
+            log_net_hot("play anvil took result: cost=%d consumeRight=%d rightRemain=%d "
+                        "onlyRename=%d", win.cost, pre_consume_right, remain,
+                        win.only_rename ? 1 : 0);
+        }
+    } else {
+        ++runtime.window_click_rejected;
+    }
+    StoredWindow after;
+    if (!anvil_view(win, after, creative)) return close_stored_window(runtime);
+    return send_anvil_frame(runtime, after, win);
+}
+
+bool handle_play_rename_item(std::uint64_t conn_index, const mc::net::PacketView& packet,
+                             PlayRuntime& runtime, std::string& why) {
+    mc::net::Reader reader(packet.payload, packet.length);
+    std::string name;
+    if (reader.read_string(name, 150) != mc::net::CodecError::none) {
+        why = "play: invalid Rename Item payload";
+        return false;
+    }
+    if (runtime.open_window_kind != kOpenWindowAnvil) {
+        log_net_hot("play conn=%llu Rename Item(0x2F) ignored: no anvil window (name_len=%zu)",
+                    static_cast<unsigned long long>(conn_index), name.size());
+        return true;
+    }
+    if (name.size() > 150) return true;  // >50 字符：vanilla validateName 拒绝
+    if (!runtime.slot) return true;
+    std::lock_guard<std::mutex> lock(runtime.slot->inventory_sync_mutex);
+    runtime.anvil.rename = name;
+    runtime.anvil.has_name = true;
+    return sync_anvil(runtime, nullptr);
+}
+
 bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* click) {
+    if (runtime.open_window_kind == kOpenWindowEnchanting) return sync_enchanting(runtime, click);
+    if (runtime.open_window_kind == kOpenWindowAnvil) return sync_anvil(runtime, click);
     if (runtime.open_window_kind == kOpenWindowSmithing) return sync_smithing(runtime, click);
     if (runtime.open_window_kind == kOpenWindowStonecutter) return sync_stonecutter(runtime, click);
     if (runtime.open_window_kind == kOpenWindowCrafting && runtime.stored_crafting_window) {
@@ -12759,7 +13445,9 @@ bool handle_play_window_click(std::uint64_t conn_index,
     std::lock_guard<std::mutex> inventory_sync_lock(runtime.slot->inventory_sync_mutex);
     if (runtime.stored_window_kind != mc::containers::Kind::none ||
         runtime.stored_crafting_window || runtime.open_window_kind == kOpenWindowStonecutter ||
-        runtime.open_window_kind == kOpenWindowSmithing) {
+        runtime.open_window_kind == kOpenWindowSmithing ||
+        runtime.open_window_kind == kOpenWindowEnchanting ||
+        runtime.open_window_kind == kOpenWindowAnvil) {
         if (!sync_stored_window(runtime, &click)) {
             why = "play: stored menu sync failed";
             return false;
@@ -15749,6 +16437,10 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
     if (packet.id == mc::net::kPlayServerboundContainerClose) {
         return handle_play_container_close(conn_index, packet, runtime, why);
     }
+    // B1b：重命名（0x2F）—— 仅铁砧窗口生效；其它窗口明确忽略并计数日志。
+    if (packet.id == 0x2F) {
+        return handle_play_rename_item(conn_index, packet, runtime, why);
+    }
 
     // fix-ignored-recv：5 个此前静默忽略的真实客户端包（recv-matrix C1/C2/C3/C5/C6）。
     // 全部在 ignore 分支之前路由，任何数据/行为模型缺失都在 handler 内"明确回执+日志"。
@@ -15759,7 +16451,8 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
         return handle_play_use_item(conn_index, packet, runtime, why);
     }
     if (packet.id == mc::net::kPlayServerboundContainerButtonClick &&
-        runtime.open_window_kind == kOpenWindowStonecutter) {
+        (runtime.open_window_kind == kOpenWindowStonecutter ||
+         runtime.open_window_kind == kOpenWindowEnchanting)) {
         mc::net::Reader payload(packet.payload, packet.length);
         std::int32_t window = 0, button = -1;
         if (payload.read_varint(window) != mc::net::CodecError::none ||
@@ -15769,6 +16462,9 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
         }
         if (!runtime.slot || window != runtime.open_window_id) return true;
         std::lock_guard<std::mutex> lock(runtime.slot->inventory_sync_mutex);
+        if (runtime.open_window_kind == kOpenWindowEnchanting) {
+            return sync_enchanting(runtime, nullptr, button);
+        }
         return sync_stonecutter(runtime, nullptr, button);
     }
     if (packet.id == mc::net::kPlayServerboundWindowClick) {

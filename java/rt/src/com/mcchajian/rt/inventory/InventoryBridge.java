@@ -660,6 +660,77 @@ public final class InventoryBridge {
         return SmithingTrim.smithingTrimPayload(baseId, payload, material, pattern);
     }
 
+    // ------------------------------------------------------------------
+    //  B1b：附魔台回调（native EnchantingWindow 同步调用；见 EnchantingRules）
+    // ------------------------------------------------------------------
+
+    /**
+     * 附魔台报价回调：返回 9 个 int：{cost0,clue0,level0, cost1,clue1,level1, cost2,clue2,level2}；
+     * clue = 附魔线缆注册表 id（-1 无报价），cost=0 表示无报价。
+     */
+    public static int[] enchantingOffers(final int entityId, final int itemId, final byte[] payload,
+                                         final long seed, final int power) {
+        try {
+            return EnchantingRules.offers(itemId, payload, power, seed);
+        } catch (final RuntimeException | LinkageError failure) {
+            System.err.println("[enchanting] offers failed: " + failure);
+            return new int[] {0, -1, -1, 0, -1, -1, 0, -1, -1};
+        }
+    }
+
+    /**
+     * 附魔台按钮应用回调：返回 5 字节头 + 新物品 payload（头 = BE32 结果物品 id + u8 是否消耗青金石）；
+     * 返回 null = 拒绝（等级/经验不足、非可附魔物品、附魔列表为空、编码失败）。
+     */
+    public static byte[] enchantingApply(final int entityId, final int slot, final int itemId,
+                                         final byte[] payload, final long seed, final int cost) {
+        try {
+            return EnchantingRules.apply(entityId, slot, itemId, payload, seed, cost);
+        } catch (final RuntimeException | LinkageError failure) {
+            System.err.println("[enchanting] apply failed: " + failure);
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  B1b：铁砧回调（native AnvilWindow 同步调用；见 AnvilRules）
+    // ------------------------------------------------------------------
+
+    /**
+     * 铁砧求值回调：返回 13 字节头 + 结果 payload
+     * （BE32 结果物品 id / BE32 cost / BE32 右槽消耗数 / u8 flags；无结果 item=0,cost=-1）。
+     */
+    public static byte[] anvilEvaluate(final int leftId, final byte[] leftPayload,
+                                       final int rightId, final byte[] rightPayload,
+                                       final int rightCount, final String rename,
+                                       final boolean hasName, final boolean creative) {
+        try {
+            return AnvilRules.evaluate(leftId, leftPayload, rightId, rightPayload, rightCount,
+                    rename, hasName, creative);
+        } catch (final RuntimeException | LinkageError failure) {
+            System.err.println("[anvil] evaluate failed: " + failure);
+            return null;
+        }
+    }
+
+    /** 铁砧取走结果前的等级检查（创造或 level >= cost）。 */
+    public static boolean anvilCanTake(final int entityId, final int cost) {
+        try {
+            return AnvilRules.canTake(entityId, cost);
+        } catch (final RuntimeException | LinkageError failure) {
+            return false;
+        }
+    }
+
+    /** 铁砧取走结果：扣等级（非创造）。 */
+    public static boolean anvilTake(final int entityId, final int cost) {
+        try {
+            return AnvilRules.take(entityId, cost);
+        } catch (final RuntimeException | LinkageError failure) {
+            return false;
+        }
+    }
+
     /** {@code trim_material} 线缆表长度（11）。 */
     public static int smithingTrimMaterialCount() {
         return SmithingTrim.materialCount();

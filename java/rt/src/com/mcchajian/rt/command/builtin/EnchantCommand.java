@@ -117,7 +117,14 @@ public final class EnchantCommand implements BuiltinCommand {
             }
             item.addUnsafeEnchantment(enchantment, level);
             // getItemInMainHand 的实现可能返回槽位副本或真实引用；写回保证落进 41 槽真实背包。
-            target.getInventory().setItemInMainHand(item);
+            // B1b：命令写入独占克隆并标记容器事务可信（否则该槽 unverified，后续铁砧/附魔台
+            // 等容器事务会拒绝带此物品的点击）。
+            final org.bukkit.inventory.PlayerInventory inv = target.getInventory();
+            if (inv instanceof com.mcchajian.rt.inventory.PlayerInventoryImpl impl) {
+                impl.setVerifiedItem(inv.getHeldItemSlot(), item.clone());
+            } else {
+                inv.setItemInMainHand(item);
+            }
             applied++;
         }
         if (applied == 0) {
