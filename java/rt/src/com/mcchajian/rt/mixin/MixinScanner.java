@@ -405,7 +405,11 @@ public final class MixinScanner {
                     "@Inject", location);
             String methodName = methodRef[0];
             String methodDesc = methodRef[1];
-            String at = singleAt(values.get("at"), false, "@Inject.at", location);
+            AtSpec atSpec = singleAt(values.get("at"), false, "@Inject.at", location);
+            String at = atSpec.selector;
+            if ("INVOKE".equals(at) && (atSpec.target == null || atSpec.target.isEmpty())) {
+                throw new MixinException("@Inject @At(\"INVOKE\") requires target() at " + location);
+            }
             if ("TAIL".equals(at)
                     && ("<clinit>".equals(methodName) || "<init>".equals(methodName))) {
                 // 第 53 轮边界：<clinit>/<init> 的 TAIL 需要把 handler 合并进目标类再派发
@@ -433,7 +437,7 @@ public final class MixinScanner {
                         + ": require(" + resolvedRequire + ") > expect(" + expect + ")");
             }
             return new InjectSpec(handlerName, handlerDesc, methodName, methodDesc, at,
-                    cancellable, resolvedRequire, expect);
+                    atSpec.target, atSpec.ordinal, cancellable, resolvedRequire, expect);
         }
 
         private ModifyVariableSpec buildModifyVariable(String handlerName, String handlerDesc,
@@ -442,7 +446,7 @@ public final class MixinScanner {
                     "@ModifyVariable", location);
             String methodName = methodRef[0];
             String methodDesc = methodRef[1];
-            String at = singleAt(values.get("at"), true, "@ModifyVariable.at", location);
+            String at = singleAt(values.get("at"), true, "@ModifyVariable.at", location).selector;
             int index = intValue(values.get("index"), -1);
             int ordinal = intValue(values.get("ordinal"), -1);
             boolean argsOnly = boolValue(values.get("argsOnly"), false);
@@ -502,7 +506,20 @@ public final class MixinScanner {
             return new MixinInfo.AccessorSpec(methodName, methodDesc, isStatic, invoker, mutable, value, member);
         }
 
-        private String singleAt(Object value, boolean headOnly, String what, String location) {
+        /** 第 60 轮：@At 选择器 + target/ordinal（INVOKE 注入点）。 */
+        private static final class AtSpec {
+            final String selector;
+            final String target;
+            final int ordinal;
+
+            AtSpec(final String selector, final String target, final int ordinal) {
+                this.selector = selector;
+                this.target = target;
+                this.ordinal = ordinal;
+            }
+        }
+
+        private AtSpec singleAt(Object value, boolean headOnly, String what, String location) {
             List<Object> ats = listOrSingle(value);
             if (ats.isEmpty()) {
                 throw new MixinException(what + " is required at " + location);
@@ -513,19 +530,21 @@ public final class MixinScanner {
             }
             Map<String, Object> at = annotationMap(ats.get(0), what, location);
             String selector = stringValue(at.get("value"));
-            if (selector == null || selector.isEmpty()) {
-                throw new MixinException(what + ": @At has no value() at " + location);
-            }
             String target = stringValue(at.get("target"));
-            if (target != null && !target.isEmpty()) {
-                throw new UnsupportedMixinFeatureException(what + ".target", location,
-                        "@At.target is not implemented in v1 (got '" + target + "')");
+            if (target != null) {
+                target = target.trim();
+            }
+            final boolean hasTarget = target != null && !target.isEmpty();
+            if (selector == null || selector.isEmpty()) {
+                // Mixin @At 的默认 value 是 INVOKE：@At(target = "...") 等价于
+                // @At(value = "INVOKE", target = "...")。
+                if (hasTarget) {
+                    selector = "INVOKE";
+                } else {
+                    throw new MixinException(what + ": @At has no value() at " + location);
+                }
             }
             int ordinal = intValue(at.get("ordinal"), -1);
-            if (ordinal != -1) {
-                throw new UnsupportedMixinFeatureException(what + ".ordinal", location,
-                        "@At.ordinal is not implemented in v1 (got " + ordinal + ")");
-            }
             int shift = intValue(at.get("shift"), 0);
             if (shift != 0) {
                 throw new UnsupportedMixinFeatureException(what + ".shift", location,
@@ -537,15 +556,33 @@ public final class MixinScanner {
                         "@At.args is not implemented in v1");
             }
             String upper = selector.toUpperCase(Locale.ROOT);
-            if (!"HEAD".equals(upper) && !"RETURN".equals(upper) && !"TAIL".equals(upper)) {
+            if (!"HEAD".equals(upper) && !"RETURN".equals(upper) && !"TAIL".equals(upper)
+                    && !"INVOKE".equals(upper)) {
                 throw new UnsupportedMixinFeatureException("@At(\"" + selector + "\")", location,
-                        "only @At(\"HEAD\"), @At(\"RETURN\") and @At(\"TAIL\") are implemented in v1");
+                        "only @At(\"HEAD\"), @At(\"RETURN\"), @At(\"TAIL\") and "
+                                + "@At(\"INVOKE\") are implemented in v1");
+            }
+            if (!"INVOKE".equals(upper)) {
+                if (hasTarget) {
+                    throw new UnsupportedMixinFeatureException(what + ".target", location,
+                            "@At.target is only implemented for @At(\"INVOKE\") in v1 (got '"
+                                    + target + "' for " + upper + ")");
+                }
+                if (ordinal != -1) {
+                    throw new UnsupportedMixinFeatureException(what + ".ordinal", location,
+                            "@At.ordinal is only implemented for @At(\"INVOKE\") in v1 (got "
+                                    + ordinal + " for " + upper + ")");
+                }
             }
             if (headOnly && !"HEAD".equals(upper)) {
                 throw new UnsupportedMixinFeatureException("@ModifyVariable @At(\"" + selector + "\")",
                         location, "only @At(\"HEAD\") is implemented for @ModifyVariable in v1");
             }
-            return upper;
+            if ("INVOKE".equals(upper) && !hasTarget) {
+                throw new UnsupportedMixinFeatureException("@At(\"INVOKE\")", location,
+                        "@At(\"INVOKE\") requires target() in v1");
+            }
+            return new AtSpec(upper, hasTarget ? target : null, ordinal);
         }
 
         /**

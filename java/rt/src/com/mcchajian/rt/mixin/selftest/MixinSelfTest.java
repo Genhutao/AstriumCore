@@ -270,6 +270,18 @@ public final class MixinSelfTest {
         check("CIR RETURN ran after body", labelOut.indexOf("[shadow] Level.label body")
                 < labelOut.indexOf("[mixin] CIR RETURN label"));
 
+        // ---- @At(INVOKE) (round 60): hook before matching call; cancellable skips the call
+        String[] invokeHolder = new String[1];
+        String invokeOut = capture(() -> {
+            Object value = levelClass.getMethod("invokeHelper", int.class).invoke(level, 4);
+            invokeHolder[0] = String.valueOf(value);
+        });
+        printCaptured(invokeOut);
+        check("INVOKE handler invoked with target arg",
+                invokeOut.contains("[mixin] INVOKE helper value=4"));
+        check("INVOKE handler ran before the matched call",
+                invokeOut.indexOf("[mixin] INVOKE helper") < invokeOut.indexOf("[shadow] Level.helper"));
+        check("INVOKE observation does not change result", "9".equals(invokeHolder[0]));
         // ---- parameterised handlers: target args prefix + CallbackInfo (any position)
         String[] addHolder = new String[1];
         String addOut = capture(() -> {
@@ -722,6 +734,23 @@ public final class MixinSelfTest {
                     return "v" + value;
                 }
 
+                public int invokeHelper(int value) {
+                    int r = helper(value);
+                    System.out.println("[shadow] Level.invokeHelper after helper r=" + r);
+                    return r + 1;
+                }
+
+                public int invokeHelperSkip(int value) {
+                    int r = helper(value);
+                    System.out.println("[shadow] Level.invokeHelperSkip after helper r=" + r);
+                    return r + 1;
+                }
+
+                private int helper(int value) {
+                    System.out.println("[shadow] Level.helper value=" + value);
+                    return value * 2;
+                }
+
                 public int addScore(int a, String tag) {
                     System.out.println("[shadow] Level.addScore body a=" + a + " tag=" + tag);
                     return score + a;
@@ -807,6 +836,12 @@ public final class MixinSelfTest {
                     String old = String.valueOf(cir.getReturnValue());
                     cir.setReturnValue(old + "!" + value);
                     System.out.println("[mixin] CIR RETURN label old=" + old + " value=" + value);
+                }
+
+                @Inject(method = "invokeHelper", desc = "(I)I", at = @At(value = "INVOKE",
+                        target = "Lnet/minecraft/world/level/Level;helper(I)I"))
+                private static void onInvokeHelper(int value, CallbackInfo ci) {
+                    System.out.println("[mixin] INVOKE helper value=" + value);
                 }
 
                 @Inject(method = "addScore", desc = "(ILjava/lang/String;)I", at = @At("HEAD"))

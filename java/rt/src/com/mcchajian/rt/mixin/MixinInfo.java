@@ -182,18 +182,23 @@ public final class MixinInfo {
         private final String methodName;
         private final String methodDesc;
         private final String at;
+        private final String atTarget;
+        private final int ordinal;
         private final boolean cancellable;
         private final int require;
         private final int expect;
         private int handlerId = -1;
 
         InjectSpec(String handlerName, String handlerDesc, String methodName, String methodDesc,
-                   String at, boolean cancellable, int require, int expect) {
+                   String at, String atTarget, int ordinal, boolean cancellable, int require,
+                   int expect) {
             this.handlerName = handlerName;
             this.handlerDesc = handlerDesc;
             this.methodName = methodName;
             this.methodDesc = methodDesc;
             this.at = at;
+            this.atTarget = atTarget;
+            this.ordinal = ordinal;
             this.cancellable = cancellable;
             this.require = require;
             this.expect = expect;
@@ -219,9 +224,19 @@ public final class MixinInfo {
             return methodDesc;
         }
 
-        /** {@code HEAD} or {@code RETURN}. */
+        /** {@code HEAD}, {@code RETURN}, {@code TAIL} or {@code INVOKE}. */
         public String at() {
             return at;
+        }
+
+        /** {@code @At.target} member reference for {@code INVOKE} (null otherwise). */
+        public String atTarget() {
+            return atTarget;
+        }
+
+        /** {@code @At.ordinal} (default -1 = all matches for {@code INVOKE}). */
+        public int ordinal() {
+            return ordinal;
         }
 
         /** Whether the injected code honours {@code ci.cancel()}. */

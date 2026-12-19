@@ -174,6 +174,8 @@ public final class MixinTransformer {
                 try {
                     if ("HEAD".equals(spec.at())) {
                         applyHead(application, spec, classNode, headHooks);
+                    } else if ("INVOKE".equals(spec.at())) {
+                        applyInvoke(application, spec, classNode);
                     } else if ("TAIL".equals(spec.at())) {
                         applyTail(application, spec, classNode, returnHooks, returnLabels);
                     } else {
@@ -941,6 +943,160 @@ public final class MixinTransformer {
             }
             hooks.add(stagedHooks.get(i));
         }
+    }
+
+    /**
+     * 第 60 轮：{@code @Inject(at = @At(value = "INVOKE", target = "..."))}。
+     * 在目标方法内匹配 {@code MethodInsnNode}（owner+name+desc 精确匹配；target 支持
+     * {@code Lowner;name(desc)ret} 与 {@code owner.Class.name(desc)ret} 两种写法），在匹配
+     * 调用指令**之前**插入 HEAD 形 hook：非 cancellable 仅观察；cancellable 的
+     * {@code ci.cancel()} 或 CIR {@code setReturnValue} 提前返回（默认值/指定值）。ordinal=-1
+     * 注入所有匹配点，>=0 只取该序号（0 起）；找不到匹配/序号越界按 require 语义 tolerant
+     * 跳过。构造器（{@code <init>}）仍由 checkInjectable 拒绝（未初始化 this）。
+     * 目标 target 为 Mojmap named 写法而影子树为 intermediary 时不会匹配（如实 skip）。
+     */
+    private static void applyInvoke(MixinApplication application, InjectSpec spec, ClassNode classNode) {
+        List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
+        if (matches.isEmpty()) {
+            requireFailed(application, spec, "INVOKE", 0, classNode);
+            return;
+        }
+        final TargetRef ref = parseAtTarget(spec.atTarget());
+        if (ref == null) {
+            throw new MixinException("@Inject @At(\"INVOKE\") target is malformed: '"
+                    + spec.atTarget() + "' from " + application.mixinFqn());
+        }
+        int applied = 0;
+        // 按匹配指令收集 hook；同一指令可被多个 spec 命中，插入顺序 = 发现顺序（注册顺序）。
+        Map<AbstractInsnNode, InsnList> staged = new LinkedHashMap<AbstractInsnNode, InsnList>();
+        for (MethodNode method : matches) {
+            checkInjectable(application, spec, method, "INVOKE");
+            List<AbstractInsnNode> points = findInvokePoints(method, ref);
+            if (points.isEmpty()) {
+                continue;
+            }
+            if (spec.ordinal() >= 0) {
+                if (spec.ordinal() >= points.size()) {
+                    continue;
+                }
+                points = java.util.Collections.singletonList(points.get(spec.ordinal()));
+            }
+            final InjectShape shape = resolveInjectShape(application, spec, method, "INVOKE");
+            if (shape.returnable || spec.cancellable()) {
+                // 第 60 轮边界：INVOKE 点位于调用实参求值之后，操作数栈上可能残留 receiver/
+                // 实参/外层表达式值；cancellable/CIR 的提前 return 会带着这些值执行 xRETURN
+                // （VerifyError: return leaves N values on stack）。v1 只支持纯观察 handler。
+                throw new UnsupportedMixinFeatureException("@Inject @At(\"INVOKE\")",
+                        location(application, method),
+                        "cancellable/CIR early return at INVOKE is not implemented in v1 "
+                                + "(needs operand-stack depth analysis); only observing "
+                                + "CallbackInfo handlers are supported");
+            }
+            for (AbstractInsnNode point : points) {
+                InsnList hooks = staged.get(point);
+                if (hooks == null) {
+                    hooks = new InsnList();
+                    staged.put(point, hooks);
+                }
+                hooks.add(shape.returnable ? buildCIRHeadHook(method, spec, shape)
+                        : buildHeadHook(method, spec, shape));
+                applied++;
+            }
+        }
+        if (applied == 0) {
+            requireFailed(application, spec, "INVOKE", 0, classNode);
+            return;
+        }
+        checkRequire(application, spec, "INVOKE", applied, classNode);
+        for (Map.Entry<AbstractInsnNode, InsnList> entry : staged.entrySet()) {
+            final AbstractInsnNode point = entry.getKey();
+            // 找到 point 所属方法的指令表：直接通过链表插入（instructions 列表属于该 method）。
+            MethodNode owner = methodOf(classNode, point);
+            if (owner == null) {
+                continue;
+            }
+            owner.instructions.insertBefore(point, entry.getValue());
+        }
+    }
+
+    private static MethodNode methodOf(ClassNode classNode, AbstractInsnNode point) {
+        for (MethodNode method : classNode.methods) {
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                if (insn == point) {
+                    return method;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 匹配目标 {@code @At.target}（方法调用）：owner+name+desc（或仅 name+desc）。 */
+    private static final class TargetRef {
+        final String owner;
+        final String name;
+        final String desc;
+
+        TargetRef(final String owner, final String name, final String desc) {
+            this.owner = owner;
+            this.name = name;
+            this.desc = desc;
+        }
+
+        boolean matches(final String actualOwner, final String actualName, final String actualDesc) {
+            return (owner == null || owner.equals(actualOwner)) && name.equals(actualName)
+                    && desc.equals(actualDesc);
+        }
+    }
+
+    private static TargetRef parseAtTarget(final String raw) {
+        if (raw == null) {
+            return null;
+        }
+        final String t = raw.trim().replace(" ", "");
+        final int paren = t.indexOf('(');
+        if (paren <= 0) {
+            return null;
+        }
+        final String before = t.substring(0, paren);
+        final String desc = t.substring(paren);
+        final int close = desc.indexOf(')');
+        if (desc.charAt(0) != '(' || close < 0 || close == desc.length() - 1) {
+            return null;
+        }
+        String owner;
+        String name;
+        if (before.startsWith("L") && before.indexOf(';') > 0) {
+            final int semi = before.indexOf(';');
+            owner = before.substring(1, semi);
+            name = before.substring(semi + 1);
+            if (owner.isEmpty() || name.isEmpty()) {
+                return null;
+            }
+        } else {
+            final int dot = before.lastIndexOf('.');
+            if (dot <= 0 || dot == before.length() - 1) {
+                return null;
+            }
+            owner = before.substring(0, dot).replace('.', '/');
+            name = before.substring(dot + 1);
+        }
+        return new TargetRef(owner, name, desc);
+    }
+
+    private static List<AbstractInsnNode> findInvokePoints(final MethodNode method,
+                                                           final TargetRef ref) {
+        final List<AbstractInsnNode> points = new ArrayList<AbstractInsnNode>();
+        for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+             insn = insn.getNext()) {
+            if (insn instanceof MethodInsnNode) {
+                final MethodInsnNode call = (MethodInsnNode) insn;
+                if (ref.matches(call.owner, call.name, call.desc)) {
+                    points.add(insn);
+                }
+            }
+        }
+        return points;
     }
 
     /**
