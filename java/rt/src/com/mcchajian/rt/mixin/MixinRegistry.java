@@ -1051,12 +1051,25 @@ public final class MixinRegistry implements Closeable {
         final boolean abstractType = Modifier.isAbstract(mixinClass.getModifiers())
                 || mixinClass.isInterface();
         if (abstractType) {
-            // 无参构造是生成子类调用 super() 的前提（与旧 concrete 路径的一致要求）。
+            boolean hasNoArgCtor = true;
             try {
                 mixinClass.getDeclaredConstructor();
             } catch (NoSuchMethodException e) {
-                throw new MixinException("mixin class " + mixinFqn
-                        + " has no no-arg constructor; v1 requires one to create handler instances", e);
+                hasNoArgCtor = false;
+            }
+            if (!hasNoArgCtor) {
+                // 第 76 轮：抽象混入类普遍只声明目标签名构造器（真实 Mixin 会合并进目标），
+                // 没有无参构造。若所有实例 handler 完全不使用 this（checkNoCtorSafety），
+                // 生成一个带调用 super(默认值) 构造器的具体 holder 子类，再用
+                // Unsafe.allocateInstance 跳过构造器分配实例：handler 只依赖目标实参与静态
+                // 资源，等价于静态 handler；构造器副作用/实例状态不使用。接口仍不支持此路径。
+                if (mixinClass.isInterface()) {
+                    throw new MixinException("mixin class " + mixinFqn
+                            + " has no no-arg constructor; v1 requires one to create handler instances", null);
+                }
+                checkNoCtorSafety(mixinFqn, bytes, info);
+                final Class<?> holder = defineHolderNoCtor(mixinClass, mixinFqn);
+                return unsafeAllocate(holder, mixinFqn);
             }
             checkAbstractInstanceSafety(mixinFqn, bytes, info);
             final Class<?> holder = defineHolder(mixinClass, mixinFqn);
@@ -1074,10 +1087,118 @@ public final class MixinRegistry implements Closeable {
             constructor.setAccessible(true);
             return constructor.newInstance();
         } catch (NoSuchMethodException e) {
-            throw new MixinException("mixin class " + mixinFqn
-                    + " has no no-arg constructor; v1 requires one to create handler instances", e);
+            // 第 76 轮：具体混入类可以只声明目标签名构造器（真实 Mixin 会把该构造器合并进目标），
+            // 因而没有无参构造。仅当该混入所有实例 handler 都不使用 this / 本类实例字段 / 本类
+            // @Shadow 实例字段（handler 字节码相当于静态方法）时，用 Unsafe.allocateInstance
+            // 跳过构造器创建 holder；handler 只依赖目标实参、静态资源与 CallbackInfo，语义与
+            // 静态 handler 等价。任何使用 this 的 handler 仍按 v1 边界明确跳过（不半应用）。
+            checkNoCtorSafety(mixinFqn, bytes, info);
+            return unsafeAllocate(mixinClass, mixinFqn);
         } catch (ReflectiveOperationException e) {
             throw new MixinException("cannot instantiate mixin class " + mixinFqn + ": " + e, e);
+        }
+    }
+
+    private static volatile Object unsafeInstance;
+    private static volatile Method unsafeAllocateInstance;
+
+    /** 用 {@code sun.misc.Unsafe.allocateInstance} 为无无参构造的安全混入创建 holder。 */
+    private static Object unsafeAllocate(final Class<?> mixinClass, final String mixinFqn) {
+        try {
+            Object unsafe = unsafeInstance;
+            Method allocate = unsafeAllocateInstance;
+            if (unsafe == null || allocate == null) {
+                synchronized (MixinRegistry.class) {
+                    if (unsafeInstance == null) {
+                        final Class<?> uc = Class.forName("sun.misc.Unsafe");
+                        final java.lang.reflect.Field f = uc.getDeclaredField("theUnsafe");
+                        f.setAccessible(true);
+                        unsafeInstance = f.get(null);
+                        unsafeAllocateInstance = uc.getMethod("allocateInstance", Class.class);
+                    }
+                    unsafe = unsafeInstance;
+                    allocate = unsafeAllocateInstance;
+                }
+            }
+            return allocate.invoke(unsafe, mixinClass);
+        } catch (Throwable t) {
+            throw new MixinException("cannot allocate no-arg-ctor mixin holder " + mixinFqn
+                    + ": " + t, t);
+        }
+    }
+
+    /**
+     * 第 76 轮：无无参构造具体混入的 holder 安全门控。所有已识别实例 handler（含其静态 helper
+     * 不检查 this；handler 若不使用 this 就不可能调用实例 helper）不得出现 ALOAD 0、不得读写
+     * 本类实例字段或 @Shadow 实例字段；本类静态 @Shadow 字段仅当单目标（B4-17 已把访问重定向到
+     * 目标类）时允许。构造器被跳过，因此也不得依赖构造器初始化的实例状态（已由无 ALOAD 0 排除）。
+     */
+    private static void checkNoCtorSafety(final String mixinFqn, final byte[] bytes,
+                                          final MixinInfo info) {
+        if (bytes == null || bytes.length == 0) {
+            throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                    + " has no bytes for holder safety analysis");
+        }
+        final ClassNode cn = new ClassNode();
+        new ClassReader(bytes).accept(cn, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        final java.util.Set<String> handlerKeys = new java.util.LinkedHashSet<String>();
+        for (InjectSpec spec : info.injects()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        for (ModifyVariableSpec spec : info.modifyVariables()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        for (MixinInfo.ModifyArgSpec spec : info.modifyArgs()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        for (MixinInfo.RedirectSpec spec : info.redirects()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        for (MixinInfo.ModifyConstantSpec spec : info.modifyConstants()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        for (MixinInfo.ModifyReturnValueSpec spec : info.modifyReturnValues()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        final java.util.Set<String> shadowFields = new java.util.HashSet<String>();
+        for (MixinInfo.ShadowMember shadow : info.shadows()) {
+            if (shadow.isField()) {
+                shadowFields.add(shadow.name());
+            }
+        }
+        final boolean singleTarget = info.targets().size() == 1;
+        for (MethodNode method : cn.methods) {
+            final String key = method.name + method.desc;
+            if (!handlerKeys.contains(key)) {
+                continue;
+            }
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                final int opcode = insn.getOpcode();
+                if (insn instanceof VarInsnNode && opcode == Opcodes.ALOAD
+                        && ((VarInsnNode) insn).var == 0) {
+                    throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                            + " handler " + key + " uses this (needs target-merged dispatch or a"
+                            + " concrete no-arg constructor holder)");
+                }
+                if (insn instanceof FieldInsnNode) {
+                    final FieldInsnNode field = (FieldInsnNode) insn;
+                    if (!field.owner.equals(cn.name)) {
+                        continue;
+                    }
+                    final boolean isStatic = opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC;
+                    if (!isStatic) {
+                        throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                                + " handler " + key + " accesses own instance field " + field.name
+                                + " (needs target-merged dispatch)");
+                    }
+                    if (shadowFields.contains(field.name) && !singleTarget) {
+                        throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                                + " handler " + key + " accesses @Shadow static field " + field.name
+                                + " but has multiple targets (static retargeting unavailable)");
+                    }
+                }
+            }
         }
     }
 
@@ -1243,6 +1364,81 @@ public final class MixinRegistry implements Closeable {
             return lookup.defineClass(writer.toByteArray());
         } catch (IllegalAccessException | LinkageError e) {
             throw new MixinException("cannot define concrete holder for abstract/interface mixin "
+                    + mixinFqn + ": " + e, e);
+        }
+    }
+
+    /**
+     * 第 76 轮：为「抽象且无无参构造」的安全混入生成具体 holder 子类。holder 构造器按所选
+     * super 构造器签名生成（默认 null/0/false 实参仅用于字节码校验），实例通过
+     * {@code Unsafe.allocateInstance} 分配、构造器不执行；抽象方法以抛
+     * {@link UnsupportedOperationException} 的桩实现。
+     */
+    private static Class<?> defineHolderNoCtor(final Class<?> mixinClass, final String mixinFqn) {
+        final Constructor<?>[] ctors = mixinClass.getDeclaredConstructors();
+        if (ctors.length == 0) {
+            throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                    + " declares no constructor to build holder super call", null);
+        }
+        final java.util.List<String> descs = new ArrayList<String>();
+        for (Constructor<?> c : ctors) {
+            descs.add(Type.getConstructorDescriptor(c));
+        }
+        java.util.Collections.sort(descs);
+        final String ctorDesc = descs.get(0);
+        final String mixinInternal = mixinClass.getName().replace('.', '/');
+        final String holderInternal = mixinInternal + "$$McchajianNoCtorHolder";
+        final ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS
+                | ClassWriter.COMPUTE_FRAMES) {
+            @Override
+            protected ClassLoader getClassLoader() {
+                return mixinClass.getClassLoader();
+            }
+
+            @Override
+            protected String getCommonSuperClass(final String type1, final String type2) {
+                return "java/lang/Object";
+            }
+        };
+        writer.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER | Opcodes.ACC_SYNTHETIC,
+                holderInternal, null, mixinInternal, null);
+        {
+            final org.objectweb.asm.MethodVisitor ctor = writer.visitMethod(Opcodes.ACC_PUBLIC,
+                    "<init>", ctorDesc, null, null);
+            ctor.visitCode();
+            ctor.visitVarInsn(Opcodes.ALOAD, 0);
+            int slot = 1;
+            for (Type arg : Type.getArgumentTypes(ctorDesc)) {
+                ctor.visitVarInsn(arg.getOpcode(Opcodes.ILOAD), slot);
+                slot += arg.getSize();
+            }
+            ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, mixinInternal, "<init>", ctorDesc, false);
+            ctor.visitInsn(Opcodes.RETURN);
+            ctor.visitMaxs(0, 0);
+            ctor.visitEnd();
+        }
+        for (Method abstractMethod : collectAbstractMethods(mixinClass)) {
+            final String desc = Type.getMethodDescriptor(abstractMethod);
+            final org.objectweb.asm.MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PUBLIC,
+                    abstractMethod.getName(), desc, null, null);
+            mv.visitCode();
+            mv.visitTypeInsn(Opcodes.NEW, "java/lang/UnsupportedOperationException");
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitLdcInsn("abstract mixin member " + mixinFqn + "#"
+                    + abstractMethod.getName() + desc + " invoked on no-ctor mixin holder");
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/UnsupportedOperationException",
+                    "<init>", "(Ljava/lang/String;)V", false);
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        writer.visitEnd();
+        try {
+            final MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(mixinClass,
+                    MethodHandles.lookup());
+            return lookup.defineClass(writer.toByteArray());
+        } catch (IllegalAccessException | LinkageError e) {
+            throw new MixinException("cannot define no-ctor holder for abstract mixin "
                     + mixinFqn + ": " + e, e);
         }
     }

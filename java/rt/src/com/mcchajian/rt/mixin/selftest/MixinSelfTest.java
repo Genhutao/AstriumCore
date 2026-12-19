@@ -104,7 +104,8 @@ public final class MixinSelfTest {
         out.println("[mixin ] synthetic mixin classes compiled by javac against " + rtClasses);
 
         Path goodJar = makeModJar("testmod.jar",
-                List.of("MixinLevel", "MixinLevelAbstract", "MixinModifyArg", "MixinRedirect"));
+                List.of("MixinLevel", "MixinLevelAbstract", "MixinModifyArg", "MixinRedirect",
+                        "MixinNoCtor"));
         String refmapJson = "{\"mappings\":{\"test/mixin/MixinRefmap\":{"
                 + "\"namedProbe\":\"Lnet/minecraft/world/level/Level;remappedProbe()I\","
                 + "\"Lnet/minecraft/world/level/Level;namedHelper()V\":"
@@ -115,7 +116,7 @@ public final class MixinSelfTest {
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
         for (String bad : new String[] {"MixinBadRedirect", "MixinOverwrite", "MixinBadAt",
                 "MixinBadModifyAt", "MixinBadHandlerSig", "MixinBadMultiMethod",
-                "MixinBadShadow", "MixinBadMethod", "MixinBadTarget"}) {
+                "MixinBadShadow", "MixinBadMethod", "MixinBadTarget", "MixinNoCtorThis"}) {
             badJars.put(bad, makeModJar(bad + ".jar", List.of(bad)));
         }
         out.println("[mod  ] synthetic mod jars: " + goodJar.getFileName() + ", "
@@ -227,6 +228,8 @@ public final class MixinSelfTest {
         String tickOut = capture(() -> levelClass.getMethod("tick").invoke(level));
         printCaptured(tickOut);
         check("HEAD handler invoked", tickOut.contains("[mixin] HEAD tick handler called"));
+        check("no-arg-ctor concrete mixin handler invoked via Unsafe holder",
+                tickOut.contains("[mixin] NOCTOR HEAD tick handler called"));
         check("HEAD handler ran before shadow body",
                 tickOut.indexOf("[mixin] HEAD") >= 0
                         && tickOut.indexOf("[mixin] HEAD") < tickOut.indexOf("[shadow] Level.tick body"));
@@ -689,6 +692,8 @@ public final class MixinSelfTest {
                         loader.preloadAllTargets();
                     }
                 });
+        expectThrow("no-arg-ctor mixin handler using this rejected (Unsafe holder not used)",
+                "uses this", () -> registerOnly(badJars.get("MixinNoCtorThis")));
     }
 
     private static void registerOnly(Path jar) {
@@ -767,6 +772,8 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinBadShadow.java", MIXIN_BAD_SHADOW_SOURCE);
         writeSource(root, "test/mixin/MixinBadMethod.java", MIXIN_BAD_METHOD_SOURCE);
         writeSource(root, "test/mixin/MixinBadTarget.java", MIXIN_BAD_TARGET_SOURCE);
+        writeSource(root, "test/mixin/MixinNoCtor.java", MIXIN_NO_CTOR_SOURCE);
+        writeSource(root, "test/mixin/MixinNoCtorThis.java", MIXIN_NO_CTOR_THIS_SOURCE);
     }
 
     private static void writeSource(Path root, String relative, String content) throws IOException {
@@ -962,6 +969,52 @@ public final class MixinSelfTest {
     }
 
     // ------------------------------------------------------------------ synthetic sources
+
+    private static final String MIXIN_NO_CTOR_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinNoCtor {
+                private final int seed;
+
+                public MixinNoCtor(int seed) {
+                    this.seed = seed;
+                }
+
+                @Inject(method = "tick", at = @At("HEAD"))
+                private void noCtorHead(CallbackInfo ci) {
+                    System.out.println("[mixin] NOCTOR HEAD tick handler called");
+                }
+            }
+            """;
+
+    private static final String MIXIN_NO_CTOR_THIS_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinNoCtorThis {
+                private final int seed;
+
+                public MixinNoCtorThis(int seed) {
+                    this.seed = seed;
+                }
+
+                @Inject(method = "tick", at = @At("HEAD"))
+                private void noCtorHead(CallbackInfo ci) {
+                    System.out.println("[mixin] NOCTORTHIS should be skipped seed=" + seed);
+                }
+            }
+            """;
 
     private static final String SHADOW_LEVEL_SOURCE = """
             package net.minecraft.world.level;
