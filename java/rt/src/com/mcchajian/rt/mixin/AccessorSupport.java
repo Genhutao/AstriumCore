@@ -134,7 +134,12 @@ public final class AccessorSupport {
                             + spec.methodDesc() + " -> " + target.name + ": " + e.getMessage());
                 }
             }
-            if (needsInterfaceLink) {
+            if (needsInterfaceLink && info.mixinInterface()) {
+                // 只有 interface mixin 才能成为目标类的接口。具体类/抽象类 mixin 的静态
+                // accessor 由 rewriteStaticAccessorBodies 在 mixin 类自身改写，调用方直接
+                // invokestatic <mixin>.<method> 命中改写后的方法体；把它加进 target.interfaces
+                // 会让 JVM 抛 IncompatibleClassChangeError（第 66 轮 fish/frost 的
+                // GameRuleRegistryFix 两次 transform 失败即此）。
                 String iface = application.mixinFqn().replace('.', '/');
                 if (!target.interfaces.contains(iface)) {
                     target.interfaces.add(iface);

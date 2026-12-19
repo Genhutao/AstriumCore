@@ -1907,11 +1907,22 @@ public final class MixinTransformer {
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "RETURN");
             final InjectShape shape = resolveInjectShape(application, spec, method, "RETURN");
+            List<AbstractInsnNode> returns = new ArrayList<AbstractInsnNode>();
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
                 int opcode = insn.getOpcode();
-                if (opcode < Opcodes.IRETURN || opcode > Opcodes.RETURN) {
+                if (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN) {
+                    returns.add(insn);
+                }
+            }
+            if (spec.ordinal() >= 0) {
+                // 第 68 轮：@At("RETURN", ordinal=N) 只注入该方法的第 N 个 xRETURN（0 起），
+                // 按方法内 return 指令出现顺序计数；越界则本方法不命中。
+                if (spec.ordinal() >= returns.size()) {
                     continue;
                 }
+                returns = java.util.Collections.singletonList(returns.get(spec.ordinal()));
+            }
+            for (AbstractInsnNode insn : returns) {
                 ReturnSite site = new ReturnSite(method, insn);
                 InsnList hooks = stagedHooks.get(site);
                 LabelNode label = returnLabels.get(site);
@@ -2037,8 +2048,10 @@ public final class MixinTransformer {
 
     private static List<MethodNode> findMethods(ClassNode classNode, String name, String descriptor) {
         List<MethodNode> matches = new ArrayList<MethodNode>();
+        final boolean all = "*".equals(name);
+        final String prefix = (!all && name.endsWith("*")) ? name.substring(0, name.length() - 1) : null;
         for (MethodNode method : classNode.methods) {
-            if (!"*".equals(name) && !method.name.equals(name)) {
+            if (!all && (prefix != null ? !method.name.startsWith(prefix) : !method.name.equals(name))) {
                 continue;
             }
             if (!descriptor.isEmpty() && !method.desc.equals(descriptor)) {

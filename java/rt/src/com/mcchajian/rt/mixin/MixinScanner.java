@@ -489,10 +489,18 @@ public final class MixinScanner {
             boolean cancellable = boolValue(values.get("cancellable"), false);
             int require = intValue(values.get("require"), -1);
             int expect = intValue(values.get("expect"), -1);
-            List<Object> locals = listValue(values.get("locals"));
+            // 第 67 轮：locals 是单个 enum（LocalCapture.CAPTURE_FAILHARD 等），ASM 以
+            // visitEnum 给出字符串；listOrSingle 统一处理后对任何非空/非 NONE 值给出可识别的
+            // UnsupportedMixinFeatureException（旧 listValue 会抛通用 MixinException，被记录成
+            // "cannot scan" 而看不出真实缺口）。
+            List<Object> locals = listOrSingle(values.get("locals"));
             if (!locals.isEmpty()) {
-                throw new UnsupportedMixinFeatureException("@Inject.locals", location,
-                        "local capture is not implemented in v1 (got " + locals.size() + " entries)");
+                Object rawLocals = locals.get(0);
+                String localsName = String.valueOf(rawLocals);
+                if (!"CAPTURE_NONE".equals(localsName)) {
+                    throw new UnsupportedMixinFeatureException("@Inject.locals", location,
+                            "local capture is not implemented in v1 (got " + localsName + ")");
+                }
             }
             validateInjectHandler(handlerDesc, location);
             int resolvedRequire = require >= 0 ? require : defaultRequire;
@@ -633,17 +641,21 @@ public final class MixinScanner {
                         "only @At(\"HEAD\"), @At(\"RETURN\"), @At(\"TAIL\") and "
                                 + "@At(\"INVOKE\") are implemented in v1");
             }
-            if (!"INVOKE".equals(upper)) {
-                if (hasTarget) {
-                    throw new UnsupportedMixinFeatureException(what + ".target", location,
-                            "@At.target is only implemented for @At(\"INVOKE\") in v1 (got '"
-                                    + target + "' for " + upper + ")");
-                }
-                if (ordinal != -1) {
-                    throw new UnsupportedMixinFeatureException(what + ".ordinal", location,
-                            "@At.ordinal is only implemented for @At(\"INVOKE\") in v1 (got "
-                                    + ordinal + " for " + upper + ")");
-                }
+            if (hasTarget && !"INVOKE".equals(upper)) {
+                throw new UnsupportedMixinFeatureException(what + ".target", location,
+                        "@At.target is only implemented for @At(\"INVOKE\") in v1 (got '"
+                                + target + "' for " + upper + ")");
+            }
+            if (ordinal < -1) {
+                throw new MixinException(what + ".ordinal must be >= -1 at " + location
+                        + " (got " + ordinal + ")");
+            }
+            if (ordinal != -1 && !"INVOKE".equals(upper) && !"RETURN".equals(upper)) {
+                // 第 68 轮：@At("RETURN", ordinal=N) 选择目标方法第 N 个 xRETURN 指令
+                // （0 起；真实 Mixin 语义）。INVOKE 的 ordinal 已在第 60 轮支持。
+                throw new UnsupportedMixinFeatureException(what + ".ordinal", location,
+                        "@At.ordinal is only implemented for @At(\"INVOKE\") and "
+                                + "@At(\"RETURN\") in v1 (got " + ordinal + " for " + upper + ")");
             }
             if (headOnly && !"HEAD".equals(upper)) {
                 throw new UnsupportedMixinFeatureException("@ModifyVariable @At(\"" + selector + "\")",
@@ -924,8 +936,15 @@ public final class MixinScanner {
                 throw new MixinException(what + ".method: empty method name at " + location);
             }
             if (name.indexOf('*') >= 0 && !"*".equals(name)) {
-                throw new UnsupportedMixinFeatureException(what + ".method(\"" + token + "\")", location,
-                        "partial wildcard method patterns are not implemented in v1");
+                // 第 68 轮：支持单个尾部前缀通配（"apply*" 匹配所有以 apply 开头的方法名）。
+                // 其它部分通配（"<init>*"、多个 '*'、中间 '*'）仍明确拒绝。
+                final boolean trailingPrefix = name.length() > 1 && name.endsWith("*")
+                        && name.indexOf('*') == name.length() - 1;
+                if (!trailingPrefix) {
+                    throw new UnsupportedMixinFeatureException(what + ".method(\"" + token + "\")",
+                            location, "only exact, '*' or trailing prefix* method patterns are "
+                                    + "implemented in v1");
+                }
             }
             String explicit = singleDescriptor(descValue, what + ".desc", location);
             if (!inlineDesc.isEmpty() && !explicit.isEmpty() && !inlineDesc.equals(explicit)) {

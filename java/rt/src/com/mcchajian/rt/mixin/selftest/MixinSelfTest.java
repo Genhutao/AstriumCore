@@ -477,6 +477,36 @@ public final class MixinSelfTest {
         check("ModifyConstant double result propagated (5.0)",
                 "5.0".equals(constantDoubleHolder[0]));
 
+        // 第 68 轮：@At("RETURN", ordinal=N) 只命中第 N 个 return；前缀通配 method="wildProbe*"
+        String[] ordRetEarlyHolder = new String[1];
+        String ordRetEarlyOut = capture(() -> {
+            Object value = levelClass.getMethod("ordinalReturnProbe", int.class).invoke(level, 5);
+            ordRetEarlyHolder[0] = String.valueOf(value);
+        });
+        printCaptured(ordRetEarlyOut);
+        check("RETURN ordinal=1 does not fire on the first return (early path)",
+                !ordRetEarlyOut.contains("[mixin] RETURN ordinal=1"));
+        check("RETURN ordinal=1 early return unchanged (5)", "5".equals(ordRetEarlyHolder[0]));
+        String[] ordRetLateHolder = new String[1];
+        String ordRetLateOut = capture(() -> {
+            Object value = levelClass.getMethod("ordinalReturnProbe", int.class).invoke(level, 0);
+            ordRetLateHolder[0] = String.valueOf(value);
+        });
+        printCaptured(ordRetLateOut);
+        check("RETURN ordinal=1 fires on the second return with old value 1",
+                ordRetLateOut.contains("[mixin] RETURN ordinal=1 old=1"));
+        check("RETURN ordinal=1 rewritten return value propagated (99)",
+                "99".equals(ordRetLateHolder[0]));
+        String wildOut = capture(() -> {
+            levelClass.getMethod("wildProbeA").invoke(level);
+            levelClass.getMethod("wildProbeB").invoke(level);
+        });
+        printCaptured(wildOut);
+        check("wildcard method prefix matched both target methods",
+                wildOut.contains("[shadow] Level.wildProbeA body")
+                        && wildOut.contains("[shadow] Level.wildProbeB body")
+                        && wildOut.split("\\[mixin\\] wildcard HEAD fires", -1).length - 1 == 2);
+
         loader.close();
         MixinDispatch.clear();
         registry.close();
@@ -913,6 +943,23 @@ public final class MixinSelfTest {
                     return v;
                 }
 
+                public int ordinalReturnProbe(int n) {
+                    if (n > 0) {
+                        System.out.println("[shadow] Level.ordinalReturnProbe early n=" + n);
+                        return n;
+                    }
+                    System.out.println("[shadow] Level.ordinalReturnProbe late n=" + n);
+                    return n + 1;
+                }
+
+                public void wildProbeA() {
+                    System.out.println("[shadow] Level.wildProbeA body");
+                }
+
+                public void wildProbeB() {
+                    System.out.println("[shadow] Level.wildProbeB body");
+                }
+
                 public int compute(int value) {
                     System.out.println("[shadow] Level.compute body value=" + value);
                     return value + 1;
@@ -1163,6 +1210,18 @@ public final class MixinSelfTest {
                     System.out.println("[mixin] ModifyConstant double " + value + " -> "
                             + (value * 2));
                     return value * 2;
+                }
+
+                @Inject(method = "ordinalReturnProbe", desc = "(I)I",
+                        at = @At(value = "RETURN", ordinal = 1))
+                private static void onSecondOrdinalReturn(CallbackInfoReturnable cir) {
+                    System.out.println("[mixin] RETURN ordinal=1 old=" + cir.getReturnValue());
+                    cir.setReturnValue(99);
+                }
+
+                @Inject(method = "wildProbe*", desc = "()V", at = @At("HEAD"))
+                private static void onWildProbe(CallbackInfo ci) {
+                    System.out.println("[mixin] wildcard HEAD fires");
                 }
             }
             """;
