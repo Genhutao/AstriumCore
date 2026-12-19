@@ -99,10 +99,12 @@ public final class MixinSelfTest {
                 + shadowClasses);
 
         writeMixinSources();
-        compileHeadless(work.resolve("src/mixin"), mixinClasses, rtClasses);
+        compileHeadless(work.resolve("src/mixin"), mixinClasses,
+                rtClasses + java.io.File.pathSeparator + shadowClasses);
         out.println("[mixin ] synthetic mixin classes compiled by javac against " + rtClasses);
 
-        Path goodJar = makeModJar("testmod.jar", List.of("MixinLevel"));
+        Path goodJar = makeModJar("testmod.jar", List.of("MixinLevel", "MixinLevelAbstract"));
+        Path abstractThisJar = makeModJar("abstractthis.jar", List.of("MixinLevelAbstractThis"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
         for (String bad : new String[] {"MixinRedirect", "MixinOverwrite", "MixinBadAt",
@@ -122,6 +124,8 @@ public final class MixinSelfTest {
         caseRealShadowClass(realJar);
         out.println();
         caseUnsupported(badJars);
+        out.println();
+        caseAbstractMixinThisRejected(abstractThisJar);
         out.println();
         out.println("[summary] " + passed + " passed, " + failed + " failed");
     }
@@ -204,6 +208,19 @@ public final class MixinSelfTest {
                 tickOut.indexOf("[mixin] HEAD") >= 0
                         && tickOut.indexOf("[mixin] HEAD") < tickOut.indexOf("[shadow] Level.tick body"));
         check("HEAD non-cancellable keeps body running", tickOut.contains("[shadow] Level.tick body"));
+
+        // ---- abstract mixin with a this-free instance handler (round 61)
+        String[] absHolder = new String[1];
+        String absOut = capture(() -> {
+            Object value = levelClass.getMethod("abstractProbe").invoke(level);
+            absHolder[0] = String.valueOf(value);
+        });
+        printCaptured(absOut);
+        check("abstract mixin instance handler invoked via generated holder",
+                absOut.contains("[mixin] abstract HEAD probe target=true"));
+        check("abstract mixin handler ran before body",
+                absOut.indexOf("[mixin] abstract HEAD probe") < absOut.indexOf("[shadow] Level.abstractProbe body"));
+        check("abstract mixin target value unchanged (77)", "77".equals(absHolder[0]));
 
         // ---- RETURN (+ cancellable RETURN skips later RETURN hooks)
         String[] scoreHolder = new String[1];
@@ -462,6 +479,13 @@ public final class MixinSelfTest {
         }
     }
 
+    private static void caseAbstractMixinThisRejected(Path jar) {
+        out.println("--- Case 5: abstract mixin whose handler uses this/target state is rejected ---");
+        expectThrow("abstract mixin handler casting this to target rejected before apply",
+                "needs target-merged dispatch", () -> registerOnly(jar));
+        check("rejected abstract mixin registered no handlers", MixinDispatch.registeredCount() == 0);
+    }
+
     private static void loadWithMixin(Path jar, Path shadowRoot, String targetClass) throws Exception {
         MixinDispatch.clear();
         MixinRegistry registry = new MixinRegistry();
@@ -506,6 +530,8 @@ public final class MixinSelfTest {
     private static void writeMixinSources() throws IOException {
         Path root = work.resolve("src/mixin");
         writeSource(root, "test/mixin/MixinLevel.java", MIXIN_LEVEL_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelAbstract.java", MIXIN_LEVEL_ABSTRACT_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelAbstractThis.java", MIXIN_LEVEL_ABSTRACT_THIS_SOURCE);
         writeSource(root, "test/mixin/MixinAdvancementProgress.java", MIXIN_REAL_SOURCE);
         writeSource(root, "test/mixin/MixinRedirect.java", MIXIN_REDIRECT_SOURCE);
         writeSource(root, "test/mixin/MixinOverwrite.java", MIXIN_OVERWRITE_SOURCE);
@@ -765,6 +791,16 @@ public final class MixinSelfTest {
                     return value * 2;
                 }
 
+                public int abstractProbe() {
+                    System.out.println("[shadow] Level.abstractProbe body");
+                    return 77;
+                }
+
+                public int absThisProbe() {
+                    System.out.println("[shadow] Level.absThisProbe body");
+                    return 88;
+                }
+
                 public void explode() {
                     System.out.println("[shadow] Level.explode body (must NOT run: cancelled at HEAD)");
                 }
@@ -872,6 +908,44 @@ public final class MixinSelfTest {
                 public int doubleDamage(int amount) {
                     System.out.println("[mixin] ModifyVariable damage amount " + amount + " -> " + (amount * 2));
                     return amount * 2;
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_ABSTRACT_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelAbstract {
+
+                @Inject(method = "abstractProbe", desc = "()I", at = @At("HEAD"))
+                private void onAbstractProbeHead(CallbackInfo ci) {
+                    System.out.println("[mixin] abstract HEAD probe target=" + (ci.getTarget() != null));
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_ABSTRACT_THIS_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelAbstractThis {
+
+                @Inject(method = "absThisProbe", desc = "()I", at = @At("HEAD"))
+                private void onAbsThisProbeHead(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.out.println("[mixin] abstract THIS handler must never run: " + self);
                 }
             }
             """;

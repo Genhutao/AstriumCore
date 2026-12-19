@@ -2,6 +2,7 @@ package com.mcchajian.rt.mixin;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -16,7 +17,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.VarInsnNode;
 
 import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
@@ -89,14 +99,17 @@ public final class MixinRegistry implements Closeable {
         final URL[] urls;
         final boolean sponge;
         final MixinInfo info;
+        /** 第 61 轮：abstract/interface 实例 handler 的 this 安全分析与具体子类生成为需要原始字节。 */
+        final byte[] bytes;
         final List<PendingSpec> specs = new ArrayList<PendingSpec>();
 
         PendingHandlers(final String mixinFqn, final URL[] urls, final boolean sponge,
-                        final MixinInfo info) {
+                        final MixinInfo info, final byte[] bytes) {
             this.mixinFqn = mixinFqn;
             this.urls = urls;
             this.sponge = sponge;
             this.info = info;
+            this.bytes = bytes;
         }
     }
 
@@ -381,9 +394,12 @@ public final class MixinRegistry implements Closeable {
             handlers.add(new ResolvedHandler(spec, method));
         }
         // 校验实例化（延迟路径也在此验证；真实 handler 实例在 finishHandlers 的 shadow 类上重建）。
-        Object instance = needsInstance ? instantiate(mixinClass, mixinFqn) : null;
+        // 第 61 轮：abstract/interface 混入类生成具体 holder 子类；含 this/target/@Shadow 状态访问的
+        // 实例 handler 在注册期即 tolerant 跳过（绝不半应用/运行期炸）。
+        Object instance = needsInstance
+                ? instantiate(mixinClass, mixinFqn, info, bytes) : null;
         if (deferred) {
-            PendingHandlers pending = new PendingHandlers(mixinFqn, lastUrls, sponge, info);
+            PendingHandlers pending = new PendingHandlers(mixinFqn, lastUrls, sponge, info, bytes);
             for (ResolvedHandler handler : handlers) {
                 int id = nextHandlerId++;
                 if (handler.inject != null) {
@@ -503,7 +519,9 @@ public final class MixinRegistry implements Closeable {
                     handlers.add(rh);
                     needsInstance |= !Modifier.isStatic(method.getModifiers());
                 }
-                Object instance = needsInstance ? instantiate(mixinClass, pending.mixinFqn) : null;
+                Object instance = needsInstance
+                        ? instantiate(mixinClass, pending.mixinFqn, pending.info, pending.bytes)
+                        : null;
                 for (ResolvedHandler handler : handlers) {
                     int id = handler.inject != null ? handler.inject.handlerId()
                             : handler.modifyVariable.handlerId();
@@ -742,11 +760,40 @@ public final class MixinRegistry implements Closeable {
                 + " not found (scanned from annotations, so class and annotation are out of sync)");
     }
 
-    private static Object instantiate(Class<?> mixinClass, String mixinFqn) {
-        if (Modifier.isAbstract(mixinClass.getModifiers()) || mixinClass.isInterface()) {
-            throw new MixinException("mixin class " + mixinFqn
-                    + " is abstract/interface but has instance handlers; v1 requires a concrete"
-                    + " no-arg constructor to create the handler holder");
+    /**
+     * 第 61 轮：创建 handler holder 实例。
+     *
+     * <p>真实 Mixin 类几乎都是 {@code abstract class}（handlers 为实例方法）。我们的独立
+     * mixin-class 派发需要 holder 实例，因此对 abstract/interface 混入类：先做静态安全检查
+     * （handler 的字节码不得把 {@code this} 当目标对象/传递给外部/读写 {@code @Shadow}
+     * 字段/强转为目标类型——这些语义需要 target-merged dispatch），通过后生成一个具体子类
+     * （同包同 loader，用 {@link MethodHandles.Lookup#defineClass} 定义）并实例化；抽象的
+     * {@code @Shadow}/helper 方法在子类里以抛 {@code UnsupportedOperationException} 的桩实现
+     * （若 handler 真的调用它们会在运行期明确报错，而不是 vincula 失败）。不满足安全检查的
+     * 混入类按既有 tolerant skip 语义整条跳过。</p>
+     */
+    private static Object instantiate(Class<?> mixinClass, String mixinFqn, MixinInfo info,
+                                      byte[] bytes) {
+        final boolean abstractType = Modifier.isAbstract(mixinClass.getModifiers())
+                || mixinClass.isInterface();
+        if (abstractType) {
+            // 无参构造是生成子类调用 super() 的前提（与旧 concrete 路径的一致要求）。
+            try {
+                mixinClass.getDeclaredConstructor();
+            } catch (NoSuchMethodException e) {
+                throw new MixinException("mixin class " + mixinFqn
+                        + " has no no-arg constructor; v1 requires one to create handler instances", e);
+            }
+            checkAbstractInstanceSafety(mixinFqn, bytes, info);
+            final Class<?> holder = defineHolder(mixinClass, mixinFqn);
+            try {
+                final Constructor<?> ctor = holder.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                return ctor.newInstance();
+            } catch (ReflectiveOperationException e) {
+                throw new MixinException("cannot instantiate concrete holder for abstract/interface"
+                        + " mixin " + mixinFqn + ": " + e, e);
+            }
         }
         try {
             Constructor<?> constructor = mixinClass.getDeclaredConstructor();
@@ -758,6 +805,203 @@ public final class MixinRegistry implements Closeable {
         } catch (ReflectiveOperationException e) {
             throw new MixinException("cannot instantiate mixin class " + mixinFqn + ": " + e, e);
         }
+    }
+
+    /**
+     * abstract/interface 混入类的实例 handler 安全门控：handler（及它调用的本类 helper）
+     * 只能把 {@code this} 用于本类自有字段/方法，不能读写 {@code @Shadow} 字段、不能把
+     * {@code this} 传给外部方法/强转成目标类型、不能把它当值传递或返回；否则整条混入类跳过。
+     * 静态 {@code @Shadow} 字段访问（不经过 this）也在字节码里检测。
+     */
+    private static void checkAbstractInstanceSafety(final String mixinFqn, final byte[] bytes,
+                                                    final MixinInfo info) {
+        if (bytes == null || bytes.length == 0) {
+            return;
+        }
+        final ClassNode cn = new ClassNode();
+        new ClassReader(bytes).accept(cn, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        final java.util.Set<String> handlerKeys = new java.util.HashSet<String>();
+        for (InjectSpec spec : info.injects()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        for (ModifyVariableSpec spec : info.modifyVariables()) {
+            handlerKeys.add(spec.handlerName() + spec.handlerDesc());
+        }
+        final java.util.Set<String> shadowFields = new java.util.HashSet<String>();
+        for (MixinInfo.ShadowMember shadow : info.shadows()) {
+            if (shadow.isField()) {
+                shadowFields.add(shadow.name());
+            }
+        }
+        final java.util.Map<String, MethodNode> all = new java.util.HashMap<String, MethodNode>();
+        for (MethodNode method : cn.methods) {
+            all.put(method.name + method.desc, method);
+        }
+        for (String key : handlerKeys) {
+            final MethodNode handler = all.get(key);
+            if (handler != null) {
+                checkThisUsage(cn, handler, all, shadowFields, mixinFqn,
+                        new java.util.HashSet<String>());
+            }
+        }
+    }
+
+    private static void checkThisUsage(final ClassNode cn, final MethodNode method,
+                                       final java.util.Map<String, MethodNode> all,
+                                       final java.util.Set<String> shadowFields,
+                                       final String mixinFqn,
+                                       final java.util.Set<String> visiting) {
+        final String key = method.name + method.desc;
+        if (!visiting.add(key)) {
+            return;
+        }
+        for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+             insn = insn.getNext()) {
+            if (insn instanceof FieldInsnNode) {
+                final FieldInsnNode field = (FieldInsnNode) insn;
+                if (field.owner.equals(cn.name) && shadowFields.contains(field.name)) {
+                    throw new MixinException("abstract/interface mixin " + mixinFqn
+                            + " handler " + key + " accesses @Shadow field " + field.name
+                            + " on the mixin instance (target state is not merged in v1)");
+                }
+            }
+            if (!(insn instanceof VarInsnNode) || insn.getOpcode() != Opcodes.ALOAD
+                    || ((VarInsnNode) insn).var != 0) {
+                continue;
+            }
+            AbstractInsnNode next = insn.getNext();
+            while (next != null && next.getOpcode() < 0) {
+                next = next.getNext();
+            }
+            if (next instanceof FieldInsnNode) {
+                final FieldInsnNode field = (FieldInsnNode) next;
+                final boolean own = field.owner.equals(cn.name)
+                        || (cn.superName != null && field.owner.equals(cn.superName));
+                if (!own) {
+                    throw new MixinException("abstract/interface mixin " + mixinFqn
+                            + " handler " + key + " accesses target field " + field.owner + "."
+                            + field.name + " via this (needs target-merged dispatch)");
+                }
+                if (shadowFields.contains(field.name)) {
+                    throw new MixinException("abstract/interface mixin " + mixinFqn
+                            + " handler " + key + " accesses @Shadow field " + field.name
+                            + " on the mixin instance (target state is not merged in v1)");
+                }
+            } else if (next instanceof MethodInsnNode) {
+                final MethodInsnNode call = (MethodInsnNode) next;
+                final boolean own = call.owner.equals(cn.name)
+                        || (cn.superName != null && call.owner.equals(cn.superName));
+                if (!own) {
+                    throw new MixinException("abstract/interface mixin " + mixinFqn
+                            + " handler " + key + " passes this to " + call.owner + "."
+                            + call.name + call.desc + " (needs target-merged dispatch)");
+                }
+                final MethodNode helper = all.get(call.name + call.desc);
+                if (helper != null) {
+                    checkThisUsage(cn, helper, all, shadowFields, mixinFqn, visiting);
+                }
+            } else if (next instanceof org.objectweb.asm.tree.TypeInsnNode
+                    && next.getOpcode() == Opcodes.CHECKCAST) {
+                final String cast = ((org.objectweb.asm.tree.TypeInsnNode) next).desc;
+                if (!cast.equals(cn.name)) {
+                    throw new MixinException("abstract/interface mixin " + mixinFqn
+                            + " handler " + key + " casts this to " + cast
+                            + " (needs target-merged dispatch)");
+                }
+            } else {
+                throw new MixinException("abstract/interface mixin " + mixinFqn + " handler "
+                        + key + " uses this as a value (needs target-merged dispatch)");
+            }
+        }
+    }
+
+    /** 生成 abstract/interface 混入类的具体 holder 子类（同包、同 loader）。 */
+    private static Class<?> defineHolder(final Class<?> mixinClass, final String mixinFqn) {
+        final String mixinInternal = mixinClass.getName().replace('.', '/');
+        final String holderInternal = mixinInternal + "$$McchajianHolder";
+        final String superInternal = mixinClass.isInterface()
+                ? "java/lang/Object" : mixinInternal;
+        final String[] interfaces = mixinClass.isInterface()
+                ? new String[] {mixinInternal} : null;
+        final ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS
+                | ClassWriter.COMPUTE_FRAMES) {
+            @Override
+            protected ClassLoader getClassLoader() {
+                return mixinClass.getClassLoader();
+            }
+
+            @Override
+            protected String getCommonSuperClass(final String type1, final String type2) {
+                return "java/lang/Object";
+            }
+        };
+        writer.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER | Opcodes.ACC_SYNTHETIC,
+                holderInternal, null, superInternal, interfaces);
+        {
+            final org.objectweb.asm.MethodVisitor ctor = writer.visitMethod(Opcodes.ACC_PUBLIC,
+                    "<init>", "()V", null, null);
+            ctor.visitCode();
+            ctor.visitVarInsn(Opcodes.ALOAD, 0);
+            ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternal, "<init>", "()V", false);
+            ctor.visitInsn(Opcodes.RETURN);
+            ctor.visitMaxs(0, 0);
+            ctor.visitEnd();
+        }
+        for (Method abstractMethod : collectAbstractMethods(mixinClass)) {
+            final String desc = Type.getMethodDescriptor(abstractMethod);
+            final org.objectweb.asm.MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PUBLIC,
+                    abstractMethod.getName(), desc, null, null);
+            mv.visitCode();
+            mv.visitTypeInsn(Opcodes.NEW, "java/lang/UnsupportedOperationException");
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitLdcInsn("abstract mixin member " + mixinFqn + "#"
+                    + abstractMethod.getName() + desc + " invoked on mixin holder");
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/UnsupportedOperationException",
+                    "<init>", "(Ljava/lang/String;)V", false);
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        writer.visitEnd();
+        try {
+            final MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(mixinClass,
+                    MethodHandles.lookup());
+            return lookup.defineClass(writer.toByteArray());
+        } catch (IllegalAccessException | LinkageError e) {
+            throw new MixinException("cannot define concrete holder for abstract/interface mixin "
+                    + mixinFqn + ": " + e, e);
+        }
+    }
+
+    private static java.util.List<Method> collectAbstractMethods(final Class<?> mixinClass) {
+        final java.util.LinkedHashMap<String, Method> out =
+                new java.util.LinkedHashMap<String, Method>();
+        for (Class<?> c = mixinClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (Modifier.isAbstract(m.getModifiers())) {
+                    out.putIfAbsent(m.getName() + Type.getMethodDescriptor(m), m);
+                }
+            }
+        }
+        for (Method m : mixinClass.getMethods()) {
+            if (Modifier.isAbstract(m.getModifiers())) {
+                out.putIfAbsent(m.getName() + Type.getMethodDescriptor(m), m);
+            }
+        }
+        // 已有具体实现（含子类/接口 default）的签名不需要桩。
+        for (Class<?> c = mixinClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (!Modifier.isAbstract(m.getModifiers()) && !Modifier.isStatic(m.getModifiers())) {
+                    out.remove(m.getName() + Type.getMethodDescriptor(m));
+                }
+            }
+        }
+        for (Method m : mixinClass.getMethods()) {
+            if (!Modifier.isAbstract(m.getModifiers()) && !Modifier.isStatic(m.getModifiers())) {
+                out.remove(m.getName() + Type.getMethodDescriptor(m));
+            }
+        }
+        return new ArrayList<Method>(out.values());
     }
 
     private static final class ResolvedHandler {
