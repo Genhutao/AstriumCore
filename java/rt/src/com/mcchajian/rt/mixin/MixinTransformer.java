@@ -1327,18 +1327,6 @@ public final class MixinTransformer {
                                     + " parameter (" + targetArgs[targetIndex].getDescriptor()
                                     + ") at " + at);
                 }
-                if (isShadowBoundaryType(handlerArgs[j])) {
-                    // 第 58 轮实测边界：mixin 类由 MixinRegistry 的 URLClassLoader（父链到 app）
-                    // 加载，其 net.minecraft.* 参数类型解析为 app 侧副本；而目标方法实参是
-                    // ShadowClassLoader 定义的影子实例（同名不同类型身份）→ 反射调用
-                    // IllegalArgumentException / handler 内 ClassCastException。此类
-                    // 跨 classloader 参数在变换期明确跳过（不半应用），只放行 JDK/共享库类型。
-                    throw new UnsupportedMixinFeatureException("@Inject handler signature", location,
-                            "target argument " + targetIndex + " type " + desc
-                                    + " crosses the shadow/app classloader boundary (at " + at
-                                    + "); only primitives/JDK/shared-library target args are "
-                                    + "supported in v1: " + spec.handlerDesc());
-                }
                 kind[j] = targetIndex;
                 targetIndex++;
             }
@@ -1353,15 +1341,6 @@ public final class MixinTransformer {
             throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable", location,
                     "CallbackInfoReturnable handler targets void method " + method.name + method.desc
                             + " (at " + at + "): " + spec.handlerDesc());
-        }
-        if (returnable && isShadowBoundaryType(returnType)) {
-            // 同上：CIR handler 在 app-loader mixin 类里会把影子返回值当 app 侧类型使用
-            // （getReturnValue()/setReturnValue 强转）→ 变换期跳过，避免运行期 ClassCastException。
-            throw new UnsupportedMixinFeatureException("@Inject CallbackInfoReturnable", location,
-                    "target return type " + returnType.getDescriptor()
-                            + " crosses the shadow/app classloader boundary (at " + at
-                            + "); CIR override is only supported for primitives/JDK/shared-library "
-                            + "return types: " + spec.handlerDesc());
         }
         final int[] slots = new int[targetArgs.length];
         int slot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;

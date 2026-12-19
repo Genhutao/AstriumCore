@@ -59,6 +59,143 @@ public final class MixinRegistry implements Closeable {
     private final List<String> notes = new ArrayList<String>();
     private final List<URLClassLoader> classLoaders = new ArrayList<URLClassLoader>();
     private int nextHandlerId;
+    /**
+     * 第 59 轮：绑定器在注册 jar 之前挂上 ShadowClassLoader。挂上后：
+     *   - 注册期只用 app-parent loader 校验 mixin 类可加载（保留既有 tolerant skip 行为）；
+     *   - handler 的真实解析/实例化推迟到 finishHandlers()（binder 完成全部目标类装载之后），
+     *     届时用 shadow-aware loader 加载 mixin 类，使 handler 的 net.minecraft.* 参数/返回
+     *     类型与影子目标实参是同一类型身份（此前 app 侧副本导致 IllegalArgumentException/
+     *     ClassCastException，迫使 107 条 handler 被门控跳过）。
+     */
+    private ShadowClassLoader shadowLoader;
+    private URL[] lastUrls;
+    /** 第 59 轮：延迟 handler 解析时，mixin 引用的模组类应委托给共享 ModClassLoader（单一份
+     *  类型身份 + Accessor/字段改写/own-mixin 变换），避免在本 loader 里重复定义并触发重复注册。 */
+    private ClassLoader modClassLoader;
+
+    public void attachModClassLoader(final ClassLoader loader) {
+        this.modClassLoader = loader;
+    }
+    private final List<PendingHandlers> pendingHandlers = new ArrayList<PendingHandlers>();
+
+    /** 绑定包内影子 loader（必须在 registerJar 之前调用；自测/独立用法可不调用=旧即时路径）。 */
+    public void attachShadowLoader(final ShadowClassLoader loader) {
+        this.shadowLoader = loader;
+    }
+
+    /** 推迟解析的 handler 组：ids 已在注册期按顺序分配，方法在 finishHandlers 用 shadow loader 解析。 */
+    private static final class PendingHandlers {
+        final String mixinFqn;
+        final URL[] urls;
+        final boolean sponge;
+        final MixinInfo info;
+        final List<PendingSpec> specs = new ArrayList<PendingSpec>();
+
+        PendingHandlers(final String mixinFqn, final URL[] urls, final boolean sponge,
+                        final MixinInfo info) {
+            this.mixinFqn = mixinFqn;
+            this.urls = urls;
+            this.sponge = sponge;
+            this.info = info;
+        }
+    }
+
+    private static final class PendingSpec {
+        final int id;
+        final String name;
+        final String desc;
+        final boolean modifyVariable;
+
+        PendingSpec(final int id, final String name, final String desc,
+                    final boolean modifyVariable) {
+            this.id = id;
+            this.name = name;
+            this.desc = desc;
+            this.modifyVariable = modifyVariable;
+        }
+    }
+
+    /** handler 的 net.minecraft.* 类型必须解析到影子 loader（与目标实参同类型身份）。 */
+    private static final class ShadowAwareMixinLoader extends URLClassLoader {
+        static {
+            ClassLoader.registerAsParallelCapable();
+        }
+
+        private final ShadowClassLoader shadow;
+        private final java.util.Set<String> mixinNames;
+        private final ClassLoader modLoader;
+
+        ShadowAwareMixinLoader(final URL[] urls, final ClassLoader parent,
+                               final ShadowClassLoader shadow,
+                               final java.util.Set<String> mixinNames,
+                               final ClassLoader modLoader) {
+            super(urls, parent);
+            this.shadow = shadow;
+            this.mixinNames = mixinNames;
+            this.modLoader = modLoader;
+        }
+
+        /** 本 loader 负责定义全部 mixin 类（及其内部类），保证混入类继承链在同一 loader。 */
+        private boolean isMixinOwned(final String name) {
+            if (mixinNames.contains(name)) {
+                return true;
+            }
+            final int dollar = name.indexOf('$');
+            if (dollar > 0 && mixinNames.contains(name.substring(0, dollar))) {
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        protected Class<?> loadClass(final String name, final boolean resolve)
+                throws ClassNotFoundException {
+            if (name.startsWith("net.minecraft.")) {
+                final Class<?> loaded = shadow.loadClass(name);
+                if (resolve) {
+                    resolveClass(loaded);
+                }
+                return loaded;
+            }
+            // 混入类（含跨 jar 的混入父类/内部类）统一在本 loader 定义，避免
+            // ImposterProtoChunkMixin extends AttachmentTargetsMixin 这类跨 loader 继承导致
+            // IllegalAccessError；其它非 MC 类（模组类/依赖）优先委托共享 ModClassLoader，
+            // 保持与模组运行时同一类型身份与既有类变换。
+            final boolean ownMixin = isMixinOwned(name);
+            if (!ownMixin && modLoader != null) {
+                try {
+                    final Class<?> loaded = modLoader.loadClass(name);
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                } catch (ClassNotFoundException ignored) {
+                    // 回退：jar URL / Sponge API / Fabric 入口点 stub
+                }
+            }
+            return super.loadClass(name, resolve);
+        }
+
+        @Override
+        protected Class<?> findClass(final String name) throws ClassNotFoundException {
+            try {
+                return super.findClass(name);
+            } catch (ClassNotFoundException e) {
+                // mixin 引用的模组类可能 implements net.fabricmc.api.ModInitializer 等：与
+                // ModClassLoader 一样按需合成入口点接口（不复制整套 Fabric API 面，但避免
+                // 因缺 fabric-loader 接口导致 mixin handler 解析整批失败）。
+                final byte[] stub = com.mcchajian.rt.mod.ModLoader.fabricApiStubBytes(name);
+                if (stub != null) {
+                    return defineClass(name, stub, 0, stub.length);
+                }
+                final byte[] sponge = SpongeApiSupport.bytesFor(name.replace('.', '/'));
+                if (sponge != null) {
+                    return defineClass(name, sponge, 0, sponge.length);
+                }
+                throw e;
+            }
+        }
+    }
 
     /** Registers all mixins of a jar for the dedicated-server side. */
     public void registerJar(Path jar) {
@@ -107,8 +244,10 @@ public final class MixinRegistry implements Closeable {
                 }
             }
         }
-        URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), SPONGE_API);
+        final URL[] loaderUrls = urls.toArray(new URL[0]);
+        URLClassLoader loader = new URLClassLoader(loaderUrls, SPONGE_API);
         classLoaders.add(loader);
+        lastUrls = loaderUrls;
         for (MixinConfig config : configs) {
             List<String> classNames = config.mixinFqns(side);
             notes.add("config " + config.sourceEntry() + " from " + jar.getFileName()
@@ -225,30 +364,51 @@ public final class MixinRegistry implements Closeable {
                     + config.sourceEntry() + " is not present in the jar", e);
         }
 
+        // 注册期先完成所有 handler 的方法存在性校验与实例化校验（保持旧即时路径的 tolerant
+        // skip 语义：abstract/interface 带实例 handler、缺少无参构造等在此抛 MixinException，
+        // 由 registerMixin 记为跳过；此时尚未分配 handler id，不会产生 id 空洞）。
+        final boolean deferred = shadowLoader != null;
         List<ResolvedHandler> handlers = new ArrayList<ResolvedHandler>();
         boolean needsInstance = false;
         for (InjectSpec spec : info.injects()) {
             Method method = resolveHandler(mixinClass, mixinFqn, spec.handlerName(), spec.handlerDesc());
-            handlers.add(new ResolvedHandler(spec, method));
             needsInstance |= !Modifier.isStatic(method.getModifiers());
+            handlers.add(new ResolvedHandler(spec, method));
         }
         for (ModifyVariableSpec spec : info.modifyVariables()) {
             Method method = resolveHandler(mixinClass, mixinFqn, spec.handlerName(), spec.handlerDesc());
-            handlers.add(new ResolvedHandler(spec, method));
             needsInstance |= !Modifier.isStatic(method.getModifiers());
+            handlers.add(new ResolvedHandler(spec, method));
         }
+        // 校验实例化（延迟路径也在此验证；真实 handler 实例在 finishHandlers 的 shadow 类上重建）。
         Object instance = needsInstance ? instantiate(mixinClass, mixinFqn) : null;
-
-        for (ResolvedHandler handler : handlers) {
-            int id = nextHandlerId++;
-            if (handler.inject != null) {
-                handler.inject.assignHandlerId(id);
-                MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc, instance,
-                        handler.method);
-            } else {
-                handler.modifyVariable.assignHandlerId(id);
-                MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc, instance,
-                        handler.method);
+        if (deferred) {
+            PendingHandlers pending = new PendingHandlers(mixinFqn, lastUrls, sponge, info);
+            for (ResolvedHandler handler : handlers) {
+                int id = nextHandlerId++;
+                if (handler.inject != null) {
+                    handler.inject.assignHandlerId(id);
+                    pending.specs.add(new PendingSpec(id, handler.method.getName(), handler.desc,
+                            false));
+                } else {
+                    handler.modifyVariable.assignHandlerId(id);
+                    pending.specs.add(new PendingSpec(id, handler.method.getName(), handler.desc,
+                            true));
+                }
+            }
+            pendingHandlers.add(pending);
+        } else {
+            for (ResolvedHandler handler : handlers) {
+                int id = nextHandlerId++;
+                if (handler.inject != null) {
+                    handler.inject.assignHandlerId(id);
+                    MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc,
+                            instance, handler.method);
+                } else {
+                    handler.modifyVariable.assignHandlerId(id);
+                    MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc,
+                            instance, handler.method);
+                }
             }
         }
 
@@ -282,6 +442,109 @@ public final class MixinRegistry implements Closeable {
                 notes.add(extra);
             }
         }
+    }
+
+    /**
+     * 第 59 轮：在全部目标类装载/变换完成后，用 shadow-aware loader 加载 mixin 类并注册
+     * MixinDispatch handler（顺序与注册期分配的 id 一致）。由 ModMixinBinder.finishRegistration
+     * 在目标装载循环之后调用。
+     */
+    public synchronized void finishHandlers() {
+        if (pendingHandlers.isEmpty()) {
+            return;
+        }
+        // 第 59 轮：所有 mixin 共用一个 shadow-aware loader（URL 取并集）。真实 Fabric 的
+        // 混入类之间存在继承（如 attachment 模块的 ImposterProtoChunkMixin extends
+        // AttachmentTargetsMixin），每个 mixin 各自一个 loader 会让父类落在另一个 loader，
+        // JVM 报 IllegalAccessError；共用 loader 也与「同一类加载器里解析 mixin」语义一致。
+        final java.util.LinkedHashSet<URL> allUrls = new java.util.LinkedHashSet<URL>();
+        final java.util.LinkedHashSet<String> mixinNames = new java.util.LinkedHashSet<String>();
+        for (PendingHandlers pending : pendingHandlers) {
+            for (URL url : pending.urls) {
+                allUrls.add(url);
+            }
+            mixinNames.add(pending.mixinFqn);
+        }
+        final URL[] unionUrls = allUrls.toArray(new URL[0]);
+        final URLClassLoader sharedLoader = new ShadowAwareMixinLoader(unionUrls, SPONGE_API,
+                shadowLoader, mixinNames, modClassLoader);
+        classLoaders.add(sharedLoader);
+        MixinException firstFailure = null;
+        for (PendingHandlers pending : pendingHandlers) {
+            try {
+                final Class<?> mixinClass;
+                try {
+                    mixinClass = Class.forName(pending.mixinFqn, !pending.sponge, sharedLoader);
+                } catch (ClassNotFoundException e) {
+                    throw new MixinException("mixin class " + pending.mixinFqn
+                            + " listed in " + pending.info.sourceEntry()
+                            + " is not present in the jar", e);
+                }
+                boolean needsInstance = false;
+                List<ResolvedHandler> handlers = new ArrayList<ResolvedHandler>();
+                for (PendingSpec ps : pending.specs) {
+                    Method method = resolveHandler(mixinClass, pending.mixinFqn, ps.name, ps.desc);
+                    ResolvedHandler rh;
+                    if (!ps.modifyVariable) {
+                        InjectSpec spec = findInject(pending.info, ps.id);
+                        if (spec == null) {
+                            throw new MixinException("handler id " + ps.id + " missing in "
+                                    + pending.mixinFqn);
+                        }
+                        rh = new ResolvedHandler(spec, method);
+                    } else {
+                        ModifyVariableSpec spec = findModifyVariable(pending.info, ps.id);
+                        if (spec == null) {
+                            throw new MixinException("handler id " + ps.id + " missing in "
+                                    + pending.mixinFqn);
+                        }
+                        rh = new ResolvedHandler(spec, method);
+                    }
+                    handlers.add(rh);
+                    needsInstance |= !Modifier.isStatic(method.getModifiers());
+                }
+                Object instance = needsInstance ? instantiate(mixinClass, pending.mixinFqn) : null;
+                for (ResolvedHandler handler : handlers) {
+                    int id = handler.inject != null ? handler.inject.handlerId()
+                            : handler.modifyVariable.handlerId();
+                    MixinDispatch.register(id, pending.mixinFqn, handler.method.getName(),
+                            handler.desc, instance, handler.method);
+                }
+            } catch (Throwable t) {
+                // 单个 mixin 解析失败不拖垮其余 handler；记录后继续注册其它 handler。
+                // 这与注册期对真实 Sponge mixin 的 tolerant skip 语义一致：不让一个模组的
+                // 混入 handler 解析问题把整批已注册 handler 变成不可用（旧实现会级联 out of
+                // order）。未注册到的 hook id 仍有 MixinDispatch 占位，调用时报明确错误。
+                if (firstFailure == null) {
+                    firstFailure = t instanceof MixinException ? (MixinException) t
+                            : new MixinException("mixin handler 解析失败 " + pending.mixinFqn
+                                    + ": " + t, t);
+                }
+                addNote("handler skipped " + pending.mixinFqn + ": " + t);
+            }
+        }
+        pendingHandlers.clear();
+        if (firstFailure != null) {
+            throw firstFailure;
+        }
+    }
+
+    private static InjectSpec findInject(final MixinInfo info, final int id) {
+        for (InjectSpec spec : info.injects()) {
+            if (spec.handlerId() == id) {
+                return spec;
+            }
+        }
+        return null;
+    }
+
+    private static ModifyVariableSpec findModifyVariable(final MixinInfo info, final int id) {
+        for (ModifyVariableSpec spec : info.modifyVariables()) {
+            if (spec.handlerId() == id) {
+                return spec;
+            }
+        }
+        return null;
     }
 
     /** Applications bound to a target class internal name (empty list when none). */

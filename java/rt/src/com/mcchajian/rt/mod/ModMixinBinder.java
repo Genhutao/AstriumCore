@@ -138,6 +138,9 @@ final class ModMixinBinder implements Closeable {
             MixinRegistry registry = new MixinRegistry();
             ShadowClassLoader loader = new ShadowClassLoader(source, registry,
                     ModMixinBinder.class.getClassLoader(), true);
+            // 第 59 轮：在注册任何 jar 之前挂上影子 loader，使 mixin 类在 finishHandlers()
+            // 阶段以 shadow-aware loader 解析 net.minecraft.*（与目标实参同类型身份）。
+            registry.attachShadowLoader(loader);
             return new ModMixinBinder(shadowRoot, source, registry, loader);
         } catch (RuntimeException e) {
             try {
@@ -204,6 +207,14 @@ final class ModMixinBinder implements Closeable {
      * 挂接一个真实 Fabric Access Widener：先对影子树做存在性校验（缺类/缺成员逐条记录，不假装
      * 已应用），再合并进影子 loader，定义类前放宽 access 标志。
      */
+    /**
+     * 第 59 轮：把该命名空间的共享 ModClassLoader 交给 mixin registry，供 finishHandlers 解析
+     * mixin 引用的模组类（避免在 mixin loader 里重复定义模组类/重复静态初始化）。
+     */
+    void setModClassLoader(final ClassLoader loader) {
+        registry.attachModClassLoader(loader);
+    }
+
     void addAccessWidener(final com.mcchajian.rt.mixin.AccessWidener aw) {
         final com.mcchajian.rt.mixin.AccessWidener.Validation validation = aw.validate(source);
         for (String missing : validation.missingClasses) {
@@ -296,6 +307,14 @@ final class ModMixinBinder implements Closeable {
                             "mixin 应用到 " + dotted + " 失败: " + describe(second)));
                 }
             }
+        }
+        // 第 59 轮：目标类已完成装载/变换（handler ids 已在注册期写入字节码）；现在用
+        // shadow-aware loader 加载 mixin 类并注册 MixinDispatch handler。
+        try {
+            registry.finishHandlers();
+        } catch (Throwable t) {
+            failures.add(new MixinFailure(java.util.Collections.<String>emptySet(),
+                    "mixin handler 解析失败: " + describe(t)));
         }
     }
 

@@ -1025,9 +1025,20 @@ public final class ModLoader {
         // the target then links against mod-private types. Bind once, before any define.
         if (binderInter != null) {
             try {
-                binderInter.shadowLoader().bindModLoader(sharedLoader(shared, inter));
+                final ModClassLoader interShared = sharedLoader(shared, inter);
+                binderInter.shadowLoader().bindModLoader(interShared);
+                binderInter.setModClassLoader(interShared);
             } catch (IOException e) {
                 throw new ModException("Fabric mod class loader binding failed: " + e, e);
+            }
+        }
+        final ShadowNamespace.Kind namedNs = ShadowNamespace.Kind.NAMED;
+        final ModMixinBinder binderNamed = BINDERS.get(namedNs);
+        if (binderNamed != null) {
+            try {
+                binderNamed.setModClassLoader(sharedLoader(shared, namedNs));
+            } catch (IOException e) {
+                throw new ModException("Fabric named mod class loader binding failed: " + e, e);
             }
         }
         // Registry sync is independent of the content/fire module. The concrete registry
@@ -1980,6 +1991,14 @@ public final class ModLoader {
     // ------------------------------------------------------------------ 查询（测试/诊断）
 
     /** 已加载 mod id（按加载顺序）。 */
+    /**
+     * 第 59 轮：供 MixinRegistry.ShadowAwareMixinLoader 在加载 mixin 引用的模组类时合成
+     * Fabric 入口点接口（net.fabricmc.api.ModInitializer 等），与 ModClassLoader 的行为一致。
+     */
+    public static byte[] fabricApiStubBytes(final String className) {
+        return FabricApiStubs.stubFor(className);
+    }
+
     public static synchronized List<String> loadedModIds() {
         return new ArrayList<String>(LOADED.keySet());
     }

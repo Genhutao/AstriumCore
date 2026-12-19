@@ -52,9 +52,14 @@ public final class MixinDispatch {
      */
     public static synchronized void register(int id, String mixinFqn, String handlerName,
                                              String handlerDesc, Object instance, Method method) {
-        if (id != HANDLERS.size()) {
-            throw new MixinException("mixin dispatch id out of order: expected " + HANDLERS.size()
-                    + ", got " + id + " (" + mixinFqn + "#" + handlerName + handlerDesc + ")");
+        if (id < 0) {
+            throw new MixinException("negative mixin dispatch id " + id + " (" + mixinFqn + "#"
+                    + handlerName + handlerDesc + ")");
+        }
+        if (id < HANDLERS.size() && HANDLERS.get(id) != null) {
+            throw new MixinException("duplicate mixin dispatch id " + id + " (" + mixinFqn + "#"
+                    + handlerName + handlerDesc + "); existing=" + HANDLERS.get(id).mixinFqn
+                    + "#" + HANDLERS.get(id).handlerName);
         }
         try {
             method.setAccessible(true);
@@ -62,7 +67,12 @@ public final class MixinDispatch {
             throw new MixinException("cannot access mixin handler " + mixinFqn + "#"
                     + handlerName + handlerDesc + ": " + e, e);
         }
-        HANDLERS.add(new Handler(mixinFqn, handlerName, handlerDesc, instance, method));
+        // 第 59 轮：允许空洞（某 mixin 的 handler 组解析失败时其 id 留空，后续 id 仍可注册，
+        // 不再级联 out-of-order；调用到空洞时 handler(id) 给出明确 MixinException）。
+        while (HANDLERS.size() <= id) {
+            HANDLERS.add(null);
+        }
+        HANDLERS.set(id, new Handler(mixinFqn, handlerName, handlerDesc, instance, method));
     }
 
     /** Removes all registrations (test isolation / reload support). */
@@ -70,19 +80,35 @@ public final class MixinDispatch {
         HANDLERS.clear();
     }
 
-    /** Number of registered handlers. */
+    /** Number of registered handlers (null placeholder slots from failed mixins excluded). */
     public static synchronized int registeredCount() {
+        int n = 0;
+        for (Handler h : HANDLERS) {
+            if (h != null) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    /** Total allocated dispatch slots, including placeholders for unregistered handler ids. */
+    public static synchronized int slotCount() {
         return HANDLERS.size();
     }
 
     /** Human readable dump of all handlers, for logs. */
     public static synchronized String describe() {
         StringBuilder sb = new StringBuilder("MixinDispatch[");
+        boolean first = true;
         for (int i = 0; i < HANDLERS.size(); i++) {
             Handler h = HANDLERS.get(i);
-            if (i > 0) {
+            if (h == null) {
+                continue;
+            }
+            if (!first) {
                 sb.append(", ");
             }
+            first = false;
             sb.append(i).append(':').append(h.mixinFqn).append('#').append(h.handlerName);
         }
         return sb.append(']').toString();
@@ -259,9 +285,10 @@ public final class MixinDispatch {
     }
 
     private static synchronized Handler handler(int id) {
-        if (id < 0 || id >= HANDLERS.size()) {
-            throw new MixinException("mixin dispatch id " + id + " is not registered (have "
-                    + HANDLERS.size() + " handlers)");
+        if (id < 0 || id >= HANDLERS.size() || HANDLERS.get(id) == null) {
+            throw new MixinException("mixin dispatch id " + id + " is not registered (slots="
+                    + HANDLERS.size() + ", registered=" + registeredCount()
+                    + "; the declaring mixin's handler group failed to load)");
         }
         return HANDLERS.get(id);
     }
