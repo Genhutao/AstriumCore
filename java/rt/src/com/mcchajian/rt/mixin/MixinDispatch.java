@@ -228,6 +228,15 @@ public final class MixinDispatch {
     }
 
     /**
+     * 第 64 轮：{@code @Redirect} handler 派发。{@code args} 为 handler 形参顺序
+     * （被替换调用的 receiver（实例调用时）+ 实参）；返回替代原调用的值（void handler 返回
+     * null，由注入字节码 POP）。Sponge CallbackInfo 形参（若声明）就地适配。
+     */
+    public static Object invokeRedirect(int id, Object[] args) {
+        return invokeModifyArg(id, args);
+    }
+
+    /**
      * 第 58 轮：带返回值改写（CallbackInfoReturnable）的 {@code @Inject} handler 派发。
      * {@code args} 与 {@link #invokeArgs} 同形，其中回调对象是自研
      * {@link CallbackInfoReturnable}；若 handler 形参是 Sponge 的

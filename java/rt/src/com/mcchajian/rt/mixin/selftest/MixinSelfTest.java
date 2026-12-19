@@ -104,7 +104,7 @@ public final class MixinSelfTest {
         out.println("[mixin ] synthetic mixin classes compiled by javac against " + rtClasses);
 
         Path goodJar = makeModJar("testmod.jar",
-                List.of("MixinLevel", "MixinLevelAbstract", "MixinModifyArg"));
+                List.of("MixinLevel", "MixinLevelAbstract", "MixinModifyArg", "MixinRedirect"));
         String refmapJson = "{\"mappings\":{\"test/mixin/MixinRefmap\":{"
                 + "\"namedProbe\":\"Lnet/minecraft/world/level/Level;remappedProbe()I\","
                 + "\"Lnet/minecraft/world/level/Level;namedHelper()V\":"
@@ -113,7 +113,7 @@ public final class MixinSelfTest {
         Path abstractThisJar = makeModJar("abstractthis.jar", List.of("MixinLevelAbstractThis"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
-        for (String bad : new String[] {"MixinRedirect", "MixinOverwrite", "MixinBadAt",
+        for (String bad : new String[] {"MixinBadRedirect", "MixinOverwrite", "MixinBadAt",
                 "MixinBadModifyAt", "MixinBadHandlerSig", "MixinBadMultiMethod",
                 "MixinBadShadow", "MixinBadMethod", "MixinBadTarget"}) {
             badJars.put(bad, makeModJar(bad + ".jar", List.of(bad)));
@@ -272,6 +272,30 @@ public final class MixinSelfTest {
                 modArgStrOut.contains("[shadow] Level.greet who=world!"));
         check("ModifyArg leaves the caller local unchanged (world)",
                 "world".equals(modArgStrHolder[0]));
+
+        // ---- @Redirect (round 64): replace the matched call entirely
+        String[] redirHolder = new String[1];
+        String redirOut = capture(() -> {
+            Object value = levelClass.getMethod("redirectProbe", int.class).invoke(level, 4);
+            redirHolder[0] = String.valueOf(value);
+        });
+        printCaptured(redirOut);
+        check("Redirect static handler invoked with invocation arg",
+                redirOut.contains("[mixin] REDIRECT static originalStatic arg=4 -> 40"));
+        check("Redirect static replaced call (original body skipped)",
+                !redirOut.contains("[shadow] Level.originalStatic body"));
+        check("Redirect static result used by caller (40)", "40".equals(redirHolder[0]));
+        String[] redirInstHolder = new String[1];
+        String redirInstOut = capture(() -> {
+            Object value = levelClass.getMethod("redirectInstanceProbe", int.class).invoke(level, 5);
+            redirInstHolder[0] = String.valueOf(value);
+        });
+        printCaptured(redirInstOut);
+        check("Redirect instance handler got receiver + args",
+                redirInstOut.contains("[mixin] REDIRECT instance self=true a=5 b=2"));
+        check("Redirect instance replaced call (original body skipped)",
+                !redirInstOut.contains("[shadow] Level.instanceMethod body"));
+        check("Redirect instance result used by caller (8)", "8".equals(redirInstHolder[0]));
 
         // ---- RETURN (+ cancellable RETURN skips later RETURN hooks)
         String[] scoreHolder = new String[1];
@@ -467,9 +491,9 @@ public final class MixinSelfTest {
     private static void caseUnsupported(Map<String, Path> badJars) throws Exception {
         out.println("--- Case 4: unsupported mixins / missing injection points must fail loudly ---");
 
-        expectThrow("@Redirect rejected at scan time",
-                "unsupported mixin feature '@Redirect'",
-                () -> registerOnly(badJars.get("MixinRedirect")));
+        expectThrow("@Redirect at non-INVOKE rejected at scan time",
+                "only @At(\"INVOKE\") is implemented for @Redirect",
+                () -> registerOnly(badJars.get("MixinBadRedirect")));
         expectThrow("@Overwrite rejected at scan time",
                 "unsupported mixin feature '@Overwrite'",
                 () -> registerOnly(badJars.get("MixinOverwrite")));
@@ -585,8 +609,9 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevelAbstractThis.java", MIXIN_LEVEL_ABSTRACT_THIS_SOURCE);
         writeSource(root, "test/mixin/MixinRefmap.java", MIXIN_REFMAP_SOURCE);
         writeSource(root, "test/mixin/MixinModifyArg.java", MIXIN_MODIFY_ARG_SOURCE);
-        writeSource(root, "test/mixin/MixinAdvancementProgress.java", MIXIN_REAL_SOURCE);
         writeSource(root, "test/mixin/MixinRedirect.java", MIXIN_REDIRECT_SOURCE);
+        writeSource(root, "test/mixin/MixinBadRedirect.java", MIXIN_BAD_REDIRECT_SOURCE);
+        writeSource(root, "test/mixin/MixinAdvancementProgress.java", MIXIN_REAL_SOURCE);
         writeSource(root, "test/mixin/MixinOverwrite.java", MIXIN_OVERWRITE_SOURCE);
         writeSource(root, "test/mixin/MixinBadAt.java", MIXIN_BAD_AT_SOURCE);
         writeSource(root, "test/mixin/MixinBadModifyAt.java", MIXIN_BAD_MODIFY_AT_SOURCE);
@@ -898,6 +923,28 @@ public final class MixinSelfTest {
                     System.out.println("[shadow] Level.greet who=" + who);
                 }
 
+                public int redirectProbe(int x) {
+                    int r = originalStatic(x);
+                    System.out.println("[shadow] Level.redirectProbe r=" + r);
+                    return r;
+                }
+
+                public static int originalStatic(int x) {
+                    System.out.println("[shadow] Level.originalStatic body x=" + x);
+                    return x + 1;
+                }
+
+                public int redirectInstanceProbe(int x) {
+                    int r = instanceMethod(x, 2);
+                    System.out.println("[shadow] Level.redirectInstanceProbe r=" + r);
+                    return r;
+                }
+
+                public int instanceMethod(int a, int b) {
+                    System.out.println("[shadow] Level.instanceMethod body a=" + a + " b=" + b);
+                    return a - b;
+                }
+
                 public void explode() {
                     System.out.println("[shadow] Level.explode body (must NOT run: cancelled at HEAD)");
                 }
@@ -1104,6 +1151,36 @@ public final class MixinSelfTest {
             }
             """;
 
+    private static final String MIXIN_REDIRECT_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.Redirect;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinRedirect {
+
+                @Redirect(method = "redirectProbe", desc = "(I)I",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;originalStatic(I)I"))
+                private static int replaceStatic(int x) {
+                    System.out.println("[mixin] REDIRECT static originalStatic arg=" + x
+                            + " -> " + (x * 10));
+                    return x * 10;
+                }
+
+                @Redirect(method = "redirectInstanceProbe", desc = "(I)I",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;instanceMethod(II)I"))
+                private static int replaceInstance(Object self, int a, int b) {
+                    System.out.println("[mixin] REDIRECT instance self=" + (self != null)
+                            + " a=" + a + " b=" + b);
+                    return a + b + 1;
+                }
+            }
+            """;
+
     private static final String MIXIN_REAL_SOURCE = """
             package test.mixin;
 
@@ -1123,16 +1200,17 @@ public final class MixinSelfTest {
             }
             """;
 
-    private static final String MIXIN_REDIRECT_SOURCE = """
+    private static final String MIXIN_BAD_REDIRECT_SOURCE = """
             package test.mixin;
 
+            import com.mcchajian.rt.mixin.annotation.At;
             import com.mcchajian.rt.mixin.annotation.Mixin;
             import com.mcchajian.rt.mixin.annotation.Redirect;
 
             @Mixin(targets = "net.minecraft.world.level.Level")
-            public class MixinRedirect {
+            public class MixinBadRedirect {
 
-                @Redirect(method = "tick")
+                @Redirect(method = "tick", at = @At("RETURN"))
                 public void onTickRedirect() {
                     throw new AssertionError("must never be applied");
                 }

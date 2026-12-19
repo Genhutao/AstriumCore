@@ -22,6 +22,8 @@ public final class MixinInfo {
     private final List<ModifyVariableSpec> modifyVariables;
     /** 第 63 轮：{@code @ModifyArg} 请求。 */
     private final List<ModifyArgSpec> modifyArgs;
+    /** 第 64 轮：{@code @Redirect} 请求。 */
+    private final List<RedirectSpec> redirects;
     private final List<ShadowMember> shadows;
     private final List<AccessorSpec> accessors;
     /** {@code @Overwrite} methods: the mixin body replaces the target body. */
@@ -69,7 +71,7 @@ public final class MixinInfo {
         this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, accessors,
                 new ArrayList<OverwriteSpec>(), new ArrayList<UniqueMember>(),
                 new ArrayList<UniqueMember>(), new ArrayList<String>(), mixinInterface, tolerant,
-                new ArrayList<ModifyArgSpec>());
+                new ArrayList<ModifyArgSpec>(), new ArrayList<RedirectSpec>());
     }
 
     MixinInfo(String mixinFqn,
@@ -87,7 +89,7 @@ public final class MixinInfo {
               boolean tolerant) {
         this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, accessors,
                 overwrites, uniqueFields, uniqueMethods, interfaces, mixinInterface, tolerant,
-                new ArrayList<ModifyArgSpec>());
+                new ArrayList<ModifyArgSpec>(), new ArrayList<RedirectSpec>());
     }
 
     MixinInfo(String mixinFqn,
@@ -104,6 +106,26 @@ public final class MixinInfo {
               boolean mixinInterface,
               boolean tolerant,
               List<ModifyArgSpec> modifyArgs) {
+        this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, accessors,
+                overwrites, uniqueFields, uniqueMethods, interfaces, mixinInterface, tolerant,
+                modifyArgs, new ArrayList<RedirectSpec>());
+    }
+
+    MixinInfo(String mixinFqn,
+              String sourceEntry,
+              List<String> targets,
+              List<InjectSpec> injects,
+              List<ModifyVariableSpec> modifyVariables,
+              List<ShadowMember> shadows,
+              List<AccessorSpec> accessors,
+              List<OverwriteSpec> overwrites,
+              List<UniqueMember> uniqueFields,
+              List<UniqueMember> uniqueMethods,
+              List<String> interfaces,
+              boolean mixinInterface,
+              boolean tolerant,
+              List<ModifyArgSpec> modifyArgs,
+              List<RedirectSpec> redirects) {
         this.mixinFqn = mixinFqn;
         this.mixinInternalName = mixinFqn.replace('.', '/');
         this.sourceEntry = sourceEntry;
@@ -111,6 +133,7 @@ public final class MixinInfo {
         this.injects = Collections.unmodifiableList(new ArrayList<InjectSpec>(injects));
         this.modifyVariables = Collections.unmodifiableList(new ArrayList<ModifyVariableSpec>(modifyVariables));
         this.modifyArgs = Collections.unmodifiableList(new ArrayList<ModifyArgSpec>(modifyArgs));
+        this.redirects = Collections.unmodifiableList(new ArrayList<RedirectSpec>(redirects));
         this.shadows = Collections.unmodifiableList(new ArrayList<ShadowMember>(shadows));
         this.accessors = Collections.unmodifiableList(new ArrayList<AccessorSpec>(accessors));
         this.overwrites = Collections.unmodifiableList(new ArrayList<OverwriteSpec>(overwrites));
@@ -191,6 +214,11 @@ public final class MixinInfo {
         return modifyArgs;
     }
 
+    /** {@code @Redirect} requests, in source order. */
+    public List<RedirectSpec> redirects() {
+        return redirects;
+    }
+
     /** {@code @Shadow} declarations (validated against the target, not merged in v1). */
     public List<ShadowMember> shadows() {
         return shadows;
@@ -200,7 +228,8 @@ public final class MixinInfo {
     public String toString() {
         return "MixinInfo[" + mixinFqn + " -> " + targets + ", injects=" + injects.size()
                 + ", modifyVariable=" + modifyVariables.size()
-                + ", modifyArg=" + modifyArgs.size() + ", shadows=" + shadows.size() + "]";
+                + ", modifyArg=" + modifyArgs.size() + ", redirect=" + redirects.size()
+                + ", shadows=" + shadows.size() + "]";
     }
 
     /** One {@code @Inject} request plus the runtime handler id assigned at registration. */
@@ -463,6 +492,82 @@ public final class MixinInfo {
     }
 
     /** One {@code @Shadow} declaration found on the mixin class. */
+    /**
+     * 第 64 轮：{@code @Redirect} 请求。在匹配的 INVOKE 调用点前把 receiver+实参传给 handler，
+     * 用 handler 的返回值（void 调用则无）替代原调用，原调用指令被移除、方法体不执行。
+     */
+    public static final class RedirectSpec {
+
+        private final String handlerName;
+        private final String handlerDesc;
+        private final String methodName;
+        private final String methodDesc;
+        private final String atTarget;
+        private final int ordinal;
+        private final int require;
+        private final int expect;
+        private int handlerId = -1;
+
+        RedirectSpec(String handlerName, String handlerDesc, String methodName, String methodDesc,
+                     String atTarget, int ordinal, int require, int expect) {
+            this.handlerName = handlerName;
+            this.handlerDesc = handlerDesc;
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.atTarget = atTarget;
+            this.ordinal = ordinal;
+            this.require = require;
+            this.expect = expect;
+        }
+
+        public String handlerName() {
+            return handlerName;
+        }
+
+        public String handlerDesc() {
+            return handlerDesc;
+        }
+
+        public String methodName() {
+            return methodName;
+        }
+
+        public String methodDesc() {
+            return methodDesc;
+        }
+
+        public String atTarget() {
+            return atTarget;
+        }
+
+        public int ordinal() {
+            return ordinal;
+        }
+
+        public int require() {
+            return require;
+        }
+
+        public int expect() {
+            return expect;
+        }
+
+        public int handlerId() {
+            return handlerId;
+        }
+
+        void assignHandlerId(int id) {
+            this.handlerId = id;
+        }
+
+        @Override
+        public String toString() {
+            return "@Redirect(handler=" + handlerName + handlerDesc + ", method=" + methodName
+                    + methodDesc + ", at=INVOKE, target=" + atTarget + ", ordinal=" + ordinal
+                    + ", require=" + require + (expect >= 0 ? ", expect=" + expect : "") + ")";
+        }
+    }
+
     /** 第 63 轮：{@code @ModifyArg} 请求（替换 INVOKE 调用实参 index 处的值）。 */
     public static final class ModifyArgSpec {
 

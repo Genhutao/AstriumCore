@@ -26,6 +26,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyArgSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
+import com.mcchajian.rt.mixin.MixinInfo.RedirectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
 
 /**
@@ -77,6 +78,7 @@ public final class MixinTransformer {
     private static final String INVOKE_DESC = "(I" + CI_DESC + ")V";
     private static final String INVOKE_ARGS_DESC = "(I[Ljava/lang/Object;)V";
     private static final String INVOKE_MODIFY_ARG_DESC = "(I[Ljava/lang/Object;)Ljava/lang/Object;";
+    private static final String INVOKE_REDIRECT_DESC = "(I[Ljava/lang/Object;)Ljava/lang/Object;";
     private static final String CIR_CLASS = "com/mcchajian/rt/mixin/CallbackInfoReturnable";
     private static final String CIR_DESC = "L" + CIR_CLASS + ";";
     private static final String SPONGE_CIR_DESC_LOCAL =
@@ -198,6 +200,16 @@ public final class MixinTransformer {
                         throw e;
                     }
                     recordTolerantSkip(application, classNode, "modifyArg skipped", e);
+                }
+            }
+            for (RedirectSpec spec : application.info().redirects()) {
+                try {
+                    applyRedirect(application, spec, classNode);
+                } catch (MixinException e) {
+                    if (!application.info().tolerant()) {
+                        throw e;
+                    }
+                    recordTolerantSkip(application, classNode, "redirect skipped", e);
                 }
             }
         }
@@ -1167,6 +1179,213 @@ public final class MixinTransformer {
         }
         if (spec.expect() >= 0 && applied != spec.expect()) {
             throw new MixinException("@ModifyArg expect mismatch: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied
+                    + " injection point(s) at INVOKE in " + classNode.name
+                    + ", expect=" + spec.expect());
+        }
+    }
+
+    /**
+     * 第 64 轮：{@code @Redirect(method=..., at=@At(value="INVOKE", target=...))}。
+     *
+     * <p>在匹配的调用指令前把 receiver（实例调用）+ 实参溢出到局部变量，以 handler 形参顺序
+     * （receiver + 实参，基本类型装箱）构造 {@code Object[]} 调
+     * {@link MixinDispatch#invokeRedirect(int, Object[])}，把返回值按原调用返回类型
+     * unbox/CHECKCAST 压栈（void 调用则 POP）；**原调用指令被移除**（被重定向方法的方法体不
+     * 执行）。handler 形参必须精确匹配「receiver（非静态调用）+ 被调用实参」（或 Object
+     * 装箱/基类），返回类型匹配被调用返回类型（或 Object）；void 调用要求 void 或 Object
+     * handler。ordinal/require/expect 语义与其它注入点一致；同一调用点被两个 @Redirect 命中、
+     * {@code <init>} 目标方法/调用点、抽象/native 目标按 tolerant skip 明确跳过。</p>
+     */
+    private static void applyRedirect(MixinApplication application, final RedirectSpec spec,
+                                      ClassNode classNode) {
+        List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
+        if (matches.isEmpty()) {
+            requireFailedRedirect(application, spec, 0, classNode);
+            return;
+        }
+        final TargetRef ref = parseAtTarget(spec.atTarget());
+        if (ref == null) {
+            throw new MixinException("@Redirect @At(\"INVOKE\") target is malformed: '"
+                    + spec.atTarget() + "' from " + application.mixinFqn());
+        }
+        int applied = 0;
+        Map<AbstractInsnNode, InsnList> staged = new LinkedHashMap<AbstractInsnNode, InsnList>();
+        for (MethodNode method : matches) {
+            checkInjectableRedirect(application, spec, method);
+            List<AbstractInsnNode> points = findInvokePoints(method, ref);
+            if (points.isEmpty()) {
+                continue;
+            }
+            if (spec.ordinal() >= 0) {
+                if (spec.ordinal() >= points.size()) {
+                    continue;
+                }
+                points = java.util.Collections.singletonList(points.get(spec.ordinal()));
+            }
+            for (AbstractInsnNode point : points) {
+                if (staged.containsKey(point)) {
+                    throw new MixinException("@Redirect conflict: invocation "
+                            + ((MethodInsnNode) point).owner + "."
+                            + ((MethodInsnNode) point).name
+                            + ((MethodInsnNode) point).desc
+                            + " is already redirected by another @Redirect in "
+                            + application.mixinFqn());
+                }
+                staged.put(point, buildRedirectHook(method, spec, (MethodInsnNode) point));
+                applied++;
+            }
+        }
+        if (applied == 0) {
+            requireFailedRedirect(application, spec, 0, classNode);
+            return;
+        }
+        checkRequireRedirect(application, spec, applied, classNode);
+        for (Map.Entry<AbstractInsnNode, InsnList> entry : staged.entrySet()) {
+            MethodNode owner = methodOf(classNode, entry.getKey());
+            if (owner == null) {
+                continue;
+            }
+            owner.instructions.insertBefore(entry.getKey(), entry.getValue());
+            owner.instructions.remove(entry.getKey());
+        }
+    }
+
+    private static InsnList buildRedirectHook(final MethodNode method, final RedirectSpec spec,
+                                              final MethodInsnNode call) {
+        final Type[] callArgs = Type.getArgumentTypes(call.desc);
+        final Type callRet = Type.getReturnType(call.desc);
+        final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
+        final Type handlerRet = Type.getReturnType(spec.handlerDesc());
+        final boolean staticCall = call.getOpcode() == Opcodes.INVOKESTATIC;
+        final int offset = staticCall ? 0 : 1;
+        final String where = "@Redirect " + spec + " in " + method.name + method.desc
+                + " (invocation " + call.owner + "." + call.name + call.desc + ")";
+        if (handlerArgs.length != callArgs.length + offset) {
+            throw new UnsupportedMixinFeatureException("@Redirect handler signature", where,
+                    "handler " + spec.handlerDesc() + " must match receiver+arguments of the "
+                            + "invocation (" + (callArgs.length + offset) + " parameter(s)); got "
+                            + handlerArgs.length);
+        }
+        if (!staticCall) {
+            final String p = handlerArgs[0].getDescriptor();
+            if (!p.equals("L" + call.owner + ";") && !p.equals("Ljava/lang/Object;")) {
+                throw new UnsupportedMixinFeatureException("@Redirect handler signature", where,
+                        "handler receiver parameter " + p + " does not match invocation owner "
+                                + call.owner + " (only exact owner or Object accepted)");
+            }
+        }
+        for (int i = 0; i < callArgs.length; i++) {
+            final String p = handlerArgs[offset + i].getDescriptor();
+            if (!p.equals(callArgs[i].getDescriptor()) && !p.equals("Ljava/lang/Object;")) {
+                throw new UnsupportedMixinFeatureException("@Redirect handler signature", where,
+                        "handler parameter " + (offset + i) + " (" + p
+                                + ") does not match invocation argument " + i + " ("
+                                + callArgs[i].getDescriptor() + "; only exact type or Object "
+                                + "accepted)");
+            }
+        }
+        final boolean voidCall = callRet.getSort() == Type.VOID;
+        final boolean handlerVoid = handlerRet.getSort() == Type.VOID;
+        final boolean objectRet = "Ljava/lang/Object;".equals(handlerRet.getDescriptor());
+        if (voidCall) {
+            if (!handlerVoid && !objectRet) {
+                throw new UnsupportedMixinFeatureException("@Redirect handler signature", where,
+                        "void invocation requires a void handler (or Object); got "
+                                + handlerRet.getDescriptor());
+            }
+        } else if (!handlerRet.getDescriptor().equals(callRet.getDescriptor()) && !objectRet) {
+            throw new UnsupportedMixinFeatureException("@Redirect handler signature", where,
+                    "handler return type " + handlerRet.getDescriptor()
+                            + " does not match invocation return type "
+                            + callRet.getDescriptor() + " (only exact type or Object accepted)");
+        }
+
+        final InsnList code = new InsnList();
+        final int n = callArgs.length;
+        final int recvLocal;
+        if (!staticCall) {
+            recvLocal = method.maxLocals;
+            method.maxLocals += 1;
+        } else {
+            recvLocal = -1;
+        }
+        final int[] argLocals = new int[n];
+        for (int i = 0; i < n; i++) {
+            argLocals[i] = method.maxLocals;
+            method.maxLocals += callArgs[i].getSize();
+        }
+        // 栈顶：[receiver?, arg0..argN-1] → 逆序溢出到局部变量。
+        for (int i = n - 1; i >= 0; i--) {
+            code.add(new VarInsnNode(storeOpcode(callArgs[i]), argLocals[i]));
+        }
+        if (!staticCall) {
+            code.add(new VarInsnNode(Opcodes.ASTORE, recvLocal));
+        }
+        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
+        code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
+        code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        for (int j = 0; j < handlerArgs.length; j++) {
+            code.add(new InsnNode(Opcodes.DUP));
+            code.add(new LdcInsnNode(Integer.valueOf(j)));
+            if (!staticCall && j == 0) {
+                code.add(new VarInsnNode(Opcodes.ALOAD, recvLocal));
+            } else {
+                final int i = j - offset;
+                code.add(new VarInsnNode(loadOpcode(callArgs[i]), argLocals[i]));
+                if (isPrimitive(callArgs[i])) {
+                    box(code, callArgs[i]);
+                }
+            }
+            code.add(new InsnNode(Opcodes.AASTORE));
+        }
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeRedirect",
+                INVOKE_REDIRECT_DESC, false));
+        if (voidCall) {
+            code.add(new InsnNode(Opcodes.POP));
+        } else if (isPrimitive(callRet)) {
+            unbox(code, callRet);
+        } else {
+            code.add(new TypeInsnNode(Opcodes.CHECKCAST, callRet.getInternalName()));
+        }
+        return code;
+    }
+
+    private static void checkInjectableRedirect(final MixinApplication application,
+                                                final RedirectSpec spec, final MethodNode method) {
+        if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+            throw new MixinException("@Redirect at " + location(application, method)
+                    + ": target method is abstract/native, nothing to inject into");
+        }
+        if ("<init>".equals(method.name)) {
+            throw new UnsupportedMixinFeatureException("@Redirect into constructor",
+                    location(application, method),
+                    "constructor injection is not implemented in v1 (uninitialized-this bytecode)");
+        }
+    }
+
+    private static void requireFailedRedirect(final MixinApplication application,
+                                              final RedirectSpec spec, final int applied,
+                                              final ClassNode classNode) {
+        if (spec.require() > applied) {
+            throw new MixinException("@Redirect injection point not found: " + spec
+                    + " from " + application.mixinFqn() + " matched " + applied
+                    + " point(s) at INVOKE in " + classNode.name
+                    + ", require=" + spec.require() + " (set require=0 to allow absence)");
+        }
+    }
+
+    private static void checkRequireRedirect(final MixinApplication application,
+                                             final RedirectSpec spec, final int applied,
+                                             final ClassNode classNode) {
+        if (applied < spec.require()) {
+            throw new MixinException("@Redirect not applied: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied
+                    + " injection point(s) at INVOKE in " + classNode.name
+                    + ", require=" + spec.require());
+        }
+        if (spec.expect() >= 0 && applied != spec.expect()) {
+            throw new MixinException("@Redirect expect mismatch: " + spec + " from "
                     + application.mixinFqn() + " matched " + applied
                     + " injection point(s) at INVOKE in " + classNode.name
                     + ", expect=" + spec.expect());

@@ -66,6 +66,7 @@ public final class MixinScanner {
     static final String SPONGE_SHADOW = SPONGE_PKG + "Shadow;";
     static final String SPONGE_MODIFY_VARIABLE = SPONGE_SUB + "ModifyVariable;";
     static final String SPONGE_MODIFY_ARG = SPONGE_SUB + "ModifyArg;";
+    static final String SPONGE_REDIRECT = SPONGE_SUB + "Redirect;";
     static final String SPONGE_ACCESSOR = SPONGE_PKG + "gen/Accessor;";
     static final String SPONGE_INVOKER = SPONGE_PKG + "gen/Invoker;";
     static final String SPONGE_CALLBACK_INFO =
@@ -125,6 +126,7 @@ public final class MixinScanner {
         private final List<InjectSpec> injects = new ArrayList<InjectSpec>();
         private final List<ModifyVariableSpec> modifyVariables = new ArrayList<ModifyVariableSpec>();
         private final List<MixinInfo.ModifyArgSpec> modifyArgs = new ArrayList<MixinInfo.ModifyArgSpec>();
+        private final List<MixinInfo.RedirectSpec> redirects = new ArrayList<MixinInfo.RedirectSpec>();
         private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
         private final List<MixinInfo.AccessorSpec> accessors = new ArrayList<MixinInfo.AccessorSpec>();
         private final List<MixinInfo.OverwriteSpec> overwrites =
@@ -257,6 +259,7 @@ public final class MixinScanner {
                 private Collector inject;
                 private Collector modifyVariable;
                 private Collector modifyArg;
+                private Collector redirect;
                 private Collector shadow;
                 private Collector accessor;
                 private Collector invoker;
@@ -299,9 +302,10 @@ public final class MixinScanner {
                         invoker = new Collector();
                         return invoker;
                     }
-                    if (DESC_REDIRECT.equals(annotationDesc)) {
-                        throw new UnsupportedMixinFeatureException("@Redirect", location,
-                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    if (DESC_REDIRECT.equals(annotationDesc)
+                            || SPONGE_REDIRECT.equals(annotationDesc)) {
+                        redirect = new Collector();
+                        return redirect;
                     }
                     if (DESC_OVERWRITE.equals(annotationDesc)
                             || (SPONGE_PKG + "Overwrite;").equals(annotationDesc)) {
@@ -344,7 +348,7 @@ public final class MixinScanner {
                     }
                     if (uniqueMethod && shadow == null && inject == null
                             && modifyVariable == null && modifyArg == null
-                            && accessor == null && invoker == null) {
+                            && redirect == null && accessor == null && invoker == null) {
                         // @Unique method: helper merged into the target (referenced by @Overwrite
                         // or @Inject bodies). Constructors and static initialisers are never
                         // mergeable — a mixin <init> body cannot replace a target constructor.
@@ -354,7 +358,8 @@ public final class MixinScanner {
                     }
                     if (overwrite) {
                         // The mixin body replaces the target body verbatim; no handler injection.
-                        if (inject != null || modifyVariable != null || modifyArg != null) {
+                        if (inject != null || modifyVariable != null || modifyArg != null
+                                || redirect != null) {
                             throw new UnsupportedMixinFeatureException("@Overwrite", location,
                                     "a method cannot be both @Overwrite and an injector");
                         }
@@ -371,9 +376,13 @@ public final class MixinScanner {
                         modifyArgs.add(buildModifyArg(name, descriptor,
                                 modifyArg.values(), location));
                     }
+                    if (redirect != null) {
+                        redirects.add(buildRedirect(name, descriptor,
+                                redirect.values(), location));
+                    }
                     if (mutable && (accessor == null || invoker != null || shadow != null
                             || inject != null || modifyVariable != null || modifyArg != null
-                            || (access & Opcodes.ACC_STATIC) == 0
+                            || redirect != null || (access & Opcodes.ACC_STATIC) == 0
                             || Type.getArgumentTypes(descriptor).length != 1
                             || Type.getReturnType(descriptor).getSort() != Type.VOID)) {
                         throw new UnsupportedMixinFeatureException("@Mutable", location,
@@ -416,7 +425,7 @@ public final class MixinScanner {
             }
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
                     accessors, overwrites, uniqueFields, uniqueMethods, classInterfaces,
-                    classInterface, spongeMixin, modifyArgs);
+                    classInterface, spongeMixin, modifyArgs, redirects);
         }
 
         // -------------------------------------------------------------- builders
@@ -625,6 +634,51 @@ public final class MixinScanner {
                         "@At(\"INVOKE\") requires target() in v1");
             }
             return new AtSpec(upper, hasTarget ? target : null, ordinal);
+        }
+
+        /**
+         * 第 64 轮：{@code @Redirect(method=..., at=@At(value="INVOKE", target=...))}。
+         * 只支持 INVOKE 调用点；handler 形参/返回类型在变换期按被调用方法校验
+         * （receiver + 实参，返回调用返回类型；void 调用对应 void handler）。
+         */
+        private MixinInfo.RedirectSpec buildRedirect(String handlerName, String handlerDesc,
+                                                     Map<String, Object> values, String location) {
+            String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
+                    "@Redirect", location);
+            String methodName = methodRef[0];
+            String methodDesc = methodRef[1];
+            if (refmap != null) {
+                String[] remapped = Refmap.remapMethod(refmap, methodName, methodDesc);
+                if (remapped != null) {
+                    methodName = remapped[0];
+                    methodDesc = remapped[1];
+                }
+            }
+            AtSpec atSpec = singleAt(values.get("at"), false, "@Redirect.at", location);
+            if (atSpec.target != null && refmap != null) {
+                String remappedTarget = Refmap.remapAtTarget(refmap, atSpec.target);
+                if (remappedTarget != null) {
+                    atSpec = new AtSpec(atSpec.selector, remappedTarget, atSpec.ordinal);
+                }
+            }
+            if (!"INVOKE".equals(atSpec.selector)) {
+                throw new UnsupportedMixinFeatureException("@Redirect.at", location,
+                        "only @At(\"INVOKE\") is implemented for @Redirect in v1 (got "
+                                + atSpec.selector + ")");
+            }
+            if (atSpec.target == null || atSpec.target.isEmpty()) {
+                throw new UnsupportedMixinFeatureException("@Redirect.at", location,
+                        "@At(\"INVOKE\") requires target() for @Redirect in v1");
+            }
+            final int require = intValue(values.get("require"), -1);
+            final int expect = intValue(values.get("expect"), -1);
+            final int resolvedRequire = require >= 0 ? require : defaultRequire;
+            if (expect >= 0 && resolvedRequire > expect) {
+                throw new MixinException("@Redirect at " + location
+                        + ": require(" + resolvedRequire + ") > expect(" + expect + ")");
+            }
+            return new MixinInfo.RedirectSpec(handlerName, handlerDesc, methodName, methodDesc,
+                    atSpec.target, atSpec.ordinal, resolvedRequire, expect);
         }
 
         /**

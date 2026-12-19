@@ -126,7 +126,7 @@ public final class MixinRegistry implements Closeable {
         final int id;
         final String name;
         final String desc;
-        /** 0 = @Inject, 1 = @ModifyVariable, 2 = @ModifyArg（第 63 轮）。 */
+        /** 0 = @Inject, 1 = @ModifyVariable, 2 = @ModifyArg, 3 = @Redirect。 */
         final int kind;
 
         PendingSpec(final int id, final String name, final String desc, final int kind) {
@@ -427,6 +427,11 @@ public final class MixinRegistry implements Closeable {
             needsInstance |= !Modifier.isStatic(method.getModifiers());
             handlers.add(new ResolvedHandler(spec, method));
         }
+        for (MixinInfo.RedirectSpec spec : info.redirects()) {
+            Method method = resolveHandler(mixinClass, mixinFqn, spec.handlerName(), spec.handlerDesc());
+            needsInstance |= !Modifier.isStatic(method.getModifiers());
+            handlers.add(new ResolvedHandler(spec, method));
+        }
         // 校验实例化（延迟路径也在此验证；真实 handler 实例在 finishHandlers 的 shadow 类上重建）。
         // 第 61 轮：abstract/interface 混入类生成具体 holder 子类；含 this/target/@Shadow 状态访问的
         // 实例 handler 在注册期即 tolerant 跳过（绝不半应用/运行期炸）。
@@ -537,8 +542,15 @@ public final class MixinRegistry implements Closeable {
                                     + pending.mixinFqn);
                         }
                         rh = new ResolvedHandler(spec, method);
-                    } else {
+                    } else if (ps.kind == 2) {
                         MixinInfo.ModifyArgSpec spec = findModifyArg(pending.info, ps.id);
+                        if (spec == null) {
+                            throw new MixinException("handler id " + ps.id + " missing in "
+                                    + pending.mixinFqn);
+                        }
+                        rh = new ResolvedHandler(spec, method);
+                    } else {
+                        MixinInfo.RedirectSpec spec = findRedirect(pending.info, ps.id);
                         if (spec == null) {
                             throw new MixinException("handler id " + ps.id + " missing in "
                                     + pending.mixinFqn);
@@ -601,13 +613,24 @@ public final class MixinRegistry implements Closeable {
         return null;
     }
 
+    private static MixinInfo.RedirectSpec findRedirect(final MixinInfo info, final int id) {
+        for (MixinInfo.RedirectSpec spec : info.redirects()) {
+            if (spec.handlerId() == id) {
+                return spec;
+            }
+        }
+        return null;
+    }
+
     private static void assignHandlerId(final ResolvedHandler handler, final int id) {
         if (handler.inject != null) {
             handler.inject.assignHandlerId(id);
         } else if (handler.modifyVariable != null) {
             handler.modifyVariable.assignHandlerId(id);
-        } else {
+        } else if (handler.modifyArg != null) {
             handler.modifyArg.assignHandlerId(id);
+        } else {
+            handler.redirect.assignHandlerId(id);
         }
     }
 
@@ -618,14 +641,20 @@ public final class MixinRegistry implements Closeable {
         if (handler.modifyVariable != null) {
             return handler.modifyVariable.handlerId();
         }
-        return handler.modifyArg.handlerId();
+        if (handler.modifyArg != null) {
+            return handler.modifyArg.handlerId();
+        }
+        return handler.redirect.handlerId();
     }
 
     private static int handlerKind(final ResolvedHandler handler) {
         if (handler.inject != null) {
             return 0;
         }
-        return handler.modifyVariable != null ? 1 : 2;
+        if (handler.modifyVariable != null) {
+            return 1;
+        }
+        return handler.modifyArg != null ? 2 : 3;
     }
 
     /** Applications bound to a target class internal name (empty list when none). */
@@ -1071,6 +1100,7 @@ public final class MixinRegistry implements Closeable {
         final InjectSpec inject;
         final ModifyVariableSpec modifyVariable;
         final MixinInfo.ModifyArgSpec modifyArg;
+        final MixinInfo.RedirectSpec redirect;
         final Method method;
         final String desc;
 
@@ -1078,6 +1108,7 @@ public final class MixinRegistry implements Closeable {
             this.inject = inject;
             this.modifyVariable = null;
             this.modifyArg = null;
+            this.redirect = null;
             this.method = method;
             this.desc = inject.handlerDesc();
         }
@@ -1086,6 +1117,7 @@ public final class MixinRegistry implements Closeable {
             this.inject = null;
             this.modifyVariable = modifyVariable;
             this.modifyArg = null;
+            this.redirect = null;
             this.method = method;
             this.desc = modifyVariable.handlerDesc();
         }
@@ -1094,8 +1126,18 @@ public final class MixinRegistry implements Closeable {
             this.inject = null;
             this.modifyVariable = null;
             this.modifyArg = modifyArg;
+            this.redirect = null;
             this.method = method;
             this.desc = modifyArg.handlerDesc();
+        }
+
+        ResolvedHandler(MixinInfo.RedirectSpec redirect, Method method) {
+            this.inject = null;
+            this.modifyVariable = null;
+            this.modifyArg = null;
+            this.redirect = redirect;
+            this.method = method;
+            this.desc = redirect.handlerDesc();
         }
     }
 }
