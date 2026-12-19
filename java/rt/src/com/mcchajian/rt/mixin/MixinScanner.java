@@ -493,17 +493,13 @@ public final class MixinScanner {
             if ("INVOKE".equals(at) && (atSpec.target == null || atSpec.target.isEmpty())) {
                 throw new MixinException("@Inject @At(\"INVOKE\") requires target() at " + location);
             }
-            if ("TAIL".equals(at)
-                    && ("<clinit>".equals(methodName) || "<init>".equals(methodName))) {
-                // 第 53 轮边界：<clinit>/<init> 的 TAIL 需要把 handler 合并进目标类再派发
-                // （shadow 类的静态字段在 ShadowMemory/目标类 <clinit> 里；独立 mixin 类的
-                // @Shadow 静态字段副本为 null，直接派发会在运行时 NPE，如 Fabric
-                // GiveGiftToHeroMixin.makeMutable）。v1 明确拒绝并在扫描期整条跳过，保持
-                // 与原行为一致（绝不半应用）。
+            if ("TAIL".equals(at) && "<init>".equals(methodName)) {
+                // 第 73 轮：<clinit> 的 TAIL 已支持（配合 ShadowAwareMixinLoader 把 handler
+                // 对 @Shadow 静态字段的访问重定向到目标类；静态字段在 target <clinit> 执行
+                // 时已初始化并可读写）。<init> 仍拒绝：未初始化 this 字节码未实现。
                 throw new UnsupportedMixinFeatureException("@At(\"TAIL\") on " + methodName,
-                        location, "TAIL injection into <clinit>/<init> is not implemented in v1 "
-                                + "(needs target-merged handler dispatch; separate mixin-class "
-                                + "dispatch would read uninitialised @Shadow statics)");
+                        location, "TAIL injection into constructors (<init>) is not implemented "
+                                + "in v1 (uninitialized-this bytecode)");
             }
             boolean cancellable = boolValue(values.get("cancellable"), false);
             int require = intValue(values.get("require"), -1);

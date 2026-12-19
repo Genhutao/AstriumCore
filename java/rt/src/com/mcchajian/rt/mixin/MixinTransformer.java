@@ -2055,8 +2055,9 @@ public final class MixinTransformer {
         int applied = 0;
         Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
         for (MethodNode method : matches) {
-            // Scanner already rejects explicit <clinit>/<init> TAIL; guard wildcard matches too.
-            if ("<clinit>".equals(method.name) || "<init>".equals(method.name)) {
+            // 第 73 轮：<clinit> TAIL 允许（静态 handler + @Shadow 静态字段已由共享 loader
+            // 重定向到目标类）；构造器仍跳过（未初始化 this）。
+            if ("<init>".equals(method.name)) {
                 continue;
             }
             checkInjectable(application, spec, method, "TAIL");

@@ -147,15 +147,23 @@ public final class MixinRegistry implements Closeable {
         private final ShadowClassLoader shadow;
         private final java.util.Set<String> mixinNames;
         private final ClassLoader modLoader;
+        /** 第 73 轮：mixin internal name -> 唯一目标类 internal name（仅静态 @Shadow 字段重定向）。 */
+        private final java.util.Map<String, String> staticShadowTargets;
+        /** 第 73 轮：mixin internal name -> 声明的静态 @Shadow 字段名集合。 */
+        private final java.util.Map<String, java.util.Set<String>> staticShadowFields;
 
         ShadowAwareMixinLoader(final URL[] urls, final ClassLoader parent,
                                final ShadowClassLoader shadow,
                                final java.util.Set<String> mixinNames,
-                               final ClassLoader modLoader) {
+                               final ClassLoader modLoader,
+                               final java.util.Map<String, String> staticShadowTargets,
+                               final java.util.Map<String, java.util.Set<String>> staticShadowFields) {
             super(urls, parent);
             this.shadow = shadow;
             this.mixinNames = mixinNames;
             this.modLoader = modLoader;
+            this.staticShadowTargets = staticShadowTargets;
+            this.staticShadowFields = staticShadowFields;
         }
 
         /** 本 loader 负责定义全部 mixin 类（及其内部类），保证混入类继承链在同一 loader。 */
@@ -201,6 +209,25 @@ public final class MixinRegistry implements Closeable {
 
         @Override
         protected Class<?> findClass(final String name) throws ClassNotFoundException {
+            // 第 73 轮：mixin 自身的静态 @Shadow 字段在真实 Mixin 中会合并进目标类；v1 不合并，
+            // 而是把 mixin 字节码里 GETSTATIC/PUTSTATIC <mixin>.<shadowStatic> 重定向为
+            // GETSTATIC/PUTSTATIC <target>.<shadowStatic>，使 <clinit> TAIL handler（以及其它
+            // 静态 handler）读到/写入真正的目标静态字段，而非 mixin 类上未初始化的副本。
+            final String internal = name.replace('.', '/');
+            final String target = staticShadowTargets.get(internal);
+            if (target != null) {
+                final URL res = findResource(internal + ".class");
+                if (res != null) {
+                    try (java.io.InputStream in = res.openStream()) {
+                        final byte[] raw = in.readAllBytes();
+                        final byte[] rewritten = rewriteStaticShadowFieldRefs(raw, internal, target,
+                                staticShadowFields.get(internal));
+                        return defineClass(name, rewritten, 0, rewritten.length);
+                    } catch (IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+            }
             try {
                 return super.findClass(name);
             } catch (ClassNotFoundException e) {
@@ -539,8 +566,27 @@ public final class MixinRegistry implements Closeable {
             mixinNames.add(pending.mixinFqn);
         }
         final URL[] unionUrls = allUrls.toArray(new URL[0]);
+        final java.util.Map<String, String> staticShadowTargets = new LinkedHashMap<String, String>();
+        final java.util.Map<String, java.util.Set<String>> staticShadowFields = new LinkedHashMap<String, java.util.Set<String>>();
+        for (PendingHandlers pending : pendingHandlers) {
+            final MixinInfo info = pending.info;
+            if (info.targets().size() != 1) {
+                continue;
+            }
+            final java.util.Set<String> fields = new LinkedHashSet<String>();
+            for (MixinInfo.ShadowMember shadow : info.shadows()) {
+                if (shadow.isField() && (shadow.access() & Opcodes.ACC_STATIC) != 0) {
+                    fields.add(shadow.name());
+                }
+            }
+            if (!fields.isEmpty()) {
+                final String mixinInternal = pending.mixinFqn.replace('.', '/');
+                staticShadowTargets.put(mixinInternal, info.targets().get(0));
+                staticShadowFields.put(mixinInternal, fields);
+            }
+        }
         final URLClassLoader sharedLoader = new ShadowAwareMixinLoader(unionUrls, SPONGE_API,
-                shadowLoader, mixinNames, modClassLoader);
+                shadowLoader, mixinNames, modClassLoader, staticShadowTargets, staticShadowFields);
         classLoaders.add(sharedLoader);
         MixinException firstFailure = null;
         for (PendingHandlers pending : pendingHandlers) {
@@ -944,6 +990,45 @@ public final class MixinRegistry implements Closeable {
      * （若 handler 真的调用它们会在运行期明确报错，而不是 vincula 失败）。不满足安全检查的
      * 混入类按既有 tolerant skip 语义整条跳过。</p>
      */
+    /**
+     * 第 73 轮：把 mixin 类字节码里对自身静态 {@code @Shadow} 字段的 GETSTATIC/PUTSTATIC
+     * 重定向到目标类。仅改 FieldInsnNode.owner（栈类型不变），保留原有 StackMapTable。
+     */
+    private static byte[] rewriteStaticShadowFieldRefs(final byte[] bytes,
+                                                       final String mixinInternal,
+                                                       final String targetInternal,
+                                                       final java.util.Set<String> staticShadowFields) {
+        if (staticShadowFields == null || staticShadowFields.isEmpty()) {
+            return bytes;
+        }
+        final ClassNode node = new ClassNode();
+        new ClassReader(bytes).accept(node, 0);
+        int changed = 0;
+        for (MethodNode method : node.methods) {
+            for (AbstractInsnNode insn : method.instructions) {
+                if (!(insn instanceof FieldInsnNode)) {
+                    continue;
+                }
+                final FieldInsnNode field = (FieldInsnNode) insn;
+                if (!field.owner.equals(mixinInternal)) {
+                    continue;
+                }
+                final int op = field.getOpcode();
+                if ((op == Opcodes.GETSTATIC || op == Opcodes.PUTSTATIC)
+                        && staticShadowFields.contains(field.name)) {
+                    field.owner = targetInternal;
+                    changed++;
+                }
+            }
+        }
+        if (changed == 0) {
+            return bytes;
+        }
+        final ClassWriter writer = new ClassWriter(0);
+        node.accept(writer);
+        return writer.toByteArray();
+    }
+
     private static boolean hasNoArgConstructor(Class<?> mixinClass) {
         try {
             mixinClass.getDeclaredConstructor();

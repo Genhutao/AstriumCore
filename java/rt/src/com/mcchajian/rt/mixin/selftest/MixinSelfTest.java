@@ -208,6 +208,9 @@ public final class MixinSelfTest {
 
         Class<?> levelClass = preloaded.get("net.minecraft.world.level.Level");
         Object level = levelClass.getDeclaredConstructor().newInstance();
+        check("TAIL <clinit> handler fired during target class initialization",
+                "fired".equals(System.getProperty("mcchajian.selftest.clinit.tail")));
+        System.clearProperty("mcchajian.selftest.clinit.tail");
 
         // ---- HEAD (non-cancellable)
         String tickOut = capture(() -> levelClass.getMethod("tick").invoke(level));
@@ -953,6 +956,10 @@ public final class MixinSelfTest {
             package net.minecraft.world.level;
 
             public class Level {
+                static {
+                    System.out.println("[shadow] Level.<clinit> body");
+                }
+
                 private int score = 7;
 
                 public void tick() {
@@ -1296,6 +1303,12 @@ public final class MixinSelfTest {
                 @Inject(method = "wildProbe*", desc = "()V", at = @At("HEAD"))
                 private static void onWildProbe(CallbackInfo ci) {
                     System.out.println("[mixin] wildcard HEAD fires");
+                }
+
+                @Inject(method = "<clinit>", at = @At("TAIL"))
+                private static void onClinitTail(CallbackInfo ci) {
+                    System.setProperty("mcchajian.selftest.clinit.tail", "fired");
+                    System.out.println("[mixin] TAIL <clinit> handler fired");
                 }
 
                 @ModifyReturnValue(method = "mrvProbe", desc = "(I)I", at = @At("RETURN"))
