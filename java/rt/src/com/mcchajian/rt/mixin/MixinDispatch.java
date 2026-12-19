@@ -188,6 +188,46 @@ public final class MixinDispatch {
     }
 
     /**
+     * 第 63 轮：{@code @ModifyArg} handler 派发。{@code args} 为 handler 形参顺序
+     * （被替换实参值 [+ 可选 CallbackInfo]）；返回 handler 计算出的替换值（基本类型已装箱）。
+     * Sponge CallbackInfo 形参就地适配包装（与 {@link #invokeArgs} 相同）。
+     */
+    public static Object invokeModifyArg(int id, Object[] args) {
+        final Handler handler = handler(id);
+        Object[] call = args == null ? NO_ARGS : args;
+        final Class<?>[] paramTypes = handler.method.getParameterTypes();
+        for (int i = 0; i < paramTypes.length && i < call.length; i++) {
+            final Object value = call[i];
+            if (value instanceof CallbackInfo && !paramTypes[i].isInstance(value)) {
+                if (call == args) {
+                    call = args.clone();
+                }
+                try {
+                    final java.lang.reflect.Constructor<?> ctor =
+                            paramTypes[i].getConstructor(CallbackInfo.class);
+                    ctor.setAccessible(true);
+                    call[i] = ctor.newInstance(value);
+                } catch (ReflectiveOperationException e) {
+                    throw new MixinException("cannot adapt CallbackInfo for mixin handler "
+                            + handler.mixinFqn + "#" + handler.handlerName + " (param "
+                            + paramTypes[i].getName() + "): " + e, e);
+                }
+            }
+        }
+        try {
+            return handler.method.invoke(handler.instance, call);
+        } catch (InvocationTargetException e) {
+            throw rethrow(e.getCause());
+        } catch (IllegalAccessException e) {
+            throw new MixinException("cannot invoke mixin handler " + handler.mixinFqn + "#"
+                    + handler.handlerName + ": " + e, e);
+        } catch (IllegalArgumentException e) {
+            throw new MixinException("mixin handler argument mismatch " + handler.mixinFqn + "#"
+                    + handler.handlerName + " " + handler.handlerDesc + ": " + e, e);
+        }
+    }
+
+    /**
      * 第 58 轮：带返回值改写（CallbackInfoReturnable）的 {@code @Inject} handler 派发。
      * {@code args} 与 {@link #invokeArgs} 同形，其中回调对象是自研
      * {@link CallbackInfoReturnable}；若 handler 形参是 Sponge 的

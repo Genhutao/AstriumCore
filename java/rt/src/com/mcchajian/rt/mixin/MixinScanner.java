@@ -65,6 +65,7 @@ public final class MixinScanner {
     static final String SPONGE_AT = SPONGE_SUB + "At;";
     static final String SPONGE_SHADOW = SPONGE_PKG + "Shadow;";
     static final String SPONGE_MODIFY_VARIABLE = SPONGE_SUB + "ModifyVariable;";
+    static final String SPONGE_MODIFY_ARG = SPONGE_SUB + "ModifyArg;";
     static final String SPONGE_ACCESSOR = SPONGE_PKG + "gen/Accessor;";
     static final String SPONGE_INVOKER = SPONGE_PKG + "gen/Invoker;";
     static final String SPONGE_CALLBACK_INFO =
@@ -123,6 +124,7 @@ public final class MixinScanner {
         private final List<String> targets = new ArrayList<String>();
         private final List<InjectSpec> injects = new ArrayList<InjectSpec>();
         private final List<ModifyVariableSpec> modifyVariables = new ArrayList<ModifyVariableSpec>();
+        private final List<MixinInfo.ModifyArgSpec> modifyArgs = new ArrayList<MixinInfo.ModifyArgSpec>();
         private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
         private final List<MixinInfo.AccessorSpec> accessors = new ArrayList<MixinInfo.AccessorSpec>();
         private final List<MixinInfo.OverwriteSpec> overwrites =
@@ -254,6 +256,7 @@ public final class MixinScanner {
             return new MethodVisitor(Opcodes.ASM9) {
                 private Collector inject;
                 private Collector modifyVariable;
+                private Collector modifyArg;
                 private Collector shadow;
                 private Collector accessor;
                 private Collector invoker;
@@ -273,9 +276,10 @@ public final class MixinScanner {
                         modifyVariable = new Collector();
                         return modifyVariable;
                     }
-                    if (DESC_MODIFY_ARG.equals(annotationDesc)) {
-                        throw new UnsupportedMixinFeatureException("@ModifyArg", location,
-                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    if (DESC_MODIFY_ARG.equals(annotationDesc)
+                            || SPONGE_MODIFY_ARG.equals(annotationDesc)) {
+                        modifyArg = new Collector();
+                        return modifyArg;
                     }
                     if (DESC_SHADOW.equals(annotationDesc) || SPONGE_SHADOW.equals(annotationDesc)) {
                         shadow = new Collector();
@@ -339,7 +343,8 @@ public final class MixinScanner {
                         shadows.add(new ShadowMember(false, name, descriptor, access));
                     }
                     if (uniqueMethod && shadow == null && inject == null
-                            && modifyVariable == null && accessor == null && invoker == null) {
+                            && modifyVariable == null && modifyArg == null
+                            && accessor == null && invoker == null) {
                         // @Unique method: helper merged into the target (referenced by @Overwrite
                         // or @Inject bodies). Constructors and static initialisers are never
                         // mergeable — a mixin <init> body cannot replace a target constructor.
@@ -349,7 +354,7 @@ public final class MixinScanner {
                     }
                     if (overwrite) {
                         // The mixin body replaces the target body verbatim; no handler injection.
-                        if (inject != null || modifyVariable != null) {
+                        if (inject != null || modifyVariable != null || modifyArg != null) {
                             throw new UnsupportedMixinFeatureException("@Overwrite", location,
                                     "a method cannot be both @Overwrite and an injector");
                         }
@@ -362,8 +367,13 @@ public final class MixinScanner {
                         modifyVariables.add(buildModifyVariable(name, descriptor,
                                 modifyVariable.values(), location));
                     }
+                    if (modifyArg != null) {
+                        modifyArgs.add(buildModifyArg(name, descriptor,
+                                modifyArg.values(), location));
+                    }
                     if (mutable && (accessor == null || invoker != null || shadow != null
-                            || inject != null || modifyVariable != null || (access & Opcodes.ACC_STATIC) == 0
+                            || inject != null || modifyVariable != null || modifyArg != null
+                            || (access & Opcodes.ACC_STATIC) == 0
                             || Type.getArgumentTypes(descriptor).length != 1
                             || Type.getReturnType(descriptor).getSort() != Type.VOID)) {
                         throw new UnsupportedMixinFeatureException("@Mutable", location,
@@ -406,7 +416,7 @@ public final class MixinScanner {
             }
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
                     accessors, overwrites, uniqueFields, uniqueMethods, classInterfaces,
-                    classInterface, spongeMixin);
+                    classInterface, spongeMixin, modifyArgs);
         }
 
         // -------------------------------------------------------------- builders
@@ -615,6 +625,84 @@ public final class MixinScanner {
                         "@At(\"INVOKE\") requires target() in v1");
             }
             return new AtSpec(upper, hasTarget ? target : null, ordinal);
+        }
+
+        /**
+         * 第 63 轮：{@code @ModifyArg(method=..., at=@At(value="INVOKE", target=...), index=N)}。
+         * 只支持 INVOKE 调用点（target 必填、可选 ordinal）；handler 形态
+         * {@code (arg[, CallbackInfo]) -> arg}（arg 类型在变换期按被调用方法 index 处实参校验）。
+         */
+        private MixinInfo.ModifyArgSpec buildModifyArg(String handlerName, String handlerDesc,
+                                                       Map<String, Object> values, String location) {
+            String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
+                    "@ModifyArg", location);
+            String methodName = methodRef[0];
+            String methodDesc = methodRef[1];
+            if (refmap != null) {
+                String[] remapped = Refmap.remapMethod(refmap, methodName, methodDesc);
+                if (remapped != null) {
+                    methodName = remapped[0];
+                    methodDesc = remapped[1];
+                }
+            }
+            AtSpec atSpec = singleAt(values.get("at"), false, "@ModifyArg.at", location);
+            if (atSpec.target != null && refmap != null) {
+                String remappedTarget = Refmap.remapAtTarget(refmap, atSpec.target);
+                if (remappedTarget != null) {
+                    atSpec = new AtSpec(atSpec.selector, remappedTarget, atSpec.ordinal);
+                }
+            }
+            if (!"INVOKE".equals(atSpec.selector)) {
+                throw new UnsupportedMixinFeatureException("@ModifyArg.at", location,
+                        "only @At(\"INVOKE\") is implemented for @ModifyArg in v1 (got "
+                                + atSpec.selector + ")");
+            }
+            if (atSpec.target == null || atSpec.target.isEmpty()) {
+                throw new UnsupportedMixinFeatureException("@ModifyArg.at", location,
+                        "@At(\"INVOKE\") requires target() for @ModifyArg in v1");
+            }
+            final int index = intValue(values.get("index"), 0);
+            if (index < 0) {
+                throw new MixinException("@ModifyArg.index must be >= 0 at " + location
+                        + " (got " + index + ")");
+            }
+            final int require = intValue(values.get("require"), -1);
+            final int expect = intValue(values.get("expect"), -1);
+            validateModifyArgHandler(handlerDesc, location);
+            final int resolvedRequire = require >= 0 ? require : defaultRequire;
+            if (expect >= 0 && resolvedRequire > expect) {
+                throw new MixinException("@ModifyArg at " + location
+                        + ": require(" + resolvedRequire + ") > expect(" + expect + ")");
+            }
+            return new MixinInfo.ModifyArgSpec(handlerName, handlerDesc, methodName, methodDesc,
+                    atSpec.target, atSpec.ordinal, index, resolvedRequire, expect);
+        }
+
+        private void validateModifyArgHandler(String handlerDesc, String location) {
+            final Type[] args = Type.getArgumentTypes(handlerDesc);
+            int callbacks = 0;
+            int valueArgs = 0;
+            for (Type arg : args) {
+                final String d = arg.getDescriptor();
+                if (CALLBACK_INFO_DESC.equals(d) || SPONGE_CALLBACK_INFO.equals(d)) {
+                    ++callbacks;
+                } else if (SPONGE_CALLBACK_INFO_RETURNABLE.equals(d)
+                        || CALLBACK_INFO_RETURNABLE_DESC.equals(d)) {
+                    throw new UnsupportedMixinFeatureException("@ModifyArg CallbackInfoReturnable",
+                            location, "CallbackInfoReturnable is not supported for @ModifyArg in v1");
+                } else {
+                    ++valueArgs;
+                }
+            }
+            if (callbacks > 1 || valueArgs != 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyArg handler signature", location,
+                        "v1 supports (arg[, CallbackInfo]) -> arg; got " + handlerDesc);
+            }
+            if (Type.getReturnType(handlerDesc).getSort() == Type.VOID) {
+                throw new UnsupportedMixinFeatureException("@ModifyArg handler signature", location,
+                        "handler must return the replacement argument value (got void): "
+                                + handlerDesc);
+            }
         }
 
         /**

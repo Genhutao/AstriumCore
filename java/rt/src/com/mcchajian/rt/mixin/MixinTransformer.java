@@ -24,6 +24,7 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
+import com.mcchajian.rt.mixin.MixinInfo.ModifyArgSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
 
@@ -75,6 +76,7 @@ public final class MixinTransformer {
     private static final String CTOR_DESC = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V";
     private static final String INVOKE_DESC = "(I" + CI_DESC + ")V";
     private static final String INVOKE_ARGS_DESC = "(I[Ljava/lang/Object;)V";
+    private static final String INVOKE_MODIFY_ARG_DESC = "(I[Ljava/lang/Object;)Ljava/lang/Object;";
     private static final String CIR_CLASS = "com/mcchajian/rt/mixin/CallbackInfoReturnable";
     private static final String CIR_DESC = "L" + CIR_CLASS + ";";
     private static final String SPONGE_CIR_DESC_LOCAL =
@@ -186,6 +188,16 @@ public final class MixinTransformer {
                         throw e;
                     }
                     recordTolerantSkip(application, classNode, "inject skipped", e);
+                }
+            }
+            for (ModifyArgSpec spec : application.info().modifyArgs()) {
+                try {
+                    applyModifyArg(application, spec, classNode);
+                } catch (MixinException e) {
+                    if (!application.info().tolerant()) {
+                        throw e;
+                    }
+                    recordTolerantSkip(application, classNode, "modifyArg skipped", e);
                 }
             }
         }
@@ -942,6 +954,222 @@ public final class MixinTransformer {
                 headHooks.put(method, hooks);
             }
             hooks.add(stagedHooks.get(i));
+        }
+    }
+
+    /**
+     * 第 63 轮：{@code @ModifyArg(method=..., at=@At(value="INVOKE", target=...), index=N)}。
+     *
+     * <p>在匹配的 {@code MethodInsnNode} 之前把该调用的 receiver + 实参全部溢出到新建局部变量
+     * （栈顶顺序反转弹出），按 handler 形参构造 {@code [argValue(, CallbackInfo)]} 调
+     * {@link MixinDispatch#invokeModifyArg(int, Object[])}，把返回的替换值 cast/unbox 回
+     * index 处的实参类型写回该局部变量，再按原顺序把 receiver + 实参压回栈 → 原调用按原语义
+     * 执行（只替换 index 处实参）。{@code index} 默认 0；ordinal 同 INVOKE（-1=全部）。
+     * handler 校验：形参必须是被调用实参（值兼容：同类型或 Object 装箱/接收）+ 可选 1 个
+     * CallbackInfo（拒绝 CIR）；返回类型同实参类型或 Object；<init> 调用点/构造函数目标/
+     * 抽象或 native 目标按边界明确跳过（tolerant {@code modifyArg skipped}）。</p>
+     */
+    private static void applyModifyArg(MixinApplication application, final ModifyArgSpec spec,
+                                       ClassNode classNode) {
+        List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
+        if (matches.isEmpty()) {
+            requireFailedModifyArg(application, spec, 0, classNode);
+            return;
+        }
+        final TargetRef ref = parseAtTarget(spec.atTarget());
+        if (ref == null) {
+            throw new MixinException("@ModifyArg @At(\"INVOKE\") target is malformed: '"
+                    + spec.atTarget() + "' from " + application.mixinFqn());
+        }
+        int applied = 0;
+        Map<AbstractInsnNode, InsnList> staged = new LinkedHashMap<AbstractInsnNode, InsnList>();
+        for (MethodNode method : matches) {
+            checkInjectableModifyArg(application, spec, method);
+            List<AbstractInsnNode> points = findInvokePoints(method, ref);
+            if (points.isEmpty()) {
+                continue;
+            }
+            if (spec.ordinal() >= 0) {
+                if (spec.ordinal() >= points.size()) {
+                    continue;
+                }
+                points = java.util.Collections.singletonList(points.get(spec.ordinal()));
+            }
+            for (AbstractInsnNode point : points) {
+                InsnList hooks = staged.get(point);
+                if (hooks == null) {
+                    hooks = new InsnList();
+                    staged.put(point, hooks);
+                }
+                hooks.add(buildModifyArgHook(method, spec, (MethodInsnNode) point));
+                applied++;
+            }
+        }
+        if (applied == 0) {
+            requireFailedModifyArg(application, spec, 0, classNode);
+            return;
+        }
+        checkRequireModifyArg(application, spec, applied, classNode);
+        for (Map.Entry<AbstractInsnNode, InsnList> entry : staged.entrySet()) {
+            MethodNode owner = methodOf(classNode, entry.getKey());
+            if (owner == null) {
+                continue;
+            }
+            owner.instructions.insertBefore(entry.getKey(), entry.getValue());
+        }
+    }
+
+    private static InsnList buildModifyArgHook(final MethodNode method, final ModifyArgSpec spec,
+                                               final MethodInsnNode call) {
+        if ("<init>".equals(call.name)) {
+            throw new UnsupportedMixinFeatureException("@ModifyArg at <init> call",
+                    "@ModifyArg " + spec + " in " + method.name + method.desc,
+                    "constructor invocation targets are not implemented in v1 (uninitialized "
+                            + "object on the operand stack)");
+        }
+        final Type[] callArgs = Type.getArgumentTypes(call.desc);
+        if (spec.index() >= callArgs.length) {
+            throw new MixinException("@ModifyArg index " + spec.index() + " out of range for "
+                    + call.owner + "." + call.name + call.desc + " (" + callArgs.length
+                    + " argument(s))");
+        }
+        final Type argType = callArgs[spec.index()];
+        final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
+        final Type handlerRet = Type.getReturnType(spec.handlerDesc());
+        int cbIndex = -1;
+        int valueIndex = -1;
+        for (int j = 0; j < handlerArgs.length; j++) {
+            final String d = handlerArgs[j].getDescriptor();
+            if (CI_DESC.equals(d) || SPONGE_CI_DESC.equals(d)) {
+                cbIndex = j;
+            } else {
+                valueIndex = j;
+            }
+        }
+        if (valueIndex < 0 || handlerArgs.length > 2) {
+            throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
+                    "@ModifyArg " + spec + " in " + method.name + method.desc,
+                    "expected (arg[, CallbackInfo]) -> arg; got " + spec.handlerDesc());
+        }
+        final Type valueType = handlerArgs[valueIndex];
+        final boolean objectParam = "Ljava/lang/Object;".equals(valueType.getDescriptor());
+        final boolean objectRet = "Ljava/lang/Object;".equals(handlerRet.getDescriptor());
+        if (!valueType.getDescriptor().equals(argType.getDescriptor()) && !objectParam) {
+            throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
+                    "@ModifyArg " + spec + " in " + method.name + method.desc,
+                    "handler value parameter " + valueType.getDescriptor()
+                            + " does not match invoked argument " + argType.getDescriptor()
+                            + " at index " + spec.index() + " of " + call.owner + "."
+                            + call.name + call.desc + " (only exact type or Object accepted)");
+        }
+        if (!handlerRet.getDescriptor().equals(argType.getDescriptor()) && !objectRet) {
+            throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
+                    "@ModifyArg " + spec + " in " + method.name + method.desc,
+                    "handler return type " + handlerRet.getDescriptor()
+                            + " does not match invoked argument " + argType.getDescriptor()
+                            + " at index " + spec.index() + " of " + call.owner + "."
+                            + call.name + call.desc + " (only exact type or Object accepted)");
+        }
+
+        final InsnList code = new InsnList();
+        final boolean staticCall = call.getOpcode() == Opcodes.INVOKESTATIC;
+        final int n = callArgs.length;
+        final int recvLocal;
+        if (!staticCall) {
+            recvLocal = method.maxLocals;
+            method.maxLocals += 1;
+        } else {
+            recvLocal = -1;
+        }
+        final int[] argLocals = new int[n];
+        for (int i = 0; i < n; i++) {
+            argLocals[i] = method.maxLocals;
+            method.maxLocals += callArgs[i].getSize();
+        }
+        // 栈顶：... [receiver,] arg0, ..., argN-1 → 逆序存入局部变量。
+        for (int i = n - 1; i >= 0; i--) {
+            code.add(new VarInsnNode(storeOpcode(callArgs[i]), argLocals[i]));
+        }
+        if (!staticCall) {
+            code.add(new VarInsnNode(Opcodes.ASTORE, recvLocal));
+        }
+        int cbSlot = -1;
+        if (cbIndex >= 0) {
+            cbSlot = method.maxLocals;
+            method.maxLocals += 1;
+            emitCallbackInfo(code, method, cbSlot);
+        }
+        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
+        code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
+        code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        for (int j = 0; j < handlerArgs.length; j++) {
+            code.add(new InsnNode(Opcodes.DUP));
+            code.add(new LdcInsnNode(Integer.valueOf(j)));
+            if (j == cbIndex) {
+                code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
+            } else {
+                code.add(new VarInsnNode(loadOpcode(argType), argLocals[spec.index()]));
+                if (isPrimitive(argType)) {
+                    box(code, argType);
+                }
+            }
+            code.add(new InsnNode(Opcodes.AASTORE));
+        }
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeModifyArg",
+                INVOKE_MODIFY_ARG_DESC, false));
+        if (isPrimitive(argType)) {
+            unbox(code, argType);
+        } else {
+            code.add(new TypeInsnNode(Opcodes.CHECKCAST, argType.getInternalName()));
+        }
+        code.add(new VarInsnNode(storeOpcode(argType), argLocals[spec.index()]));
+        if (!staticCall) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, recvLocal));
+        }
+        for (int i = 0; i < n; i++) {
+            code.add(new VarInsnNode(loadOpcode(callArgs[i]), argLocals[i]));
+        }
+        return code;
+    }
+
+    private static void checkInjectableModifyArg(final MixinApplication application,
+                                                 final ModifyArgSpec spec, final MethodNode method) {
+        if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+            throw new MixinException("@ModifyArg at " + location(application, method)
+                    + ": target method is abstract/native, nothing to inject into");
+        }
+        if ("<init>".equals(method.name)) {
+            throw new UnsupportedMixinFeatureException("@ModifyArg into constructor",
+                    location(application, method),
+                    "constructor injection is not implemented in v1 (uninitialized-this bytecode)");
+        }
+    }
+
+    private static void requireFailedModifyArg(final MixinApplication application,
+                                               final ModifyArgSpec spec, final int applied,
+                                               final ClassNode classNode) {
+        if (spec.require() > applied) {
+            throw new MixinException("@ModifyArg injection point not found: " + spec
+                    + " from " + application.mixinFqn() + " matched " + applied
+                    + " point(s) at INVOKE in " + classNode.name
+                    + ", require=" + spec.require() + " (set require=0 to allow absence)");
+        }
+    }
+
+    private static void checkRequireModifyArg(final MixinApplication application,
+                                              final ModifyArgSpec spec, final int applied,
+                                              final ClassNode classNode) {
+        if (applied < spec.require()) {
+            throw new MixinException("@ModifyArg not applied: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied
+                    + " injection point(s) at INVOKE in " + classNode.name
+                    + ", require=" + spec.require());
+        }
+        if (spec.expect() >= 0 && applied != spec.expect()) {
+            throw new MixinException("@ModifyArg expect mismatch: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied
+                    + " injection point(s) at INVOKE in " + classNode.name
+                    + ", expect=" + spec.expect());
         }
     }
 

@@ -103,7 +103,8 @@ public final class MixinSelfTest {
                 rtClasses + java.io.File.pathSeparator + shadowClasses);
         out.println("[mixin ] synthetic mixin classes compiled by javac against " + rtClasses);
 
-        Path goodJar = makeModJar("testmod.jar", List.of("MixinLevel", "MixinLevelAbstract"));
+        Path goodJar = makeModJar("testmod.jar",
+                List.of("MixinLevel", "MixinLevelAbstract", "MixinModifyArg"));
         String refmapJson = "{\"mappings\":{\"test/mixin/MixinRefmap\":{"
                 + "\"namedProbe\":\"Lnet/minecraft/world/level/Level;remappedProbe()I\","
                 + "\"Lnet/minecraft/world/level/Level;namedHelper()V\":"
@@ -246,6 +247,31 @@ public final class MixinSelfTest {
         check("refmap remapped INVOKE ran before helper",
                 refOut.indexOf("[mixin] REFMAP INVOKE namedHelper") < refOut.indexOf("[shadow] Level.remappedHelper"));
         check("refmap remapped target value unchanged (55)", "55".equals(refHolder[0]));
+
+        // ---- @ModifyArg (round 63): replace an argument of the matched call
+        String[] modArgHolder = new String[1];
+        String modArgOut = capture(() -> {
+            Object value = levelClass.getMethod("modArgProbe", int.class).invoke(level, 3);
+            modArgHolder[0] = String.valueOf(value);
+        });
+        printCaptured(modArgOut);
+        check("ModifyArg handler invoked with original argument",
+                modArgOut.contains("[mixin] ModifyArg add arg1 5 -> 15"));
+        check("ModifyArg replaced call argument before call",
+                modArgOut.contains("[shadow] Level.add a=3 b=15"));
+        check("ModifyArg call result uses replaced arg (18)", "18".equals(modArgHolder[0]));
+        String[] modArgStrHolder = new String[1];
+        String modArgStrOut = capture(() -> {
+            Object value = levelClass.getMethod("modArgStringProbe", String.class).invoke(level, "world");
+            modArgStrHolder[0] = String.valueOf(value);
+        });
+        printCaptured(modArgStrOut);
+        check("ModifyArg reference handler got arg + CallbackInfo",
+                modArgStrOut.contains("[mixin] ModifyArg greet world ci=true"));
+        check("ModifyArg reference call argument replaced",
+                modArgStrOut.contains("[shadow] Level.greet who=world!"));
+        check("ModifyArg leaves the caller local unchanged (world)",
+                "world".equals(modArgStrHolder[0]));
 
         // ---- RETURN (+ cancellable RETURN skips later RETURN hooks)
         String[] scoreHolder = new String[1];
@@ -558,6 +584,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevelAbstract.java", MIXIN_LEVEL_ABSTRACT_SOURCE);
         writeSource(root, "test/mixin/MixinLevelAbstractThis.java", MIXIN_LEVEL_ABSTRACT_THIS_SOURCE);
         writeSource(root, "test/mixin/MixinRefmap.java", MIXIN_REFMAP_SOURCE);
+        writeSource(root, "test/mixin/MixinModifyArg.java", MIXIN_MODIFY_ARG_SOURCE);
         writeSource(root, "test/mixin/MixinAdvancementProgress.java", MIXIN_REAL_SOURCE);
         writeSource(root, "test/mixin/MixinRedirect.java", MIXIN_REDIRECT_SOURCE);
         writeSource(root, "test/mixin/MixinOverwrite.java", MIXIN_OVERWRITE_SOURCE);
@@ -851,6 +878,26 @@ public final class MixinSelfTest {
                     System.out.println("[shadow] Level.remappedHelper");
                 }
 
+                public int modArgProbe(int x) {
+                    int r = add(x, 5);
+                    System.out.println("[shadow] Level.modArgProbe result=" + r);
+                    return r;
+                }
+
+                public int add(int a, int b) {
+                    System.out.println("[shadow] Level.add a=" + a + " b=" + b);
+                    return a + b;
+                }
+
+                public String modArgStringProbe(String s) {
+                    greet(s);
+                    return s;
+                }
+
+                public void greet(String who) {
+                    System.out.println("[shadow] Level.greet who=" + who);
+                }
+
                 public void explode() {
                     System.out.println("[shadow] Level.explode body (must NOT run: cancelled at HEAD)");
                 }
@@ -1021,6 +1068,38 @@ public final class MixinSelfTest {
                                 target = "Lnet/minecraft/world/level/Level;namedHelper()V"))
                 private static void onNamedHelper(CallbackInfo ci) {
                     System.out.println("[mixin] REFMAP INVOKE namedHelper remapped");
+                }
+            }
+            """;
+
+    private static final String MIXIN_MODIFY_ARG_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.ModifyArg;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinModifyArg {
+
+                @ModifyArg(method = "modArgProbe", desc = "(I)I",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;add(II)I"),
+                        index = 1)
+                private static int bumpSecond(int b) {
+                    System.out.println("[mixin] ModifyArg add arg1 " + b + " -> " + (b + 10));
+                    return b + 10;
+                }
+
+                @ModifyArg(method = "modArgStringProbe",
+                        desc = "(Ljava/lang/String;)Ljava/lang/String;",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;greet(Ljava/lang/String;)V"),
+                        index = 0)
+                private static String rewriteGreeting(String who, CallbackInfo ci) {
+                    System.out.println("[mixin] ModifyArg greet " + who + " ci=" + (ci != null));
+                    return who + "!";
                 }
             }
             """;
