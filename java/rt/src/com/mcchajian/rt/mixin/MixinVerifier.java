@@ -204,8 +204,14 @@ public final class MixinVerifier {
                             + " at instruction " + insn.getOpcode() + ": " + e.getMessage(), e);
                 }
                 int opcode = insn.getOpcode();
-                if (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN
-                        || opcode == Opcodes.ATHROW) {
+                if (opcode == Opcodes.ATHROW) {
+                    // 第 74 轮：javac 对 switch 表达式里的 throw 分支会在异常引用下方保留待用操作数
+                    // （先压入接收者/实参，再求值 switch，default 分支 new+athrow，如 bigglobe
+                    // StairsBlock_MirrorProperly 的原版 switch 体）。JVM athrow 丢弃整帧操作数栈，
+                    // 只要求栈顶是 Throwable 引用；此处 execute 已弹出 REF 并校验非空，剩余值合法。
+                    continue;
+                }
+                if (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN) {
                     if (next.length != 0) {
                         throw new MixinException("verifier: " + owner.name + "#" + method.name + method.desc
                                 + ": return/athrow leaves " + next.length + " value(s) on the operand stack");

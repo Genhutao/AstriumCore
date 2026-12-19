@@ -211,6 +211,17 @@ public final class MixinSelfTest {
         check("TAIL <clinit> handler fired during target class initialization",
                 "fired".equals(System.getProperty("mcchajian.selftest.clinit.tail")));
         System.clearProperty("mcchajian.selftest.clinit.tail");
+        Object athrowOk = levelClass.getMethod("athrowPendingProbe", int.class).invoke(level, 1);
+        check("ATHROW with pending operands (switch expression throw) accepted by verifier",
+                Integer.valueOf(10).equals(athrowOk));
+        boolean athrowThrew = false;
+        try {
+            levelClass.getMethod("athrowPendingProbe", int.class).invoke(level, 2);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            athrowThrew = e.getCause() instanceof IllegalArgumentException;
+        }
+        check("pending-operand throw branch still throws IllegalArgumentException at runtime",
+                athrowThrew);
 
         // ---- HEAD (non-cancellable)
         String tickOut = capture(() -> levelClass.getMethod("tick").invoke(level));
@@ -1015,6 +1026,17 @@ public final class MixinSelfTest {
 
                 public void wildProbeB() {
                     System.out.println("[shadow] Level.wildProbeB body");
+                }
+
+                private static int combineProbe(int a, int b) {
+                    return a + b;
+                }
+
+                public int athrowPendingProbe(int x) {
+                    return combineProbe(7, switch (x) {
+                        case 1 -> 3;
+                        default -> throw new IllegalArgumentException("bad " + x);
+                    });
                 }
 
                 public int mrvProbe(int a) {

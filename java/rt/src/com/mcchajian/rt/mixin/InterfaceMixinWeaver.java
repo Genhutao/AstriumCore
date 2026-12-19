@@ -73,8 +73,32 @@ final class InterfaceMixinWeaver implements Opcodes {
      */
     static Outcome apply(ClassNode target, byte[] mixinBytes, MixinInfo info, ClassLoader resolver) {
         Outcome outcome = new Outcome();
-        List<String> declared = info.interfaces();
-        if (declared.isEmpty() || mixinBytes == null) {
+        final List<String> allDeclared = info.interfaces();
+        // 第 74 轮：接口混入自身可以 extends 目标接口（如 Fabric transfer 的
+        // ListBackedContainerMixin extends class_11596）。真实 Mixin 会把这类混入接口
+        // 中的「目标接口」从待加边里剔除，只合并方法与其它接口；若原样 target.interfaces.add
+        // 自身会形成 class_11596 -> ListBackedContainerMixin -> class_11596 循环，
+        // JVM 抛 ClassCircularityError，连目标接口的普通加载都失败（并连带
+        // ChiseledBookShelfBlockEntityMixin 目标 class_7716 加载失败）。这里过滤掉目标自身
+        // 以及传递 extends 目标的接口；混入的接口方法仍按既有逻辑合并，其它接口边照加。
+        final List<String> declared = new ArrayList<String>();
+        for (String iface : allDeclared) {
+            if (iface == null || iface.isEmpty()) {
+                continue;
+            }
+            if (extendsInterface(iface, target.name, resolver)) {
+                continue;
+            }
+            declared.add(iface);
+        }
+        if (mixinBytes == null) {
+            return outcome;
+        }
+        if (declared.isEmpty()) {
+            if (!allDeclared.isEmpty()) {
+                outcome.refused.add("mixin interface only extends the target itself ("
+                        + String.join(", ", allDeclared) + "); self-edge omitted");
+            }
             return outcome;
         }
         ClassNode mixin = new ClassNode();
@@ -233,6 +257,35 @@ final class InterfaceMixinWeaver implements Opcodes {
      * class_2680, producing loader-constraint LinkageErrors across the pack. ASM keeps
      * everything as descriptor strings and never loads a type.
      */
+    /** 第 74 轮：接口 {@code iface} 是否就是 {@code targetName} 或经 superinterface 传递到达它。 */
+    private static boolean extendsInterface(final String iface, final String targetName,
+                                            final ClassLoader resolver) {
+        if (iface.equals(targetName)) {
+            return true;
+        }
+        final Deque<String> queue = new ArrayDeque<String>();
+        final Set<String> seen = new LinkedHashSet<String>();
+        queue.add(iface);
+        while (!queue.isEmpty()) {
+            final String current = queue.removeFirst();
+            if (!seen.add(current)) {
+                continue;
+            }
+            if (current.equals(targetName)) {
+                return true;
+            }
+            final byte[] bytes = readInterfaceBytes(current, resolver);
+            if (bytes == null) {
+                continue;
+            }
+            final ClassNode node = new ClassNode();
+            new ClassReader(bytes).accept(node, ClassReader.SKIP_CODE
+                    | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            queue.addAll(node.interfaces);
+        }
+        return false;
+    }
+
     private static Map<String, Boolean> interfaceMethods(String iface, ClassLoader resolver) {
         // signature -> abstract (true) or default (false); instance methods only
         Map<String, Boolean> result = new LinkedHashMap<String, Boolean>();
