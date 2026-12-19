@@ -242,6 +242,10 @@ public final class MixinRegistry implements Closeable {
                 if (sponge != null) {
                     return defineClass(name, sponge, 0, sponge.length);
                 }
+                final byte[] extras = MixinExtrasStubs.bytesFor(name.replace('.', '/'));
+                if (extras != null) {
+                    return defineClass(name, extras, 0, extras.length);
+                }
                 throw e;
             }
         }
@@ -294,6 +298,10 @@ public final class MixinRegistry implements Closeable {
                 }
             }
         }
+        // 第 75 轮：MixinExtras 最小 API 桩 jar（仅缺失时生效，模组自带真库优先）。打包在
+        // URL 末尾，使扫描期 Class.forName 与共享混入 loader 都能解析 Operation/LocalRef 等
+        // 类型，避免引用 MixinExtras 的合法混入（Fabric API 各模块等 23 个）因 NCDFE 整条跳过。
+        urls.add(MixinExtrasStubs.jarUrl());
         final URL[] loaderUrls = urls.toArray(new URL[0]);
         URLClassLoader loader = new URLClassLoader(loaderUrls, SPONGE_API);
         classLoaders.add(loader);
