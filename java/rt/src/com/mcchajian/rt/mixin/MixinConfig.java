@@ -31,6 +31,7 @@ public final class MixinConfig {
     private final boolean required;
     private final String packageName;
     private final String compatibilityLevel;
+    private final String refmap;
     private final List<String> mixins;
     private final List<String> client;
     private final List<String> server;
@@ -41,6 +42,7 @@ public final class MixinConfig {
                 boolean required,
                 String packageName,
                 String compatibilityLevel,
+                String refmap,
                 List<String> mixins,
                 List<String> client,
                 List<String> server,
@@ -50,6 +52,7 @@ public final class MixinConfig {
         this.required = required;
         this.packageName = packageName;
         this.compatibilityLevel = compatibilityLevel;
+        this.refmap = refmap;
         this.mixins = Collections.unmodifiableList(new ArrayList<String>(mixins));
         this.client = Collections.unmodifiableList(new ArrayList<String>(client));
         this.server = Collections.unmodifiableList(new ArrayList<String>(server));
@@ -75,6 +78,11 @@ public final class MixinConfig {
     /** Declared compatibility level, e.g. {@code JAVA_21}; may be {@code null}. */
     public String compatibilityLevel() {
         return compatibilityLevel;
+    }
+
+    /** Refmap resource path declared by the config (may be {@code null}). */
+    public String refmap() {
+        return refmap;
     }
 
     /** Raw {@code mixins} list. */

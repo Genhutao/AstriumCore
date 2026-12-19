@@ -84,6 +84,11 @@ public final class MixinConfigParser {
         return name.equals("mixins.json") || name.endsWith(".mixins.json");
     }
 
+    /** 第 62 轮：供 {@link Refmap} 复用同一 JSON 解析器。 */
+    static Object parseJson(String json) {
+        return JsonReader.parse(json);
+    }
+
     /** Parses one config document. {@code sourceEntry} is only used in error messages. */
     public static MixinConfig parse(String json, String sourceEntry) {
         String text = json;
@@ -103,6 +108,7 @@ public final class MixinConfigParser {
                 case "required":
                 case "package":
                 case "compatibilityLevel":
+                case "refmap":
                 case "mixins":
                 case "client":
                 case "server":
@@ -125,6 +131,13 @@ public final class MixinConfigParser {
             if (!compatibilityLevel.matches("JAVA_\\d+")) {
                 throw new MixinException("mixin config " + sourceEntry
                         + ": unsupported compatibilityLevel '" + compatibilityLevel + "' (expected JAVA_<n>)");
+            }
+        }
+        String refmap = null;
+        if (map.containsKey("refmap")) {
+            refmap = asString(map.get("refmap"), "refmap", sourceEntry);
+            if (refmap.isEmpty()) {
+                refmap = null;
             }
         }
         List<String> mixins = map.containsKey("mixins")
@@ -153,7 +166,7 @@ public final class MixinConfigParser {
 
         // 空列表是合法的：真实模组常见 "mixins": [] / "client": [] 的占位配置（如 biomesoplenty、
         // roguelike、decocraft 的 client 配置）。服务端按 0 个 mixin class 处理并记录，不报错。
-        return new MixinConfig(sourceEntry, required, packageName, compatibilityLevel,
+        return new MixinConfig(sourceEntry, required, packageName, compatibilityLevel, refmap,
                 mixins, client, server, defaultRequire, unknownKeys);
     }
 

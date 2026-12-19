@@ -87,10 +87,19 @@ public final class MixinScanner {
 
     /** Scans a mixin class; {@code sourceEntry} is only used for diagnostics. */
     public static MixinInfo scan(String mixinFqn, String sourceEntry, byte[] classBytes, int defaultRequire) {
+        return scan(mixinFqn, sourceEntry, classBytes, defaultRequire, null);
+    }
+
+    /**
+     * 第 62 轮：带 refmap 成员映射（named -> 目标命名空间）的扫描。{@code refmap} 为 null /
+     * 空时与旧行为一致；{@code method} 参数与 {@code @At(target=...)} 在解析时重映射。
+     */
+    public static MixinInfo scan(String mixinFqn, String sourceEntry, byte[] classBytes,
+                                 int defaultRequire, Map<String, String> refmap) {
         if (classBytes == null || classBytes.length == 0) {
             throw new MixinException("mixin class " + mixinFqn + " has no bytecode");
         }
-        Scan scan = new Scan(mixinFqn, sourceEntry, defaultRequire);
+        Scan scan = new Scan(mixinFqn, sourceEntry, defaultRequire, refmap);
         try {
             new ClassReader(classBytes).accept(scan,
                     ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
@@ -109,6 +118,7 @@ public final class MixinScanner {
         private final String mixinFqn;
         private final String sourceEntry;
         private final int defaultRequire;
+        private final Map<String, String> refmap;
 
         private final List<String> targets = new ArrayList<String>();
         private final List<InjectSpec> injects = new ArrayList<InjectSpec>();
@@ -128,11 +138,13 @@ public final class MixinScanner {
         private final List<String> classInterfaces = new ArrayList<String>();
         private MixinInfo result;
 
-        Scan(String mixinFqn, String sourceEntry, int defaultRequire) {
+        Scan(String mixinFqn, String sourceEntry, int defaultRequire,
+             Map<String, String> refmap) {
             super(Opcodes.ASM9);
             this.mixinFqn = mixinFqn;
             this.sourceEntry = sourceEntry;
             this.defaultRequire = defaultRequire;
+            this.refmap = refmap;
         }
 
         @Override
@@ -261,6 +273,10 @@ public final class MixinScanner {
                         modifyVariable = new Collector();
                         return modifyVariable;
                     }
+                    if (DESC_MODIFY_ARG.equals(annotationDesc)) {
+                        throw new UnsupportedMixinFeatureException("@ModifyArg", location,
+                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
+                    }
                     if (DESC_SHADOW.equals(annotationDesc) || SPONGE_SHADOW.equals(annotationDesc)) {
                         shadow = new Collector();
                         return shadow;
@@ -298,10 +314,6 @@ public final class MixinScanner {
                         // kept (it is, as the handler holder) instead of aborting the mixin.
                         uniqueMethod = true;
                         return null;
-                    }
-                    if (DESC_MODIFY_ARG.equals(annotationDesc)) {
-                        throw new UnsupportedMixinFeatureException("@ModifyArg", location,
-                                "not implemented in v1 (supported injectors: @Inject, @ModifyVariable)");
                     }
                     if (DESC_MODIFY_CONSTANT.equals(annotationDesc)) {
                         throw new UnsupportedMixinFeatureException("@ModifyConstant", location,
@@ -405,7 +417,20 @@ public final class MixinScanner {
                     "@Inject", location);
             String methodName = methodRef[0];
             String methodDesc = methodRef[1];
+            if (refmap != null) {
+                String[] remapped = Refmap.remapMethod(refmap, methodName, methodDesc);
+                if (remapped != null) {
+                    methodName = remapped[0];
+                    methodDesc = remapped[1];
+                }
+            }
             AtSpec atSpec = singleAt(values.get("at"), false, "@Inject.at", location);
+            if (atSpec.target != null && refmap != null) {
+                String remappedTarget = Refmap.remapAtTarget(refmap, atSpec.target);
+                if (remappedTarget != null) {
+                    atSpec = new AtSpec(atSpec.selector, remappedTarget, atSpec.ordinal);
+                }
+            }
             String at = atSpec.selector;
             if ("INVOKE".equals(at) && (atSpec.target == null || atSpec.target.isEmpty())) {
                 throw new MixinException("@Inject @At(\"INVOKE\") requires target() at " + location);
@@ -446,6 +471,13 @@ public final class MixinScanner {
                     "@ModifyVariable", location);
             String methodName = methodRef[0];
             String methodDesc = methodRef[1];
+            if (refmap != null) {
+                String[] remapped = Refmap.remapMethod(refmap, methodName, methodDesc);
+                if (remapped != null) {
+                    methodName = remapped[0];
+                    methodDesc = remapped[1];
+                }
+            }
             String at = singleAt(values.get("at"), true, "@ModifyVariable.at", location).selector;
             int index = intValue(values.get("index"), -1);
             int ordinal = intValue(values.get("ordinal"), -1);

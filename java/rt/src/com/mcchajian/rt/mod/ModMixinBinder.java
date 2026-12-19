@@ -141,6 +141,9 @@ final class ModMixinBinder implements Closeable {
             // 第 59 轮：在注册任何 jar 之前挂上影子 loader，使 mixin 类在 finishHandlers()
             // 阶段以 shadow-aware loader 解析 net.minecraft.*（与目标实参同类型身份）。
             registry.attachShadowLoader(loader);
+            // 第 62 轮：非 named 影子树启用 refmap 重映射（named 注解成员 -> intermediary）；
+            // named 树里注解本身是 named，不重映射。
+            registry.setRefmapRemap(perTreeIds);
             return new ModMixinBinder(shadowRoot, source, registry, loader);
         } catch (RuntimeException e) {
             try {

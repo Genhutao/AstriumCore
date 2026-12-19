@@ -82,9 +82,18 @@ public final class MixinRegistry implements Closeable {
     /** 第 59 轮：延迟 handler 解析时，mixin 引用的模组类应委托给共享 ModClassLoader（单一份
      *  类型身份 + Accessor/字段改写/own-mixin 变换），避免在本 loader 里重复定义并触发重复注册。 */
     private ClassLoader modClassLoader;
+    /**
+     * 第 62 轮：非 named 影子树（intermediary/SRG）的 binder 才启用 refmap 重映射
+     * （named -> 目标命名空间成员）；named 树里 mixin 注解本来就是 named，不能重映射。
+     */
+    private boolean refmapRemap;
 
     public void attachModClassLoader(final ClassLoader loader) {
         this.modClassLoader = loader;
+    }
+
+    public void setRefmapRemap(final boolean enabled) {
+        this.refmapRemap = enabled;
     }
     private final List<PendingHandlers> pendingHandlers = new ArrayList<PendingHandlers>();
 
@@ -262,6 +271,22 @@ public final class MixinRegistry implements Closeable {
         classLoaders.add(loader);
         lastUrls = loaderUrls;
         for (MixinConfig config : configs) {
+            final Refmap refmap;
+            if (refmapRemap) {
+                Refmap loaded = null;
+                try {
+                    loaded = Refmap.load(jar, config);
+                } catch (RuntimeException e) {
+                    notes.add("refmap " + config.sourceEntry() + " from " + jar.getFileName()
+                            + ": " + e.getMessage());
+                }
+                refmap = loaded;
+                if (refmap != null) {
+                    notes.add("refmap " + config.sourceEntry() + ": " + refmap.source());
+                }
+            } else {
+                refmap = null;
+            }
             List<String> classNames = config.mixinFqns(side);
             notes.add("config " + config.sourceEntry() + " from " + jar.getFileName()
                     + ": " + classNames.size() + " mixin class(es) for " + side
@@ -275,12 +300,13 @@ public final class MixinRegistry implements Closeable {
                         + config.server() + " (client side)");
             }
             for (String mixinFqn : classNames) {
-                registerMixin(config, mixinFqn, loader);
+                registerMixin(config, mixinFqn, loader, refmap);
             }
         }
     }
 
-    private void registerMixin(MixinConfig config, String mixinFqn, URLClassLoader loader) {
+    private void registerMixin(MixinConfig config, String mixinFqn, URLClassLoader loader,
+                               Refmap refmap) {
         final byte[] bytes;
         try {
             bytes = readClassBytes(loader, mixinFqn);
@@ -321,8 +347,9 @@ public final class MixinRegistry implements Closeable {
             return;
         }
         final boolean sponge = declaresSpongeMixin(bytes);
+        final Map<String, String> mixinRefmap = refmap == null ? null : refmap.forMixin(mixinFqn);
         try {
-            registerMixinScanned(config, mixinFqn, loader, bytes, sponge);
+            registerMixinScanned(config, mixinFqn, loader, bytes, sponge, mixinRefmap);
         } catch (UnsupportedMixinFeatureException e) {
             if (!sponge) {
                 throw e;
@@ -364,8 +391,10 @@ public final class MixinRegistry implements Closeable {
     }
 
     private void registerMixinScanned(MixinConfig config, String mixinFqn, URLClassLoader loader,
-                                      byte[] bytes, boolean sponge) {
-        MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes, config.defaultRequire());
+                                      byte[] bytes, boolean sponge,
+                                      Map<String, String> mixinRefmap) {
+        MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes,
+                config.defaultRequire(), mixinRefmap);
 
         Class<?> mixinClass;
         try {

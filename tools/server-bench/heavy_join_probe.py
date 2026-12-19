@@ -1374,14 +1374,25 @@ def decode_inventory_sync(packets, max_slots: int = 64):
     return out
 
 
-def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0):
-    start = len(bot.packets)
-    t0 = time.monotonic()
-    bot.command(cmd)
-    reply = wait_text(bot, start, text=text, timeout=timeout)
+def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0, retries: int = 1):
+    # Round 62: under host CPU contention the bridge occasionally reports
+    # "命令未执行（命令通道失败）... tick 线程未运行/超时/队列满" -- the command never ran.
+    # Retry once only on that transient marker (an executed command with a real reply is
+    # never retried), and record the attempt count in the evidence.
+    attempts = 0
+    for attempt in range(retries + 1):
+        attempts = attempt + 1
+        start = len(bot.packets)
+        t0 = time.monotonic()
+        bot.command(cmd)
+        reply = wait_text(bot, start, text=text, timeout=timeout)
+        if '命令未执行（命令通道失败）' not in reply or attempt >= retries:
+            break
+        time.sleep(0.35)
     newpkts = bot.packets[start:]
     return {
         'cmd': cmd,
+        'attempts': attempts,
         'reply': reply[:1200],
         'reply_texts': [t for t in reply.split(' | ') if t][:10],
         'elapsed_ms': round((time.monotonic() - t0) * 1000, 1),

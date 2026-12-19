@@ -104,6 +104,11 @@ public final class MixinSelfTest {
         out.println("[mixin ] synthetic mixin classes compiled by javac against " + rtClasses);
 
         Path goodJar = makeModJar("testmod.jar", List.of("MixinLevel", "MixinLevelAbstract"));
+        String refmapJson = "{\"mappings\":{\"test/mixin/MixinRefmap\":{"
+                + "\"namedProbe\":\"Lnet/minecraft/world/level/Level;remappedProbe()I\","
+                + "\"Lnet/minecraft/world/level/Level;namedHelper()V\":"
+                + "\"Lnet/minecraft/world/level/Level;remappedHelper()V\"}}}";
+        Path refmapJar = makeModJar("refmapmod.jar", List.of("MixinRefmap"), refmapJson);
         Path abstractThisJar = makeModJar("abstractthis.jar", List.of("MixinLevelAbstractThis"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -119,7 +124,7 @@ public final class MixinSelfTest {
         out.println();
         caseConfigParser();
         out.println();
-        caseGoodEndToEnd(goodJar);
+        caseGoodEndToEnd(goodJar, refmapJar);
         out.println();
         caseRealShadowClass(realJar);
         out.println();
@@ -156,7 +161,7 @@ public final class MixinSelfTest {
                 "{\"required\":true,\"package\":\"com.example.mixin\",\"compatibilityLevel\":\"JAVA_21\","
                         + "\"mixins\":[\"MixinFoo\"],\"client\":[\"MixinClient\"],"
                         + "\"server\":[\"MixinServer\"],\"injectors\":{\"defaultRequire\":2},"
-                        + "\"refmap\":\"example-refmap.json\"}",
+                        + "\"refmap\":\"example-refmap.json\",\"minVersion\":\"0.8\"}",
                 "example.mixins.json");
         out.println("[config] " + config);
         check("config package parsed", "com.example.mixin".equals(config.packageName()));
@@ -165,18 +170,21 @@ public final class MixinSelfTest {
                 List.of("com.example.mixin.MixinFoo", "com.example.mixin.MixinServer")));
         check("config CLIENT classes", config.mixinFqns(MixinSide.CLIENT).equals(
                 List.of("com.example.mixin.MixinFoo", "com.example.mixin.MixinClient")));
-        check("unknown keys noted", config.unknownKeys().contains("refmap"));
+        check("config refmap parsed", "example-refmap.json".equals(config.refmap()));
+        check("unknown keys noted", config.unknownKeys().contains("minVersion"));
         expectThrow("missing 'package' rejected", "missing required string key 'package'",
                 () -> MixinConfigParser.parse("{\"mixins\":[\"X\"]}", "broken.mixins.json"));
     }
 
     // ------------------------------------------------------------------ case 2: good end-to-end
 
-    private static void caseGoodEndToEnd(Path goodJar) throws Exception {
+    private static void caseGoodEndToEnd(Path goodJar, Path refmapJar) throws Exception {
         out.println("--- Case 2: synthetic mod jar -> shadow class load -> injections ---");
         MixinDispatch.clear();
         MixinRegistry registry = new MixinRegistry();
+        registry.setRefmapRemap(true);
         registry.registerJar(goodJar);
+        registry.registerJar(refmapJar);
         for (String note : registry.notes()) {
             out.println("[registry] " + note);
         }
@@ -221,6 +229,23 @@ public final class MixinSelfTest {
         check("abstract mixin handler ran before body",
                 absOut.indexOf("[mixin] abstract HEAD probe") < absOut.indexOf("[shadow] Level.abstractProbe body"));
         check("abstract mixin target value unchanged (77)", "77".equals(absHolder[0]));
+
+        // ---- refmap remapping (round 62): named method + named @At(INVOKE) target
+        String[] refHolder = new String[1];
+        String refOut = capture(() -> {
+            Object value = levelClass.getMethod("remappedProbe").invoke(level);
+            refHolder[0] = String.valueOf(value);
+        });
+        printCaptured(refOut);
+        check("refmap remapped @Inject method name matched target",
+                refOut.contains("[mixin] REFMAP HEAD namedProbe remapped"));
+        check("refmap remapped HEAD ran before body",
+                refOut.indexOf("[mixin] REFMAP HEAD namedProbe") < refOut.indexOf("[shadow] Level.remappedProbe body"));
+        check("refmap remapped @At(INVOKE) target matched call",
+                refOut.contains("[mixin] REFMAP INVOKE namedHelper remapped"));
+        check("refmap remapped INVOKE ran before helper",
+                refOut.indexOf("[mixin] REFMAP INVOKE namedHelper") < refOut.indexOf("[shadow] Level.remappedHelper"));
+        check("refmap remapped target value unchanged (55)", "55".equals(refHolder[0]));
 
         // ---- RETURN (+ cancellable RETURN skips later RETURN hooks)
         String[] scoreHolder = new String[1];
@@ -532,6 +557,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevel.java", MIXIN_LEVEL_SOURCE);
         writeSource(root, "test/mixin/MixinLevelAbstract.java", MIXIN_LEVEL_ABSTRACT_SOURCE);
         writeSource(root, "test/mixin/MixinLevelAbstractThis.java", MIXIN_LEVEL_ABSTRACT_THIS_SOURCE);
+        writeSource(root, "test/mixin/MixinRefmap.java", MIXIN_REFMAP_SOURCE);
         writeSource(root, "test/mixin/MixinAdvancementProgress.java", MIXIN_REAL_SOURCE);
         writeSource(root, "test/mixin/MixinRedirect.java", MIXIN_REDIRECT_SOURCE);
         writeSource(root, "test/mixin/MixinOverwrite.java", MIXIN_OVERWRITE_SOURCE);
@@ -581,18 +607,31 @@ public final class MixinSelfTest {
     }
 
     private static Path makeModJar(String jarName, List<String> simpleNames) throws IOException {
+        return makeModJar(jarName, simpleNames, null);
+    }
+
+    private static Path makeModJar(String jarName, List<String> simpleNames,
+                                   String refmapJson) throws IOException {
         Path jars = work.resolve("jars");
         Files.createDirectories(jars);
         Path jar = jars.resolve(jarName);
-        String configName = jarName.substring(0, jarName.length() - ".jar".length()) + ".mixins.json";
+        String base = jarName.substring(0, jarName.length() - ".jar".length());
+        String configName = base + ".mixins.json";
+        String refmapName = base + ".refmap.json";
         String config = "{\"required\":true,\"package\":\"" + PACKAGE + "\","
                 + "\"compatibilityLevel\":\"JAVA_21\","
+                + (refmapJson != null ? "\"refmap\":\"" + refmapName + "\"," : "")
                 + "\"mixins\":" + jsonArray(simpleNames) + ",\"client\":[],\"server\":[],"
                 + "\"injectors\":{\"defaultRequire\":1}}";
         try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
             zip.putNextEntry(new ZipEntry(configName));
             zip.write(config.getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
+            if (refmapJson != null) {
+                zip.putNextEntry(new ZipEntry(refmapName));
+                zip.write(refmapJson.getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
             for (String simple : simpleNames) {
                 String entryName = PACKAGE.replace('.', '/') + "/" + simple + ".class";
                 Path classFile = mixinClasses.resolve(entryName);
@@ -801,6 +840,17 @@ public final class MixinSelfTest {
                     return 88;
                 }
 
+                public int remappedProbe() {
+                    System.out.println("[shadow] Level.remappedProbe body before helper");
+                    remappedHelper();
+                    System.out.println("[shadow] Level.remappedProbe body after helper");
+                    return 55;
+                }
+
+                private void remappedHelper() {
+                    System.out.println("[shadow] Level.remappedHelper");
+                }
+
                 public void explode() {
                     System.out.println("[shadow] Level.explode body (must NOT run: cancelled at HEAD)");
                 }
@@ -946,6 +996,31 @@ public final class MixinSelfTest {
                 private void onAbsThisProbeHead(CallbackInfo ci) {
                     Level self = (Level) (Object) this;
                     System.out.println("[mixin] abstract THIS handler must never run: " + self);
+                }
+            }
+            """;
+
+    private static final String MIXIN_REFMAP_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinRefmap {
+
+                @Inject(method = "namedProbe", desc = "()I", at = @At("HEAD"))
+                private static void onNamedProbe(CallbackInfo ci) {
+                    System.out.println("[mixin] REFMAP HEAD namedProbe remapped");
+                }
+
+                @Inject(method = "remappedProbe", desc = "()I",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;namedHelper()V"))
+                private static void onNamedHelper(CallbackInfo ci) {
+                    System.out.println("[mixin] REFMAP INVOKE namedHelper remapped");
                 }
             }
             """;
