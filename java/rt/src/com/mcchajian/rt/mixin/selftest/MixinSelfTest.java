@@ -424,6 +424,59 @@ public final class MixinSelfTest {
                 damageOut.contains("[shadow] Level.damage body amount=10"));
         check("ModifyVariable result propagated (-3)", "-3".equals(damageHolder[0]));
 
+        // 第 65 轮：无 index 的 @ModifyVariable 按 handler 参数类型选参 + ordinal 选第 N 个同类型参数
+        String[] autoVarHolder = new String[1];
+        String autoVarOut = capture(() -> {
+            Object value = levelClass.getMethod("autoVarProbe", int.class, String.class, double.class)
+                    .invoke(level, 3, "x", 2.5);
+            autoVarHolder[0] = String.valueOf(value);
+        });
+        printCaptured(autoVarOut);
+        check("ModifyVariable auto-selection handler invoked with original double",
+                autoVarOut.contains("[mixin] ModifyVariable auto scale 2.5 -> 5.0"));
+        check("ModifyVariable auto-selection rewrote the double parameter",
+                autoVarOut.contains("[shadow] Level.autoVarProbe a=3 tag=x scale=5.0"));
+        check("ModifyVariable auto-selection result propagated (15.0)",
+                "15.0".equals(autoVarHolder[0]));
+        String[] ordinalVarHolder = new String[1];
+        String ordinalVarOut = capture(() -> {
+            Object value = levelClass.getMethod("ordinalVarProbe", int.class, int.class)
+                    .invoke(level, 4, 5);
+            ordinalVarHolder[0] = String.valueOf(value);
+        });
+        printCaptured(ordinalVarOut);
+        check("ModifyVariable ordinal handler invoked with second int",
+                ordinalVarOut.contains("[mixin] ModifyVariable ordinal second 5 -> 105"));
+        check("ModifyVariable ordinal rewrote only the second parameter",
+                ordinalVarOut.contains("[shadow] Level.ordinalVarProbe first=4 second=105"));
+        check("ModifyVariable ordinal result propagated (109)", "109".equals(ordinalVarHolder[0]));
+
+        // 第 66 轮：@ModifyConstant 常量替换 + 目标实参前缀捕获
+        String[] constantHolder = new String[1];
+        String constantOut = capture(() -> {
+            Object value = levelClass.getMethod("constantProbe", int.class).invoke(level, 4);
+            constantHolder[0] = String.valueOf(value);
+        });
+        printCaptured(constantOut);
+        check("ModifyConstant int handler saw constant and target arg",
+                constantOut.contains("[mixin] ModifyConstant int 3 a=4 -> 13"));
+        check("ModifyConstant int replaced constant in body (a*13 = 52)",
+                constantOut.contains("[shadow] Level.constantProbe a=4 v=52"));
+        check("ModifyConstant int result propagated (52)", "52".equals(constantHolder[0]));
+        String[] constantDoubleHolder = new String[1];
+        String constantDoubleOut = capture(() -> {
+            Object value = levelClass.getMethod("constantDoubleProbe", double.class)
+                    .invoke(level, 2.0d);
+            constantDoubleHolder[0] = String.valueOf(value);
+        });
+        printCaptured(constantDoubleOut);
+        check("ModifyConstant double handler saw constant 1.5",
+                constantDoubleOut.contains("[mixin] ModifyConstant double 1.5 -> 3.0"));
+        check("ModifyConstant double replaced constant in body (d+3.0 = 5.0)",
+                constantDoubleOut.contains("[shadow] Level.constantDoubleProbe d=2.0 v=5.0"));
+        check("ModifyConstant double result propagated (5.0)",
+                "5.0".equals(constantDoubleHolder[0]));
+
         loader.close();
         MixinDispatch.clear();
         registry.close();
@@ -836,6 +889,30 @@ public final class MixinSelfTest {
                     return score - amount;
                 }
 
+                public double autoVarProbe(int a, String tag, double scale) {
+                    System.out.println("[shadow] Level.autoVarProbe a=" + a + " tag=" + tag
+                            + " scale=" + scale);
+                    return a * scale;
+                }
+
+                public int ordinalVarProbe(int first, int second) {
+                    System.out.println("[shadow] Level.ordinalVarProbe first=" + first
+                            + " second=" + second);
+                    return first + second;
+                }
+
+                public int constantProbe(int a) {
+                    int v = a * 3;
+                    System.out.println("[shadow] Level.constantProbe a=" + a + " v=" + v);
+                    return v;
+                }
+
+                public double constantDoubleProbe(double d) {
+                    double v = d + 1.5;
+                    System.out.println("[shadow] Level.constantDoubleProbe d=" + d + " v=" + v);
+                    return v;
+                }
+
                 public int compute(int value) {
                     System.out.println("[shadow] Level.compute body value=" + value);
                     return value + 1;
@@ -961,9 +1038,11 @@ public final class MixinSelfTest {
 
             import com.mcchajian.rt.mixin.CallbackInfo;
             import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Constant;
             import com.mcchajian.rt.mixin.annotation.Inject;
             import com.mcchajian.rt.mixin.annotation.Mixin;
             import com.mcchajian.rt.mixin.CallbackInfoReturnable;
+            import com.mcchajian.rt.mixin.annotation.ModifyConstant;
             import com.mcchajian.rt.mixin.annotation.ModifyVariable;
             import com.mcchajian.rt.mixin.annotation.Shadow;
 
@@ -1052,6 +1131,38 @@ public final class MixinSelfTest {
                 public int doubleDamage(int amount) {
                     System.out.println("[mixin] ModifyVariable damage amount " + amount + " -> " + (amount * 2));
                     return amount * 2;
+                }
+
+                @ModifyVariable(method = "autoVarProbe", desc = "(ILjava/lang/String;D)D",
+                        at = @At("HEAD"))
+                private static double boostScale(double scale) {
+                    System.out.println("[mixin] ModifyVariable auto scale " + scale + " -> "
+                            + (scale * 2));
+                    return scale * 2;
+                }
+
+                @ModifyVariable(method = "ordinalVarProbe", desc = "(II)I",
+                        at = @At("HEAD"), ordinal = 1)
+                private static int bumpSecondInt(int second) {
+                    System.out.println("[mixin] ModifyVariable ordinal second " + second + " -> "
+                            + (second + 100));
+                    return second + 100;
+                }
+
+                @ModifyConstant(method = "constantProbe", desc = "(I)I",
+                        constant = @Constant(intValue = 3))
+                private static int bumpThree(int value, int a) {
+                    System.out.println("[mixin] ModifyConstant int " + value + " a=" + a
+                            + " -> " + (value + 10));
+                    return value + 10;
+                }
+
+                @ModifyConstant(method = "constantDoubleProbe", desc = "(D)D",
+                        constant = @Constant(doubleValue = 1.5))
+                private static double boostHalf(double value) {
+                    System.out.println("[mixin] ModifyConstant double " + value + " -> "
+                            + (value * 2));
+                    return value * 2;
                 }
             }
             """;

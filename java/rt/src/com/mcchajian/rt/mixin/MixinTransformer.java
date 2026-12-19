@@ -14,6 +14,7 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
@@ -25,6 +26,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 
 import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyArgSpec;
+import com.mcchajian.rt.mixin.MixinInfo.ModifyConstantSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
 import com.mcchajian.rt.mixin.MixinInfo.RedirectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
@@ -210,6 +212,16 @@ public final class MixinTransformer {
                         throw e;
                     }
                     recordTolerantSkip(application, classNode, "redirect skipped", e);
+                }
+            }
+            for (ModifyConstantSpec spec : application.info().modifyConstants()) {
+                try {
+                    applyModifyConstant(application, spec, classNode);
+                } catch (MixinException e) {
+                    if (!application.info().tolerant()) {
+                        throw e;
+                    }
+                    recordTolerantSkip(application, classNode, "modifyConstant skipped", e);
                 }
             }
         }
@@ -970,6 +982,275 @@ public final class MixinTransformer {
     }
 
     /**
+     * 第 66 轮：{@code @ModifyConstant(method=..., constant=@Constant(intValue=...))}。
+     *
+     * <p>扫描目标方法中匹配值的常量指令（int/long/float/double/String/Class），用
+     * {@code handler(constant[, 目标方法实参前缀...][, CallbackInfo])} 的返回值替换该常量：
+     * 原常量指令被移除，原位插入 {@code LDC id; <push constant>; box; [load prefix args];
+     * [ci]; INVOKESTATIC MixinDispatch.invokeConstant; unbox/CHECKCAST}，净栈效果与原常量
+     * 指令一致。{@code ordinal} -1=全部、>=0=第 N 个；{@code require}/{@code expect} 语义与
+     * 其它注入点一致；抽象/native 目标、handler 形参不匹配、ordinal 越界按 tolerant skip
+     * 或不满足 require 的明确异常处理。目标为 {@code <init>}/{@code <clinit>} 时允许
+     * （替换不触碰未初始化 this，handler 调用是静态调用）。</p>
+     */
+    private static void applyModifyConstant(MixinApplication application,
+                                            final ModifyConstantSpec spec,
+                                            ClassNode classNode) {
+        List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
+        if (matches.isEmpty()) {
+            requireFailedModifyConstant(application, spec, 0, classNode);
+            return;
+        }
+        int applied = 0;
+        final List<MethodNode> stagedMethods = new ArrayList<MethodNode>();
+        final List<Map<AbstractInsnNode, InsnList>> staged = new ArrayList<Map<AbstractInsnNode, InsnList>>();
+        for (MethodNode method : matches) {
+            if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                throw new MixinException("@ModifyConstant at " + location(application, method)
+                        + ": target method is abstract/native, nothing to replace");
+            }
+            List<AbstractInsnNode> points = findConstantPoints(method, spec.constantKind(),
+                    spec.constantValue());
+            if (spec.ordinal() >= 0) {
+                if (spec.ordinal() >= points.size()) {
+                    continue;
+                }
+                points = java.util.Collections.singletonList(points.get(spec.ordinal()));
+            }
+            if (points.isEmpty()) {
+                continue;
+            }
+            Map<AbstractInsnNode, InsnList> hooks = new LinkedHashMap<AbstractInsnNode, InsnList>();
+            for (AbstractInsnNode point : points) {
+                hooks.put(point, buildModifyConstantHook(application, spec, method));
+            }
+            stagedMethods.add(method);
+            staged.add(hooks);
+            applied += points.size();
+        }
+        if (applied == 0) {
+            requireFailedModifyConstant(application, spec, 0, classNode);
+            return;
+        }
+        checkRequireModifyConstant(application, spec, applied, classNode);
+        for (int i = 0; i < stagedMethods.size(); i++) {
+            MethodNode method = stagedMethods.get(i);
+            for (Map.Entry<AbstractInsnNode, InsnList> entry : staged.get(i).entrySet()) {
+                method.instructions.insertBefore(entry.getKey(), entry.getValue());
+                method.instructions.remove(entry.getKey());
+            }
+        }
+    }
+
+    private static List<AbstractInsnNode> findConstantPoints(MethodNode method, int kind,
+                                                             Object value) {
+        final List<AbstractInsnNode> out = new ArrayList<AbstractInsnNode>();
+        for (AbstractInsnNode insn : method.instructions) {
+            if (constantMatches(insn, kind, value)) {
+                out.add(insn);
+            }
+        }
+        return out;
+    }
+
+    private static boolean constantMatches(AbstractInsnNode insn, int kind, Object value) {
+        final int op = insn.getOpcode();
+        switch (kind) {
+            case 0: { // int
+                final int want = ((Number) value).intValue();
+                if (op >= Opcodes.ICONST_M1 && op <= Opcodes.ICONST_5) {
+                    return op - Opcodes.ICONST_0 == want;
+                }
+                if ((op == Opcodes.BIPUSH || op == Opcodes.SIPUSH) && insn instanceof IntInsnNode) {
+                    return ((IntInsnNode) insn).operand == want;
+                }
+                return op == Opcodes.LDC && insn instanceof LdcInsnNode
+                        && ((LdcInsnNode) insn).cst instanceof Integer
+                        && ((Integer) ((LdcInsnNode) insn).cst).intValue() == want;
+            }
+            case 1: { // long
+                final long want = ((Number) value).longValue();
+                if (op == Opcodes.LCONST_0 || op == Opcodes.LCONST_1) {
+                    return (op - Opcodes.LCONST_0) == want;
+                }
+                return op == Opcodes.LDC && insn instanceof LdcInsnNode
+                        && ((LdcInsnNode) insn).cst instanceof Long
+                        && ((Long) ((LdcInsnNode) insn).cst).longValue() == want;
+            }
+            case 2: { // float
+                final float want = ((Number) value).floatValue();
+                if (op >= Opcodes.FCONST_0 && op <= Opcodes.FCONST_2) {
+                    return (op - Opcodes.FCONST_0) == want;
+                }
+                return op == Opcodes.LDC && insn instanceof LdcInsnNode
+                        && ((LdcInsnNode) insn).cst instanceof Float
+                        && ((Float) ((LdcInsnNode) insn).cst).floatValue() == want;
+            }
+            case 3: { // double
+                final double want = ((Number) value).doubleValue();
+                if (op == Opcodes.DCONST_0 || op == Opcodes.DCONST_1) {
+                    return (op - Opcodes.DCONST_0) == want;
+                }
+                return op == Opcodes.LDC && insn instanceof LdcInsnNode
+                        && ((LdcInsnNode) insn).cst instanceof Double
+                        && ((Double) ((LdcInsnNode) insn).cst).doubleValue() == want;
+            }
+            case 4: { // String
+                return op == Opcodes.LDC && insn instanceof LdcInsnNode
+                        && ((LdcInsnNode) insn).cst instanceof String
+                        && ((LdcInsnNode) insn).cst.equals(value);
+            }
+            default: { // class literal
+                return op == Opcodes.LDC && insn instanceof LdcInsnNode
+                        && ((LdcInsnNode) insn).cst instanceof Type
+                        && ((LdcInsnNode) insn).cst.equals(value);
+            }
+        }
+    }
+
+    private static Type constantType(int kind) {
+        switch (kind) {
+            case 0:
+                return Type.INT_TYPE;
+            case 1:
+                return Type.LONG_TYPE;
+            case 2:
+                return Type.FLOAT_TYPE;
+            case 3:
+                return Type.DOUBLE_TYPE;
+            case 4:
+                return Type.getObjectType("java/lang/String");
+            default:
+                return Type.getObjectType("java/lang/Class");
+        }
+    }
+
+    private static void pushConstant(InsnList code, int kind, Object value) {
+        if (kind == 0) {
+            code.add(new LdcInsnNode(Integer.valueOf(((Number) value).intValue())));
+        } else if (kind == 1) {
+            code.add(new LdcInsnNode(Long.valueOf(((Number) value).longValue())));
+        } else if (kind == 2) {
+            code.add(new LdcInsnNode(Float.valueOf(((Number) value).floatValue())));
+        } else if (kind == 3) {
+            code.add(new LdcInsnNode(Double.valueOf(((Number) value).doubleValue())));
+        } else {
+            code.add(new LdcInsnNode(value));
+        }
+    }
+
+    private static boolean isCallbackInfoParam(Type type) {
+        if (type.getSort() != Type.OBJECT) {
+            return false;
+        }
+        final String n = type.getInternalName();
+        return "com/mcchajian/rt/mixin/CallbackInfo".equals(n)
+                || "org/spongepowered/asm/mixin/injection/callback/CallbackInfo".equals(n);
+    }
+
+    private static InsnList buildModifyConstantHook(final MixinApplication application,
+                                                    final ModifyConstantSpec spec,
+                                                    final MethodNode method) {
+        final String where = "@ModifyConstant " + spec + " in " + method.name + method.desc;
+        final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
+        final Type[] targetArgs = Type.getArgumentTypes(method.desc);
+        boolean callback = false;
+        int captured = handlerArgs.length - 1;
+        if (captured >= 1 && isCallbackInfoParam(handlerArgs[handlerArgs.length - 1])) {
+            callback = true;
+            captured--;
+        }
+        if (captured < 0) {
+            throw new MixinException("@ModifyConstant handler " + spec.handlerDesc()
+                    + " has malformed parameters (" + where + ")");
+        }
+        if (captured > targetArgs.length) {
+            throw new UnsupportedMixinFeatureException("@ModifyConstant handler signature", where,
+                    "handler captures " + captured + " target argument(s) but "
+                            + method.name + method.desc + " has only " + targetArgs.length);
+        }
+        for (int i = 0; i < captured; i++) {
+            final String hp = handlerArgs[1 + i].getDescriptor();
+            final String tp = targetArgs[i].getDescriptor();
+            if (!hp.equals(tp) && !"Ljava/lang/Object;".equals(hp)) {
+                throw new UnsupportedMixinFeatureException("@ModifyConstant handler signature",
+                        where, "captured target argument " + i + " type mismatch: handler param "
+                                + hp + " vs target arg " + tp + " (exact type or Object only)");
+            }
+        }
+        final Type valueType = constantType(spec.constantKind());
+        final InsnList code = new InsnList();
+        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
+        code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
+        code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        int arrayIndex = 0;
+        // handler 形参 0：被修改的常量值（基本类型装箱）
+        code.add(new InsnNode(Opcodes.DUP));
+        code.add(new LdcInsnNode(Integer.valueOf(arrayIndex++)));
+        pushConstant(code, spec.constantKind(), spec.constantValue());
+        if (isPrimitive(valueType)) {
+            box(code, valueType);
+        }
+        code.add(new InsnNode(Opcodes.AASTORE));
+        // handler 形参 1..captured：目标方法实参前缀（从参数局部槽读取当前位置值）
+        int slot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+        for (int i = 0; i < captured; i++) {
+            final Type a = targetArgs[i];
+            code.add(new InsnNode(Opcodes.DUP));
+            code.add(new LdcInsnNode(Integer.valueOf(arrayIndex++)));
+            code.add(new VarInsnNode(loadOpcode(a), slot));
+            if (isPrimitive(a)) {
+                box(code, a);
+            }
+            code.add(new InsnNode(Opcodes.AASTORE));
+            slot += a.getSize();
+        }
+        if (callback) {
+            final int cbSlot = method.maxLocals;
+            method.maxLocals += 1;
+            code.add(new InsnNode(Opcodes.DUP));
+            code.add(new LdcInsnNode(Integer.valueOf(arrayIndex)));
+            emitCallbackInfo(code, method, cbSlot);
+            code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
+            code.add(new InsnNode(Opcodes.AASTORE));
+        }
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeConstant",
+                INVOKE_MODIFY_ARG_DESC, false));
+        if (isPrimitive(valueType)) {
+            unbox(code, valueType);
+        } else {
+            code.add(new TypeInsnNode(Opcodes.CHECKCAST, valueType.getInternalName()));
+        }
+        return code;
+    }
+
+    private static void requireFailedModifyConstant(final MixinApplication application,
+                                                    final ModifyConstantSpec spec,
+                                                    final int applied, final ClassNode classNode) {
+        if (spec.require() > applied) {
+            throw new MixinException("@ModifyConstant injection point not found: " + spec
+                    + " from " + application.mixinFqn() + " matched " + applied
+                    + " constant(s) in " + classNode.name + ", require=" + spec.require()
+                    + " (set require=0 to allow absence)");
+        }
+    }
+
+    private static void checkRequireModifyConstant(final MixinApplication application,
+                                                   final ModifyConstantSpec spec,
+                                                   final int applied, final ClassNode classNode) {
+        if (applied < spec.require()) {
+            throw new MixinException("@ModifyConstant not applied: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied + " constant(s) in "
+                    + classNode.name + ", require=" + spec.require());
+        }
+        if (spec.expect() >= 0 && applied != spec.expect()) {
+            throw new MixinException("@ModifyConstant expect mismatch: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied + " constant(s) in "
+                    + classNode.name + ", expect=" + spec.expect());
+        }
+    }
+
+    /**
      * 第 63 轮：{@code @ModifyArg(method=..., at=@At(value="INVOKE", target=...), index=N)}。
      *
      * <p>在匹配的 {@code MethodInsnNode} 之前把该调用的 receiver + 实参全部溢出到新建局部变量
@@ -1679,10 +1960,10 @@ public final class MixinTransformer {
                 throw new MixinException("@ModifyVariable at " + location(application, method)
                         + ": target method is abstract/native, nothing to inject into");
             }
-            Type localType = parameterTypeAt(application, spec, method);
-            validateHandlerType(application, spec, localType, typeResolver);
+            VarTarget target = resolveModifyVariableTarget(application, spec, method, typeResolver);
+            validateHandlerType(application, spec, target.type, typeResolver);
             InsnList hooks = new InsnList();
-            hooks.add(buildModifyVariableHook(spec, localType));
+            hooks.add(buildModifyVariableHook(spec, target.type, target.slot));
             stagedMethods.add(method);
             stagedHooks.add(hooks);
             applied++;
@@ -1844,10 +2125,11 @@ public final class MixinTransformer {
         return code;
     }
 
-    private static InsnList buildModifyVariableHook(ModifyVariableSpec spec, Type localType) {
+    private static InsnList buildModifyVariableHook(ModifyVariableSpec spec, Type localType,
+                                                    int slot) {
         InsnList code = new InsnList();
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
-        code.add(new VarInsnNode(loadOpcode(localType), spec.index()));
+        code.add(new VarInsnNode(loadOpcode(localType), slot));
         if (isPrimitive(localType)) {
             box(code, localType);
         }
@@ -1857,7 +2139,7 @@ public final class MixinTransformer {
         } else {
             code.add(new TypeInsnNode(Opcodes.CHECKCAST, localType.getInternalName()));
         }
-        code.add(new VarInsnNode(storeOpcode(localType), spec.index()));
+        code.add(new VarInsnNode(storeOpcode(localType), slot));
         return code;
     }
 
@@ -2156,6 +2438,98 @@ public final class MixinTransformer {
                 code.add(new InsnNode(Opcodes.ACONST_NULL));
                 code.add(new InsnNode(Opcodes.ARETURN));
                 break;
+        }
+    }
+
+    /** 选定的 @ModifyVariable 目标：局部变量槽位 + 类型。 */
+    private static final class VarTarget {
+        final int slot;
+        final Type type;
+
+        VarTarget(final int slot, final Type type) {
+            this.slot = slot;
+            this.type = type;
+        }
+    }
+
+    /**
+     * 第 65 轮：解析 {@code @ModifyVariable} 的目标参数槽。
+     * index>=0 时沿用显式槽位；index<0 时在 HEAD 按 handler 唯一参数类型扫描目标方法参数
+     * （先精确描述符匹配，再尝试引用类型可赋值），ordinal>=0 取第 N 个同类型参数（0 起），
+     * ordinal=-1 要求唯一匹配；0/多个候选给出明确错误（tolerant skip）。
+     */
+    private static VarTarget resolveModifyVariableTarget(MixinApplication application,
+                                                         ModifyVariableSpec spec, MethodNode method,
+                                                         ClassLoader typeResolver) {
+        if (spec.index() >= 0) {
+            return new VarTarget(spec.index(), parameterTypeAt(application, spec, method));
+        }
+        final Type[] argumentTypes = Type.getArgumentTypes(method.desc);
+        final Type handlerParam = Type.getArgumentTypes(spec.handlerDesc())[0];
+        final int base = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+        final java.util.List<Integer> candidateSlots = new ArrayList<Integer>();
+        final java.util.List<Type> candidateTypes = new ArrayList<Type>();
+        int slot = base;
+        for (Type argumentType : argumentTypes) {
+            if (argumentType.getDescriptor().equals(handlerParam.getDescriptor())) {
+                candidateSlots.add(slot);
+                candidateTypes.add(argumentType);
+            }
+            slot += argumentType.getSize();
+        }
+        if (candidateSlots.isEmpty() && !isPrimitive(handlerParam)) {
+            slot = base;
+            for (Type argumentType : argumentTypes) {
+                if (isCompatibleReferenceType(handlerParam, argumentType, typeResolver)) {
+                    candidateSlots.add(slot);
+                    candidateTypes.add(argumentType);
+                }
+                slot += argumentType.getSize();
+            }
+        }
+        if (candidateSlots.isEmpty()) {
+            throw new MixinException("@ModifyVariable auto-selection found no parameter of type "
+                    + handlerParam.getClassName() + " in " + location(application, method)
+                    + " (args " + Type.getArgumentTypes(method.desc).length
+                    + "); pass index() explicitly (" + spec + ")");
+        }
+        final int pick;
+        if (spec.ordinal() >= 0) {
+            if (spec.ordinal() >= candidateSlots.size()) {
+                throw new MixinException("@ModifyVariable ordinal " + spec.ordinal()
+                        + " out of range: only " + candidateSlots.size()
+                        + " parameter(s) match " + handlerParam.getClassName() + " in "
+                        + location(application, method) + " (slots " + candidateSlots
+                        + "); " + spec);
+            }
+            pick = spec.ordinal();
+        } else {
+            if (candidateSlots.size() > 1) {
+                throw new MixinException("@ModifyVariable ambiguous auto-selection: "
+                        + candidateSlots.size() + " parameters match " + handlerParam.getClassName()
+                        + " in " + location(application, method) + " (slots " + candidateSlots
+                        + "); specify ordinal()/index() (" + spec + ")");
+            }
+            pick = 0;
+        }
+        return new VarTarget(candidateSlots.get(pick), candidateTypes.get(pick));
+    }
+
+    private static boolean isCompatibleReferenceType(final Type handlerType, final Type argumentType,
+                                                     final ClassLoader typeResolver) {
+        if (isPrimitive(handlerType) || isPrimitive(argumentType)) {
+            return false;
+        }
+        if ("Ljava/lang/Object;".equals(handlerType.getDescriptor())) {
+            return false; // Object would match every reference parameter; require explicit selection
+        }
+        try {
+            final Class<?> handlerClass = classForType(handlerType, typeResolver);
+            final Class<?> argumentClass = classForType(argumentType, typeResolver);
+            return handlerClass.isAssignableFrom(argumentClass)
+                    || argumentClass.isAssignableFrom(handlerClass);
+        } catch (ClassNotFoundException e) {
+            return false;
         }
     }
 

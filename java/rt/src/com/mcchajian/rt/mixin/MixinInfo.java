@@ -24,6 +24,8 @@ public final class MixinInfo {
     private final List<ModifyArgSpec> modifyArgs;
     /** 第 64 轮：{@code @Redirect} 请求。 */
     private final List<RedirectSpec> redirects;
+    /** 第 66 轮：{@code @ModifyConstant} 请求。 */
+    private final List<ModifyConstantSpec> modifyConstants;
     private final List<ShadowMember> shadows;
     private final List<AccessorSpec> accessors;
     /** {@code @Overwrite} methods: the mixin body replaces the target body. */
@@ -126,6 +128,27 @@ public final class MixinInfo {
               boolean tolerant,
               List<ModifyArgSpec> modifyArgs,
               List<RedirectSpec> redirects) {
+        this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, accessors,
+                overwrites, uniqueFields, uniqueMethods, interfaces, mixinInterface, tolerant,
+                modifyArgs, redirects, new ArrayList<ModifyConstantSpec>());
+    }
+
+    MixinInfo(String mixinFqn,
+              String sourceEntry,
+              List<String> targets,
+              List<InjectSpec> injects,
+              List<ModifyVariableSpec> modifyVariables,
+              List<ShadowMember> shadows,
+              List<AccessorSpec> accessors,
+              List<OverwriteSpec> overwrites,
+              List<UniqueMember> uniqueFields,
+              List<UniqueMember> uniqueMethods,
+              List<String> interfaces,
+              boolean mixinInterface,
+              boolean tolerant,
+              List<ModifyArgSpec> modifyArgs,
+              List<RedirectSpec> redirects,
+              List<ModifyConstantSpec> modifyConstants) {
         this.mixinFqn = mixinFqn;
         this.mixinInternalName = mixinFqn.replace('.', '/');
         this.sourceEntry = sourceEntry;
@@ -134,6 +157,7 @@ public final class MixinInfo {
         this.modifyVariables = Collections.unmodifiableList(new ArrayList<ModifyVariableSpec>(modifyVariables));
         this.modifyArgs = Collections.unmodifiableList(new ArrayList<ModifyArgSpec>(modifyArgs));
         this.redirects = Collections.unmodifiableList(new ArrayList<RedirectSpec>(redirects));
+        this.modifyConstants = Collections.unmodifiableList(new ArrayList<ModifyConstantSpec>(modifyConstants));
         this.shadows = Collections.unmodifiableList(new ArrayList<ShadowMember>(shadows));
         this.accessors = Collections.unmodifiableList(new ArrayList<AccessorSpec>(accessors));
         this.overwrites = Collections.unmodifiableList(new ArrayList<OverwriteSpec>(overwrites));
@@ -219,6 +243,11 @@ public final class MixinInfo {
         return redirects;
     }
 
+    /** {@code @ModifyConstant} requests, in source order. */
+    public List<ModifyConstantSpec> modifyConstants() {
+        return modifyConstants;
+    }
+
     /** {@code @Shadow} declarations (validated against the target, not merged in v1). */
     public List<ShadowMember> shadows() {
         return shadows;
@@ -229,6 +258,7 @@ public final class MixinInfo {
         return "MixinInfo[" + mixinFqn + " -> " + targets + ", injects=" + injects.size()
                 + ", modifyVariable=" + modifyVariables.size()
                 + ", modifyArg=" + modifyArgs.size() + ", redirect=" + redirects.size()
+                + ", modifyConstant=" + modifyConstants.size()
                 + ", shadows=" + shadows.size() + "]";
     }
 
@@ -338,17 +368,22 @@ public final class MixinInfo {
         private final String methodDesc;
         private final String at;
         private final int index;
+        /** 第 65 轮：无显式 index 时按 handler 参数类型选择参数槽；ordinal 选第 N 个同类型参数。 */
+        private final int ordinal;
+        private final boolean argsOnly;
         private final int require;
         private int handlerId = -1;
 
         ModifyVariableSpec(String handlerName, String handlerDesc, String methodName, String methodDesc,
-                           String at, int index, int require) {
+                           String at, int index, int ordinal, boolean argsOnly, int require) {
             this.handlerName = handlerName;
             this.handlerDesc = handlerDesc;
             this.methodName = methodName;
             this.methodDesc = methodDesc;
             this.at = at;
             this.index = index;
+            this.ordinal = ordinal;
+            this.argsOnly = argsOnly;
             this.require = require;
         }
 
@@ -376,6 +411,14 @@ public final class MixinInfo {
             return index;
         }
 
+        public int ordinal() {
+            return ordinal;
+        }
+
+        public boolean argsOnly() {
+            return argsOnly;
+        }
+
         public int require() {
             return require;
         }
@@ -392,7 +435,9 @@ public final class MixinInfo {
         public String toString() {
             return "@ModifyVariable(handler=" + handlerName + handlerDesc + ", method=" + methodName
                     + (methodDesc.isEmpty() ? "" : methodDesc) + ", at=" + at
-                    + ", index=" + index + ", require=" + require + ")";
+                    + (index >= 0 ? ", index=" + index
+                            : ", ordinal=" + ordinal + (argsOnly ? ", argsOnly" : ""))
+                    + ", require=" + require + ")";
         }
     }
 
@@ -492,6 +537,91 @@ public final class MixinInfo {
     }
 
     /** One {@code @Shadow} declaration found on the mixin class. */
+    /**
+     * 第 66 轮：{@code @ModifyConstant} 请求。把目标方法中匹配值的常量指令替换成
+     * {@code handler(constant[, 目标方法实参前缀...][, CallbackInfo])} 的返回值。
+     * kind: 0=int, 1=long, 2=float, 3=double, 4=String, 5=Class。
+     */
+    public static final class ModifyConstantSpec {
+
+        private final String handlerName;
+        private final String handlerDesc;
+        private final String methodName;
+        private final String methodDesc;
+        private final int constantKind;
+        private final Object constantValue;
+        private final int ordinal;
+        private final int require;
+        private final int expect;
+        private int handlerId = -1;
+
+        ModifyConstantSpec(String handlerName, String handlerDesc, String methodName,
+                           String methodDesc, int constantKind, Object constantValue,
+                           int ordinal, int require, int expect) {
+            this.handlerName = handlerName;
+            this.handlerDesc = handlerDesc;
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.constantKind = constantKind;
+            this.constantValue = constantValue;
+            this.ordinal = ordinal;
+            this.require = require;
+            this.expect = expect;
+        }
+
+        public String handlerName() {
+            return handlerName;
+        }
+
+        public String handlerDesc() {
+            return handlerDesc;
+        }
+
+        public String methodName() {
+            return methodName;
+        }
+
+        public String methodDesc() {
+            return methodDesc;
+        }
+
+        public int constantKind() {
+            return constantKind;
+        }
+
+        public Object constantValue() {
+            return constantValue;
+        }
+
+        public int ordinal() {
+            return ordinal;
+        }
+
+        public int require() {
+            return require;
+        }
+
+        public int expect() {
+            return expect;
+        }
+
+        public int handlerId() {
+            return handlerId;
+        }
+
+        void assignHandlerId(int id) {
+            this.handlerId = id;
+        }
+
+        @Override
+        public String toString() {
+            return "@ModifyConstant(handler=" + handlerName + handlerDesc + ", method="
+                    + methodName + (methodDesc.isEmpty() ? "" : methodDesc) + ", constant="
+                    + constantValue + ", ordinal=" + ordinal + ", require=" + require
+                    + (expect >= 0 ? ", expect=" + expect : "") + ")";
+        }
+    }
+
     /**
      * 第 64 轮：{@code @Redirect} 请求。在匹配的 INVOKE 调用点前把 receiver+实参传给 handler，
      * 用 handler 的返回值（void 调用则无）替代原调用，原调用指令被移除、方法体不执行。

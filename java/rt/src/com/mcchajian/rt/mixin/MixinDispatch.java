@@ -228,6 +228,14 @@ public final class MixinDispatch {
     }
 
     /**
+     * 第 66 轮：{@code @ModifyConstant} handler 派发。{@code args} 为 handler 形参顺序：
+     * 常量值（装箱）、可选的目标方法实参前缀、可选的 CallbackInfo；返回替换后的常量值。
+     */
+    public static Object invokeConstant(int id, Object[] args) {
+        return invokeModifyArg(id, args);
+    }
+
+    /**
      * 第 64 轮：{@code @Redirect} handler 派发。{@code args} 为 handler 形参顺序
      * （被替换调用的 receiver（实例调用时）+ 实参）；返回替代原调用的值（void handler 返回
      * null，由注入字节码 POP）。Sponge CallbackInfo 形参（若声明）就地适配。

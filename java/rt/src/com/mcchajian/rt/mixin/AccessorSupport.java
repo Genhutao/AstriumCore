@@ -468,12 +468,22 @@ public final class AccessorSupport {
                     "field type mismatch on " + target.name + "#" + field.name + ": target is "
                             + field.desc + " but accessor uses " + wanted.getDescriptor());
         }
-        if (setter && (field.access & Opcodes.ACC_FINAL) != 0) {
-            throw new UnsupportedMixinFeatureException("@Accessor", location, "cannot write a final field " + field.name);
+        if (spec.mutable() && !setter) {
+            throw new UnsupportedMixinFeatureException("@Mutable", location,
+                    "@Mutable requires an accessor setter on " + target.name + "#" + field.name);
         }
-        if (spec.mutable()) {
+        if (setter && (field.access & Opcodes.ACC_FINAL) != 0) {
+            if (spec.mutable() && !fieldStatic) {
+                // 第 65 轮：实例 @Mutable setter —— 与真实 Mixin 一致去掉目标字段的 final 修饰，
+                // 生成代码直接 putfield（shadow 类实例字段均为公开可写字段）。
+                field.access &= ~Opcodes.ACC_FINAL;
+            } else if (!spec.mutable()) {
+                throw new UnsupportedMixinFeatureException("@Accessor", location, "cannot write a final field " + field.name);
+            }
+        }
+        if (spec.mutable() && fieldStatic) {
             MethodNode mirror = findMethod(target, "setField_" + field.name.substring(field.name.indexOf('_') + 1), spec.methodDesc());
-            if (!setter || !fieldStatic || !target.name.startsWith("net/minecraft/class_")
+            if (!setter || !target.name.startsWith("net/minecraft/class_")
                     || !field.name.startsWith("field_") || mirror == null || mirror.name.equals(spec.methodName())
                     || (mirror.access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != Opcodes.ACC_STATIC) {
                 throw new UnsupportedMixinFeatureException("@Mutable", location,
@@ -581,7 +591,7 @@ public final class AccessorSupport {
                 code.add(new VarInsnNode(Opcodes.ALOAD, 0));
             }
             code.add(new VarInsnNode(loadOpcode(args[0]), r.isStatic ? 0 : 1));
-            if (spec.mutable()) {
+            if (spec.mutable() && r.isStatic) {
                 // Generated fields are already widened and non-final. Publish to the slot
                 // before the plain field, just as both representations were initialized.
                 code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, r.ownerInternal,

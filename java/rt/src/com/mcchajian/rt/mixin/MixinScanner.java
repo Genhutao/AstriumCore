@@ -67,6 +67,7 @@ public final class MixinScanner {
     static final String SPONGE_MODIFY_VARIABLE = SPONGE_SUB + "ModifyVariable;";
     static final String SPONGE_MODIFY_ARG = SPONGE_SUB + "ModifyArg;";
     static final String SPONGE_REDIRECT = SPONGE_SUB + "Redirect;";
+    static final String SPONGE_MODIFY_CONSTANT = SPONGE_SUB + "ModifyConstant;";
     static final String SPONGE_ACCESSOR = SPONGE_PKG + "gen/Accessor;";
     static final String SPONGE_INVOKER = SPONGE_PKG + "gen/Invoker;";
     static final String SPONGE_CALLBACK_INFO =
@@ -127,6 +128,7 @@ public final class MixinScanner {
         private final List<ModifyVariableSpec> modifyVariables = new ArrayList<ModifyVariableSpec>();
         private final List<MixinInfo.ModifyArgSpec> modifyArgs = new ArrayList<MixinInfo.ModifyArgSpec>();
         private final List<MixinInfo.RedirectSpec> redirects = new ArrayList<MixinInfo.RedirectSpec>();
+        private final List<MixinInfo.ModifyConstantSpec> modifyConstants = new ArrayList<MixinInfo.ModifyConstantSpec>();
         private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
         private final List<MixinInfo.AccessorSpec> accessors = new ArrayList<MixinInfo.AccessorSpec>();
         private final List<MixinInfo.OverwriteSpec> overwrites =
@@ -189,6 +191,11 @@ public final class MixinScanner {
             if (DESC_UNIQUE.equals(descriptor) || (SPONGE_PKG + "Unique;").equals(descriptor)) {
                 // @Unique on the mixin class only marks members as mixin-private; it adds no
                 // behaviour. Accept and ignore (it used to abort the whole mixin).
+                return null;
+            }
+            if ((SPONGE_PKG + "Pseudo;").equals(descriptor)) {
+                // 第 65 轮：@Pseudo 声明该 mixin 的目标模组可选；目标存在则正常应用，缺失仍按
+                // 既有 target-missing 边界 tolerant skip。注解本身无字节码副作用。
                 return null;
             }
             if (descriptor.startsWith(PKG) || descriptor.startsWith(SPONGE_PKG)) {
@@ -260,6 +267,7 @@ public final class MixinScanner {
                 private Collector modifyVariable;
                 private Collector modifyArg;
                 private Collector redirect;
+                private Collector modifyConstant;
                 private Collector shadow;
                 private Collector accessor;
                 private Collector invoker;
@@ -307,6 +315,11 @@ public final class MixinScanner {
                         redirect = new Collector();
                         return redirect;
                     }
+                    if (DESC_MODIFY_CONSTANT.equals(annotationDesc)
+                            || SPONGE_MODIFY_CONSTANT.equals(annotationDesc)) {
+                        modifyConstant = new Collector();
+                        return modifyConstant;
+                    }
                     if (DESC_OVERWRITE.equals(annotationDesc)
                             || (SPONGE_PKG + "Overwrite;").equals(annotationDesc)) {
                         // @Overwrite replaces the target body with this mixin method's body. The
@@ -348,7 +361,8 @@ public final class MixinScanner {
                     }
                     if (uniqueMethod && shadow == null && inject == null
                             && modifyVariable == null && modifyArg == null
-                            && redirect == null && accessor == null && invoker == null) {
+                            && redirect == null && modifyConstant == null
+                            && accessor == null && invoker == null) {
                         // @Unique method: helper merged into the target (referenced by @Overwrite
                         // or @Inject bodies). Constructors and static initialisers are never
                         // mergeable — a mixin <init> body cannot replace a target constructor.
@@ -359,7 +373,7 @@ public final class MixinScanner {
                     if (overwrite) {
                         // The mixin body replaces the target body verbatim; no handler injection.
                         if (inject != null || modifyVariable != null || modifyArg != null
-                                || redirect != null) {
+                                || redirect != null || modifyConstant != null) {
                             throw new UnsupportedMixinFeatureException("@Overwrite", location,
                                     "a method cannot be both @Overwrite and an injector");
                         }
@@ -380,13 +394,19 @@ public final class MixinScanner {
                         redirects.add(buildRedirect(name, descriptor,
                                 redirect.values(), location));
                     }
+                    if (modifyConstant != null) {
+                        modifyConstants.add(buildModifyConstant(name, descriptor,
+                                modifyConstant.values(), location));
+                    }
                     if (mutable && (accessor == null || invoker != null || shadow != null
                             || inject != null || modifyVariable != null || modifyArg != null
-                            || redirect != null || (access & Opcodes.ACC_STATIC) == 0
+                            || redirect != null || modifyConstant != null
                             || Type.getArgumentTypes(descriptor).length != 1
                             || Type.getReturnType(descriptor).getSort() != Type.VOID)) {
+                        // 第 65 轮：@Mutable 同时支持静态 setter（走生成的 slot 镜像）与实例 setter
+                        // （直接 putfield 到 shadow 类公开实例字段；必要时去掉 ACC_FINAL）。
                         throw new UnsupportedMixinFeatureException("@Mutable", location,
-                                "only static accessor setters with a generated slot mirror are supported");
+                                "@Mutable applies only to an accessor setter (one-arg void method)");
                     }
                     if (accessor != null && invoker != null) {
                         throw new UnsupportedMixinFeatureException("@Accessor + @Invoker", location,
@@ -425,7 +445,7 @@ public final class MixinScanner {
             }
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
                     accessors, overwrites, uniqueFields, uniqueMethods, classInterfaces,
-                    classInterface, spongeMixin, modifyArgs, redirects);
+                    classInterface, spongeMixin, modifyArgs, redirects, modifyConstants);
         }
 
         // -------------------------------------------------------------- builders
@@ -503,26 +523,26 @@ public final class MixinScanner {
             boolean argsOnly = boolValue(values.get("argsOnly"), false);
             boolean print = boolValue(values.get("print"), false);
             int require = intValue(values.get("require"), -1);
-            if (index < 0) {
-                throw new UnsupportedMixinFeatureException("@ModifyVariable.index", location,
-                        "v1 requires an explicit non-negative parameter slot index() (got " + index + ")");
-            }
-            if (ordinal != -1) {
-                throw new UnsupportedMixinFeatureException("@ModifyVariable.ordinal", location,
-                        "local ordinal selection is not implemented in v1; use index()");
-            }
-            if (argsOnly) {
-                throw new UnsupportedMixinFeatureException("@ModifyVariable.argsOnly", location,
-                        "argsOnly is not implemented in v1");
-            }
             if (print) {
                 throw new UnsupportedMixinFeatureException("@ModifyVariable.print", location,
                         "debug printing is not implemented in v1");
             }
+            if (ordinal < -1) {
+                throw new MixinException("@ModifyVariable.ordinal must be >= -1 at " + location
+                        + " (got " + ordinal + ")");
+            }
+            if (index >= 0 && ordinal != -1) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable.ordinal", location,
+                        "ordinal together with an explicit index() is ambiguous; v1 rejects it");
+            }
+            // 第 65 轮：index 缺省 (-1) 时在 HEAD 按 handler 参数类型从目标方法参数中选槽位
+            // （at=HEAD 时已初始化的局部变量只有参数，argsOnly 语义等价；ordinal 选择第 N 个
+            // 同类型参数；ordinal=-1 时仅唯一匹配可接受，由变换期校验）。MixinExtras 多参
+            // handler 仍由 validateModifyVariableHandler 拒绝。
             validateModifyVariableHandler(handlerDesc, location);
             int resolvedRequire = require >= 0 ? require : defaultRequire;
             return new ModifyVariableSpec(handlerName, handlerDesc, methodName, methodDesc, at,
-                    index, resolvedRequire);
+                    index, ordinal, argsOnly, resolvedRequire);
         }
 
         private MixinInfo.AccessorSpec buildAccessor(String methodName, String methodDesc, int access,
@@ -634,6 +654,115 @@ public final class MixinScanner {
                         "@At(\"INVOKE\") requires target() in v1");
             }
             return new AtSpec(upper, hasTarget ? target : null, ordinal);
+        }
+
+        /**
+         * 第 66 轮：{@code @ModifyConstant(method=..., constant=@Constant(intValue=...))}。
+         * 常量类型 int/long/float/double/String/Class 六选一；可选 at 仅接受 HEAD/缺省。
+         * handler 首参为常量值类型（引用类型可为 Object），返回同类型或 Object；后续参数在
+         * 变换期校验为「目标方法实参前缀 (+ 可选 CallbackInfo)」。
+         */
+        private MixinInfo.ModifyConstantSpec buildModifyConstant(String handlerName,
+                                                                 String handlerDesc,
+                                                                 Map<String, Object> values,
+                                                                 String location) {
+            String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
+                    "@ModifyConstant", location);
+            String methodName = methodRef[0];
+            String methodDesc = methodRef[1];
+            if (refmap != null) {
+                String[] remapped = Refmap.remapMethod(refmap, methodName, methodDesc);
+                if (remapped != null) {
+                    methodName = remapped[0];
+                    methodDesc = remapped[1];
+                }
+            }
+            List<Object> constants = listOrSingle(values.get("constant"));
+            if (constants.size() != 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyConstant.constant", location,
+                        "exactly one @Constant selector is supported in v1 (got "
+                                + constants.size() + ")");
+            }
+            Map<String, Object> c = annotationMap(constants.get(0), "@ModifyConstant.constant",
+                    location);
+            final int kind;
+            final Object value;
+            if (c.containsKey("intValue")) {
+                kind = 0;
+                value = c.get("intValue");
+            } else if (c.containsKey("longValue")) {
+                kind = 1;
+                value = c.get("longValue");
+            } else if (c.containsKey("floatValue")) {
+                kind = 2;
+                value = c.get("floatValue");
+            } else if (c.containsKey("doubleValue")) {
+                kind = 3;
+                value = c.get("doubleValue");
+            } else if (c.containsKey("stringValue")) {
+                kind = 4;
+                value = c.get("stringValue");
+            } else if (c.containsKey("classValue")) {
+                kind = 5;
+                value = c.get("classValue");
+            } else {
+                throw new UnsupportedMixinFeatureException("@Constant", location,
+                        "supported selectors: intValue/longValue/floatValue/doubleValue/"
+                                + "stringValue/classValue (got " + c.keySet() + ")");
+            }
+            Object rawAt = values.get("at");
+            if (rawAt != null) {
+                List<Object> ats = listOrSingle(rawAt);
+                if (!ats.isEmpty()) {
+                    AtSpec atSpec = singleAt(rawAt, false, "@ModifyConstant.at", location);
+                    if (!"HEAD".equals(atSpec.selector)) {
+                        throw new UnsupportedMixinFeatureException("@ModifyConstant.at", location,
+                                "only HEAD (or no at) is implemented in v1 (got "
+                                        + atSpec.selector + ")");
+                    }
+                    if (atSpec.target != null && !atSpec.target.isEmpty()) {
+                        throw new UnsupportedMixinFeatureException("@ModifyConstant.at.target",
+                                location, "target selectors are not supported with @ModifyConstant");
+                    }
+                }
+            }
+            final String expected = kind == 0 ? "I" : kind == 1 ? "J" : kind == 2 ? "F"
+                    : kind == 3 ? "D" : kind == 4 ? "Ljava/lang/String;" : "Ljava/lang/Class;";
+            final Type[] hargs = Type.getArgumentTypes(handlerDesc);
+            final Type hret = Type.getReturnType(handlerDesc);
+            if (hargs.length < 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyConstant handler signature",
+                        location, "handler must take the constant value as first parameter: "
+                                + handlerDesc);
+            }
+            final String first = hargs[0].getDescriptor();
+            final boolean firstOk = first.equals(expected)
+                    || ((kind >= 4) && "Ljava/lang/Object;".equals(first));
+            if (!firstOk) {
+                throw new UnsupportedMixinFeatureException("@ModifyConstant handler signature",
+                        location, "first parameter " + first + " must match constant type "
+                                + expected + " (handler " + handlerDesc + ")");
+            }
+            if (!hret.getDescriptor().equals(expected) && !"Ljava/lang/Object;".equals(hret.getDescriptor())) {
+                throw new UnsupportedMixinFeatureException("@ModifyConstant handler signature",
+                        location, "handler return " + hret.getDescriptor()
+                                + " must match constant type " + expected
+                                + " (or Object; handler " + handlerDesc + ")");
+            }
+            final int ordinal = intValue(values.get("ordinal"), -1);
+            if (ordinal < -1) {
+                throw new MixinException("@ModifyConstant.ordinal must be >= -1 at " + location
+                        + " (got " + ordinal + ")");
+            }
+            final int require = intValue(values.get("require"), -1);
+            final int expect = intValue(values.get("expect"), -1);
+            final int resolvedRequire = require >= 0 ? require : defaultRequire;
+            if (expect >= 0 && resolvedRequire > expect) {
+                throw new MixinException("@ModifyConstant at " + location + ": require("
+                        + resolvedRequire + ") > expect(" + expect + ")");
+            }
+            return new MixinInfo.ModifyConstantSpec(handlerName, handlerDesc, methodName,
+                    methodDesc, kind, value, ordinal, resolvedRequire, expect);
         }
 
         /**
