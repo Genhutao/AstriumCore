@@ -228,6 +228,14 @@ public final class MixinDispatch {
     }
 
     /**
+     * 第 70 轮：MixinExtras {@code @ModifyReturnValue} handler 派发。{@code args} 为 handler
+     * 形参顺序：原返回值（装箱）、目标方法实参前缀（装箱）；返回改写后的返回值。
+     */
+    public static Object invokeReturnValue(int id, Object[] args) {
+        return invokeModifyArg(id, args);
+    }
+
+    /**
      * 第 66 轮：{@code @ModifyConstant} handler 派发。{@code args} 为 handler 形参顺序：
      * 常量值（装箱）、可选的目标方法实参前缀、可选的 CallbackInfo；返回替换后的常量值。
      */

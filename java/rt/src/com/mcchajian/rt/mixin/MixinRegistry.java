@@ -126,7 +126,8 @@ public final class MixinRegistry implements Closeable {
         final int id;
         final String name;
         final String desc;
-        /** 0 = @Inject, 1 = @ModifyVariable, 2 = @ModifyArg, 3 = @Redirect, 4 = @ModifyConstant。 */
+        /** 0 = @Inject, 1 = @ModifyVariable, 2 = @ModifyArg, 3 = @Redirect,
+         *  4 = @ModifyConstant, 5 = @ModifyReturnValue。 */
         final int kind;
 
         PendingSpec(final int id, final String name, final String desc, final int kind) {
@@ -437,6 +438,30 @@ public final class MixinRegistry implements Closeable {
             needsInstance |= !Modifier.isStatic(method.getModifiers());
             handlers.add(new ResolvedHandler(spec, method));
         }
+        // 仅在确有实例 MRV handler 时才探测无参构造：getDeclaredConstructor 会触发混入类
+        // 链接/校验，而只含 MixinExtras @WrapOperation/未识别注解的混入（如 friendsandfoes
+        // DataFixersMixin）自身字节码可能触发验证错误，无 handler 时不应被探测连累。
+        Boolean mrvHasNoArgCtor = null;
+        for (MixinInfo.ModifyReturnValueSpec spec : info.modifyReturnValues()) {
+            Method method = resolveHandler(mixinClass, mixinFqn, spec.handlerName(), spec.handlerDesc());
+            if (!Modifier.isStatic(method.getModifiers())) {
+                if (mrvHasNoArgCtor == null) {
+                    mrvHasNoArgCtor = Boolean.valueOf(hasNoArgConstructor(mixinClass));
+                }
+                if (!mrvHasNoArgCtor.booleanValue()) {
+                    // 第 70 轮：MixinExtras @ModifyReturnValue 常把 handler 写成实例方法；若混入类
+                    // 没有无参构造（其构造器按目标签名合并而来），只跳过这一条 MRV 规格，绝不让它
+                    // 拖垮该混入其它静态 handler/注入点（否则 artifacts tooltierupgrade.PlayerMixin、
+                    // frostiful AnimalEntityMixin 会由「已应用」退化为整条跳过）。
+                    AccessorSupport.recordSkip("modifyReturnValue skipped " + mixinFqn + "#"
+                            + spec.handlerName() + spec.handlerDesc() + " -> " + spec
+                            + ": instance handler but mixin has no no-arg constructor");
+                    continue;
+                }
+            }
+            needsInstance |= !Modifier.isStatic(method.getModifiers());
+            handlers.add(new ResolvedHandler(spec, method));
+        }
         // 校验实例化（延迟路径也在此验证；真实 handler 实例在 finishHandlers 的 shadow 类上重建）。
         // 第 61 轮：abstract/interface 混入类生成具体 holder 子类；含 this/target/@Shadow 状态访问的
         // 实例 handler 在注册期即 tolerant 跳过（绝不半应用/运行期炸）。
@@ -561,8 +586,15 @@ public final class MixinRegistry implements Closeable {
                                     + pending.mixinFqn);
                         }
                         rh = new ResolvedHandler(spec, method);
-                    } else {
+                    } else if (ps.kind == 4) {
                         MixinInfo.ModifyConstantSpec spec = findModifyConstant(pending.info, ps.id);
+                        if (spec == null) {
+                            throw new MixinException("handler id " + ps.id + " missing in "
+                                    + pending.mixinFqn);
+                        }
+                        rh = new ResolvedHandler(spec, method);
+                    } else {
+                        MixinInfo.ModifyReturnValueSpec spec = findModifyReturnValue(pending.info, ps.id);
                         if (spec == null) {
                             throw new MixinException("handler id " + ps.id + " missing in "
                                     + pending.mixinFqn);
@@ -644,6 +676,16 @@ public final class MixinRegistry implements Closeable {
         return null;
     }
 
+    private static MixinInfo.ModifyReturnValueSpec findModifyReturnValue(final MixinInfo info,
+                                                                         final int id) {
+        for (MixinInfo.ModifyReturnValueSpec spec : info.modifyReturnValues()) {
+            if (spec.handlerId() == id) {
+                return spec;
+            }
+        }
+        return null;
+    }
+
     private static void assignHandlerId(final ResolvedHandler handler, final int id) {
         if (handler.inject != null) {
             handler.inject.assignHandlerId(id);
@@ -653,8 +695,10 @@ public final class MixinRegistry implements Closeable {
             handler.modifyArg.assignHandlerId(id);
         } else if (handler.redirect != null) {
             handler.redirect.assignHandlerId(id);
-        } else {
+        } else if (handler.modifyConstant != null) {
             handler.modifyConstant.assignHandlerId(id);
+        } else {
+            handler.modifyReturnValue.assignHandlerId(id);
         }
     }
 
@@ -671,7 +715,10 @@ public final class MixinRegistry implements Closeable {
         if (handler.redirect != null) {
             return handler.redirect.handlerId();
         }
-        return handler.modifyConstant.handlerId();
+        if (handler.modifyConstant != null) {
+            return handler.modifyConstant.handlerId();
+        }
+        return handler.modifyReturnValue.handlerId();
     }
 
     private static int handlerKind(final ResolvedHandler handler) {
@@ -684,7 +731,10 @@ public final class MixinRegistry implements Closeable {
         if (handler.modifyArg != null) {
             return 2;
         }
-        return handler.redirect != null ? 3 : 4;
+        if (handler.redirect != null) {
+            return 3;
+        }
+        return handler.modifyConstant != null ? 4 : 5;
     }
 
     /** Applications bound to a target class internal name (empty list when none). */
@@ -894,6 +944,15 @@ public final class MixinRegistry implements Closeable {
      * （若 handler 真的调用它们会在运行期明确报错，而不是 vincula 失败）。不满足安全检查的
      * 混入类按既有 tolerant skip 语义整条跳过。</p>
      */
+    private static boolean hasNoArgConstructor(Class<?> mixinClass) {
+        try {
+            mixinClass.getDeclaredConstructor();
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
     private static Object instantiate(Class<?> mixinClass, String mixinFqn, MixinInfo info,
                                       byte[] bytes) {
         final boolean abstractType = Modifier.isAbstract(mixinClass.getModifiers())
@@ -1132,6 +1191,7 @@ public final class MixinRegistry implements Closeable {
         final MixinInfo.ModifyArgSpec modifyArg;
         final MixinInfo.RedirectSpec redirect;
         final MixinInfo.ModifyConstantSpec modifyConstant;
+        final MixinInfo.ModifyReturnValueSpec modifyReturnValue;
         final Method method;
         final String desc;
 
@@ -1141,6 +1201,7 @@ public final class MixinRegistry implements Closeable {
             this.modifyArg = null;
             this.redirect = null;
             this.modifyConstant = null;
+            this.modifyReturnValue = null;
             this.method = method;
             this.desc = inject.handlerDesc();
         }
@@ -1151,6 +1212,7 @@ public final class MixinRegistry implements Closeable {
             this.modifyArg = null;
             this.redirect = null;
             this.modifyConstant = null;
+            this.modifyReturnValue = null;
             this.method = method;
             this.desc = modifyVariable.handlerDesc();
         }
@@ -1161,6 +1223,7 @@ public final class MixinRegistry implements Closeable {
             this.modifyArg = modifyArg;
             this.redirect = null;
             this.modifyConstant = null;
+            this.modifyReturnValue = null;
             this.method = method;
             this.desc = modifyArg.handlerDesc();
         }
@@ -1171,6 +1234,7 @@ public final class MixinRegistry implements Closeable {
             this.modifyArg = null;
             this.redirect = redirect;
             this.modifyConstant = null;
+            this.modifyReturnValue = null;
             this.method = method;
             this.desc = redirect.handlerDesc();
         }
@@ -1181,8 +1245,20 @@ public final class MixinRegistry implements Closeable {
             this.modifyArg = null;
             this.redirect = null;
             this.modifyConstant = modifyConstant;
+            this.modifyReturnValue = null;
             this.method = method;
             this.desc = modifyConstant.handlerDesc();
+        }
+
+        ResolvedHandler(MixinInfo.ModifyReturnValueSpec modifyReturnValue, Method method) {
+            this.inject = null;
+            this.modifyVariable = null;
+            this.modifyArg = null;
+            this.redirect = null;
+            this.modifyConstant = null;
+            this.modifyReturnValue = modifyReturnValue;
+            this.method = method;
+            this.desc = modifyReturnValue.handlerDesc();
         }
     }
 }

@@ -507,6 +507,56 @@ public final class MixinSelfTest {
                         && wildOut.contains("[shadow] Level.wildProbeB body")
                         && wildOut.split("\\[mixin\\] wildcard HEAD fires", -1).length - 1 == 2);
 
+        // 第 70 轮：MixinExtras @ModifyReturnValue（RETURN 全部返回点 + 目标实参前缀；TAIL 仅最后 return）
+        String[] mrvHolder = new String[1];
+        String mrvOut = capture(() -> {
+            Object value = levelClass.getMethod("mrvProbe", int.class).invoke(level, 5);
+            mrvHolder[0] = String.valueOf(value);
+        });
+        printCaptured(mrvOut);
+        check("ModifyReturnValue handler saw original return value and target arg",
+                mrvOut.contains("[mixin] ModifyReturnValue int value=15 a=5 -> 20"));
+        check("ModifyReturnValue int rewritten result propagated (20)",
+                "20".equals(mrvHolder[0]));
+        String[] mrvTailHolder = new String[1];
+        String mrvTailOut = capture(() -> {
+            Object value = levelClass.getMethod("mrvTailProbe", String.class).invoke(level, "x");
+            mrvTailHolder[0] = String.valueOf(value);
+        });
+        printCaptured(mrvTailOut);
+        check("ModifyReturnValue TAIL handler saw the last return value (x!)",
+                mrvTailOut.contains("[mixin] ModifyReturnValue tail value=x!"));
+        check("ModifyReturnValue TAIL rewritten result propagated ([x!])",
+                "[x!]".equals(mrvTailHolder[0]));
+        String[] mrvNullHolder = new String[1];
+        String mrvNullOut = capture(() -> {
+            Object value = levelClass.getMethod("mrvTailProbe", String.class)
+                    .invoke(level, (Object) null);
+            mrvNullHolder[0] = String.valueOf(value);
+        });
+        printCaptured(mrvNullOut);
+        check("ModifyReturnValue TAIL skips early return (null path unchanged)",
+                !mrvNullOut.contains("[mixin] ModifyReturnValue tail")
+                        && "null".equals(mrvNullHolder[0]));
+        String[] mrvOrdEarlyHolder = new String[1];
+        String mrvOrdEarlyOut = capture(() -> {
+            Object value = levelClass.getMethod("mrvOrdinalProbe", int.class).invoke(level, 5);
+            mrvOrdEarlyHolder[0] = String.valueOf(value);
+        });
+        printCaptured(mrvOrdEarlyOut);
+        check("ModifyReturnValue RETURN ordinal=1 skips the first return",
+                !mrvOrdEarlyOut.contains("[mixin] ModifyReturnValue ordinal=1")
+                        && "5".equals(mrvOrdEarlyHolder[0]));
+        String[] mrvOrdLateHolder = new String[1];
+        String mrvOrdLateOut = capture(() -> {
+            Object value = levelClass.getMethod("mrvOrdinalProbe", int.class).invoke(level, 0);
+            mrvOrdLateHolder[0] = String.valueOf(value);
+        });
+        printCaptured(mrvOrdLateOut);
+        check("ModifyReturnValue RETURN ordinal=1 rewrites the second return (7 -> 107)",
+                mrvOrdLateOut.contains("[mixin] ModifyReturnValue ordinal=1 value=7")
+                        && "107".equals(mrvOrdLateHolder[0]));
+
         loader.close();
         MixinDispatch.clear();
         registry.close();
@@ -960,6 +1010,29 @@ public final class MixinSelfTest {
                     System.out.println("[shadow] Level.wildProbeB body");
                 }
 
+                public int mrvProbe(int a) {
+                    int r = a + 10;
+                    System.out.println("[shadow] Level.mrvProbe a=" + a + " r=" + r);
+                    return r;
+                }
+
+                public String mrvTailProbe(String s) {
+                    if (s == null) {
+                        return "null";
+                    }
+                    System.out.println("[shadow] Level.mrvTailProbe s=" + s);
+                    return s + "!";
+                }
+
+                public int mrvOrdinalProbe(int n) {
+                    if (n > 0) {
+                        System.out.println("[shadow] Level.mrvOrdinalProbe early n=" + n);
+                        return n;
+                    }
+                    System.out.println("[shadow] Level.mrvOrdinalProbe late n=" + n);
+                    return n + 7;
+                }
+
                 public int compute(int value) {
                     System.out.println("[shadow] Level.compute body value=" + value);
                     return value + 1;
@@ -1090,6 +1163,7 @@ public final class MixinSelfTest {
             import com.mcchajian.rt.mixin.annotation.Mixin;
             import com.mcchajian.rt.mixin.CallbackInfoReturnable;
             import com.mcchajian.rt.mixin.annotation.ModifyConstant;
+            import com.mcchajian.rt.mixin.annotation.ModifyReturnValue;
             import com.mcchajian.rt.mixin.annotation.ModifyVariable;
             import com.mcchajian.rt.mixin.annotation.Shadow;
 
@@ -1222,6 +1296,28 @@ public final class MixinSelfTest {
                 @Inject(method = "wildProbe*", desc = "()V", at = @At("HEAD"))
                 private static void onWildProbe(CallbackInfo ci) {
                     System.out.println("[mixin] wildcard HEAD fires");
+                }
+
+                @ModifyReturnValue(method = "mrvProbe", desc = "(I)I", at = @At("RETURN"))
+                private static int boostReturn(int value, int a) {
+                    System.out.println("[mixin] ModifyReturnValue int value=" + value + " a=" + a
+                            + " -> " + (value + a));
+                    return value + a;
+                }
+
+                @ModifyReturnValue(method = "mrvTailProbe",
+                        desc = "(Ljava/lang/String;)Ljava/lang/String;",
+                        at = @At("TAIL"))
+                private static String tagTail(String value) {
+                    System.out.println("[mixin] ModifyReturnValue tail value=" + value);
+                    return "[" + value + "]";
+                }
+
+                @ModifyReturnValue(method = "mrvOrdinalProbe", desc = "(I)I",
+                        at = @At(value = "RETURN", ordinal = 1))
+                private static int bumpSecondReturn(int value) {
+                    System.out.println("[mixin] ModifyReturnValue ordinal=1 value=" + value);
+                    return value + 100;
                 }
             }
             """;

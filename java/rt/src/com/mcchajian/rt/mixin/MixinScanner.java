@@ -55,6 +55,10 @@ public final class MixinScanner {
     static final String DESC_OVERWRITE = PKG + "Overwrite;";
     static final String DESC_MODIFY_ARG = PKG + "ModifyArg;";
     static final String DESC_MODIFY_CONSTANT = PKG + "ModifyConstant;";
+    static final String DESC_MODIFY_RETURN_VALUE = PKG + "ModifyReturnValue;";
+    /** MixinExtras（com.llamalad7.mixinextras）@ModifyReturnValue 注解。 */
+    static final String EXTRAS_MODIFY_RETURN_VALUE =
+            "Lcom/llamalad7/mixinextras/injector/ModifyReturnValue;";
     static final String DESC_ACCESSOR = PKG + "Accessor;";
     static final String DESC_UNIQUE = PKG + "Unique;";
     static final String DESC_FINAL = PKG + "Final;";
@@ -129,6 +133,7 @@ public final class MixinScanner {
         private final List<MixinInfo.ModifyArgSpec> modifyArgs = new ArrayList<MixinInfo.ModifyArgSpec>();
         private final List<MixinInfo.RedirectSpec> redirects = new ArrayList<MixinInfo.RedirectSpec>();
         private final List<MixinInfo.ModifyConstantSpec> modifyConstants = new ArrayList<MixinInfo.ModifyConstantSpec>();
+        private final List<MixinInfo.ModifyReturnValueSpec> modifyReturnValues = new ArrayList<MixinInfo.ModifyReturnValueSpec>();
         private final List<ShadowMember> shadows = new ArrayList<ShadowMember>();
         private final List<MixinInfo.AccessorSpec> accessors = new ArrayList<MixinInfo.AccessorSpec>();
         private final List<MixinInfo.OverwriteSpec> overwrites =
@@ -268,6 +273,7 @@ public final class MixinScanner {
                 private Collector modifyArg;
                 private Collector redirect;
                 private Collector modifyConstant;
+                private Collector modifyReturnValue;
                 private Collector shadow;
                 private Collector accessor;
                 private Collector invoker;
@@ -320,6 +326,11 @@ public final class MixinScanner {
                         modifyConstant = new Collector();
                         return modifyConstant;
                     }
+                    if (DESC_MODIFY_RETURN_VALUE.equals(annotationDesc)
+                            || EXTRAS_MODIFY_RETURN_VALUE.equals(annotationDesc)) {
+                        modifyReturnValue = new Collector();
+                        return modifyReturnValue;
+                    }
                     if (DESC_OVERWRITE.equals(annotationDesc)
                             || (SPONGE_PKG + "Overwrite;").equals(annotationDesc)) {
                         // @Overwrite replaces the target body with this mixin method's body. The
@@ -362,6 +373,7 @@ public final class MixinScanner {
                     if (uniqueMethod && shadow == null && inject == null
                             && modifyVariable == null && modifyArg == null
                             && redirect == null && modifyConstant == null
+                            && modifyReturnValue == null
                             && accessor == null && invoker == null) {
                         // @Unique method: helper merged into the target (referenced by @Overwrite
                         // or @Inject bodies). Constructors and static initialisers are never
@@ -373,7 +385,8 @@ public final class MixinScanner {
                     if (overwrite) {
                         // The mixin body replaces the target body verbatim; no handler injection.
                         if (inject != null || modifyVariable != null || modifyArg != null
-                                || redirect != null || modifyConstant != null) {
+                                || redirect != null || modifyConstant != null
+                                || modifyReturnValue != null) {
                             throw new UnsupportedMixinFeatureException("@Overwrite", location,
                                     "a method cannot be both @Overwrite and an injector");
                         }
@@ -398,9 +411,14 @@ public final class MixinScanner {
                         modifyConstants.add(buildModifyConstant(name, descriptor,
                                 modifyConstant.values(), location));
                     }
+                    if (modifyReturnValue != null) {
+                        modifyReturnValues.add(buildModifyReturnValue(name, descriptor,
+                                modifyReturnValue.values(), location));
+                    }
                     if (mutable && (accessor == null || invoker != null || shadow != null
                             || inject != null || modifyVariable != null || modifyArg != null
                             || redirect != null || modifyConstant != null
+                            || modifyReturnValue != null
                             || Type.getArgumentTypes(descriptor).length != 1
                             || Type.getReturnType(descriptor).getSort() != Type.VOID)) {
                         // 第 65 轮：@Mutable 同时支持静态 setter（走生成的 slot 镜像）与实例 setter
@@ -445,7 +463,8 @@ public final class MixinScanner {
             }
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
                     accessors, overwrites, uniqueFields, uniqueMethods, classInterfaces,
-                    classInterface, spongeMixin, modifyArgs, redirects, modifyConstants);
+                    classInterface, spongeMixin, modifyArgs, redirects, modifyConstants,
+                    modifyReturnValues);
         }
 
         // -------------------------------------------------------------- builders
@@ -666,6 +685,91 @@ public final class MixinScanner {
                         "@At(\"INVOKE\") requires target() in v1");
             }
             return new AtSpec(upper, hasTarget ? target : null, ordinal);
+        }
+
+        /**
+         * 第 70 轮：MixinExtras {@code @ModifyReturnValue(method=..., at=@At("RETURN"|"TAIL"))}。
+         * handler 首参为原返回值类型、返回同类型（引用类型可为 Object）；后续参数在变换期
+         * 校验为目标方法实参前缀（按顺序、精确类型或 Object）。MixinExtras @Local/@Share
+         * 多参 handler 会在变换期按签名不匹配 tolerant skip。
+         */
+        private MixinInfo.ModifyReturnValueSpec buildModifyReturnValue(String handlerName,
+                                                                      String handlerDesc,
+                                                                      Map<String, Object> values,
+                                                                      String location) {
+            String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
+                    "@ModifyReturnValue", location);
+            String methodName = methodRef[0];
+            String methodDesc = methodRef[1];
+            if (refmap != null) {
+                String[] remapped = Refmap.remapMethod(refmap, methodName, methodDesc);
+                if (remapped != null) {
+                    methodName = remapped[0];
+                    methodDesc = remapped[1];
+                }
+            }
+            String at = "RETURN";
+            int ordinal = -1;
+            Object rawAt = values.get("at");
+            if (rawAt != null) {
+                List<Object> ats = listOrSingle(rawAt);
+                if (!ats.isEmpty()) {
+                    AtSpec atSpec = singleAt(rawAt, false, "@ModifyReturnValue.at", location);
+                    if (atSpec.target != null && !atSpec.target.isEmpty()) {
+                        throw new UnsupportedMixinFeatureException("@ModifyReturnValue.at.target",
+                                location, "@At.target is not supported for @ModifyReturnValue");
+                    }
+                    if (!"RETURN".equals(atSpec.selector) && !"TAIL".equals(atSpec.selector)) {
+                        throw new UnsupportedMixinFeatureException("@ModifyReturnValue.at", location,
+                                "only @At(\"RETURN\") and @At(\"TAIL\") are implemented for "
+                                        + "@ModifyReturnValue in v1 (got " + atSpec.selector + ")");
+                    }
+                    if (atSpec.ordinal != -1 && !"RETURN".equals(atSpec.selector)) {
+                        throw new UnsupportedMixinFeatureException("@ModifyReturnValue.at.ordinal",
+                                location, "@At.ordinal is only supported with @At(\"RETURN\") for "
+                                        + "@ModifyReturnValue (got " + atSpec.ordinal + " for "
+                                        + atSpec.selector + ")");
+                    }
+                    at = atSpec.selector;
+                    ordinal = atSpec.ordinal;
+                }
+            }
+            final Type[] hargs = Type.getArgumentTypes(handlerDesc);
+            final Type hret = Type.getReturnType(handlerDesc);
+            if (hargs.length < 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                        location, "handler must take the original return value as first parameter: "
+                                + handlerDesc);
+            }
+            if (hret.getSort() == Type.VOID) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                        location, "handler must return the modified value: " + handlerDesc);
+            }
+            final Type first = hargs[0];
+            final boolean firstPrim = first.getSort() != Type.OBJECT && first.getSort() != Type.ARRAY;
+            if (firstPrim) {
+                if (!hret.getDescriptor().equals(first.getDescriptor())) {
+                    throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                            location, "primitive handler first parameter " + first.getDescriptor()
+                                    + " must equal its return type " + hret.getDescriptor());
+                }
+            } else if (!hret.getDescriptor().equals(first.getDescriptor())
+                    && !"Ljava/lang/Object;".equals(hret.getDescriptor())
+                    && !"Ljava/lang/Object;".equals(first.getDescriptor())) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                        location, "reference handler first parameter " + first.getDescriptor()
+                                + " and return type " + hret.getDescriptor()
+                                + " must match (or one may be Object)");
+            }
+            final int require = intValue(values.get("require"), -1);
+            final int expect = intValue(values.get("expect"), -1);
+            final int resolvedRequire = require >= 0 ? require : defaultRequire;
+            if (expect >= 0 && resolvedRequire > expect) {
+                throw new MixinException("@ModifyReturnValue at " + location + ": require("
+                        + resolvedRequire + ") > expect(" + expect + ")");
+            }
+            return new MixinInfo.ModifyReturnValueSpec(handlerName, handlerDesc, methodName,
+                    methodDesc, at, ordinal, resolvedRequire, expect);
         }
 
         /**

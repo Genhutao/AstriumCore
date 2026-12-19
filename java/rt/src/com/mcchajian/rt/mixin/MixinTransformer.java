@@ -27,6 +27,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyArgSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyConstantSpec;
+import com.mcchajian.rt.mixin.MixinInfo.ModifyReturnValueSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
 import com.mcchajian.rt.mixin.MixinInfo.RedirectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
@@ -222,6 +223,16 @@ public final class MixinTransformer {
                         throw e;
                     }
                     recordTolerantSkip(application, classNode, "modifyConstant skipped", e);
+                }
+            }
+            for (ModifyReturnValueSpec spec : application.info().modifyReturnValues()) {
+                try {
+                    applyModifyReturnValue(application, spec, classNode, returnHooks, returnLabels);
+                } catch (MixinException e) {
+                    if (!application.info().tolerant()) {
+                        throw e;
+                    }
+                    recordTolerantSkip(application, classNode, "modifyReturnValue skipped", e);
                 }
             }
         }
@@ -978,6 +989,207 @@ public final class MixinTransformer {
                 headHooks.put(method, hooks);
             }
             hooks.add(stagedHooks.get(i));
+        }
+    }
+
+    /**
+     * 第 70 轮：MixinExtras {@code @ModifyReturnValue(method=..., at=@At("RETURN"|"TAIL"))}。
+     *
+     * <p>在选定的 xRETURN 前把栈顶返回值溢出到临时局部槽，按 handler 形参构造
+     * {@code Object[]{原返回值, 目标方法实参前缀...}}（基本类型装箱），调用
+     * {@code MixinDispatch.invokeReturnValue}，把结果 unbox/CHECKCAST 回目标返回类型后写回
+     * 栈顶再执行原 xRETURN（净栈效果不变）。{@code at=RETURN} 命中全部 xRETURN，
+     * {@code at=TAIL} 仅命中最后一个 xRETURN；handler 首参须匹配目标返回类型（引用可为
+     * Object），后续参数须为目标实参前缀（精确类型或 Object），带 MixinExtras
+     * {@code @Local}/{@code @Share}/CallbackInfo 的多参 handler 因签名不匹配 tolerant skip；
+     * 构造器/void 目标、抽象/native 目标明确跳过；require/expect 与其它注入点一致。</p>
+     */
+    private static void applyModifyReturnValue(MixinApplication application,
+                                               final ModifyReturnValueSpec spec,
+                                               ClassNode classNode,
+                                               Map<ReturnSite, InsnList> returnHooks,
+                                               Map<ReturnSite, LabelNode> returnLabels) {
+        List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
+        if (matches.isEmpty()) {
+            requireFailedModifyReturnValue(application, spec, 0, classNode);
+            return;
+        }
+        int applied = 0;
+        Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
+        for (MethodNode method : matches) {
+            if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                throw new MixinException("@ModifyReturnValue at " + location(application, method)
+                        + ": target method is abstract/native, nothing to inject into");
+            }
+            if ("<init>".equals(method.name)) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue into constructor",
+                        location(application, method),
+                        "constructor injection is not implemented in v1 (uninitialized-this bytecode)");
+            }
+            final Type methodRet = Type.getReturnType(method.desc);
+            if (methodRet.getSort() == Type.VOID) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue on void method",
+                        location(application, method),
+                        "target method " + method.name + method.desc + " returns void");
+            }
+            final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
+            final Type handlerFirst = handlerArgs[0];
+            final Type handlerRet = Type.getReturnType(spec.handlerDesc());
+            final String where = "@ModifyReturnValue " + spec + " in " + method.name + method.desc;
+            final boolean methodPrim = isPrimitive(methodRet);
+            if (methodPrim) {
+                if (!handlerFirst.getDescriptor().equals(methodRet.getDescriptor())) {
+                    throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                            where, "handler first parameter " + handlerFirst.getDescriptor()
+                                    + " does not match target return type "
+                                    + methodRet.getDescriptor());
+                }
+            } else if (!handlerFirst.getDescriptor().equals(methodRet.getDescriptor())
+                    && !"Ljava/lang/Object;".equals(handlerFirst.getDescriptor())) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                        where, "handler first parameter " + handlerFirst.getDescriptor()
+                                + " does not match target return type "
+                                + methodRet.getDescriptor() + " (exact type or Object only)");
+            }
+            if (!handlerRet.getDescriptor().equals(methodRet.getDescriptor())
+                    && !"Ljava/lang/Object;".equals(handlerRet.getDescriptor())
+                    && !handlerRet.getDescriptor().equals(handlerFirst.getDescriptor())) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                        where, "handler return type " + handlerRet.getDescriptor()
+                                + " does not match target return type "
+                                + methodRet.getDescriptor());
+            }
+            final Type[] targetArgs = Type.getArgumentTypes(method.desc);
+            final int captured = handlerArgs.length - 1;
+            if (captured > targetArgs.length) {
+                throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                        where, "handler captures " + captured + " target argument(s) but "
+                                + method.name + method.desc + " has only " + targetArgs.length);
+            }
+            for (int i = 0; i < captured; i++) {
+                final String hp = handlerArgs[1 + i].getDescriptor();
+                final String tp = targetArgs[i].getDescriptor();
+                if (!hp.equals(tp) && !"Ljava/lang/Object;".equals(hp)) {
+                    throw new UnsupportedMixinFeatureException("@ModifyReturnValue handler signature",
+                            where, "captured target argument " + i + " mismatch: handler param "
+                                    + hp + " vs target arg " + tp
+                                    + " (exact type or Object only; @Local/@Share/CallbackInfo "
+                                    + "handlers are not supported)");
+                }
+            }
+            List<AbstractInsnNode> returns = new ArrayList<AbstractInsnNode>();
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                final int op = insn.getOpcode();
+                if (op >= Opcodes.IRETURN && op <= Opcodes.RETURN) {
+                    returns.add(insn);
+                }
+            }
+            if ("TAIL".equals(spec.at())) {
+                returns = returns.isEmpty()
+                        ? returns : java.util.Collections.singletonList(returns.get(returns.size() - 1));
+            } else if (spec.ordinal() >= 0) {
+                // 第 70 轮：@At(value="RETURN", ordinal=N) 仅命中该方法的第 N 个 xRETURN（0 起）
+                if (spec.ordinal() >= returns.size()) {
+                    returns = java.util.Collections.emptyList();
+                } else {
+                    returns = java.util.Collections.singletonList(returns.get(spec.ordinal()));
+                }
+            }
+            for (AbstractInsnNode insn : returns) {
+                ReturnSite site = new ReturnSite(method, insn);
+                InsnList hooks = stagedHooks.get(site);
+                LabelNode label = returnLabels.get(site);
+                if (label == null) {
+                    label = new LabelNode();
+                    returnLabels.put(site, label);
+                }
+                if (hooks == null) {
+                    hooks = new InsnList();
+                    stagedHooks.put(site, hooks);
+                }
+                hooks.add(buildModifyReturnValueHook(spec, method, handlerArgs, methodRet));
+                applied++;
+            }
+        }
+        if (applied == 0) {
+            requireFailedModifyReturnValue(application, spec, 0, classNode);
+            return;
+        }
+        if (applied < spec.require()) {
+            throw new MixinException("@ModifyReturnValue not applied: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied + " return(s) in "
+                    + classNode.name + ", require=" + spec.require());
+        }
+        if (spec.expect() >= 0 && applied != spec.expect()) {
+            throw new MixinException("@ModifyReturnValue expect mismatch: " + spec + " from "
+                    + application.mixinFqn() + " matched " + applied + " return(s) in "
+                    + classNode.name + ", expect=" + spec.expect());
+        }
+        for (Map.Entry<ReturnSite, InsnList> entry : stagedHooks.entrySet()) {
+            ReturnSite site = entry.getKey();
+            InsnList hooks = returnHooks.get(site);
+            if (hooks == null) {
+                hooks = new InsnList();
+                returnHooks.put(site, hooks);
+            }
+            hooks.add(entry.getValue());
+        }
+    }
+
+    private static InsnList buildModifyReturnValueHook(final ModifyReturnValueSpec spec,
+                                                       final MethodNode method,
+                                                       final Type[] handlerArgs,
+                                                       final Type methodRet) {
+        final InsnList code = new InsnList();
+        final int retSlot = method.maxLocals;
+        method.maxLocals += methodRet.getSize();
+        code.add(new VarInsnNode(storeOpcode(methodRet), retSlot));
+        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
+        code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
+        code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        // 形参 0：原返回值
+        code.add(new InsnNode(Opcodes.DUP));
+        code.add(new LdcInsnNode(Integer.valueOf(0)));
+        code.add(new VarInsnNode(loadOpcode(methodRet), retSlot));
+        if (isPrimitive(methodRet)) {
+            box(code, methodRet);
+        }
+        code.add(new InsnNode(Opcodes.AASTORE));
+        // 形参 1..n：目标方法实参前缀（从参数局部槽实时读取）
+        final Type[] targetArgs = Type.getArgumentTypes(method.desc);
+        int argSlot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+        for (int i = 1; i < handlerArgs.length; i++) {
+            final Type targetType = targetArgs[i - 1];
+            code.add(new InsnNode(Opcodes.DUP));
+            code.add(new LdcInsnNode(Integer.valueOf(i)));
+            code.add(new VarInsnNode(loadOpcode(targetType), argSlot));
+            if (isPrimitive(targetType)) {
+                box(code, targetType);
+            }
+            code.add(new InsnNode(Opcodes.AASTORE));
+            argSlot += targetType.getSize();
+        }
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeReturnValue",
+                INVOKE_MODIFY_ARG_DESC, false));
+        if (isPrimitive(methodRet)) {
+            unbox(code, methodRet);
+        } else if (!"java/lang/Object".equals(methodRet.getInternalName())) {
+            code.add(new TypeInsnNode(Opcodes.CHECKCAST, methodRet.getInternalName()));
+        }
+        code.add(new VarInsnNode(storeOpcode(methodRet), retSlot));
+        code.add(new VarInsnNode(loadOpcode(methodRet), retSlot));
+        return code;
+    }
+
+    private static void requireFailedModifyReturnValue(final MixinApplication application,
+                                                       final ModifyReturnValueSpec spec,
+                                                       final int applied, final ClassNode classNode) {
+        if (spec.require() > applied) {
+            throw new MixinException("@ModifyReturnValue injection point not found: " + spec
+                    + " from " + application.mixinFqn() + " matched " + applied + " return(s) in "
+                    + classNode.name + ", require=" + spec.require()
+                    + " (set require=0 to allow absence)");
         }
     }
 
