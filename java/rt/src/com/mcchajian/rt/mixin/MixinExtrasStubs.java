@@ -80,6 +80,19 @@ final class MixinExtrasStubs {
             out.put(PKG + "sugar/ref/LocalBooleanRef", iface(PKG + "sugar/ref/LocalBooleanRef",
                     new String[] { "getAsBoolean", "set" },
                     new String[] { "()Z", "(Z)V" }));
+            // 第 89 轮：补齐 MixinExtras @Local/@Share 参数糖引用的原始类型 ref 接口；
+            // fish MixinVillager 的 handler 描述符引用 LocalIntRef，缺类导致 Class.forName
+            // 抛 NoClassDefFoundError、整条混入被跳过（即使未实现的 @Share 规格本应按规格跳过）。
+            final String[] primRefs = { "Byte:B", "Char:C", "Short:S", "Int:I", "Long:J",
+                    "Float:F", "Double:D" };
+            for (String spec : primRefs) {
+                final int colon = spec.indexOf(':');
+                final String kind = spec.substring(0, colon);
+                final String desc = spec.substring(colon + 1);
+                final String name = PKG + "sugar/ref/Local" + kind + "Ref";
+                out.put(name, iface(name, new String[] { "get", "set" },
+                        new String[] { "()" + desc, "(" + desc + ")V" }));
+            }
             bytes = out;
             return out;
         }

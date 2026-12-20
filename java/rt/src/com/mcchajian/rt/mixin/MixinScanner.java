@@ -335,6 +335,14 @@ public final class MixinScanner {
                         mutable = true;
                         return null;
                     }
+                    if ((SPONGE_PKG + "Final;").equals(annotationDesc)
+                            || DESC_FINAL.equals(annotationDesc)) {
+                        // 第 89 轮：@Final 在方法上只影响 @Shadow/@Overwrite 的 final 修饰语义；
+                        // 我们的影子目标字段访问/访问器不写 final 标志，直接忽略该元注解，
+                        // 不因此丢弃整个混入（CreativeModeTabAccessor/ServerWorldAccessor/
+                        // TemptGoalMixin 的 @Final 方法/字段仍可正常扫描）。
+                        return null;
+                    }
                     if (DESC_ACCESSOR.equals(annotationDesc)
                             || SPONGE_ACCESSOR.equals(annotationDesc)) {
                         accessor = new Collector();
