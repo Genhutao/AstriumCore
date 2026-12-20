@@ -66,6 +66,52 @@ public final class CallbackInfoReturnable extends CallbackInfo {
         return returnValue;
     }
 
+    // 第 77 轮：与真实 Sponge CallbackInfoReturnable 对齐的类型化 getter。target-merged 直接
+    // 复制会把 handler 的 Sponge CIR 参数改写为自研 CIR，handler 若调用 getReturnValueZ/I/...，
+    // 改指后必须在这里存在同名方法，否则目标类链接/运行期 NoSuchMethodError。
+    public boolean getReturnValueZ() {
+        final Object v = returnValue;
+        return v instanceof Boolean ? ((Boolean) v).booleanValue() : false;
+    }
+
+    public byte getReturnValueB() {
+        final Object v = returnValue;
+        return v instanceof Number ? ((Number) v).byteValue() : 0;
+    }
+
+    public char getReturnValueC() {
+        final Object v = returnValue;
+        if (v instanceof Character) {
+            return ((Character) v).charValue();
+        }
+        return v instanceof Number ? (char) ((Number) v).intValue() : (char) 0;
+    }
+
+    public short getReturnValueS() {
+        final Object v = returnValue;
+        return v instanceof Number ? ((Number) v).shortValue() : 0;
+    }
+
+    public int getReturnValueI() {
+        final Object v = returnValue;
+        return v instanceof Number ? ((Number) v).intValue() : 0;
+    }
+
+    public long getReturnValueJ() {
+        final Object v = returnValue;
+        return v instanceof Number ? ((Number) v).longValue() : 0L;
+    }
+
+    public float getReturnValueF() {
+        final Object v = returnValue;
+        return v instanceof Number ? ((Number) v).floatValue() : 0.0F;
+    }
+
+    public double getReturnValueD() {
+        final Object v = returnValue;
+        return v instanceof Number ? ((Number) v).doubleValue() : 0.0D;
+    }
+
     /** handler 是否调用过 {@link #setReturnValue}（或 RETURN 注入点初始化）。 */
     public boolean isReturned() {
         return returned;

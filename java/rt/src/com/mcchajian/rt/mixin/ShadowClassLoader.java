@@ -296,6 +296,14 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             bytes = source.readClass(internalName);
         }
         if (bytes == null) {
+            // 第 77 轮：target-merged 直接派发把 handler 复制进影子目标类后，目标类可能引用
+            // 模组私有类型；这些模组类经 ShadowClassLoader 解析时又会引用 Sponge API 注解/
+            // CallbackInfo（此前由 ModClassLoader 兜底，影子 loader 缺这一层）。与
+            // ModClassLoader 对齐，在影子树里按需生成 Sponge API 类型身份。
+            final byte[] sponge = SpongeApiSupport.bytesFor(internalName);
+            if (sponge != null) {
+                return defineClass(name, sponge, 0, sponge.length);
+            }
             throw new ClassNotFoundException(name + " is not present in " + source.description());
         }
         // 真实 Fabric Access Widener：先放宽 access 标志，再应用 mixin 变换（与 Fabric 顺序一致：

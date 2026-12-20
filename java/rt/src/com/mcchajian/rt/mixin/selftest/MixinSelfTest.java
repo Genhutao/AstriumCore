@@ -112,11 +112,13 @@ public final class MixinSelfTest {
                 + "\"Lnet/minecraft/world/level/Level;remappedHelper()V\"}}}";
         Path refmapJar = makeModJar("refmapmod.jar", List.of("MixinRefmap"), refmapJson);
         Path abstractThisJar = makeModJar("abstractthis.jar", List.of("MixinLevelAbstractThis"));
+        Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
         for (String bad : new String[] {"MixinBadRedirect", "MixinOverwrite", "MixinBadAt",
                 "MixinBadModifyAt", "MixinBadHandlerSig", "MixinBadMultiMethod",
-                "MixinBadShadow", "MixinBadMethod", "MixinBadTarget", "MixinNoCtorThis"}) {
+                "MixinBadShadow", "MixinBadMethod", "MixinBadTarget", "MixinNoCtorThis",
+                "MixinLevelAbstractBad"}) {
             badJars.put(bad, makeModJar(bad + ".jar", List.of(bad)));
         }
         out.println("[mod  ] synthetic mod jars: " + goodJar.getFileName() + ", "
@@ -128,11 +130,13 @@ public final class MixinSelfTest {
         out.println();
         caseGoodEndToEnd(goodJar, refmapJar);
         out.println();
-        caseRealShadowClass(realJar);
+        // 第 77 轮：把不依赖原生 shadow 池的负例与 target-merged 直接派发用例排在真实
+        // shadow 实例化（需要宿主 native 库）之前，保证 standalone 自测也能实际执行它们。
+        caseAbstractMixinThisDirect(abstractThisJar);
         out.println();
         caseUnsupported(badJars);
         out.println();
-        caseAbstractMixinThisRejected(abstractThisJar);
+        caseRealShadowClass(realJar);
         out.println();
         out.println("[summary] " + passed + " passed, " + failed + " failed");
     }
@@ -644,8 +648,8 @@ public final class MixinSelfTest {
         expectThrow("@Redirect at non-INVOKE rejected at scan time",
                 "only @At(\"INVOKE\") is implemented for @Redirect",
                 () -> registerOnly(badJars.get("MixinBadRedirect")));
-        expectThrow("@Overwrite rejected at scan time",
-                "unsupported mixin feature '@Overwrite'",
+        expectThrow("@Overwrite + injector conflict rejected at scan time",
+                "a method cannot be both @Overwrite and an injector",
                 () -> registerOnly(badJars.get("MixinOverwrite")));
         expectThrow("@At(\"INVOKE\") rejected at scan time",
                 "@At(\"INVOKE\")",
@@ -694,6 +698,9 @@ public final class MixinSelfTest {
                 });
         expectThrow("no-arg-ctor mixin handler using this rejected (Unsafe holder not used)",
                 "uses this", () -> registerOnly(badJars.get("MixinNoCtorThis")));
+        expectThrow("direct-copy-ineligible abstract handler (lambda + shadow) rejected",
+                "target state is not merged",
+                () -> registerOnly(badJars.get("MixinLevelAbstractBad")));
     }
 
     private static void registerOnly(Path jar) {
@@ -706,11 +713,49 @@ public final class MixinSelfTest {
         }
     }
 
-    private static void caseAbstractMixinThisRejected(Path jar) {
-        out.println("--- Case 5: abstract mixin whose handler uses this/target state is rejected ---");
-        expectThrow("abstract mixin handler casting this to target rejected before apply",
-                "needs target-merged dispatch", () -> registerOnly(jar));
-        check("rejected abstract mixin registered no handlers", MixinDispatch.registeredCount() == 0);
+    private static void caseAbstractMixinThisDirect(Path jar) throws Exception {
+        out.println("--- Case 5: abstract mixin handler using this(target) -> target-merged direct copy ---");
+        MixinDispatch.clear();
+        MixinRegistry registry = new MixinRegistry();
+        try {
+            registry.registerJar(jar);
+            ShadowSource source = ShadowSource.open(shadowClasses);
+            try (ShadowClassLoader loader = new ShadowClassLoader(source, registry,
+                    MixinSelfTest.class.getClassLoader(), true)) {
+                Class<?> levelClass = loader.loadShadowClass("net.minecraft.world.level.Level");
+                Object level = levelClass.getDeclaredConstructor().newInstance();
+                String[] holder = new String[1];
+                String absOut = capture(() -> {
+                    Object value = levelClass.getMethod("absThisProbe").invoke(level);
+                    holder[0] = String.valueOf(value);
+                });
+                printCaptured(absOut);
+                check("abstract THIS handler ran directly in target class",
+                        absOut.contains("[mixin] DIRECT abstract THIS handler ran on target"));
+                check("direct handler sees this == CallbackInfo.getTarget()",
+                        "true".equals(System.getProperty(
+                                "mcchajian.selftest.direct.this_is_target")));
+                System.clearProperty("mcchajian.selftest.direct.this_is_target");
+                check("direct handler ran before target body",
+                        absOut.indexOf("[mixin] DIRECT abstract THIS") >= 0
+                                && absOut.indexOf("[mixin] DIRECT abstract THIS")
+                                < absOut.indexOf("[shadow] Level.absThisProbe body"));
+                check("direct copied static helper called (11)",
+                        "11".equals(System.getProperty(
+                                "mcchajian.selftest.direct.helper_static")));
+                check("direct copied instance helper called (22)",
+                        "22".equals(System.getProperty(
+                                "mcchajian.selftest.direct.helper_instance")));
+                System.clearProperty("mcchajian.selftest.direct.helper_static");
+                System.clearProperty("mcchajian.selftest.direct.helper_instance");
+                check("direct target method result unchanged (88)", "88".equals(holder[0]));
+                check("direct-only mixin registered no dispatch handler",
+                        MixinDispatch.registeredCount() == 0);
+            }
+        } finally {
+            MixinDispatch.clear();
+            registry.close();
+        }
     }
 
     private static void loadWithMixin(Path jar, Path shadowRoot, String targetClass) throws Exception {
@@ -774,6 +819,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinBadTarget.java", MIXIN_BAD_TARGET_SOURCE);
         writeSource(root, "test/mixin/MixinNoCtor.java", MIXIN_NO_CTOR_SOURCE);
         writeSource(root, "test/mixin/MixinNoCtorThis.java", MIXIN_NO_CTOR_THIS_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelAbstractBad.java", MIXIN_LEVEL_ABSTRACT_BAD_SOURCE);
     }
 
     private static void writeSource(Path root, String relative, String content) throws IOException {
@@ -1440,10 +1486,48 @@ public final class MixinSelfTest {
             @Mixin(targets = "net.minecraft.world.level.Level")
             public abstract class MixinLevelAbstractThis {
 
+                private static int directHelperStatic(int x) {
+                    return x + 10;
+                }
+
+                private int directHelperInstance(int x) {
+                    return x + 20;
+                }
+
                 @Inject(method = "absThisProbe", desc = "()I", at = @At("HEAD"))
                 private void onAbsThisProbeHead(CallbackInfo ci) {
                     Level self = (Level) (Object) this;
-                    System.out.println("[mixin] abstract THIS handler must never run: " + self);
+                    System.setProperty("mcchajian.selftest.direct.this_is_target",
+                            String.valueOf(self == ci.getTarget()));
+                    System.setProperty("mcchajian.selftest.direct.helper_static",
+                            String.valueOf(directHelperStatic(1)));
+                    System.setProperty("mcchajian.selftest.direct.helper_instance",
+                            String.valueOf(directHelperInstance(2)));
+                    System.out.println("[mixin] DIRECT abstract THIS handler ran on target");
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_ABSTRACT_BAD_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.Shadow;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelAbstractBad {
+
+                @Shadow
+                private int score;
+
+                @Inject(method = "absThisProbe", desc = "()I", at = @At("HEAD"))
+                private void badDirect(CallbackInfo ci) {
+                    System.out.println("[mixin] BAD never runs score=" + this.score);
+                    Runnable r = () -> System.out.println("[mixin] BAD lambda");
+                    r.run();
                 }
             }
             """;
@@ -1574,6 +1658,9 @@ public final class MixinSelfTest {
     private static final String MIXIN_OVERWRITE_SOURCE = """
             package test.mixin;
 
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
             import com.mcchajian.rt.mixin.annotation.Mixin;
             import com.mcchajian.rt.mixin.annotation.Overwrite;
 
@@ -1581,7 +1668,8 @@ public final class MixinSelfTest {
             public class MixinOverwrite {
 
                 @Overwrite
-                public void tick() {
+                @Inject(method = "tick", at = @At("HEAD"))
+                public void tick(CallbackInfo ci) {
                     throw new AssertionError("must never be applied");
                 }
             }

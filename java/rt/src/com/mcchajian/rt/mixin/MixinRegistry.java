@@ -431,6 +431,11 @@ public final class MixinRegistry implements Closeable {
                                       Map<String, String> mixinRefmap) {
         MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes,
                 config.defaultRequire(), mixinRefmap);
+        if (!info.injects().isEmpty()) {
+            // 第 77 轮：先分析哪些实例 @Inject handler 可 target-merged 直接复制进目标类。
+            info.setDirectEligibleInjectHandlers(
+                    DirectInjectSupport.eligibleInjectHandlers(bytes, info));
+        }
 
         Class<?> mixinClass;
         try {
@@ -442,6 +447,27 @@ public final class MixinRegistry implements Closeable {
                     + config.sourceEntry() + " is not present in the jar", e);
         }
 
+        // 第 77 轮：abstract/interface 或无无参构造混入的 handler 若因使用 this/目标状态会被
+        // 旧安全门控整条跳过，先在 handler 解析/实例化前识别：其中可 target-merged 直接复制
+        // 的实例 @Inject handler 标记为 direct-only（不建 holder、不注册 dispatch）；其余仍按
+        // 旧门控明确跳过。这样 needsInstance/handlers 列表天然排除 direct-only。
+        final boolean abstractMixin = Modifier.isAbstract(mixinClass.getModifiers())
+                || mixinClass.isInterface();
+        // 懒探测无参构造：只有确实声明了实例 handler 才反射构造器/走安全门控。旧路径对无实例
+        // handler 的混入从不实例化，也不应提前触发混入类验证（如 DataFixersMixin）。
+        if (DirectInjectSupport.hasAnyInstanceHandler(bytes, info)) {
+            final boolean hasNoArgCtor = hasNoArgConstructor(mixinClass);
+            if ((abstractMixin || !hasNoArgCtor)
+                    && DirectInjectSupport.hasInstanceHandler(bytes, info, hasNoArgCtor)) {
+                if (abstractMixin) {
+                    checkAbstractInstanceSafety(mixinFqn, bytes, info);
+                }
+                if (!hasNoArgCtor) {
+                    checkNoCtorSafety(mixinFqn, bytes, info);
+                }
+            }
+        }
+
         // 注册期先完成所有 handler 的方法存在性校验与实例化校验（保持旧即时路径的 tolerant
         // skip 语义：abstract/interface 带实例 handler、缺少无参构造等在此抛 MixinException，
         // 由 registerMixin 记为跳过；此时尚未分配 handler id，不会产生 id 空洞）。
@@ -449,6 +475,9 @@ public final class MixinRegistry implements Closeable {
         List<ResolvedHandler> handlers = new ArrayList<ResolvedHandler>();
         boolean needsInstance = false;
         for (InjectSpec spec : info.injects()) {
+            if (info.directOnlyInjectHandlers().contains(spec.handlerName() + spec.handlerDesc())) {
+                continue;
+            }
             Method method = resolveHandler(mixinClass, mixinFqn, spec.handlerName(), spec.handlerDesc());
             needsInstance |= !Modifier.isStatic(method.getModifiers());
             handlers.add(new ResolvedHandler(spec, method));
@@ -510,7 +539,9 @@ public final class MixinRegistry implements Closeable {
                 pending.specs.add(new PendingSpec(id, handler.method.getName(), handler.desc,
                         handlerKind(handler)));
             }
-            pendingHandlers.add(pending);
+            if (!pending.specs.isEmpty()) {
+                pendingHandlers.add(pending);
+            }
         } else {
             for (ResolvedHandler handler : handlers) {
                 int id = nextHandlerId++;
@@ -532,6 +563,7 @@ public final class MixinRegistry implements Closeable {
             // Interface mixins need their bytes too: the target gains the interface edge and the
             // mixin's own implementation of the interface's abstract methods is copied across.
             final boolean needsBytes = SpawnGroupWeaver.candidate(info, bytes)
+                    || !info.directOnlyInjectHandlers().isEmpty()
                     || !info.overwrites().isEmpty()
                     || !info.uniqueFields().isEmpty()
                     || !info.uniqueMethods().isEmpty()
@@ -1169,17 +1201,19 @@ public final class MixinRegistry implements Closeable {
         final boolean singleTarget = info.targets().size() == 1;
         for (MethodNode method : cn.methods) {
             final String key = method.name + method.desc;
-            if (!handlerKeys.contains(key)) {
+            if (!handlerKeys.contains(key) || (method.access & Opcodes.ACC_STATIC) != 0) {
                 continue;
             }
+            String violation = null;
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
                  insn = insn.getNext()) {
                 final int opcode = insn.getOpcode();
                 if (insn instanceof VarInsnNode && opcode == Opcodes.ALOAD
                         && ((VarInsnNode) insn).var == 0) {
-                    throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                    violation = "no-arg-ctor mixin " + mixinFqn
                             + " handler " + key + " uses this (needs target-merged dispatch or a"
-                            + " concrete no-arg constructor holder)");
+                            + " concrete no-arg constructor holder)";
+                    break;
                 }
                 if (insn instanceof FieldInsnNode) {
                     final FieldInsnNode field = (FieldInsnNode) insn;
@@ -1188,18 +1222,40 @@ public final class MixinRegistry implements Closeable {
                     }
                     final boolean isStatic = opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC;
                     if (!isStatic) {
-                        throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                        violation = "no-arg-ctor mixin " + mixinFqn
                                 + " handler " + key + " accesses own instance field " + field.name
-                                + " (needs target-merged dispatch)");
+                                + " (needs target-merged dispatch)";
+                        break;
                     }
                     if (shadowFields.contains(field.name) && !singleTarget) {
-                        throw new MixinException("no-arg-ctor mixin " + mixinFqn
+                        violation = "no-arg-ctor mixin " + mixinFqn
                                 + " handler " + key + " accesses @Shadow static field " + field.name
-                                + " but has multiple targets (static retargeting unavailable)");
+                                + " but has multiple targets (static retargeting unavailable)";
+                        break;
                     }
                 }
             }
+            if (violation != null) {
+                if (isDirectEligibleInject(info, key)) {
+                    info.markDirectOnlyInjectHandler(key);
+                } else {
+                    throw new MixinException(violation);
+                }
+            }
         }
+    }
+
+    /** 第 77 轮：该 handler key 是否为可 target-merged 直接复制的实例 @Inject handler。 */
+    private static boolean isDirectEligibleInject(final MixinInfo info, final String key) {
+        if (!info.directEligibleInjectHandlers().contains(key)) {
+            return false;
+        }
+        for (InjectSpec spec : info.injects()) {
+            if ((spec.handlerName() + spec.handlerDesc()).equals(key)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1234,9 +1290,17 @@ public final class MixinRegistry implements Closeable {
         }
         for (String key : handlerKeys) {
             final MethodNode handler = all.get(key);
-            if (handler != null) {
-                checkThisUsage(cn, handler, all, shadowFields, mixinFqn,
-                        new java.util.HashSet<String>());
+            if (handler != null && (handler.access & Opcodes.ACC_STATIC) == 0) {
+                try {
+                    checkThisUsage(cn, handler, all, shadowFields, mixinFqn,
+                            new java.util.HashSet<String>());
+                } catch (MixinException e) {
+                    if (isDirectEligibleInject(info, key)) {
+                        info.markDirectOnlyInjectHandler(key);
+                    } else {
+                        throw e;
+                    }
+                }
             }
         }
     }

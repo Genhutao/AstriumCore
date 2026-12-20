@@ -2,7 +2,9 @@ package com.mcchajian.rt.mixin;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Scanned description of one mixin class: its targets plus the injection requests and
@@ -29,6 +31,17 @@ public final class MixinInfo {
     /** 第 70 轮：MixinExtras {@code @ModifyReturnValue} 请求。 */
     private final List<ModifyReturnValueSpec> modifyReturnValues;
     private final List<ShadowMember> shadows;
+    /**
+     * 第 77 轮：可安全直接复制进目标类的实例 {@code @Inject} handler key 集合
+     * （{@code handlerName + handlerDesc}），由 {@link DirectInjectSupport} 在注册期分析。
+     */
+    private Set<String> directEligibleInjectHandlers = Collections.emptySet();
+    /**
+     * 第 77 轮：必须走 target-merged 直接派发的 {@code @Inject} handler（其 handler 使用了
+     * {@code this}/目标状态，独立 holder 不安全或不存在）。这些 handler 注册期不分配
+     * dispatch id；{@link MixinTransformer} 把它们复制进目标类后由 hook 直接调用。
+     */
+    private final Set<String> directOnlyInjectHandlers = new LinkedHashSet<String>();
     private final List<AccessorSpec> accessors;
     /** {@code @Overwrite} methods: the mixin body replaces the target body. */
     private final List<OverwriteSpec> overwrites;
@@ -281,6 +294,25 @@ public final class MixinInfo {
     /** {@code @Shadow} declarations (validated against the target, not merged in v1). */
     public List<ShadowMember> shadows() {
         return shadows;
+    }
+
+    /** 第 77 轮：可直接复制进目标类的实例 @Inject handler key 集合。 */
+    public Set<String> directEligibleInjectHandlers() {
+        return directEligibleInjectHandlers;
+    }
+
+    public void setDirectEligibleInjectHandlers(final Set<String> keys) {
+        this.directEligibleInjectHandlers = keys == null
+                ? Collections.<String>emptySet() : keys;
+    }
+
+    /** 第 77 轮：必须走 target-merged 直接派发的 @Inject handler key 集合。 */
+    public Set<String> directOnlyInjectHandlers() {
+        return directOnlyInjectHandlers;
+    }
+
+    public void markDirectOnlyInjectHandler(final String handlerKey) {
+        this.directOnlyInjectHandlers.add(handlerKey);
     }
 
     @Override

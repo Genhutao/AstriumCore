@@ -167,6 +167,15 @@ public final class MixinTransformer {
                 recordTolerantSkip(application, classNode, "shadow skipped", e);
                 continue;
             }
+            // 第 77 轮：把该混入的 direct-only 实例 @Inject handler（及 helper）复制进目标类。
+            // 目标为接口/字节码缺失/分析失败时 map 为空，对应 direct-only 注入点在 apply* 中
+            // 明确跳过（不会退回不安全 holder）。
+            final java.util.Map<String, DirectInjectSupport.Copy> directInjects =
+                    application.info().directOnlyInjectHandlers().isEmpty()
+                            ? java.util.Collections.<String, DirectInjectSupport.Copy>emptyMap()
+                            : DirectInjectSupport.prepare(application.inlineSource,
+                                    application.info(), classNode, application.mixinFqn(),
+                                    application.info().directOnlyInjectHandlers());
             for (ModifyVariableSpec spec : application.info().modifyVariables()) {
                 try {
                     applyModifyVariable(application, spec, classNode, headHooks, typeResolver);
@@ -180,13 +189,15 @@ public final class MixinTransformer {
             for (InjectSpec spec : application.info().injects()) {
                 try {
                     if ("HEAD".equals(spec.at())) {
-                        applyHead(application, spec, classNode, headHooks);
+                        applyHead(application, spec, classNode, headHooks, directInjects);
                     } else if ("INVOKE".equals(spec.at())) {
-                        applyInvoke(application, spec, classNode);
+                        applyInvoke(application, spec, classNode, directInjects);
                     } else if ("TAIL".equals(spec.at())) {
-                        applyTail(application, spec, classNode, returnHooks, returnLabels);
+                        applyTail(application, spec, classNode, returnHooks, returnLabels,
+                                directInjects);
                     } else {
-                        applyReturn(application, spec, classNode, returnHooks, returnLabels);
+                        applyReturn(application, spec, classNode, returnHooks, returnLabels,
+                                directInjects);
                     }
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
@@ -959,7 +970,15 @@ public final class MixinTransformer {
     }
 
     private static void applyHead(MixinApplication application, InjectSpec spec, ClassNode classNode,
-                                  Map<MethodNode, InsnList> headHooks) {
+                                  Map<MethodNode, InsnList> headHooks,
+                                  Map<String, DirectInjectSupport.Copy> directInjects) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directInjects.get(directKey);
+        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+            throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                    + " in " + classNode.name
+                    + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
+        }
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailed(application, spec, "HEAD", 0, classNode);
@@ -972,10 +991,14 @@ public final class MixinTransformer {
         List<InsnList> stagedHooks = new ArrayList<InsnList>();
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "HEAD");
+            if (direct != null && (method.access & Opcodes.ACC_STATIC) != 0) {
+                throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                        + ": target method " + method.name + method.desc + " is static");
+            }
             final InjectShape shape = resolveInjectShape(application, spec, method, "HEAD");
             InsnList hooks = new InsnList();
-            hooks.add(shape.returnable ? buildCIRHeadHook(method, spec, shape)
-                    : buildHeadHook(method, spec, shape));
+            hooks.add(shape.returnable ? buildCIRHeadHook(method, spec, shape, direct)
+                    : buildHeadHook(method, spec, shape, direct));
             stagedMethods.add(method);
             stagedHooks.add(hooks);
             applied++;
@@ -1895,7 +1918,15 @@ public final class MixinTransformer {
      * 跳过。构造器（{@code <init>}）仍由 checkInjectable 拒绝（未初始化 this）。
      * 目标 target 为 Mojmap named 写法而影子树为 intermediary 时不会匹配（如实 skip）。
      */
-    private static void applyInvoke(MixinApplication application, InjectSpec spec, ClassNode classNode) {
+    private static void applyInvoke(MixinApplication application, InjectSpec spec, ClassNode classNode,
+                                    Map<String, DirectInjectSupport.Copy> directInjects) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directInjects.get(directKey);
+        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+            throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                    + " in " + classNode.name
+                    + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
+        }
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailed(application, spec, "INVOKE", 0, classNode);
@@ -1911,6 +1942,10 @@ public final class MixinTransformer {
         Map<AbstractInsnNode, InsnList> staged = new LinkedHashMap<AbstractInsnNode, InsnList>();
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "INVOKE");
+            if (direct != null && (method.access & Opcodes.ACC_STATIC) != 0) {
+                throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                        + ": target method " + method.name + method.desc + " is static");
+            }
             List<AbstractInsnNode> points = findInvokePoints(method, ref);
             if (points.isEmpty()) {
                 continue;
@@ -1938,8 +1973,8 @@ public final class MixinTransformer {
                     hooks = new InsnList();
                     staged.put(point, hooks);
                 }
-                hooks.add(shape.returnable ? buildCIRHeadHook(method, spec, shape)
-                        : buildHeadHook(method, spec, shape));
+                hooks.add(shape.returnable ? buildCIRHeadHook(method, spec, shape, direct)
+                        : buildHeadHook(method, spec, shape, direct));
                 applied++;
             }
         }
@@ -2046,7 +2081,15 @@ public final class MixinTransformer {
      */
     private static void applyTail(MixinApplication application, InjectSpec spec, ClassNode classNode,
                                   Map<ReturnSite, InsnList> returnHooks,
-                                  Map<ReturnSite, LabelNode> returnLabels) {
+                                  Map<ReturnSite, LabelNode> returnLabels,
+                                  Map<String, DirectInjectSupport.Copy> directInjects) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directInjects.get(directKey);
+        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+            throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                    + " in " + classNode.name
+                    + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
+        }
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailed(application, spec, "TAIL", 0, classNode);
@@ -2061,6 +2104,10 @@ public final class MixinTransformer {
                 continue;
             }
             checkInjectable(application, spec, method, "TAIL");
+            if (direct != null && (method.access & Opcodes.ACC_STATIC) != 0) {
+                throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                        + ": target method " + method.name + method.desc + " is static");
+            }
             AbstractInsnNode lastReturn = null;
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
                  insn = insn.getNext()) {
@@ -2084,8 +2131,8 @@ public final class MixinTransformer {
                 hooks = new InsnList();
                 stagedHooks.put(site, hooks);
             }
-            hooks.add(shape.returnable ? buildCIRReturnHook(method, spec, shape)
-                    : buildReturnHook(method, spec, shape, label));
+            hooks.add(shape.returnable ? buildCIRReturnHook(method, spec, shape, direct)
+                    : buildReturnHook(method, spec, shape, label, direct));
             applied++;
         }
         if (applied == 0) {
@@ -2106,7 +2153,15 @@ public final class MixinTransformer {
 
     private static void applyReturn(MixinApplication application, InjectSpec spec, ClassNode classNode,
                                     Map<ReturnSite, InsnList> returnHooks,
-                                    Map<ReturnSite, LabelNode> returnLabels) {
+                                    Map<ReturnSite, LabelNode> returnLabels,
+                                    Map<String, DirectInjectSupport.Copy> directInjects) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directInjects.get(directKey);
+        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+            throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                    + " in " + classNode.name
+                    + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
+        }
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailed(application, spec, "RETURN", 0, classNode);
@@ -2119,6 +2174,10 @@ public final class MixinTransformer {
         Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
         for (MethodNode method : matches) {
             checkInjectable(application, spec, method, "RETURN");
+            if (direct != null && (method.access & Opcodes.ACC_STATIC) != 0) {
+                throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                        + ": target method " + method.name + method.desc + " is static");
+            }
             final InjectShape shape = resolveInjectShape(application, spec, method, "RETURN");
             List<AbstractInsnNode> returns = new ArrayList<AbstractInsnNode>();
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
@@ -2147,8 +2206,8 @@ public final class MixinTransformer {
                     hooks = new InsnList();
                     stagedHooks.put(site, hooks);
                 }
-                hooks.add(shape.returnable ? buildCIRReturnHook(method, spec, shape)
-                        : buildReturnHook(method, spec, shape, label));
+                hooks.add(shape.returnable ? buildCIRReturnHook(method, spec, shape, direct)
+                        : buildReturnHook(method, spec, shape, label, direct));
                 applied++;
             }
         }
@@ -2316,12 +2375,13 @@ public final class MixinTransformer {
 
     // ------------------------------------------------------------------ bytecode builders
 
-    private static InsnList buildHeadHook(MethodNode method, InjectSpec spec, InjectShape shape) {
+    private static InsnList buildHeadHook(MethodNode method, InjectSpec spec, InjectShape shape,
+                                          DirectInjectSupport.Copy direct) {
         InsnList code = new InsnList();
         int callbackSlot = method.maxLocals;
         method.maxLocals += 1;
         emitCallbackInfo(code, method, callbackSlot);
-        emitDispatch(code, method, spec, shape, callbackSlot);
+        emitDispatch(code, method, spec, shape, callbackSlot, direct);
         if (spec.cancellable()) {
             LabelNode continueLabel = new LabelNode();
             code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
@@ -2334,12 +2394,13 @@ public final class MixinTransformer {
     }
 
     private static InsnList buildReturnHook(MethodNode method, InjectSpec spec, InjectShape shape,
-                                            LabelNode returnLabel) {
+                                            LabelNode returnLabel,
+                                            DirectInjectSupport.Copy direct) {
         InsnList code = new InsnList();
         int callbackSlot = method.maxLocals;
         method.maxLocals += 1;
         emitCallbackInfo(code, method, callbackSlot);
-        emitDispatch(code, method, spec, shape, callbackSlot);
+        emitDispatch(code, method, spec, shape, callbackSlot, direct);
         if (spec.cancellable()) {
             LabelNode continueLabel = new LabelNode();
             code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
@@ -2466,7 +2527,25 @@ public final class MixinTransformer {
     /** 发出注入点对 handler 的派发：简单形态走 invoke(id, ci)，带目标实参走 invokeArgs(id, Object[])。 */
     private static void emitDispatch(final InsnList code, final MethodNode method,
                                      final InjectSpec spec, final InjectShape shape,
-                                     final int callbackSlot) {
+                                     final int callbackSlot,
+                                     final DirectInjectSupport.Copy direct) {
+        if (direct != null) {
+            // 第 77 轮 target-merged：handler 已复制进目标类，this 即目标实例；按 handler 形参
+            // 直接 ALOAD 0 + 目标实参/回调对象调用，不经 MixinDispatch 反射/holder。
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            for (int j = 0; j < shape.handlerArgs.length; j++) {
+                final int argIndex = shape.paramKind[j];
+                if (argIndex < 0) {
+                    code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
+                } else {
+                    final Type argType = shape.targetArgs[argIndex];
+                    code.add(new VarInsnNode(loadOpcode(argType), shape.targetArgSlots[argIndex]));
+                }
+            }
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                    direct.desc, false));
+            return;
+        }
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
         if (shape.simple) {
             code.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
@@ -2502,12 +2581,13 @@ public final class MixinTransformer {
 
     /** 第 58 轮：HEAD 处的 CallbackInfoReturnable 注入——handler 设置返回值即提前返回。 */
     private static InsnList buildCIRHeadHook(final MethodNode method, final InjectSpec spec,
-                                             final InjectShape shape) {
+                                             final InjectShape shape,
+                                             final DirectInjectSupport.Copy direct) {
         final InsnList code = new InsnList();
         final int cirSlot = method.maxLocals;
         method.maxLocals += 1;
         emitCIR(code, method, cirSlot);
-        emitDispatch(code, method, spec, shape, cirSlot);
+        emitDispatch(code, method, spec, shape, cirSlot, direct);
         final LabelNode notReturned = new LabelNode();
         code.add(new VarInsnNode(Opcodes.ALOAD, cirSlot));
         code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CIR_CLASS, "isReturned", "()Z", false));
@@ -2533,7 +2613,8 @@ public final class MixinTransformer {
      * 落在原创 return 指令前（净效果 [oldRet] -> [newRet]，可与其它 RETURN hook 组合）。
      */
     private static InsnList buildCIRReturnHook(final MethodNode method, final InjectSpec spec,
-                                               final InjectShape shape) {
+                                               final InjectShape shape,
+                                               final DirectInjectSupport.Copy direct) {
         final InsnList code = new InsnList();
         final Type rt = shape.returnType;
         final int cirSlot = method.maxLocals;
@@ -2550,7 +2631,7 @@ public final class MixinTransformer {
         }
         code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CIR_CLASS, "setReturnValue",
                 "(Ljava/lang/Object;)V", false));
-        emitDispatch(code, method, spec, shape, cirSlot);
+        emitDispatch(code, method, spec, shape, cirSlot, direct);
         emitLoadCIRValue(code, cirSlot, rt);
         code.add(new VarInsnNode(storeOpcode(rt), valueSlot));
         code.add(new VarInsnNode(loadOpcode(rt), valueSlot));
