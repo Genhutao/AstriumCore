@@ -426,28 +426,63 @@ public final class MixinRegistry implements Closeable {
                 || text.indexOf("org/spongepowered/asm/mixin/") >= 0;
     }
 
-    private void registerMixinScanned(MixinConfig config, String mixinFqn, URLClassLoader loader,
-                                      byte[] bytes, boolean sponge,
-                                      Map<String, String> mixinRefmap) {
-        MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes,
-                config.defaultRequire(), mixinRefmap);
-        // 第 88 轮：Sponge 混入中超出支持子集的单条规格按规格跳过，并逐条记录（混入其余内容仍应用）。
-        for (String skippedSpec : info.skippedSpecs()) {
-            notes.add("mixin spec skipped " + mixinFqn + ": " + skippedSpec);
-        }
-        // 第 77/78 轮：先分析哪些实例 handler（全部已支持注入器）可 target-merged 直接复制进目标类。
-        info.setDirectEligibleHandlers(DirectInjectSupport.eligibleDirectHandlers(bytes, info));
+    // ------------------------------------------------------ 第 90 轮：注册期延迟类校验
 
-        Class<?> mixinClass;
-        try {
-            // Sponge mixin 的 <clinit> 可能触碰本运行时没有的 Minecraft 类型；初始化留给真正
-            // 实例化 handler holder 时再做（我们只通过反射读方法签名）。
-            mixinClass = Class.forName(mixinFqn, !sponge, loader);
-        } catch (ClassNotFoundException e) {
-            throw new MixinException("mixin class " + mixinFqn + " listed in "
-                    + config.sourceEntry() + " is not present in the jar", e);
-        }
+    /**
+     * 第 90 轮：注册期 raw loader 反射触发 VerifyError 的 Sponge 混入（典型：handler 自身
+     * try/catch 影子异常 class_2987，宿主 classpath 原始影子类尚未 Throwable 化；或影子类型
+     * 继承层级导致栈类型校验失败）。注册期不能探测该混入类：反射方法签名会提前装载
+     * net.minecraft.* 目标，在全部 mixin 注册完成前/ModClassLoader 绑定前触发目标变换，
+     * 冻结不完整混入集合并读不到模组接口字节（第 89 轮教训）。这里只登记应用/待解析 handler
+     * 规格，把类校验推迟到 {@link #verifyDeferredMixins()}。
+     */
+    private static final class DeferredClassVerify {
+        final String mixinFqn;
+        final URL[] urls;
+        final byte[] bytes;
+        final MixinInfo info;
 
+        DeferredClassVerify(String mixinFqn, URL[] urls, byte[] bytes, MixinInfo info) {
+            this.mixinFqn = mixinFqn;
+            this.urls = urls;
+            this.bytes = bytes;
+            this.info = info;
+        }
+    }
+
+    private final List<DeferredClassVerify> deferredClassVerifications =
+            new ArrayList<DeferredClassVerify>();
+
+    /** 第 90 轮：常规路径下解析出的 handler 列表/是否需实例/实例化校验结果。 */
+    private static final class RegistrationHandlers {
+        final List<ResolvedHandler> handlers;
+        final boolean needsInstance;
+        final Object instance;
+
+        RegistrationHandlers(List<ResolvedHandler> handlers, boolean needsInstance,
+                             Object instance) {
+            this.handlers = handlers;
+            this.needsInstance = needsInstance;
+            this.instance = instance;
+        }
+    }
+
+    /**
+     * 第 90 轮：延迟校验候选必须至少有一个真正可注入/可织入的受支持内容。
+     * 仅含 `@ModifyArg` 的混入（如 cc DataFixersMixin，全部目标为 `<init>` 调用点，变换期
+     * 必按规格跳过）不进入延迟校验，避免 0 有效幽灵应用；fish MixinDataFixers 全部规格已在
+     * 扫描期按规格跳过（injects 为空），同样不进入。
+     */
+    private static boolean canDeferVerification(final MixinInfo info) {
+        return !info.injects().isEmpty() || !info.modifyVariables().isEmpty()
+                || !info.redirects().isEmpty() || !info.modifyConstants().isEmpty()
+                || !info.modifyReturnValues().isEmpty() || !info.overwrites().isEmpty()
+                || !info.accessors().isEmpty() || !info.interfaces().isEmpty();
+    }
+
+    private RegistrationHandlers resolveRegistrationHandlers(String mixinFqn, byte[] bytes,
+                                                              MixinInfo info,
+                                                              Class<?> mixinClass) {
         // 第 77 轮：abstract/interface 或无无参构造混入的 handler 若因使用 this/目标状态会被
         // 旧安全门控整条跳过，先在 handler 解析/实例化前识别：其中可 target-merged 直接复制
         // 的实例 @Inject handler 标记为 direct-only（不建 holder、不注册 dispatch）；其余仍按
@@ -553,23 +588,189 @@ public final class MixinRegistry implements Closeable {
         // 实例 handler 在注册期即 tolerant 跳过（绝不半应用/运行期炸）。
         Object instance = needsInstance
                 ? instantiate(mixinClass, mixinFqn, info, bytes) : null;
-        if (deferred) {
-            PendingHandlers pending = new PendingHandlers(mixinFqn, lastUrls, sponge, info, bytes);
-            for (ResolvedHandler handler : handlers) {
-                int id = nextHandlerId++;
-                assignHandlerId(handler, id);
-                pending.specs.add(new PendingSpec(id, handler.method.getName(), handler.desc,
-                        handlerKind(handler)));
+        return new RegistrationHandlers(handlers, needsInstance, instance);
+    }
+
+    /**
+     * 第 90 轮：延迟校验路径的安全分析（只用字节码，不反射 mixin 类）与 PendingSpec 登记。
+     * 抽象/接口混入按“有无参构造”处理（只跑 this 安全分析）；具体类保守按“无无参构造”处理。
+     * 所有非 direct-only 规格按正常注册顺序分配 handler id，finishHandlers 在 shadow-aware
+     * 共享 loader 中解析方法并实例化。
+     */
+    private void prepareDeferredHandlers(String mixinFqn, byte[] bytes, MixinInfo info) {
+        final int access = new ClassReader(bytes).getAccess();
+        final boolean abstractMixin = (access & Opcodes.ACC_ABSTRACT) != 0
+                || (access & Opcodes.ACC_INTERFACE) != 0;
+        final boolean hasNoArgCtor = abstractMixin;
+        if (DirectInjectSupport.hasAnyInstanceHandler(bytes, info)) {
+            if (abstractMixin || !hasNoArgCtor) {
+                if (DirectInjectSupport.hasInstanceHandler(bytes, info, hasNoArgCtor)) {
+                    if (abstractMixin) {
+                        checkAbstractInstanceSafety(mixinFqn, bytes, info);
+                    }
+                    if (!hasNoArgCtor) {
+                        checkNoCtorSafety(mixinFqn, bytes, info);
+                    }
+                }
+            } else {
+                markConcreteInstanceThisSafety(mixinFqn, bytes, info);
             }
-            if (!pending.specs.isEmpty()) {
-                pendingHandlers.add(pending);
+        }
+        final PendingHandlers pending = new PendingHandlers(mixinFqn, lastUrls, true, info, bytes);
+        for (InjectSpec spec : info.injects()) {
+            addDeferredPending(pending, info, spec.handlerName(), spec.handlerDesc(), 0,
+                    spec::assignHandlerId);
+        }
+        for (ModifyVariableSpec spec : info.modifyVariables()) {
+            addDeferredPending(pending, info, spec.handlerName(), spec.handlerDesc(), 1,
+                    spec::assignHandlerId);
+        }
+        for (MixinInfo.ModifyArgSpec spec : info.modifyArgs()) {
+            addDeferredPending(pending, info, spec.handlerName(), spec.handlerDesc(), 2,
+                    spec::assignHandlerId);
+        }
+        for (MixinInfo.RedirectSpec spec : info.redirects()) {
+            addDeferredPending(pending, info, spec.handlerName(), spec.handlerDesc(), 3,
+                    spec::assignHandlerId);
+        }
+        for (MixinInfo.ModifyConstantSpec spec : info.modifyConstants()) {
+            addDeferredPending(pending, info, spec.handlerName(), spec.handlerDesc(), 4,
+                    spec::assignHandlerId);
+        }
+        for (MixinInfo.ModifyReturnValueSpec spec : info.modifyReturnValues()) {
+            addDeferredPending(pending, info, spec.handlerName(), spec.handlerDesc(), 5,
+                    spec::assignHandlerId);
+        }
+        if (!pending.specs.isEmpty()) {
+            pendingHandlers.add(pending);
+        }
+    }
+
+    private void addDeferredPending(final PendingHandlers pending, final MixinInfo info,
+                                    final String name, final String desc, final int kind,
+                                    final java.util.function.IntConsumer idAssigner) {
+        if (info.directOnlyHandlers().contains(name + desc)) {
+            return;
+        }
+        final int id = nextHandlerId++;
+        idAssigner.accept(id);
+        pending.specs.add(new PendingSpec(id, name, desc, kind));
+    }
+
+    /**
+     * 第 90 轮：在全部 mixin 注册完成、ModClassLoader 已绑定之后、任何目标变换之前，由
+     * {@code ModMixinBinder.finishRegistration()} 首先调用。逐个用临时 shadow-aware loader
+     * 校验延迟混入类：成功则保留应用与 PendingSpec（finishHandlers 用共享 loader 完成解析）；
+     * 失败则丢弃该混入的应用与 pending 规格并记录跳过原因（保持 tolerant 语义）。
+     */
+    public synchronized void verifyDeferredMixins() {
+        if (deferredClassVerifications.isEmpty()) {
+            return;
+        }
+        if (shadowLoader == null) {
+            deferredClassVerifications.clear();
+            return;
+        }
+        for (DeferredClassVerify d : new ArrayList<DeferredClassVerify>(deferredClassVerifications)) {
+            try {
+                final java.util.LinkedHashSet<String> probeNames =
+                        new java.util.LinkedHashSet<String>();
+                probeNames.add(d.mixinFqn);
+                final URLClassLoader probe = new ShadowAwareMixinLoader(d.urls, SPONGE_API,
+                        shadowLoader, probeNames, modClassLoader,
+                        java.util.Collections.<String, String>emptyMap(),
+                        java.util.Collections.<String, java.util.Set<String>>emptyMap());
+                final Class<?> probeClass = Class.forName(d.mixinFqn, false, probe);
+                // 主动触发链接/校验（方法签名解析会装载目标类，此时全部应用已注册且
+                // ModClassLoader 已绑定，提前变换得到的字节码包含完整混入集合）。
+                probeClass.getDeclaredMethods();
+                probeClass.getDeclaredConstructors();
+                notes.add("mixin class verified via shadow loader " + d.mixinFqn);
+            } catch (Throwable fail) {
+                dropMixinApplications(d.mixinFqn);
+                dropPendingHandlers(d.mixinFqn);
+                notes.add("skipped " + d.mixinFqn + " (" + d.info.sourceEntry() + "): "
+                        + fail.getClass().getSimpleName() + ": " + fail.getMessage());
             }
-        } else {
-            for (ResolvedHandler handler : handlers) {
-                int id = nextHandlerId++;
-                assignHandlerId(handler, id);
-                MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc,
-                        instance, handler.method);
+        }
+        deferredClassVerifications.clear();
+    }
+
+    private void dropMixinApplications(final String mixinFqn) {
+        for (List<MixinApplication> list : applications.values()) {
+            list.removeIf(app -> mixinFqn.equals(app.mixinFqn()));
+        }
+        mixins.removeIf(info -> mixinFqn.equals(info.mixinFqn()));
+        // 注册期已写入 "mixin <fqn> -> [...]" 说明；延迟校验失败被丢弃后移除，避免与
+        // 后续 "skipped <fqn>" 同时出现造成“已应用”误计。
+        notes.removeIf(note -> note.startsWith("mixin " + mixinFqn + " ->"));
+    }
+
+    private void dropPendingHandlers(final String mixinFqn) {
+        pendingHandlers.removeIf(pending -> mixinFqn.equals(pending.mixinFqn));
+    }
+
+    private void registerMixinScanned(MixinConfig config, String mixinFqn, URLClassLoader loader,
+                                      byte[] bytes, boolean sponge,
+                                      Map<String, String> mixinRefmap) {
+        MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes,
+                config.defaultRequire(), mixinRefmap);
+        // 第 88 轮：Sponge 混入中超出支持子集的单条规格按规格跳过，并逐条记录（混入其余内容仍应用）。
+        for (String skippedSpec : info.skippedSpecs()) {
+            notes.add("mixin spec skipped " + mixinFqn + ": " + skippedSpec);
+        }
+        // 第 77/78 轮：先分析哪些实例 handler（全部已支持注入器）可 target-merged 直接复制进目标类。
+        info.setDirectEligibleHandlers(DirectInjectSupport.eligibleDirectHandlers(bytes, info));
+
+        final boolean deferred = shadowLoader != null;
+        Class<?> mixinClass;
+        RegistrationHandlers resolved = null;
+        boolean classDeferred = false;
+        try {
+            // Sponge mixin 的 <clinit> 可能触碰本运行时没有的 Minecraft 类型；初始化留给真正
+            // 实例化 handler holder 时再做（我们只通过反射读方法签名）。
+            mixinClass = Class.forName(mixinFqn, !sponge, loader);
+            // 第 90 轮：注册期只做“不触碰目标类”的反射解析；VerifyError 延迟到全部注册完成、
+            // modLoader 已绑定后（finishRegistration 起始）再用 shadow-aware loader 校验。
+            resolved = resolveRegistrationHandlers(mixinFqn, bytes, info, mixinClass);
+        } catch (ClassNotFoundException e) {
+            throw new MixinException("mixin class " + mixinFqn + " listed in "
+                    + config.sourceEntry() + " is not present in the jar", e);
+        } catch (VerifyError rawVerify) {
+            if (!sponge || shadowLoader == null || !canDeferVerification(info)) {
+                throw rawVerify;
+            }
+            classDeferred = true;
+            prepareDeferredHandlers(mixinFqn, bytes, info);
+            deferredClassVerifications.add(new DeferredClassVerify(mixinFqn, lastUrls.clone(),
+                    bytes, info));
+            notes.add("mixin class verification deferred " + mixinFqn + " (raw loader: "
+                    + rawVerify.getMessage() + ")");
+        }
+        final List<ResolvedHandler> handlers = resolved == null
+                ? java.util.Collections.<ResolvedHandler>emptyList() : resolved.handlers;
+        final boolean needsInstance = resolved != null && resolved.needsInstance;
+        final Object instance = resolved == null ? null : resolved.instance;
+
+        if (!classDeferred) {
+            if (deferred) {
+                PendingHandlers pending = new PendingHandlers(mixinFqn, lastUrls, sponge, info, bytes);
+                for (ResolvedHandler handler : handlers) {
+                    int id = nextHandlerId++;
+                    assignHandlerId(handler, id);
+                    pending.specs.add(new PendingSpec(id, handler.method.getName(), handler.desc,
+                            handlerKind(handler)));
+                }
+                if (!pending.specs.isEmpty()) {
+                    pendingHandlers.add(pending);
+                }
+            } else {
+                for (ResolvedHandler handler : handlers) {
+                    int id = nextHandlerId++;
+                    assignHandlerId(handler, id);
+                    MixinDispatch.register(id, mixinFqn, handler.method.getName(), handler.desc,
+                            instance, handler.method);
+                }
             }
         }
 

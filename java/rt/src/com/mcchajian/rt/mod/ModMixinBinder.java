@@ -251,6 +251,14 @@ final class ModMixinBinder implements Closeable {
      * 影子类（触发变换）。单个目标失败只让贡献它的 mod 失败，其余目标继续。
      */
     void finishRegistration() {
+        // 第 90 轮：全部 mixin 已注册、ModClassLoader 已绑定；先用 shadow-aware loader 校验
+        // 注册期因原始影子异常/层级触发 VerifyError 的混入，再进入目标装载/变换。
+        try {
+            registry.verifyDeferredMixins();
+        } catch (Throwable t) {
+            failures.add(new MixinFailure(java.util.Collections.<String>emptySet(),
+                    "mixin 延迟类校验失败: " + describe(t)));
+        }
         for (String target : new ArrayList<String>(registry.targets())) {
             if (source.has(target)) {
                 continue;
