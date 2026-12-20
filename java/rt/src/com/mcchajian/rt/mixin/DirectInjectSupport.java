@@ -470,7 +470,8 @@ final class DirectInjectSupport {
                 } else {
                     // 外部/目标方法：若其签名要求 Sponge 类型或本 mixin 类型，复制后的 handler
                     // 传 self（目标实例）/自研 CallbackInfo 会触发 VerifyError，明确不复制。
-                    if (containsSpongeType(call.desc)) {
+                    if (containsSpongeType(call.desc)
+                            && !externalCallWrappableCallback(call.desc)) {
                         return "external call " + call.owner + "." + call.name
                                 + " requires Sponge type in " + call.desc;
                     }
@@ -1203,6 +1204,78 @@ final class DirectInjectSupport {
      * 返回 default 方法所在接口 internal name；目标/父类方法由调用方用 hasMethodInHierarchy
      * 判断。接口根集合沿混入与目标继承链收集（class_1309 的接口来自 class_1297 等）。
      */
+    /**
+     * 第 96 轮：外部调用描述符是否只在**最后一个参数**使用 Sponge CallbackInfo/CIR。
+     * 这类调用可在调用点前把自研回调包装成 Sponge 类型实参；其它 Sponge 类型仍拒绝。
+     */
+    private static boolean externalCallWrappableCallback(final String desc) {
+        if (desc == null || !containsSpongeType(desc)) {
+            return false;
+        }
+        if (desc.contains("[L" + SPONGE_CI) || desc.contains("[L" + SPONGE_CIR)) {
+            return false;
+        }
+        final Type[] args = Type.getArgumentTypes(desc);
+        if (args.length == 0) {
+            return false;
+        }
+        final String last = args[args.length - 1].getDescriptor();
+        final boolean lastIsCi = ("L" + SPONGE_CI + ";").equals(last);
+        final boolean lastIsCir = ("L" + SPONGE_CIR + ";").equals(last);
+        if (!lastIsCi && !lastIsCir) {
+            return false;
+        }
+        final String rest = desc.replace("L" + SPONGE_CI + ";", "")
+                .replace("L" + SPONGE_CIR + ";", "");
+        return !containsSpongeType(rest);
+    }
+
+    private static void wrapExternalSpongeCallback(final MethodInsnNode call, final MethodNode method,
+                                                   final String mixinFqn) {
+        final Type[] extArgs = Type.getArgumentTypes(call.desc);
+        final String expected = extArgs[extArgs.length - 1].getDescriptor();
+        final boolean cir = ("L" + SPONGE_CIR + ";").equals(expected);
+        if (!cir && !("L" + SPONGE_CI + ";").equals(expected)) {
+            throw new MixinException("direct-dispatch internal wrapper error for " + call.owner
+                    + "." + call.name + " in " + mixinFqn);
+        }
+        final Type[] params = Type.getArgumentTypes(method.desc);
+        int slot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+        int callbackSlot = -1;
+        for (int i = 0; i < params.length; i++) {
+            final String d = params[i].getDescriptor();
+            if (i == params.length - 1
+                    && (("L" + OUR_CI + ";").equals(d) || ("L" + OUR_CIR + ";").equals(d))) {
+                callbackSlot = slot;
+            }
+            slot += params[i].getSize();
+        }
+        if (callbackSlot < 0) {
+            throw new MixinException("direct-dispatch Sponge callback wrapper requires handler "
+                    + "callback as last parameter: " + call.owner + "." + call.name + " in "
+                    + mixinFqn);
+        }
+        AbstractInsnNode prev = call.getPrevious();
+        while (prev != null && prev.getOpcode() < 0) {
+            prev = prev.getPrevious();
+        }
+        if (!(prev instanceof VarInsnNode) || prev.getOpcode() != Opcodes.ALOAD
+                || ((VarInsnNode) prev).var != callbackSlot) {
+            throw new MixinException("direct-dispatch Sponge callback wrapper needs ALOAD of "
+                    + "callback local " + callbackSlot + " immediately before " + call.owner + "."
+                    + call.name + " in " + mixinFqn);
+        }
+        final String wrapper = cir ? SPONGE_CIR : SPONGE_CI;
+        final org.objectweb.asm.tree.InsnList wrap = new org.objectweb.asm.tree.InsnList();
+        wrap.add(new TypeInsnNode(Opcodes.NEW, wrapper));
+        wrap.add(new InsnNode(Opcodes.DUP));
+        wrap.add(new VarInsnNode(Opcodes.ALOAD, callbackSlot));
+        wrap.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, wrapper, "<init>",
+                "(L" + OUR_CI + ";)V", false));
+        method.instructions.insertBefore(prev, wrap);
+        method.instructions.remove(prev);
+    }
+
     /** 第 95 轮：调用是否为当前混入声明的 @Accessor/@Invoker 生成方法。 */
     private static boolean isOwnAccessor(final MixinInfo info, final String name,
                                          final String desc) {
@@ -1578,6 +1651,12 @@ final class DirectInjectSupport {
                 } else if (call.owner.equals(SPONGE_CI) || call.owner.equals(SPONGE_CIR)) {
                     call.owner = rewriteClassType(call.owner);
                     call.desc = rewriteSpongeDescriptor(call.desc);
+                } else if (externalCallWrappableCallback(call.desc)) {
+                    // 第 96 轮：外部 mod helper 形参要求 Sponge CallbackInfo/CIR；直接复制后
+                    // 实参是自研 CallbackInfo/CIR。调用前用 SpongeApiSupport 生成的包装类
+                    // 包一层（其 cancel/isCancelled 委托回自研 CI；CIR setReturnValue 通过
+                    // delegateCIR 委托回自研 CIR），保持外部 helper 的签名/语义不变。
+                    wrapExternalSpongeCallback(call, method, mixinFqn);
                 }
             } else if (insn instanceof TypeInsnNode) {
                 final TypeInsnNode type = (TypeInsnNode) insn;

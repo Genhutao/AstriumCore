@@ -277,6 +277,23 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             // Mixin adds a mixin's interfaces to its target, and the target then links against
             // mod-private types, so the shadow loader must be able to resolve them.
             final ClassLoader shadowMods = modLoader;
+            // 第 96 轮：目标类把 Sponge CallbackInfo/CIR 包装传给模组外部 helper 时，两侧必须
+            // 使用同一 Class 身份；Sponge 回调类按平台类由 host 解析会失败，这里优先让已绑定
+            // 的 ModClassLoader 定义（其 SpongeApiSupport 回退生成同一份字节），Shadow 目标
+            // 与模组 helper 共享该类。
+            if (shadowMods != null && shadowMods != this && !inModLookup.get()
+                    && ("org.spongepowered.asm.mixin.injection.callback.CallbackInfo".equals(name)
+                    || "org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable"
+                    .equals(name))) {
+                inModLookup.set(Boolean.TRUE);
+                try {
+                    return Class.forName(name, false, shadowMods);
+                } catch (ClassNotFoundException ignored) {
+                    // 未绑定时按原路径继续
+                } finally {
+                    inModLookup.set(Boolean.FALSE);
+                }
+            }
             if (shadowMods != null && shadowMods != this && !inModLookup.get()
                     && !isPlatformClass(name)) {
                 inModLookup.set(Boolean.TRUE);

@@ -26,6 +26,7 @@ final class SpongeApiClassLoader extends ClassLoader {
     static final String CALLBACK_INFO_RETURNABLE =
             "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
     static final String RUNTIME_CALLBACK = "com/mcchajian/rt/mixin/CallbackInfo";
+    static final String RUNTIME_CIR = "com/mcchajian/rt/mixin/CallbackInfoReturnable";
 
     private static final String[] ANNOTATIONS = {
         "org/spongepowered/asm/mixin/Mixin",
@@ -113,20 +114,31 @@ final class SpongeApiClassLoader extends ClassLoader {
         if (!returnable) {
             w.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "delegate",
                     "L" + RUNTIME_CALLBACK + ";", null, null).visitEnd();
+        } else {
+            // 第 96 轮：Sponge CIR 包装的底层固定为自研 CIR（MixinDispatch 适配与外部
+            // helper 包装均传自研 CIR）；set/getReturnValue 与 typed getter 全部委托回
+            // 自研 CIR。returnValue/hasReturnValue 字段保留给 MixinDispatch 反射读取
+            //（委托模式下恒为默认值，不会覆盖已写入自研 CIR 的结果）。
+            w.visitField(Opcodes.ACC_PRIVATE, "delegateCIR", "L" + RUNTIME_CIR + ";", null, null)
+                    .visitEnd();
+            w.visitField(Opcodes.ACC_PRIVATE, "returnValue", "Ljava/lang/Object;", null, null)
+                    .visitEnd();
+            w.visitField(Opcodes.ACC_PRIVATE, "hasReturnValue", "Z", null, null).visitEnd();
         }
-        // public <init>(com.mcchajian.rt.mixin.CallbackInfo)
         final MethodVisitor ctor = w.visitMethod(Opcodes.ACC_PUBLIC, "<init>",
                 "(L" + RUNTIME_CALLBACK + ";)V", null, null);
         ctor.visitCode();
         ctor.visitVarInsn(Opcodes.ALOAD, 0);
         if (returnable) {
-            // 第 58 轮：CIR 继承 Sponge CallbackInfo，经其 (CallbackInfo) 构造把 delegate 交给
-            // 基类，cancel()/isCancelled()/getTarget() 等委托方法由基类统一提供。
             ctor.visitVarInsn(Opcodes.ALOAD, 1);
             ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, CALLBACK_INFO, "<init>",
                     "(L" + RUNTIME_CALLBACK + ";)V", false);
+            ctor.visitVarInsn(Opcodes.ALOAD, 0);
+            ctor.visitVarInsn(Opcodes.ALOAD, 1);
+            ctor.visitTypeInsn(Opcodes.CHECKCAST, RUNTIME_CIR);
+            ctor.visitFieldInsn(Opcodes.PUTFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
             ctor.visitInsn(Opcodes.RETURN);
-            ctor.visitMaxs(2, 2);
+            ctor.visitMaxs(3, 2);
             ctor.visitEnd();
         } else {
             ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternal, "<init>", "()V", false);
@@ -137,7 +149,6 @@ final class SpongeApiClassLoader extends ClassLoader {
             ctor.visitMaxs(2, 2);
             ctor.visitEnd();
         }
-        // 委托方法（只在基类生成一次）
         if (!returnable) {
             delegateVoid(w, internal, "cancel", "()V", "cancel");
             delegateBool(w, internal, "isCancelled", "()Z", "isCancelled");
@@ -145,9 +156,6 @@ final class SpongeApiClassLoader extends ClassLoader {
             delegateObject(w, internal, "getMethodName", "()Ljava/lang/String;", "getMethodName");
             delegateObject(w, internal, "getMethodDesc", "()Ljava/lang/String;", "getMethodDesc");
         } else {
-            // setReturnValue 重载：真实类对 8 种基本类型 + Object 各有一个。
-            w.visitField(Opcodes.ACC_PRIVATE, "returnValue", "Ljava/lang/Object;", null, null).visitEnd();
-            w.visitField(Opcodes.ACC_PRIVATE, "hasReturnValue", "Z", null, null).visitEnd();
             final String[] descs = {"(Ljava/lang/Object;)V", "(Z)V", "(B)V", "(C)V", "(S)V",
                     "(I)V", "(J)V", "(F)V", "(D)V"};
             for (String desc : descs) {
@@ -155,82 +163,165 @@ final class SpongeApiClassLoader extends ClassLoader {
                         null, null);
                 set.visitCode();
                 set.visitVarInsn(Opcodes.ALOAD, 0);
-                // 第 58 轮修复：基本类型重载必须按参数类型加载（ILOAD/LLOAD/FLOAD/DLOAD），
-                // 旧实现一律 ALOAD 1 会在 J/D 等重载上产生 "Bad local variable type"。
-                final char arg = desc.charAt(1);
-                switch (arg) {
-                    case 'J':
-                        set.visitVarInsn(Opcodes.LLOAD, 1);
-                        break;
-                    case 'F':
-                        set.visitVarInsn(Opcodes.FLOAD, 1);
-                        break;
-                    case 'D':
-                        set.visitVarInsn(Opcodes.DLOAD, 1);
-                        break;
-                    case 'L':
-                        set.visitVarInsn(Opcodes.ALOAD, 1);
-                        break;
-                    default:
-                        set.visitVarInsn(Opcodes.ILOAD, 1);
-                        break;
+                set.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+                final char darg = desc.charAt(1);
+                switch (darg) {
+                    case 'J': set.visitVarInsn(Opcodes.LLOAD, 1); break;
+                    case 'F': set.visitVarInsn(Opcodes.FLOAD, 1); break;
+                    case 'D': set.visitVarInsn(Opcodes.DLOAD, 1); break;
+                    case 'L': set.visitVarInsn(Opcodes.ALOAD, 1); break;
+                    default: set.visitVarInsn(Opcodes.ILOAD, 1); break;
                 }
-                // 基本类型装箱：调用 java/lang/Boolean.valueOf 等
-                switch (arg) {
-                    case 'Z':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf",
-                                "(Z)Ljava/lang/Boolean;", false);
-                        break;
-                    case 'B':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Byte", "valueOf",
-                                "(B)Ljava/lang/Byte;", false);
-                        break;
-                    case 'C':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Character", "valueOf",
-                                "(C)Ljava/lang/Character;", false);
-                        break;
-                    case 'S':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Short", "valueOf",
-                                "(S)Ljava/lang/Short;", false);
-                        break;
-                    case 'I':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf",
-                                "(I)Ljava/lang/Integer;", false);
-                        break;
-                    case 'J':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Long", "valueOf",
-                                "(J)Ljava/lang/Long;", false);
-                        break;
-                    case 'F':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Float", "valueOf",
-                                "(F)Ljava/lang/Float;", false);
-                        break;
-                    case 'D':
-                        set.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Double", "valueOf",
-                                "(D)Ljava/lang/Double;", false);
-                        break;
-                    default:
-                        break;
-                }
-                set.visitFieldInsn(Opcodes.PUTFIELD, internal, "returnValue", "Ljava/lang/Object;");
-                set.visitVarInsn(Opcodes.ALOAD, 0);
-                set.visitInsn(Opcodes.ICONST_1);
-                set.visitFieldInsn(Opcodes.PUTFIELD, internal, "hasReturnValue", "Z");
+                set.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, "setReturnValue", desc,
+                        false);
                 set.visitInsn(Opcodes.RETURN);
-                set.visitMaxs(3, 3);
+                set.visitMaxs(4, 4);
                 set.visitEnd();
             }
-            final MethodVisitor get = w.visitMethod(Opcodes.ACC_PUBLIC, "getReturnValue",
-                    "()Ljava/lang/Object;", null, null);
-            get.visitCode();
-            get.visitVarInsn(Opcodes.ALOAD, 0);
-            get.visitFieldInsn(Opcodes.GETFIELD, internal, "returnValue", "Ljava/lang/Object;");
-            get.visitInsn(Opcodes.ARETURN);
-            get.visitMaxs(2, 1);
-            get.visitEnd();
+            cirDelegateObject(w, internal, "getReturnValue", "()Ljava/lang/Object;",
+                    "getReturnValue");
+            cirDelegateBool(w, internal, "getReturnValueZ", "()Z", "getReturnValueZ");
+            cirDelegateInt(w, internal, "getReturnValueB", "()B", "getReturnValueB");
+            cirDelegateInt(w, internal, "getReturnValueC", "()C", "getReturnValueC");
+            cirDelegateInt(w, internal, "getReturnValueS", "()S", "getReturnValueS");
+            cirDelegateInt(w, internal, "getReturnValueI", "()I", "getReturnValueI");
+            cirDelegateLong(w, internal, "getReturnValueJ", "()J", "getReturnValueJ");
+            cirDelegateFloat(w, internal, "getReturnValueF", "()F", "getReturnValueF");
+            cirDelegateDouble(w, internal, "getReturnValueD", "()D", "getReturnValueD");
+            cirDelegateBool(w, internal, "isReturned", "()Z", "isReturned");
         }
         w.visitEnd();
         return w.toByteArray();
+    }
+
+    private static void cirDelegateBool(final ClassWriter w, final String internal,
+                                        final String name, final String desc,
+                                        final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.IRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void cirDelegateInt(final ClassWriter w, final String internal,
+                                       final String name, final String desc,
+                                       final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.IRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void cirDelegateLong(final ClassWriter w, final String internal,
+                                        final String name, final String desc,
+                                        final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.LRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void cirDelegateFloat(final ClassWriter w, final String internal,
+                                         final String name, final String desc,
+                                         final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.FRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void cirDelegateDouble(final ClassWriter w, final String internal,
+                                          final String name, final String desc,
+                                          final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.DRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void cirDelegateObject(final ClassWriter w, final String internal,
+                                          final String name, final String desc,
+                                          final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.ARETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void delegateInt(final ClassWriter w, final String internal,
+                                    final String name, final String desc,
+                                    final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.IRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void delegateLong(final ClassWriter w, final String internal,
+                                     final String name, final String desc,
+                                     final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.LRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void delegateFloat(final ClassWriter w, final String internal,
+                                      final String name, final String desc,
+                                      final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.FRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
+    }
+
+    private static void delegateDouble(final ClassWriter w, final String internal,
+                                       final String name, final String desc,
+                                       final String delegateMethod) {
+        final MethodVisitor m = w.visitMethod(Opcodes.ACC_PUBLIC, name, desc, null, null);
+        m.visitCode();
+        m.visitVarInsn(Opcodes.ALOAD, 0);
+        m.visitFieldInsn(Opcodes.GETFIELD, internal, "delegateCIR", "L" + RUNTIME_CIR + ";");
+        m.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RUNTIME_CIR, delegateMethod, desc, false);
+        m.visitInsn(Opcodes.DRETURN);
+        m.visitMaxs(2, 1);
+        m.visitEnd();
     }
 
     private static void delegateVoid(final ClassWriter w, final String internal, final String name,
