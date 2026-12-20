@@ -138,13 +138,18 @@ TARGETS = {
     'streams-reflowing': {
         'modid': 'streamsreflowing',
         'archive': 'oLS8HdJ1-StreamsReflowing-1.21.11-fabric-2.17.5.jar',
-        'blocks': ['streamsreflowing:stream'],
+        # Round 62: `streamsreflowing:stream` is a FLUID (`minecraft:fluid`), not a block.
+        # The jar ships assets/blockstates/stream.json only as a fluid render model and
+        # data/minecraft/tags/fluid/water.json; no block id is registered, so /setblock on it
+        # is an invalid probe target (the old expectation produced a false negative).
+        # Streams registers 8 worldgen features + the /streams command; keep blocks empty (N/A).
+        'blocks': [],
         'items': [],
         'entities': [],
         'commands': ['streams reflow cancel'],
         'command_expect': {'streams reflow cancel': 'registered'},
         'command_tokens': ['streams'],
-        'javadoc': 'blocks=1 (stream) items=0 entities=0; /streams reflow ... (root literal /streams)',
+        'javadoc': 'blocks=0 (stream is a fluid: fluid registry only, blockstates json is a render model); worldgen/feature x8; /streams command',
     },
     'prefab': {
         'modid': 'prefab',
@@ -399,7 +404,10 @@ def classify_mod_command(reply: str, expected: str = 'registered'):
     # explicit failure as authoritative and record the partial-success text.
     if 'command failed:' in low or 'command failed' in low:
         return 'registered_failure', cls
-    for ok_text in ('configurations reloaded', 'spawned a graveyard horde'):
+    # Round 62: ComputerCraft `/computercraft dump` success is a table (header
+    # "Computer | On | Position"); it executes against the real ServerContext now.
+    for ok_text in ('configurations reloaded', 'spawned a graveyard horde',
+                    'computer | on | position'):
         if ok_text in low:
             return 'usable', cls
     if cls in ('registered_syntax_or_arg_error', 'permission_denied', 'unknown_registry_entry'):
@@ -5427,6 +5435,20 @@ def run_slug(slug: str, args) -> dict:
           [ln for ln in read_log(host_log).splitlines() if 'region 写回' in ln][-3:])
 
     # ---- 7. verdict (round2: separate join/root, bridge, tri-state content, real gaps) ----
+    # Round 62: if the flow aborted before the content phase (e.g. host crash / early join
+    # failure), verdict assembly must still produce an honest failed result instead of raising
+    # UnboundLocalError. Defaults mean "nothing observed".
+    if 'usable_blocks' not in locals():
+        usable_blocks = java_blocks = recognized_blocks = 0
+        usable_items = java_items = recognized_items = 0
+        usable_entities = java_entities = recognized_entities = 0
+        registered_commands = usable_commands = explicit_fail_commands = 0
+        expect_total = expect_met = 0
+        expects_usable_cmd = False
+        mod_blocks = mod_items = mod_entities = mod_commands = []
+        mod_content = {'has_banner': False, 'unknown_command': True, 'sections': [],
+                       'entries_count': 0, 'all_mod_namespace_hits': {}, 'section_hits': {}}
+        tree_info = {'expected_mod_token_visible': False}
     join_ok = all(result['checks'].get(k, False) for k in (
         'client.reached_play', 'client.login_success',
         'client.config_registry_data_received', 'client.join_game_received',

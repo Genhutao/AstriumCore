@@ -4726,6 +4726,73 @@ public final class RealShadowRuntime {
         return serverPlayer == null ? null : PLAYER_SENDERS.get(serverPlayer);
     }
 
+    /**
+     * 第 100 轮：Player.nameAndId() 真实语义。玩家壳绑定了宿主 Bukkit Player 时返回
+     * class_11560(UUID, name)；无绑定玩家返回 null（不伪造身份）。
+     */
+    public static Object playerNameAndId(final Object serverPlayer) {
+        final Object sender = playerSender(serverPlayer);
+        if (!(sender instanceof org.bukkit.entity.Player)) {
+            return null;
+        }
+        final org.bukkit.entity.Player p = (org.bukkit.entity.Player) sender;
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_11560");
+            return cls.getConstructor(java.util.UUID.class, String.class)
+                    .newInstance(p.getUniqueId(), p.getName());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 第 100 轮：读取 Position/Vec3/BlockPos 的 x/y/z 坐标（真实字段优先）。 */
+    private static double[] positionCoordinates(final Object pos) {
+        if (pos == null) {
+            return new double[] {0.0D, 0.0D, 0.0D};
+        }
+        final Object x = readField(pos, "field_1352");
+        final Object y = readField(pos, "field_1351");
+        final Object z = readField(pos, "field_1350");
+        if (x instanceof Number && y instanceof Number && z instanceof Number) {
+            return new double[] {((Number) x).doubleValue(), ((Number) y).doubleValue(),
+                    ((Number) z).doubleValue()};
+        }
+        final Object bx = readField(pos, "field_11175");
+        final Object by = readField(pos, "field_11174");
+        final Object bz = readField(pos, "field_11173");
+        if (bx instanceof Number && by instanceof Number && bz instanceof Number) {
+            return new double[] {((Number) bx).doubleValue(), ((Number) by).doubleValue(),
+                    ((Number) bz).doubleValue()};
+        }
+        try {
+            final Class<?> c = pos.getClass();
+            final double px = ((Number) c.getMethod("method_10216").invoke(pos)).doubleValue();
+            final double py = ((Number) c.getMethod("method_10214").invoke(pos)).doubleValue();
+            final double pz = ((Number) c.getMethod("method_10215").invoke(pos)).doubleValue();
+            return new double[] {px, py, pz};
+        } catch (Throwable ignored) {
+            return new double[] {0.0D, 0.0D, 0.0D};
+        }
+    }
+
+    /** 第 100 轮：BlockPos.containing(Position) 真实语义（floor 后构造 class_2338）。 */
+    public static Object blockPosContaining(final Object pos) {
+        final double[] p = positionCoordinates(pos);
+        try {
+            final Class<?> cls = shadowClass("net/minecraft/class_2338");
+            return cls.getConstructor(int.class, int.class, int.class)
+                    .newInstance((int) Math.floor(p[0]), (int) Math.floor(p[1]),
+                            (int) Math.floor(p[2]));
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: BlockPos.containing failed: " + t, t);
+        }
+    }
+
+    /** 第 100 轮：MinecraftServer.isSingleplayerOwner(NameAndId) —— 本宿主非 integrated server。 */
+    public static boolean serverIsSingleplayerOwner(final Object server, final Object nameAndId) {
+        return false;
+    }
+
     /** 真实玩家名（ServerPlayer.getScoreboardName / getGameProfile 等命令层用）。 */
     public static String playerName(final Object serverPlayer) {
         final Object p = playerSender(serverPlayer);
@@ -4740,9 +4807,140 @@ public final class RealShadowRuntime {
         return commandSourcePlayer(stack);
     }
 
-    /** CommandSourceStack.getServer：宿主没有真实 MinecraftServer 实例 → null（不伪造）。 */
+    /**
+     * CommandSourceStack.getServer：第 100 轮起返回共享的真实 MinecraftServer 门面（见
+     * {@link #serverFacade()}），让命令实现可以调用 {@code source.getServer()} 获取服务器
+     * 上下文（ComputerCraft `/computercraft dump` 的 ServerContext 等）。
+     */
     public static Object commandSourceServer(final Object stack) {
-        return null;
+        return serverFacade();
+    }
+
+    /**
+     * 第 100 轮：共享的 MinecraftServer 门面实例（由影子树真实 MinecraftServer 类构造；无参
+     * 构造器只初始化 shadow 存储）。它只承载本运行时已建模的方法（如
+     * {@code method_27050 getWorldPath}）；未建模方法仍按真实失败明确抛异常，不伪造。
+     */
+    public static Object serverFacade() {
+        Object facade = SERVER_FACADE;
+        if (facade != null) {
+            return facade;
+        }
+        synchronized (RealShadowRuntime.class) {
+            facade = SERVER_FACADE;
+            if (facade != null) {
+                return facade;
+            }
+            try {
+                final Class<?> type = shadowClass("net/minecraft/server/MinecraftServer");
+                facade = type.getDeclaredConstructor().newInstance();
+            } catch (Throwable t) {
+                throw new IllegalStateException("real-shadow: cannot create MinecraftServer facade: "
+                        + t, t);
+            }
+            SERVER_FACADE = facade;
+            return facade;
+        }
+    }
+
+    private static volatile Object SERVER_FACADE;
+
+    /**
+     * 第 100 轮：MinecraftServer.registryAccess() 的最小真实接口实现。返回实现
+     * {@code net.minecraft.class_5455$class_6890}（RegistryAccess.Frozen）的动态代理：
+     * lookup 查询按空注册表返回 Optional.empty()/Stream.empty()；写/未建模操作明确抛
+     * UnsupportedOperationException（不伪造条目）。仅用于构造期保存引用与可选查询。
+     */
+    public static Object serverRegistryAccess(final Object server) {
+        try {
+            final Class<?> iface = shadowClass("net/minecraft/class_5455$class_6890");
+            if (!iface.isInterface()) {
+                throw new IllegalStateException("class_5455$class_6890 is not an interface");
+            }
+            final ClassLoader loader = iface.getClassLoader();
+            return java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] {iface},
+                    (proxy, method, args) -> {
+                        final String n = method.getName();
+                        switch (n) {
+                            case "toString":
+                                return "ShadowRegistryAccess[empty]";
+                            case "hashCode":
+                                return System.identityHashCode(proxy);
+                            case "equals":
+                                return proxy == (args == null || args.length == 0 ? null : args[0]);
+                            case "method_40316":
+                                return proxy;
+                            case "method_46759":
+                            case "method_58561":
+                                return java.util.Optional.empty();
+                            case "method_55282":
+                            case "method_62678":
+                            case "method_40311":
+                                return java.util.stream.Stream.empty();
+                            case "method_46751":
+                            case "method_46762":
+                            case "method_30530":
+                            case "method_58562":
+                            case "method_46763":
+                                return null;
+                            default:
+                                if (method.getReturnType() == boolean.class) {
+                                    return Boolean.FALSE;
+                                }
+                                if (method.getReturnType() == int.class) {
+                                    return 0;
+                                }
+                                if (method.getReturnType() == java.util.Optional.class) {
+                                    return java.util.Optional.empty();
+                                }
+                                if (method.getReturnType() == java.util.stream.Stream.class) {
+                                    return java.util.stream.Stream.empty();
+                                }
+                                throw new UnsupportedOperationException(
+                                        "shadow RegistryAccess." + n + " is not modeled");
+                        }
+                    });
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot create RegistryAccess proxy: " + t,
+                    t);
+        }
+    }
+
+    /**
+     * 第 100 轮：MinecraftServer.getWorldPath(LevelResource) 真实语义。返回宿主世界目录
+     * {@code world/<LevelResource.field_24189>}（相对进程工作目录；重型进服 cwd 即世界根），
+     * 并确保目录存在；LevelResource 目录名非法时回退到世界根。
+     */
+    public static Object serverWorldPath(final Object server, final Object resource) {
+        String name = "";
+        if (resource != null) {
+            try {
+                final java.lang.reflect.Field f = fieldOrNull(resource.getClass(), "field_24189");
+                if (f != null) {
+                    final Object v = f.get(resource);
+                    if (v != null) {
+                        name = String.valueOf(v).trim();
+                    }
+                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                name = "";
+            }
+        }
+        if (name.isEmpty() || name.contains("..") || name.contains("/") || name.contains("\\")) {
+            name = "";
+        }
+        java.nio.file.Path dir = java.nio.file.Path.of("world").toAbsolutePath().normalize();
+        if (!name.isEmpty()) {
+            dir = dir.resolve(name);
+        }
+        try {
+            java.nio.file.Files.createDirectories(dir);
+        } catch (java.io.IOException ignored) {
+            // 路径只读/不可创建时仍返回路径；调用方会得到真实 IO 失败
+        }
+        return dir;
     }
 
     /** Commands.literal(String) → 真实 Brigadier LiteralArgumentBuilder。 */

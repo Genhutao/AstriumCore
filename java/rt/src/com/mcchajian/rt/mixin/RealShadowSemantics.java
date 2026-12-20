@@ -82,6 +82,12 @@ public final class RealShadowSemantics {
     private static final String PERMISSION_CHECK = "net/minecraft/class_12090";
     private static final String PERMISSION_CHECK_ALWAYS = "net/minecraft/class_12090$class_12091";
     private static final String PERMISSION_CHECK_LEVEL = "net/minecraft/class_12090$class_12092";
+    /** 第 100 轮：真实 MinecraftServer 门面（生命周期/tick/命令源 getServer）。 */
+    private static final String MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
+    /** 第 100 轮：Player.nameAndId（权限/owner 判定用）。 */
+    private static final String PLAYER = "net/minecraft/class_1657";
+    /** 第 100 轮：BlockPos.containing(Position)（命令位置换算）。 */
+    private static final String BLOCK_POS = "net/minecraft/class_2338";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -122,6 +128,9 @@ public final class RealShadowSemantics {
         TARGETS.add(PERMISSION_CHECK);
         TARGETS.add(PERMISSION_CHECK_ALWAYS);
         TARGETS.add(PERMISSION_CHECK_LEVEL);
+        TARGETS.add(MINECRAFT_SERVER);
+        TARGETS.add(PLAYER);
+        TARGETS.add(BLOCK_POS);
         TRACKED.addAll(TARGETS);
     }
 
@@ -306,6 +315,12 @@ public final class RealShadowSemantics {
         } else if (PERMISSION_CHECK_LEVEL.equals(internalName)) {
             changed = toHelper(cn, "method_75022", "(Lnet/minecraft/class_12096;)Z",
                     "permissionCheckCheck", "Z");
+        } else if (MINECRAFT_SERVER.equals(internalName)) {
+            changed = rewriteMinecraftServer(cn);
+        } else if (PLAYER.equals(internalName)) {
+            changed = rewritePlayer(cn);
+        } else if (BLOCK_POS.equals(internalName)) {
+            changed = rewriteBlockPos(cn);
         } else {
             changed = 0;
         }
@@ -723,6 +738,52 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_45939", "()V", "registryValidateWrite", "V");
         n += toHelper(cn, "method_40274", "(L" + RESOURCE_KEY + ";)V", "registryValidateWrite", "V");
         return n;
+    }
+
+    /**
+     * 第 100 轮：MinecraftServer 门面。宿主没有真实服务器实例，但模组生命周期/命令源会拿
+     * {@code source.getServer()} 或 SERVER_STARTING 的 server 参数并调用真实方法：
+     * <ul>
+     *   <li>{@code method_27050(LevelResource) -> Path}（getWorldPath）：按宿主世界目录
+     *       {@code world/<resource directory>} 返回真实可写路径，使 ComputerCraft 的
+     *       {@code ServerContext} 能创建存储目录/ID 分配器；</li>
+     * </ul>
+     * 其它方法保持生成器原行为（不可派发时明确抛 UnsupportedOperationException，不伪造）。
+     */
+    private static int rewriteMinecraftServer(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_27050",
+                "(Lnet/minecraft/class_5218;)Ljava/nio/file/Path;", "serverWorldPath",
+                "java/nio/file/Path");
+        // 第 100 轮：registryAccess() -> RegistryAccess.Frozen（class_5455$class_6890 接口）。
+        // shadow 生成器把接口返回类型视作 external non-concrete，C++ dispatch 无法承载；
+        // 这里返回真实动态代理（空 lookup 语义），让 ComputerCraft 的 GenericSources 等方法
+        // 在 ServerContext 构造期拿到非空 registry access；实际查表调用会得到空结果/明确失败。
+        n += toHelper(cn, "method_30611", "()Lnet/minecraft/class_5455$class_6890;",
+                "serverRegistryAccess", "net/minecraft/class_5455$class_6890");
+        // 第 100 轮：isSingleplayerOwner(NameAndId) —— 本宿主是 dedicated-style 服务端
+        // （无 integrated server 单人主机身份），返回 false；权限仍由 OP/PermissionSet 判定。
+        n += toHelper(cn, "method_19466", "(Lnet/minecraft/class_11560;)Z",
+                "serverIsSingleplayerOwner", "Z");
+        return n;
+    }
+
+    /**
+     * 第 100 轮：Player.nameAndId() —— 真实玩家壳（class_3222）返回 (uuid, name) 的
+     * NameAndId 对象，供 ComputerCraft UserLevel.isOwner / 权限判定等真实调用链使用。
+     */
+    private static int rewritePlayer(final ClassNode cn) {
+        return toHelper(cn, "method_72498", "()Lnet/minecraft/class_11560;",
+                "playerNameAndId", "net/minecraft/class_11560");
+    }
+
+    /**
+     * 第 100 轮：BlockPos.containing(Position) —— 真实取 Position 的 x/y/z 后 floor 得到整数
+     * BlockPos；shadow 的 Position 是接口（不能作为 C++ dispatch 参数），改为 Java 语义。
+     */
+    private static int rewriteBlockPos(final ClassNode cn) {
+        return toHelper(cn, "method_49638", "(Lnet/minecraft/class_2374;)Lnet/minecraft/class_2338;",
+                "blockPosContaining", "net/minecraft/class_2338");
     }
 
     private static int rewriteBuiltinRegistries(final ClassNode cn) {

@@ -48,6 +48,10 @@ public final class FabricEventHooks {
     /** 空表（默认启动路径：无模组 → 一个字节不生成、零输出、零反射）。 */
     private static final HookSet[] EMPTY = new HookSet[0];
 
+    /** 第 100 轮：每个派发点首次监听器失败只打印一次（避免每 tick 刷屏）。 */
+    private static final java.util.Set<String> WARNED =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     /** 每个命名空间 API loader 的已解析事件（{@link ModLoader} 在模组初始化后刷新）。 */
     private static volatile HookSet[] sets = EMPTY;
 
@@ -86,6 +90,7 @@ public final class FabricEventHooks {
 
     /** 关闭/重置（{@link ModLoader#shutdownAll()} 调用；之后恢复默认零开销路径）。 */
     public static void reset() {
+        WARNED.clear();
         sets = EMPTY;
         bound = false;
         boundEvents = 0;
@@ -114,11 +119,28 @@ public final class FabricEventHooks {
 
     // ------------------------------------------------------------------ 派发
 
+    /**
+     * 第 100 轮：事件监听器失败按派发点隔离（首次打印真实异常，后续同一派发点不刷屏）。
+     * 兼容层宿主里部分事件参数仍是 null / 未建模对象（如 PlayerBlockBreakEvents 的 block
+     * state、ServerStarted 的 creative-tab 重建）；单个模组监听器抛异常不应让宿主 tick 或
+     * 其它模组的事件派发崩溃。异常如实记录，不伪造成功。
+     */
+    private static void hookFailed(final String where, final Throwable failure) {
+        if (WARNED.add(where)) {
+            System.out.println("[mod] WARN fabric-hook " + where + " listener failed: "
+                    + describe(failure));
+        }
+    }
+
     /** 每个 tick 开始时派发 {@code ServerTickEvents.START_SERVER_TICK}。 */
     public static void onTickStart(final long tick) {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
-            current[i].fireTick(true, tick);
+            try {
+                current[i].fireTick(true, tick);
+            } catch (Throwable failure) {
+                hookFailed("tick-start", failure);
+            }
         }
     }
 
@@ -126,7 +148,11 @@ public final class FabricEventHooks {
     public static void onTickEnd(final long tick) {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
-            current[i].fireTick(false, tick);
+            try {
+                current[i].fireTick(false, tick);
+            } catch (Throwable failure) {
+                hookFailed("tick-end", failure);
+            }
         }
     }
 
@@ -134,7 +160,11 @@ public final class FabricEventHooks {
     public static void onJoin() {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
-            current[i].fireJoin();
+            try {
+                current[i].fireJoin();
+            } catch (Throwable failure) {
+                hookFailed("join", failure);
+            }
         }
     }
 
@@ -142,22 +172,29 @@ public final class FabricEventHooks {
     public static void onQuit() {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
-            current[i].fireQuit();
+            try {
+                current[i].fireQuit();
+            } catch (Throwable failure) {
+                hookFailed("quit", failure);
+            }
         }
     }
 
     /**
      * 聊天 "allow" 事件：{@code ServerMessageEvents.ALLOW_CHAT_MESSAGE}。
      *
-     * @return {@code true} = 允许广播（没有监听器/全部监听器允许）；
-     *         {@code false} = 有监听器拒绝 → 调用方必须丢弃该消息（不广播）
+     * @return {@code true} = 允许广播（没有监听器/全部监听器允许）；{@code false} = 有监听器拒绝
      */
     public static boolean allowChat(final String senderName, final String message) {
         final HookSet[] current = sets;
         boolean allowed = true;
         for (int i = 0; i < current.length; i++) {
-            if (!current[i].fireAllowChat(senderName, message)) {
-                allowed = false;
+            try {
+                if (!current[i].fireAllowChat(senderName, message)) {
+                    allowed = false;
+                }
+            } catch (Throwable failure) {
+                hookFailed("allow-chat", failure);
             }
         }
         return allowed;
@@ -167,7 +204,11 @@ public final class FabricEventHooks {
     public static void fireChatMessage(final String senderName, final String message) {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
-            current[i].fireChatMessage(senderName, message);
+            try {
+                current[i].fireChatMessage(senderName, message);
+            } catch (Throwable failure) {
+                hookFailed("chat-message", failure);
+            }
         }
     }
 
@@ -180,8 +221,12 @@ public final class FabricEventHooks {
         final HookSet[] current = sets;
         boolean allowed = true;
         for (int i = 0; i < current.length; i++) {
-            if (!current[i].fireAllowDamage()) {
-                allowed = false;
+            try {
+                if (!current[i].fireAllowDamage()) {
+                    allowed = false;
+                }
+            } catch (Throwable failure) {
+                hookFailed("allow-damage", failure);
             }
         }
         return allowed;
@@ -191,7 +236,11 @@ public final class FabricEventHooks {
     public static void fireAfterDamage() {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
-            current[i].fireAfterDamage();
+            try {
+                current[i].fireAfterDamage();
+            } catch (Throwable failure) {
+                hookFailed("after-damage", failure);
+            }
         }
     }
 
@@ -204,8 +253,12 @@ public final class FabricEventHooks {
         final HookSet[] current = sets;
         boolean allowed = true;
         for (int i = 0; i < current.length; i++) {
-            if (!current[i].fireAllowBlockBreak()) {
-                allowed = false;
+            try {
+                if (!current[i].fireAllowBlockBreak()) {
+                    allowed = false;
+                }
+            } catch (Throwable failure) {
+                hookFailed("allow-block-break", failure);
             }
         }
         return allowed;
@@ -215,7 +268,11 @@ public final class FabricEventHooks {
     public static void fireBlockBreakAfter() {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
-            current[i].fireBlockBreakAfter();
+            try {
+                current[i].fireBlockBreakAfter();
+            } catch (Throwable failure) {
+                hookFailed("block-break-after", failure);
+            }
         }
     }
 
@@ -286,22 +343,24 @@ public final class FabricEventHooks {
                 if (sam == null) {
                     throw new IllegalStateException("handler 没有抽象方法: " + handlerDotted);
                 }
-                final String invokerName = FabricApiSurface.invokerNameOf(handlerDotted);
-                if (invokerName == null) {
-                    throw new IllegalStateException("handler 没有登记 invoker: " + handlerDotted);
+                // 第 100 轮：兼容真实 Fabric API ArrayBackedEvent（无 listenerCount；invoker 是
+                // 模组工厂生成的 handler lambda，不实现本运行时生成的 FabricInvokerN）与生成
+                // FabricEvent：监听器数缺失时退到 FabricApiEvents.listenerCount（读 handlers
+                // 数组），handler MethodHandle 直接取 handler 接口的 SAM 方法（两者都实现该
+                // 接口），这样 receiver 类型不再绑定生成 invoker 类。
+                Method countMethod = null;
+                try {
+                    countMethod = event.getClass().getMethod("listenerCount");
+                } catch (NoSuchMethodException ignored) {
+                    // real Fabric ArrayBackedEvent; Hook falls back to FabricApiEvents.listenerCount
                 }
-                final Class<?> invokerClass = Class.forName(invokerName, true, loader);
-                // 用反射 + unreflect 取句柄（不是 findVirtual）：invoker/Event 类定义在命名空间
-                // 子 loader 里，MethodHandles.publicLookup().findVirtual 跨 loader 解析参数类型
-                // 会 "method resolution failed"（实测），unreflect(public Method) 稳定可用。
-                final Method countMethod = event.getClass().getMethod("listenerCount");
                 final Method invokerMethod = event.getClass().getMethod("invoker");
-                final Method handlerMethod = invokerClass.getMethod(sam.getName(), sam.getParameterTypes());
-                final MethodHandle count = MethodHandles.lookup().unreflect(countMethod);
+                sam.setAccessible(true);
+                final MethodHandle count = countMethod == null
+                        ? null : MethodHandles.lookup().unreflect(countMethod);
                 final MethodHandle invokerGet = MethodHandles.lookup().unreflect(invokerMethod);
-                final MethodHandle handler = MethodHandles.lookup().unreflect(handlerMethod);
-                final MethodHandle handlerOnInvoker = handler;
-                final Hook hook = new Hook(event, count, invokerGet, handlerOnInvoker, sam);
+                final MethodHandle handler = MethodHandles.lookup().unreflect(sam);
+                final Hook hook = new Hook(event, count, invokerGet, handler, sam);
                 switch (what) {
                     case "tick-start":
                         tickStart = hook;
@@ -350,7 +409,7 @@ public final class FabricEventHooks {
         void fireTick(final boolean start, final long tick) {
             final Hook hook = start ? tickStart : tickEnd;
             if (hook != null) {
-                hook.dispatchOneNull();
+                hook.dispatchServer();
             }
         }
 
@@ -442,7 +501,9 @@ public final class FabricEventHooks {
         /** 0 监听器时只花 1 次 listenerCount 调用（≈几 ns）；有监听器才取 invoker 调用。 */
         private Object invokerIfListening() {
             try {
-                final int listeners = (int) (Integer) count.invoke(event);
+                final int listeners = count != null
+                        ? (int) (Integer) count.invoke(event)
+                        : FabricApiEvents.listenerCount(event);
                 if (listeners == 0) {
                     return null;
                 }
@@ -461,6 +522,24 @@ public final class FabricEventHooks {
                     // 数组/List 当成单个实参 → ClassCastException，实测两次）。
                     handler.invoke(inv, (Object) null);
                 }
+            } catch (Throwable failure) {
+                throw rethrow(failure);
+            }
+        }
+
+        /** 第 100 轮：tick 事件单参数是 MinecraftServer；传入共享真实门面而不是 null。 */
+        void dispatchServer() {
+            try {
+                final Object inv = invokerIfListening();
+                if (inv == null) {
+                    return;
+                }
+                Object arg = null;
+                final int params = handler.type().parameterCount();
+                if (params >= 2) {
+                    arg = FabricApiEvents.serverFor(handler.type().parameterType(1));
+                }
+                handler.invoke(inv, arg);
             } catch (Throwable failure) {
                 throw rethrow(failure);
             }
