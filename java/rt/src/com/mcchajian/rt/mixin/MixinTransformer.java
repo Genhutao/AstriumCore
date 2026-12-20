@@ -15,6 +15,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.IntInsnNode;
@@ -196,6 +197,8 @@ public final class MixinTransformer {
                         applyHead(application, spec, classNode, headHooks, directHandlers);
                     } else if ("INVOKE".equals(spec.at())) {
                         applyInvoke(application, spec, classNode, directHandlers);
+                    } else if ("FIELD".equals(spec.at())) {
+                        applyField(application, spec, classNode, directHandlers);
                     } else if ("TAIL".equals(spec.at())) {
                         applyTail(application, spec, classNode, returnHooks, returnLabels,
                                 directHandlers);
@@ -2151,7 +2154,205 @@ public final class MixinTransformer {
             if (owner == null) {
                 continue;
             }
-            owner.instructions.insertBefore(point, entry.getValue());
+            insertHookAt(owner, point, spec, entry.getValue());
+        }
+    }
+
+    /** 第 81 轮：{@code @At("FIELD")} 的字段访问目标解析（owner+name+desc）。 */
+    private static final class FieldRef {
+        final String owner;
+        final String name;
+        final String desc;
+
+        FieldRef(final String owner, final String name, final String desc) {
+            this.owner = owner;
+            this.name = name;
+            this.desc = desc;
+        }
+
+        boolean matches(final String actualOwner, final String actualName,
+                        final String actualDesc) {
+            return (owner == null || owner.equals(actualOwner)) && name.equals(actualName)
+                    && (desc == null || desc.equals(actualDesc));
+        }
+    }
+
+    private static FieldRef parseFieldTarget(final String raw) {
+        if (raw == null) {
+            return null;
+        }
+        final String t = raw.trim().replace(" ", "");
+        String desc = null;
+        final int colon = t.lastIndexOf(':');
+        final String head;
+        if (colon > 0) {
+            head = t.substring(0, colon);
+            desc = t.substring(colon + 1);
+            if (desc.isEmpty()) {
+                return null;
+            }
+        } else {
+            head = t;
+        }
+        String owner;
+        String name;
+        if (head.startsWith("L") && head.indexOf(';') > 0) {
+            final int semi = head.indexOf(';');
+            owner = head.substring(1, semi);
+            name = head.substring(semi + 1);
+        } else {
+            final int dot = head.lastIndexOf('.');
+            if (dot <= 0 || dot == head.length() - 1) {
+                return null;
+            }
+            owner = head.substring(0, dot).replace('.', '/');
+            name = head.substring(dot + 1);
+        }
+        if (owner.isEmpty() || name.isEmpty()) {
+            return null;
+        }
+        return new FieldRef(owner, name, desc);
+    }
+
+    private static List<AbstractInsnNode> findFieldPoints(final MethodNode method,
+                                                          final FieldRef ref,
+                                                          final int requiredOpcode) {
+        final List<AbstractInsnNode> points = new ArrayList<AbstractInsnNode>();
+        for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+             insn = insn.getNext()) {
+            if (!(insn instanceof FieldInsnNode)) {
+                continue;
+            }
+            final FieldInsnNode field = (FieldInsnNode) insn;
+            if (requiredOpcode >= 0 && field.getOpcode() != requiredOpcode) {
+                continue;
+            }
+            if (ref.matches(field.owner, field.name, field.desc)) {
+                points.add(insn);
+            }
+        }
+        return points;
+    }
+
+    /** 第 81 轮：按 {@code @At(shift=BY, by=N)} 在真实指令（opcode>=0）间移动注入点。 */
+    private static AbstractInsnNode shiftedTarget(final MethodNode method,
+                                                  final AbstractInsnNode point, final int by) {
+        if (by == 0) {
+            return point;
+        }
+        AbstractInsnNode cur = point;
+        final int steps = Math.abs(by);
+        for (int i = 0; i < steps; i++) {
+            if (by > 0) {
+                AbstractInsnNode x = cur.getNext();
+                while (x != null && x.getOpcode() < 0) {
+                    x = x.getNext();
+                }
+                cur = x;
+            } else {
+                AbstractInsnNode x = cur.getPrevious();
+                while (x != null && x.getOpcode() < 0) {
+                    x = x.getPrevious();
+                }
+                cur = x;
+            }
+            if (cur == null) {
+                return null;
+            }
+        }
+        return cur;
+    }
+
+    private static void insertHookAt(final MethodNode owner, final AbstractInsnNode point,
+                                     final InjectSpec spec, final InsnList hooks) {
+        if ("AFTER".equals(spec.atShift())) {
+            owner.instructions.insert(point, hooks);
+        } else if ("BY".equals(spec.atShift())) {
+            final AbstractInsnNode target = shiftedTarget(owner, point, spec.atBy());
+            if (target != null) {
+                owner.instructions.insertBefore(target, hooks);
+            }
+        } else {
+            owner.instructions.insertBefore(point, hooks);
+        }
+    }
+
+    /**
+     * 第 81 轮：{@code @Inject @At("FIELD")}。匹配目标方法中的 GETSTATIC/PUTSTATIC/GETFIELD/
+     * PUTFIELD（可用 {@code @At(opcode=...)} 精确限定读写，默认全部）；默认在字段指令前
+     * （{@code shift=BEFORE}）或后（{@code shift=AFTER}）插入 HEAD 形观察 hook。字段指令前后
+     * 的操作数栈状态可能非空（receiver/写入值/读取结果），hook 为栈中性，原值保留。{@code ordinal}
+     * 选第 N 个匹配字段指令（0 起）；越界按 require 语义。CIR/cancellable 在 FIELD 需要操作数栈
+     * 展开，v1 明确 tolerant skip（仅支持普通 CallbackInfo 观察 handler）。
+     */
+    private static void applyField(MixinApplication application, InjectSpec spec,
+                                   ClassNode classNode,
+                                   Map<String, DirectInjectSupport.Copy> directInjects) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directInjects.get(directKey);
+        if (application.info().directOnlyHandlers().contains(directKey) && direct == null) {
+            throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                    + " in " + classNode.name
+                    + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
+        }
+        List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
+        if (matches.isEmpty()) {
+            requireFailed(application, spec, "FIELD", 0, classNode);
+            return;
+        }
+        final FieldRef ref = parseFieldTarget(spec.atTarget());
+        if (ref == null) {
+            throw new MixinException("@Inject @At(\"FIELD\") target is malformed: '"
+                    + spec.atTarget() + "' from " + application.mixinFqn());
+        }
+        int applied = 0;
+        Map<AbstractInsnNode, InsnList> staged = new LinkedHashMap<AbstractInsnNode, InsnList>();
+        for (MethodNode method : matches) {
+            checkInjectable(application, spec, method, "FIELD");
+            if (direct != null && (method.access & Opcodes.ACC_STATIC) != 0) {
+                throw new MixinException("@Inject direct dispatch unavailable for " + directKey
+                        + ": target method " + method.name + method.desc + " is static");
+            }
+            List<AbstractInsnNode> points = findFieldPoints(method, ref, spec.atOpcode());
+            if (points.isEmpty()) {
+                continue;
+            }
+            if (spec.ordinal() >= 0) {
+                if (spec.ordinal() >= points.size()) {
+                    continue;
+                }
+                points = java.util.Collections.singletonList(points.get(spec.ordinal()));
+            }
+            final InjectShape shape = resolveInjectShape(application, spec, method, "FIELD");
+            if (shape.returnable || spec.cancellable()) {
+                throw new UnsupportedMixinFeatureException("@Inject @At(\"FIELD\")",
+                        location(application, method),
+                        "cancellable/CIR early return at FIELD is not implemented in v1 "
+                                + "(needs operand-stack unwinding); only observing CallbackInfo "
+                                + "handlers are supported");
+            }
+            for (AbstractInsnNode point : points) {
+                InsnList hooks = staged.get(point);
+                if (hooks == null) {
+                    hooks = new InsnList();
+                    staged.put(point, hooks);
+                }
+                hooks.add(buildHeadHook(method, spec, shape, direct));
+                applied++;
+            }
+        }
+        if (applied == 0) {
+            requireFailed(application, spec, "FIELD", 0, classNode);
+            return;
+        }
+        checkRequire(application, spec, "FIELD", applied, classNode);
+        for (Map.Entry<AbstractInsnNode, InsnList> entry : staged.entrySet()) {
+            final AbstractInsnNode point = entry.getKey();
+            MethodNode owner = methodOf(classNode, point);
+            if (owner == null) {
+                continue;
+            }
+            insertHookAt(owner, point, spec, entry.getValue());
         }
     }
 
@@ -2332,7 +2533,9 @@ public final class MixinTransformer {
         // returnHooks). Hooks are merged only after checkRequire succeeds.
         Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
         for (MethodNode method : matches) {
-            checkInjectable(application, spec, method, "RETURN");
+            // 第 81 轮：@At("RETURN") 与 TAIL 一样允许构造器——所有 xRETURN 都位于
+            // super()/this() 之后，this 已初始化；void 构造器栈为空，静态/直接实例 hook 均安全。
+            checkInjectable(application, spec, method, "RETURN", true);
             if (direct != null && (method.access & Opcodes.ACC_STATIC) != 0) {
                 throw new MixinException("@Inject direct dispatch unavailable for " + directKey
                         + ": target method " + method.name + method.desc + " is static");
@@ -2480,9 +2683,9 @@ public final class MixinTransformer {
     }
 
     /**
-     * 第 80 轮：{@code allowCtor} 仅由 TAIL 传入。构造器 TAIL 的 hook 位于 RETURN 前（super()/
-     * this() 之后），实例 handler 的 target-merged ALOAD 0 已初始化；HEAD/INVOKE/RETURN 等更早
-     * 注入点仍拒绝构造器（未初始化 this / 未验证 super 调用位置）。
+     * 第 80/81 轮：{@code allowCtor} 由 TAIL 与 RETURN 传入。构造器 TAIL/RETURN 的 hook 位于
+     * xRETURN 前（super()/this() 之后），实例 handler 的 target-merged ALOAD 0 已初始化；
+     * HEAD/INVOKE 等更早注入点仍拒绝构造器（未初始化 this / 未验证 super 调用位置）。
      */
     private static void checkInjectable(MixinApplication application, InjectSpec spec,
                                         MethodNode method, String at, boolean allowCtor) {

@@ -335,14 +335,17 @@ public final class MixinInfo {
         private final String at;
         private final String atTarget;
         private final int ordinal;
+        private final String atShift;
+        private final int atBy;
+        private final int atOpcode;
         private final boolean cancellable;
         private final int require;
         private final int expect;
         private int handlerId = -1;
 
         InjectSpec(String handlerName, String handlerDesc, String methodName, String methodDesc,
-                   String at, String atTarget, int ordinal, boolean cancellable, int require,
-                   int expect) {
+                   String at, String atTarget, int ordinal, String atShift, int atBy,
+                   int atOpcode, boolean cancellable, int require, int expect) {
             this.handlerName = handlerName;
             this.handlerDesc = handlerDesc;
             this.methodName = methodName;
@@ -350,6 +353,9 @@ public final class MixinInfo {
             this.at = at;
             this.atTarget = atTarget;
             this.ordinal = ordinal;
+            this.atShift = atShift == null ? "BEFORE" : atShift;
+            this.atBy = atBy;
+            this.atOpcode = atOpcode;
             this.cancellable = cancellable;
             this.require = require;
             this.expect = expect;
@@ -378,6 +384,21 @@ public final class MixinInfo {
         /** {@code HEAD}, {@code RETURN}, {@code TAIL} or {@code INVOKE}. */
         public String at() {
             return at;
+        }
+
+        /** 第 81 轮：{@code @At.shift}（{@code BEFORE}/{@code AFTER}）。 */
+        public String atShift() {
+            return atShift;
+        }
+
+        /** 第 81 轮：{@code @At(shift=BY, by=N)} 的指令偏移量（默认 0）。 */
+        public int atBy() {
+            return atBy;
+        }
+
+        /** 第 81 轮：{@code @At(opcode=N)}（-1 表示未指定）；用于 FIELD 精确匹配读写 opcode。 */
+        public int atOpcode() {
+            return atOpcode;
         }
 
         /** {@code @At.target} member reference for {@code INVOKE} (null otherwise). */
@@ -418,7 +439,11 @@ public final class MixinInfo {
         public String toString() {
             return "@Inject(handler=" + handlerName + handlerDesc + ", method=" + methodName
                     + (methodDesc.isEmpty() ? "" : methodDesc)
-                    + ", at=" + at + (cancellable ? ", cancellable" : "") + ", require=" + require + ")";
+                    + ", at=" + at + (atTarget == null ? "" : ", target=" + atTarget)
+                    + ("BEFORE".equals(atShift) ? "" : ", shift=" + atShift
+                            + ("BY".equals(atShift) ? "(" + atBy + ")" : ""))
+                    + (atOpcode < 0 ? "" : ", opcode=" + atOpcode)
+                    + (cancellable ? ", cancellable" : "") + ", require=" + require + ")";
         }
     }
 

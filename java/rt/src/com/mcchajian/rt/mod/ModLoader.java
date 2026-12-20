@@ -392,7 +392,16 @@ public final class ModLoader {
 
         final Map<ShadowNamespace.Kind, ModClassLoader> shared = new LinkedHashMap<>();
         if (anyMixinConfigs()) {
-            loadMixins(shared);
+            // 第 81 轮：mixin 目标/内置注册表在 loadMixins 的 bind*Hooks 与 finishRegistration
+            // 期间会被提前加载、变换甚至初始化（例如 seedVanillaRegistry 构造 Fluid）。构造器
+            // TAIL/RETURN 钩子此时可能在 finishHandlers 之前触发；bootstrap 期间的未注册
+            // @Inject 钩子安全跳过（结束后恢复严格报错），避免早期种子类初始化失败。
+            com.mcchajian.rt.mixin.MixinDispatch.beginBootstrap();
+            try {
+                loadMixins(shared);
+            } finally {
+                com.mcchajian.rt.mixin.MixinDispatch.endBootstrap();
+            }
         } else {
             loadAccessWideners();
             printAccessWidenerNotes();

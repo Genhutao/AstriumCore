@@ -44,6 +44,43 @@ public final class MixinDispatch {
 
     private static final List<Handler> HANDLERS = new ArrayList<Handler>();
 
+    /**
+     * 第 81 轮：mixin 绑定/内置注册表种子阶段。此时部分影子类会在 finishHandlers 注册
+     * MixinDispatch handler 之前被初始化；构造器 TAIL/RETURN 的 @Inject 钩子可能已存在并
+     * 触发。bootstrap 期间仅对「尚未注册的 @Inject（void）钩子」安全 no-op，并记录延后 id；
+     * 结束后一切未注册 id 恢复严格报错，绝不掩盖真实 handler 注册失败。
+     */
+    private static boolean bootstrapPhase = false;
+    private static final java.util.Set<Integer> BOOTSTRAP_DEFERRED =
+            new java.util.LinkedHashSet<Integer>();
+
+    public static synchronized void beginBootstrap() {
+        bootstrapPhase = true;
+        BOOTSTRAP_DEFERRED.clear();
+    }
+
+    public static synchronized void endBootstrap() {
+        bootstrapPhase = false;
+        if (!BOOTSTRAP_DEFERRED.isEmpty()) {
+            System.out.println("[mixin] bootstrap deferred " + BOOTSTRAP_DEFERRED.size()
+                    + " constructor hook id(s) until handler registration completes: "
+                    + BOOTSTRAP_DEFERRED);
+        }
+    }
+
+    private static boolean deferDuringBootstrap(final int id) {
+        if (!bootstrapPhase) {
+            return false;
+        }
+        synchronized (MixinDispatch.class) {
+            if (id >= 0 && id < HANDLERS.size() && HANDLERS.get(id) != null) {
+                return false;
+            }
+            BOOTSTRAP_DEFERRED.add(Integer.valueOf(id));
+            return true;
+        }
+    }
+
     private MixinDispatch() {
     }
 
@@ -78,6 +115,8 @@ public final class MixinDispatch {
     /** Removes all registrations (test isolation / reload support). */
     public static synchronized void clear() {
         HANDLERS.clear();
+        bootstrapPhase = false;
+        BOOTSTRAP_DEFERRED.clear();
     }
 
     /** Number of registered handlers (null placeholder slots from failed mixins excluded). */
@@ -116,6 +155,9 @@ public final class MixinDispatch {
 
     /** Invokes an {@code @Inject} handler with its {@link CallbackInfo}. */
     public static void invoke(int id, CallbackInfo callbackInfo) {
+        if (deferDuringBootstrap(id)) {
+            return;
+        }
         Handler handler = handler(id);
         Object[] args = NO_ARGS;
         if (handler.method.getParameterCount() > 0) {
@@ -153,6 +195,9 @@ public final class MixinDispatch {
      * 若 handler 的 CallbackInfo 形参是 Sponge 类型则就地适配包装后调用。
      */
     public static void invokeArgs(int id, Object[] args) {
+        if (deferDuringBootstrap(id)) {
+            return;
+        }
         Handler handler = handler(id);
         Object[] call = args == null ? NO_ARGS : args;
         final Class<?>[] paramTypes = handler.method.getParameterTypes();

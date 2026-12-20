@@ -113,7 +113,8 @@ public final class MixinSelfTest {
         Path refmapJar = makeModJar("refmapmod.jar", List.of("MixinRefmap"), refmapJson);
         Path abstractThisJar = makeModJar("abstractthis.jar",
                 List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
-                        "MixinLevelDirectConcrete", "MixinLevelSugar", "MixinDirectCtor"));
+                        "MixinLevelDirectConcrete", "MixinLevelSugar", "MixinDirectCtor",
+                        "MixinLevelField"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -813,6 +814,12 @@ public final class MixinSelfTest {
                         Integer.valueOf(8).equals(levelClass.getField("ctorValue").get(ctor)));
                 check("ctor body ran before TAIL hook (tag=ctor)",
                         "ctor".equals(levelClass.getField("ctorTag").get(ctor)));
+                check("ctor RETURN direct handler ran on target",
+                        "true".equals(System.getProperty("mcchajian.selftest.ctor.return")));
+                check("ctor RETURN wildcard method=<init>* direct handler ran",
+                        "true".equals(System.getProperty("mcchajian.selftest.ctor.any")));
+                System.clearProperty("mcchajian.selftest.ctor.return");
+                System.clearProperty("mcchajian.selftest.ctor.any");
                 for (String prop : new String[] {"arg_this", "var_this", "const_this",
                         "return_this", "redirect_this", "concrete_this", "argcap_this",
                         "varcap_this"}) {
@@ -821,6 +828,28 @@ public final class MixinSelfTest {
                 System.clearProperty("mcchajian.selftest.ctor.arg.tag");
                 System.clearProperty("mcchajian.selftest.ctor.arg.value");
                 System.clearProperty("mcchajian.selftest.ctor.this");
+                Object fieldLevel = levelClass.getDeclaredConstructor().newInstance();
+                check("FIELD write probe result unchanged (7+1=8)",
+                        Integer.valueOf(8).equals(levelClass.getMethod("fieldWriteProbe", int.class)
+                                .invoke(fieldLevel, Integer.valueOf(7))));
+                check("FIELD shift=BEFORE sees old value 0",
+                        "0".equals(System.getProperty("mcchajian.selftest.field.before")));
+                check("FIELD shift=AFTER sees written value 7",
+                        "7".equals(System.getProperty("mcchajian.selftest.field.after")));
+                check("FIELD GETSTATIC opcode+ordinal+AFTER result preserved (5)",
+                        Integer.valueOf(5).equals(levelClass.getMethod("staticReadProbe")
+                                .invoke(fieldLevel)));
+                check("FIELD GETSTATIC shift=AFTER handler saw value 5",
+                        "5".equals(System.getProperty("mcchajian.selftest.field.static")));
+                check("INVOKE shift=AFTER result preserved (10+1=11)",
+                        Integer.valueOf(11).equals(levelClass.getMethod("invokeAfterProbe",
+                                int.class).invoke(fieldLevel, Integer.valueOf(5))));
+                check("INVOKE shift=AFTER handler ran on target",
+                        "true".equals(System.getProperty("mcchajian.selftest.invoke.after")));
+                for (String prop : new String[] {"field.before", "field.after", "field.static",
+                        "invoke.after"}) {
+                    System.clearProperty("mcchajian.selftest." + prop);
+                }
             }
         } finally {
             MixinDispatch.clear();
@@ -895,6 +924,7 @@ public final class MixinSelfTest {
                 MIXIN_LEVEL_DIRECT_CONCRETE_SOURCE);
         writeSource(root, "test/mixin/MixinLevelSugar.java", MIXIN_LEVEL_SUGAR_SOURCE);
         writeSource(root, "test/mixin/MixinDirectCtor.java", MIXIN_DIRECT_CTOR_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelField.java", MIXIN_LEVEL_FIELD_SOURCE);
         writeSource(root, "com/llamalad7/mixinextras/sugar/Local.java", LOCAL_SUGAR_ANNOTATION_SOURCE);
     }
 
@@ -1149,6 +1179,8 @@ public final class MixinSelfTest {
                 private int score = 7;
                 public String ctorTag;
                 public int ctorValue;
+                public int fieldProbe;
+                public static int staticFieldProbe;
 
                 public Level() {
                 }
@@ -1345,6 +1377,22 @@ public final class MixinSelfTest {
 
                 public int directSugarVarProbe2(int x, String tag) {
                     return x + 5;
+                }
+
+                public int fieldWriteProbe(int x) {
+                    fieldProbe = x;
+                    return fieldProbe + 1;
+                }
+
+                public int staticReadProbe() {
+                    staticFieldProbe = 5;
+                    return staticFieldProbe;
+                }
+
+                public int invokeAfterProbe(int x) {
+                    int r = helper(x);
+                    System.out.println("[shadow] Level.invokeAfterProbe after helper r=" + r);
+                    return r + 1;
                 }
 
                 public int remappedProbe() {
@@ -1766,6 +1814,61 @@ public final class MixinSelfTest {
             }
             """;
 
+    private static final String MIXIN_LEVEL_FIELD_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinLevelField {
+
+                @com.mcchajian.rt.mixin.annotation.Dynamic("synthetic test marker")
+                @Inject(method = "fieldWriteProbe", desc = "(I)I",
+                        at = @At(value = "FIELD",
+                                target = "Lnet/minecraft/world/level/Level;fieldProbe:I",
+                                opcode = 181))
+                private void beforeWrite(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.field.before",
+                            String.valueOf(self.fieldProbe));
+                }
+
+                @Inject(method = "fieldWriteProbe", desc = "(I)I",
+                        at = @At(value = "FIELD",
+                                target = "Lnet/minecraft/world/level/Level;fieldProbe:I",
+                                opcode = 181, shift = At.Shift.AFTER))
+                private void afterWrite(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.field.after",
+                            String.valueOf(self.fieldProbe));
+                }
+
+                @Inject(method = "staticReadProbe", desc = "()I",
+                        at = @At(value = "FIELD",
+                                target = "Lnet/minecraft/world/level/Level;staticFieldProbe:I",
+                                opcode = 178, shift = At.Shift.AFTER, ordinal = 0))
+                private void afterStaticRead(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.field.static",
+                            String.valueOf(Level.staticFieldProbe));
+                }
+
+                @Inject(method = "invokeAfterProbe", desc = "(I)I",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;helper(I)I",
+                                shift = At.Shift.AFTER))
+                private void afterInvoke(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.invoke.after",
+                            String.valueOf(self != null));
+                }
+            }
+            """;
+
     private static final String MIXIN_DIRECT_CTOR_SOURCE = """
             package test.mixin;
 
@@ -1789,6 +1892,20 @@ public final class MixinSelfTest {
                 private void onCtorTailThis(CallbackInfo ci) {
                     Level self = (Level) (Object) this;
                     System.setProperty("mcchajian.selftest.ctor.this",
+                            String.valueOf(self != null));
+                }
+
+                @Inject(method = "<init>", desc = "(Ljava/lang/String;I)V", at = @At("RETURN"))
+                private void onCtorReturn(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.ctor.return",
+                            String.valueOf(self != null));
+                }
+
+                @Inject(method = "<init>*", at = @At("RETURN"))
+                private void onAnyCtorReturn(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.ctor.any",
                             String.valueOf(self != null));
                 }
             }
