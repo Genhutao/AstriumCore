@@ -20,6 +20,7 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -275,8 +276,11 @@ final class DirectInjectSupport {
         }
         final Map<String, FieldNode> ownStaticConstants = ownStaticConstantFields(mixin,
                 shadowFields);
+        final Map<String, FieldNode> ownStaticFields = ownStaticFields(mixin, shadowFields,
+                ownStaticConstants);
         final Map<String, MethodNode> allMethods = new LinkedHashMap<String, MethodNode>();
         final Map<String, MethodNode> ownMethods = new LinkedHashMap<String, MethodNode>();
+        final MethodNode mixinClinit = findDeclaredMethod(mixin, "<clinit>", "()V");
         for (MethodNode m : mixin.methods) {
             final String key = m.name + m.desc;
             allMethods.put(key, m);
@@ -285,14 +289,33 @@ final class DirectInjectSupport {
                 ownMethods.put(key, m);
             }
         }
+        // 第 86 轮：混入 <clinit> 静态初始化是否可随 direct 复制并入目标；若不可（含未支持
+        // 特性），引用非编译期静态字段的 handler 仍被 copyBlockReason 拒绝，其它 handler 不受影响。
+        // 第 86 轮安全边界：
+        // 1) 混入没有自有实例字段——自有实例字段的构造器初始化不会被复制（如
+        //    MappedRegistryMixin 的 fabric 事件/缓存字段），静态字段放行后这些 handler
+        //    被启用会在真实运行时读 null 字段；
+        // 2) 混入父类为 Object 或影子目标类——若继承自另一个模组混入类（如 CCA
+        //    MixinServerScoreboard extends MixinScoreboard），父混入声明的自有/shadow 字段
+        //    不在当前 info 中，复制会误判为继承目标字段，导致全部 handler direct 失败；
+        //    这类混入保持原 abstract 跳过，等待混入类继承建模。
+        final boolean mixinSuperclassModeled = mixin.superName == null
+                || "java/lang/Object".equals(mixin.superName)
+                || mixin.superName.startsWith("net/minecraft/");
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty()
+                || (ownFields.isEmpty() && mixinSuperclassModeled))
+                && (ownStaticFields.isEmpty() || mixinClinit == null
+                || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
+                ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,
+                declaredMixinFields, new LinkedHashSet<String>()) == null);
         for (String key : keys.keySet()) {
             final MethodNode handler = allMethods.get(key);
             if (handler == null || (handler.access & Opcodes.ACC_STATIC) != 0) {
                 continue;
             }
             final String reason = copyBlockReason(mixin.name, handler, shadowFields, shadowMethods,
-                    ownFields, ownStaticConstants, ownMethods, declaredMixinFields,
-                    new LinkedHashSet<String>());
+                    ownFields, ownStaticConstants, ownStaticFields, staticInitAllowed,
+                    ownMethods, declaredMixinFields, new LinkedHashSet<String>());
             if (reason == null) {
                 eligible.add(key);
             }
@@ -305,6 +328,8 @@ final class DirectInjectSupport {
                                           final Set<String> shadowMethods,
                                           final Map<String, FieldNode> ownFields,
                                           final Map<String, FieldNode> ownStaticConstants,
+                                          final Map<String, FieldNode> ownStaticFields,
+                                          final boolean staticFieldsAllowed,
                                           final Map<String, MethodNode> ownMethods,
                                           final Set<String> declaredMixinFields,
                                           final Set<String> visiting) {
@@ -346,6 +371,21 @@ final class DirectInjectSupport {
                                 if (containsSpongeType(field.desc)
                                         || containsMixinType(field.desc, mixinInternal)) {
                                     return "own constant field " + field.name
+                                            + " has unsupported descriptor " + field.desc;
+                                }
+                            } else if (ownStaticFields.containsKey(field.name)) {
+                                if (!staticFieldsAllowed) {
+                                    return "own static field " + field.name
+                                            + " (mixin <clinit> not direct-copyable) in " + key;
+                                }
+                                final FieldNode staticField = ownStaticFields.get(field.name);
+                                if (!staticField.desc.equals(field.desc)) {
+                                    return "own static field " + field.name
+                                            + " descriptor mismatch in " + key;
+                                }
+                                if (containsSpongeType(field.desc)
+                                        || containsMixinInnerType(field.desc, mixinInternal)) {
+                                    return "own static field " + field.name
                                             + " has unsupported descriptor " + field.desc;
                                 }
                             } else if (declaredMixinFields.contains(field.name)) {
@@ -407,8 +447,8 @@ final class DirectInjectSupport {
                         return "helper call " + callee + " passes unsupported type in descriptor";
                     }
                     final String nested = copyBlockReason(mixinInternal, helper, shadowFields,
-                            shadowMethods, ownFields, ownStaticConstants, ownMethods,
-                            declaredMixinFields, visiting);
+                            shadowMethods, ownFields, ownStaticConstants, ownStaticFields,
+                            staticFieldsAllowed, ownMethods, declaredMixinFields, visiting);
                     if (nested != null) {
                         return nested;
                     }
@@ -458,8 +498,8 @@ final class DirectInjectSupport {
                     continue;
                 }
                 final String lambdaReason = lambdaBlockReason(mixinInternal, indy, shadowFields,
-                        shadowMethods, ownFields, ownStaticConstants, ownMethods,
-                        declaredMixinFields, visiting, key);
+                        shadowMethods, ownFields, ownStaticConstants, ownStaticFields,
+                        staticFieldsAllowed, ownMethods, declaredMixinFields, visiting, key);
                 if (lambdaReason == null) {
                     continue;
                 }
@@ -470,11 +510,16 @@ final class DirectInjectSupport {
                     final Type type = (Type) cst;
                     final String internal = type.getSort() == Type.ARRAY
                             ? type.getDescriptor() : type.getInternalName();
-                    if (internal.equals(mixinInternal) || internal.startsWith(mixinInternal + "$")
-                            || internal.contains("L" + mixinInternal + ";")
+                    if (internal.startsWith(mixinInternal + "$")
                             || internal.contains("L" + mixinInternal + "$")) {
-                        return "mixin/inner type constant " + internal + " in " + key;
+                        return "mixin inner type constant " + internal + " in " + key;
                     }
+                    if (internal.contains("L" + mixinInternal + ";")
+                            && !internal.equals(mixinInternal)) {
+                        return "mixin array/type descriptor constant " + internal + " in " + key;
+                    }
+                    // internal.equals(mixinInternal)：第 86 轮支持 class literal（如
+                    // LoggerFactory.getLogger(MappedRegistryMixin.class)）在 rewrite 改目标类。
                     if (containsSpongeType(internal)
                             && !internal.equals(SPONGE_CI) && !internal.equals(SPONGE_CIR)
                             && !internal.equals("[" + "L" + SPONGE_CI + ";")
@@ -613,6 +658,31 @@ final class DirectInjectSupport {
         return false;
     }
 
+    private static void injectStaticInitCall(final ClassNode target, final String initName) {
+        MethodNode clinit = findDeclaredMethod(target, "<clinit>", "()V");
+        if (clinit == null) {
+            clinit = new MethodNode(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+            clinit.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, target.name,
+                    initName, "()V", false));
+            clinit.instructions.add(new InsnNode(Opcodes.RETURN));
+            target.methods.add(clinit);
+            return;
+        }
+        int returns = 0;
+        for (AbstractInsnNode insn = clinit.instructions.getFirst(); insn != null;
+             insn = insn.getNext()) {
+            if (insn.getOpcode() == Opcodes.RETURN) {
+                clinit.instructions.insertBefore(insn, new MethodInsnNode(Opcodes.INVOKESTATIC,
+                        target.name, initName, "()V", false));
+                returns++;
+            }
+        }
+        if (returns == 0) {
+            clinit.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC, target.name,
+                    initName, "()V", false));
+        }
+    }
+
     private static String uniqueMethodName(final String base, final Set<String> usedNames) {
         String name = base;
         int n = 2;
@@ -660,10 +730,17 @@ final class DirectInjectSupport {
         }
         final Map<String, FieldNode> ownStaticConstants = ownStaticConstantFields(mixin,
                 shadowFields);
+        final Map<String, FieldNode> ownStaticFields = ownStaticFields(mixin, shadowFields,
+                ownStaticConstants);
+        final Set<String> declaredMixinFields = new LinkedHashSet<String>();
+        for (FieldNode declaredField : mixin.fields) {
+            declaredMixinFields.add(declaredField.name);
+        }
         final Map<String, String> aliases = ownFieldAliases == null
                 ? java.util.Collections.<String, String>emptyMap() : ownFieldAliases;
         final Map<String, String> mappedOwnFields = new LinkedHashMap<String, String>();
         final Map<String, String> mappedStaticConstants = new LinkedHashMap<String, String>();
+        final Map<String, String> mappedStaticFields = new LinkedHashMap<String, String>();
         final Set<String> usedFieldNames = new LinkedHashSet<String>();
         for (FieldNode existing : target.fields) {
             usedFieldNames.add(existing.name);
@@ -678,12 +755,97 @@ final class DirectInjectSupport {
                 ownMethods.put(key, m);
             }
         }
+        final MethodNode mixinClinit = findDeclaredMethod(mixin, "<clinit>", "()V");
+        // 第 86 轮安全边界：
+        // 1) 混入没有自有实例字段——自有实例字段的构造器初始化不会被复制（如
+        //    MappedRegistryMixin 的 fabric 事件/缓存字段），静态字段放行后这些 handler
+        //    被启用会在真实运行时读 null 字段；
+        // 2) 混入父类为 Object 或影子目标类——若继承自另一个模组混入类（如 CCA
+        //    MixinServerScoreboard extends MixinScoreboard），父混入声明的自有/shadow 字段
+        //    不在当前 info 中，复制会误判为继承目标字段，导致全部 handler direct 失败；
+        //    这类混入保持原 abstract 跳过，等待混入类继承建模。
+        final boolean mixinSuperclassModeled = mixin.superName == null
+                || "java/lang/Object".equals(mixin.superName)
+                || mixin.superName.startsWith("net/minecraft/");
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty()
+                || (ownFields.isEmpty() && mixinSuperclassModeled))
+                && (ownStaticFields.isEmpty() || mixinClinit == null
+                || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
+                ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,
+                declaredMixinFields, new LinkedHashSet<String>()) == null);
         // 同一混入的多个 handler 可能调用同一个 helper，多个混入也可能各自带同名 helper；
         // 目标类里每个 helper 只复制一次，且所有新方法名在当前目标类全局唯一。
         final Map<String, String> preparedHelpers = new LinkedHashMap<String, String>();
         final Set<String> usedNames = new LinkedHashSet<String>();
         for (MethodNode existing : target.methods) {
             usedNames.add(existing.name);
+        }
+        // 第 86 轮：把混入 <clinit> 的静态字段初始化复制进目标类。先声明目标静态字段并登记映射，
+        // 再复制 <clinit> 可达 helper/lambda，同步重写 <clinit> 为合成静态方法，并在目标
+        // <clinit> 的每个 RETURN 前调用它（无 <clinit> 时创建）。
+        if (staticInitAllowed && (!ownStaticFields.isEmpty() || mixinClinit != null)) {
+            try {
+                for (FieldNode staticField : ownStaticFields.values()) {
+                    final String base = "mcchajian$direct$s$"
+                            + Integer.toHexString((staticField.name + ":" + staticField.desc)
+                            .hashCode());
+                    String mapped = base;
+                    int n = 2;
+                    while (usedFieldNames.contains(mapped)) {
+                        mapped = base + "$" + (n++);
+                    }
+                    usedFieldNames.add(mapped);
+                    target.fields.add(new FieldNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
+                            | Opcodes.ACC_SYNTHETIC, mapped, staticField.desc, null, null));
+                    mappedStaticFields.put(staticField.name, mapped);
+                }
+                if (mixinClinit != null) {
+                    final Map<String, MethodNode> clinitHelpers =
+                            new LinkedHashMap<String, MethodNode>();
+                    collectHelpers(mixin.name, mixinClinit, shadowMethods, ownMethods,
+                            clinitHelpers, new LinkedHashSet<String>());
+                    final Map<String, String> clinitHelperNames =
+                            new LinkedHashMap<String, String>();
+                    for (String helperKey : clinitHelpers.keySet()) {
+                        String name = preparedHelpers.get(helperKey);
+                        if (name == null) {
+                            name = uniqueMethodName("mcchajian$direct$h$"
+                                    + Integer.toHexString(helperKey.hashCode()), usedNames);
+                        }
+                        clinitHelperNames.put(helperKey, name);
+                    }
+                    for (Map.Entry<String, MethodNode> entry : clinitHelpers.entrySet()) {
+                        final String helperKey = entry.getKey();
+                        if (preparedHelpers.containsKey(helperKey)) {
+                            continue;
+                        }
+                        final MethodNode helper = entry.getValue();
+                        final String helperName = clinitHelperNames.get(helperKey);
+                        rewriteMethod(mixin.name, target.name, helper, helperName,
+                                shadowFields, shadowMethods, clinitHelperNames, ownFields,
+                                ownStaticConstants, ownStaticFields, aliases, mappedOwnFields,
+                                mappedStaticConstants, mappedStaticFields, usedFieldNames,
+                                target, mixin, typeResolver, ownMethods, info, mixinFqn);
+                        target.methods.add(helper);
+                        preparedHelpers.put(helperKey, helperName);
+                    }
+                    final String clinitName = uniqueMethodName("mcchajian$direct$clinit$"
+                            + Integer.toHexString("clinit".hashCode()), usedNames);
+                    rewriteMethod(mixin.name, target.name, mixinClinit, clinitName,
+                            shadowFields, shadowMethods, clinitHelperNames, ownFields,
+                            ownStaticConstants, ownStaticFields, aliases, mappedOwnFields,
+                            mappedStaticConstants, mappedStaticFields, usedFieldNames,
+                            target, mixin, typeResolver, ownMethods, info, mixinFqn);
+                    mixinClinit.access = Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
+                            | Opcodes.ACC_SYNTHETIC;
+                    target.methods.add(mixinClinit);
+                    injectStaticInitCall(target, clinitName);
+                }
+            } catch (RuntimeException e) {
+                // 静态初始化复制失败时放弃本混入全部 direct handler，避免留下未初始化静态状态。
+                out.clear();
+                return out;
+            }
         }
         final Map<String, String> wanted = handlerDescriptions(info);
         for (Map.Entry<String, String> wantedEntry : wanted.entrySet()) {
@@ -717,18 +879,19 @@ final class DirectInjectSupport {
                     final String helperName = helperNames.get(helperKey);
                     rewriteMethod(mixin.name, target.name, helper, helperName,
                             shadowFields, shadowMethods, helperNames, ownFields,
-                            ownStaticConstants, aliases, mappedOwnFields,
-                            mappedStaticConstants, usedFieldNames, target, mixin, typeResolver,
-                            ownMethods, info, mixinFqn);
+                            ownStaticConstants, ownStaticFields, aliases, mappedOwnFields,
+                            mappedStaticConstants, mappedStaticFields, usedFieldNames, target,
+                            mixin, typeResolver, ownMethods, info, mixinFqn);
                     target.methods.add(helper);
                     preparedHelpers.put(helperKey, helperName);
                 }
                 final String handlerName = uniqueMethodName(
                         "mcchajian$direct$" + Integer.toHexString(key.hashCode()), usedNames);
                 rewriteMethod(mixin.name, target.name, handler, handlerName, shadowFields,
-                        shadowMethods, helperNames, ownFields, ownStaticConstants, aliases,
-                        mappedOwnFields, mappedStaticConstants, usedFieldNames, target, mixin,
-                        typeResolver, ownMethods, info, mixinFqn);
+                        shadowMethods, helperNames, ownFields, ownStaticConstants,
+                        ownStaticFields, aliases, mappedOwnFields, mappedStaticConstants,
+                        mappedStaticFields, usedFieldNames, target, mixin, typeResolver,
+                        ownMethods, info, mixinFqn);
                 target.methods.add(handler);
                 out.put(key, new Copy(target.name, handlerName,
                         rewriteSpongeDescriptor(wantedEntry.getValue())));
@@ -858,6 +1021,8 @@ final class DirectInjectSupport {
                                             final Set<String> shadowMethods,
                                             final Map<String, FieldNode> ownFields,
                                             final Map<String, FieldNode> ownStaticConstants,
+                                            final Map<String, FieldNode> ownStaticFields,
+                                            final boolean staticFieldsAllowed,
                                             final Map<String, MethodNode> ownMethods,
                                             final Set<String> declaredMixinFields,
                                             final Set<String> visiting,
@@ -892,8 +1057,8 @@ final class DirectInjectSupport {
                 return null;
             }
             final String nested = copyBlockReason(mixinInternal, helper, shadowFields,
-                    shadowMethods, ownFields, ownStaticConstants, ownMethods,
-                    declaredMixinFields, visiting);
+                    shadowMethods, ownFields, ownStaticConstants, ownStaticFields,
+                    staticFieldsAllowed, ownMethods, declaredMixinFields, visiting);
             if (nested != null) {
                 return "LambdaMetafactory helper " + callee + ": " + nested;
             }
@@ -1072,6 +1237,31 @@ final class DirectInjectSupport {
         return null;
     }
 
+    /** 第 86 轮：混入类声明的非 {@code @Shadow}、非编译期常量静态字段（需合并声明与 <clinit>）。 */
+    private static Map<String, FieldNode> ownStaticFields(final ClassNode mixin,
+                                                          final Set<String> shadowFields,
+                                                          final Map<String, FieldNode> constants) {
+        final Map<String, FieldNode> out = new LinkedHashMap<String, FieldNode>();
+        for (FieldNode field : mixin.fields) {
+            if ((field.access & Opcodes.ACC_STATIC) == 0 || shadowFields.contains(field.name)
+                    || constants.containsKey(field.name)) {
+                continue;
+            }
+            out.put(field.name, field);
+        }
+        return out;
+    }
+
+    private static MethodNode findDeclaredMethod(final ClassNode owner, final String name,
+                                                 final String desc) {
+        for (MethodNode method : owner.methods) {
+            if (method.name.equals(name) && method.desc.equals(desc)) {
+                return method;
+            }
+        }
+        return null;
+    }
+
     /** 混入类声明的非 {@code @Shadow} 实例字段（可随 direct handler 复制合并进目标类）。 */
     private static Map<String, FieldNode> ownInstanceFields(final ClassNode mixin,
                                                              final Set<String> shadowFields) {
@@ -1102,9 +1292,11 @@ final class DirectInjectSupport {
                                       final Map<String, String> helperNames,
                                       final Map<String, FieldNode> ownFields,
                                       final Map<String, FieldNode> ownStaticConstants,
+                                      final Map<String, FieldNode> ownStaticFields,
                                       final Map<String, String> ownFieldAliases,
                                       final Map<String, String> mappedOwnFields,
                                       final Map<String, String> mappedStaticConstants,
+                                      final Map<String, String> mappedStaticFields,
                                       final Set<String> usedFieldNames,
                                       final ClassNode target,
                                       final ClassNode mixin,
@@ -1176,6 +1368,34 @@ final class DirectInjectSupport {
                             field.owner = targetInternal;
                             field.name = mapped;
                         } else {
+                            final FieldNode staticField = ownStaticFields.get(field.name);
+                            if (staticField != null) {
+                                if (!staticField.desc.equals(field.desc)) {
+                                    throw new MixinException("direct-dispatch own static field "
+                                            + "descriptor mismatch " + field.name + " in "
+                                            + mixinFqn);
+                                }
+                                String mapped = mappedStaticFields.get(field.name);
+                                if (mapped == null) {
+                                    final String base = "mcchajian$direct$s$"
+                                            + Integer.toHexString((field.name + ":" + field.desc)
+                                            .hashCode());
+                                    mapped = base;
+                                    int n = 2;
+                                    while (usedFieldNames.contains(mapped)) {
+                                        mapped = base + "$" + (n++);
+                                    }
+                                    usedFieldNames.add(mapped);
+                                    target.fields.add(new FieldNode(Opcodes.ACC_PRIVATE
+                                            | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                                            mapped, field.desc, null, null));
+                                    mappedStaticFields.put(field.name, mapped);
+                                }
+                                field.owner = targetInternal;
+                                field.name = mapped;
+                                insn = next;
+                                continue;
+                            }
                             final FieldNode constant = ownStaticConstants.get(field.name);
                             if (constant != null) {
                                 if (!constant.desc.equals(field.desc)
@@ -1355,11 +1575,14 @@ final class DirectInjectSupport {
                 if (ldc.cst instanceof Type) {
                     final Type t = (Type) ldc.cst;
                     if (t.getSort() == Type.OBJECT) {
-                        final String internal = rewriteClassType(t.getInternalName());
-                        if (!internal.equals(t.getInternalName())) {
-                            ldc.cst = Type.getObjectType(internal);
+                        final String mappedClass = t.getInternalName().equals(mixinInternal)
+                                ? targetInternal : rewriteClassType(t.getInternalName());
+                        if (!mappedClass.equals(t.getInternalName())) {
+                            ldc.cst = Type.getObjectType(mappedClass);
                         }
-                    } else if (t.getSort() == Type.ARRAY && containsSpongeType(t.getDescriptor())) {
+                    } else if (t.getSort() == Type.ARRAY
+                            && (containsSpongeType(t.getDescriptor())
+                            || t.getDescriptor().contains("L" + mixinInternal + ";"))) {
                         ldc.cst = Type.getType(rewriteSpongeDescriptor(t.getDescriptor()));
                     }
                 }

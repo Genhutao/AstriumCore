@@ -115,7 +115,7 @@ public final class MixinSelfTest {
                 List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
                         "MixinLevelDirectConcrete", "MixinLevelSugar", "MixinDirectCtor",
                         "MixinLevelField", "MixinLevelOwnField", "MixinLevelLambda",
-                        "MixinLevelInherited"));
+                        "MixinLevelInherited", "MixinLevelStaticInit"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -702,7 +702,7 @@ public final class MixinSelfTest {
                 });
         expectThrow("no-arg-ctor mixin handler using this rejected (Unsafe holder not used)",
                 "uses this", () -> registerOnly(badJars.get("MixinNoCtorThis")));
-        expectThrow("direct-copy-ineligible abstract handler (own static field + shadow) rejected",
+        expectThrow("direct-copy-ineligible abstract handler (inner class + shadow) rejected",
                 "target state is not merged",
                 () -> registerOnly(badJars.get("MixinLevelAbstractBad")));
     }
@@ -879,6 +879,13 @@ public final class MixinSelfTest {
                 check("inherited target field + method copy ran on target state (41)",
                         Integer.valueOf(41).equals(levelClass.getField("inheritedSink")
                                 .get(inheritedLevel)));
+                Object staticInitLevel = levelClass.getDeclaredConstructor().newInstance();
+                check("static-init target method result unchanged (5)",
+                        Integer.valueOf(5).equals(levelClass.getMethod("staticInitProbe")
+                                .invoke(staticInitLevel)));
+                check("mixin <clinit> static fields merged + handler ran (12+7=19)",
+                        Integer.valueOf(19).equals(levelClass.getField("staticInitSink")
+                                .get(null)));
                 for (String prop : new String[] {"field.before", "field.after", "field.static",
                         "invoke.after", "multi", "ownfield.tag"}) {
                     System.clearProperty("mcchajian.selftest." + prop);
@@ -962,6 +969,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevelOwnField.java", MIXIN_LEVEL_OWN_FIELD_SOURCE);
         writeSource(root, "test/mixin/MixinLevelLambda.java", MIXIN_LEVEL_LAMBDA_SOURCE);
         writeSource(root, "test/mixin/MixinLevelInherited.java", MIXIN_LEVEL_INHERITED_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelStaticInit.java", MIXIN_LEVEL_STATIC_INIT_SOURCE);
         writeSource(root, "com/llamalad7/mixinextras/sugar/Local.java", LOCAL_SUGAR_ANNOTATION_SOURCE);
     }
 
@@ -1254,6 +1262,7 @@ public final class MixinSelfTest {
                 public int lambdaSink;
                 public int inheritedSink;
                 public static int staticFieldProbe;
+                public static int staticInitSink;
 
                 public Level() {
                 }
@@ -1485,6 +1494,10 @@ public final class MixinSelfTest {
                 }
 
                 public int inheritedProbe() {
+                    return 5;
+                }
+
+                public int staticInitProbe() {
                     return 5;
                 }
 
@@ -1791,15 +1804,19 @@ public final class MixinSelfTest {
             @Mixin(targets = "net.minecraft.world.level.Level")
             public abstract class MixinLevelAbstractBad {
 
-                private static final Object BAD_STATIC = new Object();
-
                 @Shadow
                 private int score;
 
                 @Inject(method = "absThisProbe", desc = "()I", at = @At("HEAD"))
                 private void badDirect(CallbackInfo ci) {
-                    System.out.println("[mixin] BAD never runs score=" + this.score
-                            + BAD_STATIC);
+                    System.out.println("[mixin] BAD never runs score=" + this.score);
+                    Runnable r = new Runnable() {
+                        @Override
+                        public void run() {
+                            System.out.println("[mixin] BAD inner");
+                        }
+                    };
+                    r.run();
                 }
             }
             """;
@@ -2007,6 +2024,35 @@ public final class MixinSelfTest {
                     this.baseField = this.baseField + this.baseMethod();
                     Level self = (Level) (Object) this;
                     self.inheritedSink = this.baseField;
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_STATIC_INIT_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.Shadow;
+            import java.util.function.IntSupplier;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelStaticInit {
+
+                private static final IntSupplier STATIC_SUPPLIER = () -> 9;
+                private static int staticCounter = STATIC_SUPPLIER.getAsInt() + 3;
+
+                @Shadow
+                private int score;
+
+                @Inject(method = "staticInitProbe", desc = "()I", at = @At("RETURN"))
+                private void onStaticInitProbe(CallbackInfo ci) {
+                    staticCounter = staticCounter + this.score;
+                    Level self = (Level) (Object) this;
+                    self.staticInitSink = staticCounter;
                 }
             }
             """;

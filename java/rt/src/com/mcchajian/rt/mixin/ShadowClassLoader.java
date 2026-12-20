@@ -694,7 +694,26 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                         // used by Fabric BuiltInRegistriesAccessor.getWRITABLE_REGISTRY)
                         final Class<?> mapCls = Class.forName("net.minecraft.class_2370", true,
                                 defined.getClassLoader());
-                        value = mapCls.getDeclaredConstructor().newInstance();
+                        // 第 86 轮：真实 MC 的 WRITABLE_REGISTRY 经 MappedRegistry 三参构造创建，
+                        // 使 MappedRegistryMixin 的构造器 RETURN 初始化（fabric 事件字段）执行；
+                        // 旧路径用无参影子构造器，绕过初始化，导致 Fabric registry 事件 handler
+                        // 读 null 字段。优先走真实三参构造，失败才回退无参。
+                        Object writable = null;
+                        try {
+                            final Class<?> keyCls = Class.forName("net.minecraft.class_5321", true,
+                                    defined.getClassLoader());
+                            final Class<?> lifecycleCls = Class.forName(
+                                    "com.mojang.serialization.Lifecycle", true,
+                                    defined.getClassLoader());
+                            final Object rootKey = RealShadowRuntime.newResourceKey(keyCls,
+                                    "minecraft:root", "minecraft:root");
+                            final Object stable = lifecycleCls.getMethod("stable").invoke(null);
+                            writable = mapCls.getConstructor(keyCls, lifecycleCls, boolean.class)
+                                    .newInstance(rootKey, stable, Boolean.FALSE);
+                        } catch (ReflectiveOperationException | RuntimeException ignored) {
+                            writable = mapCls.getDeclaredConstructor().newInstance();
+                        }
+                        value = writable;
                         RealShadowRuntime.bindWritableRoot(value);
                     } else if (shellCls.isInterface()
                             && "net.minecraft.class_2941".equals(shellCls.getName())) {
