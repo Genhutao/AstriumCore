@@ -113,7 +113,7 @@ public final class MixinSelfTest {
         Path refmapJar = makeModJar("refmapmod.jar", List.of("MixinRefmap"), refmapJson);
         Path abstractThisJar = makeModJar("abstractthis.jar",
                 List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
-                        "MixinLevelDirectConcrete", "MixinLevelSugar"));
+                        "MixinLevelDirectConcrete", "MixinLevelSugar", "MixinDirectCtor"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -751,8 +751,8 @@ public final class MixinSelfTest {
                 System.clearProperty("mcchajian.selftest.direct.helper_static");
                 System.clearProperty("mcchajian.selftest.direct.helper_instance");
                 check("direct target method result unchanged (88)", "88".equals(holder[0]));
-                check("only the indirect static sugar handlers are registered (direct-only none)",
-                        MixinDispatch.registeredCount() == 2);
+                check("only the indirect static handlers are registered (direct-only none)",
+                        MixinDispatch.registeredCount() == 3);
                 check("direct @ModifyArg hook result (15+1=16)",
                         Integer.valueOf(16).equals(levelClass.getMethod("directArgProbe", int.class)
                                 .invoke(level, Integer.valueOf(5))));
@@ -801,11 +801,26 @@ public final class MixinSelfTest {
                 check("direct @ModifyVariable implicit capture handler ran on target",
                         "true".equals(System.getProperty(
                                 "mcchajian.selftest.direct.varcap_this")));
+                Object ctor = levelClass.getDeclaredConstructor(String.class, int.class)
+                        .newInstance("ctor", Integer.valueOf(7));
+                check("ctor TAIL static handler ran with target args",
+                        "ctor".equals(System.getProperty("mcchajian.selftest.ctor.arg.tag"))
+                                && "7".equals(System.getProperty(
+                                        "mcchajian.selftest.ctor.arg.value")));
+                check("ctor TAIL direct this handler ran on target",
+                        "true".equals(System.getProperty("mcchajian.selftest.ctor.this")));
+                check("ctor TAIL hooks run after constructor body (value=8)",
+                        Integer.valueOf(8).equals(levelClass.getField("ctorValue").get(ctor)));
+                check("ctor body ran before TAIL hook (tag=ctor)",
+                        "ctor".equals(levelClass.getField("ctorTag").get(ctor)));
                 for (String prop : new String[] {"arg_this", "var_this", "const_this",
                         "return_this", "redirect_this", "concrete_this", "argcap_this",
                         "varcap_this"}) {
                     System.clearProperty("mcchajian.selftest.direct." + prop);
                 }
+                System.clearProperty("mcchajian.selftest.ctor.arg.tag");
+                System.clearProperty("mcchajian.selftest.ctor.arg.value");
+                System.clearProperty("mcchajian.selftest.ctor.this");
             }
         } finally {
             MixinDispatch.clear();
@@ -879,6 +894,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevelDirectConcrete.java",
                 MIXIN_LEVEL_DIRECT_CONCRETE_SOURCE);
         writeSource(root, "test/mixin/MixinLevelSugar.java", MIXIN_LEVEL_SUGAR_SOURCE);
+        writeSource(root, "test/mixin/MixinDirectCtor.java", MIXIN_DIRECT_CTOR_SOURCE);
         writeSource(root, "com/llamalad7/mixinextras/sugar/Local.java", LOCAL_SUGAR_ANNOTATION_SOURCE);
     }
 
@@ -1131,6 +1147,16 @@ public final class MixinSelfTest {
                 }
 
                 private int score = 7;
+                public String ctorTag;
+                public int ctorValue;
+
+                public Level() {
+                }
+
+                public Level(String ctorTag, int ctorValue) {
+                    this.ctorTag = ctorTag;
+                    this.ctorValue = ctorValue + 1;
+                }
 
                 public void tick() {
                     System.out.println("[shadow] Level.tick body (kept running: HEAD not cancellable)");
@@ -1735,6 +1761,34 @@ public final class MixinSelfTest {
                 private void onConcreteHead(CallbackInfo ci) {
                     Level self = (Level) (Object) this;
                     System.setProperty("mcchajian.selftest.direct.concrete_this",
+                            String.valueOf(self != null));
+                }
+            }
+            """;
+
+    private static final String MIXIN_DIRECT_CTOR_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinDirectCtor {
+
+                @Inject(method = "<init>", desc = "(Ljava/lang/String;I)V", at = @At("TAIL"))
+                private static void onCtorTail(String tag, int value, CallbackInfo ci) {
+                    System.setProperty("mcchajian.selftest.ctor.arg.tag", tag);
+                    System.setProperty("mcchajian.selftest.ctor.arg.value",
+                            String.valueOf(value));
+                }
+
+                @Inject(method = "<init>", desc = "(Ljava/lang/String;I)V", at = @At("TAIL"))
+                private void onCtorTailThis(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.ctor.this",
                             String.valueOf(self != null));
                 }
             }

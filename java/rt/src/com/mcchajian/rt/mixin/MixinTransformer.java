@@ -2260,11 +2260,9 @@ public final class MixinTransformer {
         Map<ReturnSite, InsnList> stagedHooks = new LinkedHashMap<ReturnSite, InsnList>();
         for (MethodNode method : matches) {
             // 第 73 轮：<clinit> TAIL 允许（静态 handler + @Shadow 静态字段已由共享 loader
-            // 重定向到目标类）；构造器仍跳过（未初始化 this）。
-            if ("<init>".equals(method.name)) {
-                continue;
-            }
-            checkInjectable(application, spec, method, "TAIL");
+            // 重定向到目标类）。第 80 轮：<init> TAIL 允许——插在构造器 RETURN 前，此时
+            // super()/this() 已执行，this 已初始化；direct 实例 handler 的 ALOAD 0 合法。
+            checkInjectable(application, spec, method, "TAIL", true);
             if (direct != null && (method.access & Opcodes.ACC_STATIC) != 0) {
                 throw new MixinException("@Inject direct dispatch unavailable for " + directKey
                         + ": target method " + method.name + method.desc + " is static");
@@ -2478,13 +2476,23 @@ public final class MixinTransformer {
 
     private static void checkInjectable(MixinApplication application, InjectSpec spec,
                                         MethodNode method, String at) {
+        checkInjectable(application, spec, method, at, false);
+    }
+
+    /**
+     * 第 80 轮：{@code allowCtor} 仅由 TAIL 传入。构造器 TAIL 的 hook 位于 RETURN 前（super()/
+     * this() 之后），实例 handler 的 target-merged ALOAD 0 已初始化；HEAD/INVOKE/RETURN 等更早
+     * 注入点仍拒绝构造器（未初始化 this / 未验证 super 调用位置）。
+     */
+    private static void checkInjectable(MixinApplication application, InjectSpec spec,
+                                        MethodNode method, String at, boolean allowCtor) {
         if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
             throw new MixinException("@Inject at " + location(application, method)
                     + ": target method is abstract/native, nothing to inject into");
         }
-        if ("<init>".equals(method.name)) {
+        if ("<init>".equals(method.name) && !allowCtor) {
             throw new UnsupportedMixinFeatureException("@Inject into constructor", location(application, method),
-                    "constructor injection is not implemented in v1 (uninitialized-this bytecode)");
+                    "constructor injection is only implemented for TAIL in v1 (uninitialized-this bytecode)");
         }
     }
 

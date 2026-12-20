@@ -515,12 +515,9 @@ public final class MixinScanner {
                 throw new MixinException("@Inject @At(\"INVOKE\") requires target() at " + location);
             }
             if ("TAIL".equals(at) && "<init>".equals(methodName)) {
-                // 第 73 轮：<clinit> 的 TAIL 已支持（配合 ShadowAwareMixinLoader 把 handler
-                // 对 @Shadow 静态字段的访问重定向到目标类；静态字段在 target <clinit> 执行
-                // 时已初始化并可读写）。<init> 仍拒绝：未初始化 this 字节码未实现。
-                throw new UnsupportedMixinFeatureException("@At(\"TAIL\") on " + methodName,
-                        location, "TAIL injection into constructors (<init>) is not implemented "
-                                + "in v1 (uninitialized-this bytecode)");
+                // 第 80 轮：<init> TAIL 允许——hook 插在构造器 RETURN 之前（此时 super()/this()
+                // 已执行，this 已初始化；DirectInjectSupport 的 ALOAD 0 直接调用在此合法）。
+                // <clinit> TAIL 自第 73 轮已支持（静态 handler + @Shadow 静态字段）。
             }
             boolean cancellable = boolValue(values.get("cancellable"), false);
             int require = intValue(values.get("require"), -1);
