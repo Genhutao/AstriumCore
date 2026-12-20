@@ -319,6 +319,14 @@ final class ModMixinBinder implements Closeable {
             failures.add(new MixinFailure(java.util.Collections.<String>emptySet(),
                     "mixin handler 解析失败: " + describe(t)));
         }
+        // 第 82 轮：handler 已注册，按原版引导顺序提前初始化会被模组子类化的影子类
+        // （Ingredient），避免子类 <clinit> → 父类 TAIL 钩子读取子类静态字段时的循环初始化。
+        try {
+            shadowLoader.initializeEarlyBootstrapClasses();
+        } catch (Throwable t) {
+            failures.add(new MixinFailure(java.util.Collections.<String>emptySet(),
+                    "早期原版类初始化失败: " + describe(t)));
+        }
     }
 
     private void noteSkip(final String target, final String mixinFqn, final String reason) {

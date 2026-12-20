@@ -663,8 +663,8 @@ public final class MixinSelfTest {
         expectThrow("@Inject handler signature rejected at scan time",
                 "@Inject handler signature",
                 () -> registerOnly(badJars.get("MixinBadHandlerSig")));
-        expectThrow("multi-target @Inject.method rejected at scan time",
-                "exactly one target method",
+        expectThrow("mismatched @Inject.method/@Inject.desc array lengths rejected at scan time",
+                "does not match method array length",
                 () -> registerOnly(badJars.get("MixinBadMultiMethod")));
         expectThrow("@Shadow missing on target rejected at load time",
                 "@Shadow field not found",
@@ -753,7 +753,7 @@ public final class MixinSelfTest {
                 System.clearProperty("mcchajian.selftest.direct.helper_instance");
                 check("direct target method result unchanged (88)", "88".equals(holder[0]));
                 check("only the indirect static handlers are registered (direct-only none)",
-                        MixinDispatch.registeredCount() == 3);
+                        MixinDispatch.registeredCount() == 5);
                 check("direct @ModifyArg hook result (15+1=16)",
                         Integer.valueOf(16).equals(levelClass.getMethod("directArgProbe", int.class)
                                 .invoke(level, Integer.valueOf(5))));
@@ -846,8 +846,16 @@ public final class MixinSelfTest {
                                 int.class).invoke(fieldLevel, Integer.valueOf(5))));
                 check("INVOKE shift=AFTER handler ran on target",
                         "true".equals(System.getProperty("mcchajian.selftest.invoke.after")));
+                check("Inject method array A result unchanged (21)",
+                        Integer.valueOf(21).equals(levelClass.getMethod("multiProbeA")
+                                .invoke(fieldLevel)));
+                check("Inject method array B result unchanged (22)",
+                        Integer.valueOf(22).equals(levelClass.getMethod("multiProbeB")
+                                .invoke(fieldLevel)));
+                check("Inject method array handler ran once per target method (2)",
+                        "2".equals(System.getProperty("mcchajian.selftest.multi")));
                 for (String prop : new String[] {"field.before", "field.after", "field.static",
-                        "invoke.after"}) {
+                        "invoke.after", "multi"}) {
                     System.clearProperty("mcchajian.selftest." + prop);
                 }
             }
@@ -1395,6 +1403,14 @@ public final class MixinSelfTest {
                     return r + 1;
                 }
 
+                public int multiProbeA() {
+                    return 21;
+                }
+
+                public int multiProbeB() {
+                    return 22;
+                }
+
                 public int remappedProbe() {
                     System.out.println("[shadow] Level.remappedProbe body before helper");
                     remappedHelper();
@@ -1932,7 +1948,9 @@ public final class MixinSelfTest {
     private static final String MIXIN_LEVEL_SUGAR_SOURCE = """
             package test.mixin;
 
+            import com.mcchajian.rt.mixin.CallbackInfo;
             import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
             import com.mcchajian.rt.mixin.annotation.Mixin;
             import com.mcchajian.rt.mixin.annotation.ModifyArg;
             import com.mcchajian.rt.mixin.annotation.ModifyVariable;
@@ -1940,6 +1958,13 @@ public final class MixinSelfTest {
 
             @Mixin(targets = "net.minecraft.world.level.Level")
             public class MixinLevelSugar {
+
+                @Inject(method = {"multiProbeA", "multiProbeB"}, at = @At("HEAD"))
+                private static void onMultiHead(CallbackInfo ci) {
+                    int n = Integer.parseInt(System.getProperty(
+                            "mcchajian.selftest.multi", "0"));
+                    System.setProperty("mcchajian.selftest.multi", String.valueOf(n + 1));
+                }
 
                 @ModifyVariable(method = "directSugarVarProbe", at = @At("HEAD"), argsOnly = true)
                 private static int onSugarVar(int value, String tag) {
@@ -2163,7 +2188,8 @@ public final class MixinSelfTest {
             @Mixin(targets = "net.minecraft.world.level.Level")
             public class MixinBadMultiMethod {
 
-                @Inject(method = {"tick", "explode"}, at = @At("HEAD"))
+                @Inject(method = {"tick", "explode", "foo"}, desc = {"()V", "()V"},
+                        at = @At("HEAD"))
                 public void onTick(CallbackInfo ci) {
                     throw new AssertionError("must never be applied");
                 }

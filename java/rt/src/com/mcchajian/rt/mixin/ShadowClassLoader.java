@@ -174,6 +174,32 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         return value.booleanValue();
     }
 
+    /**
+     * 第 82 轮：按原版引导顺序提前初始化会作为模组父类的影子类（当前为 {@code Ingredient}）。
+     *
+     * <p>真实 Fabric 下 {@code Ingredient} 在模组入口点之前就已初始化；本宿主只在 mixin 预载时
+     * 加载它（不初始化），等到 {@code CustomIngredientImpl}（extends Ingredient）首次初始化才由
+     * JVM 先跑父类 {@code Ingredient.<clinit>}。此时子类 {@code CustomIngredientImpl.CODEC} 仍是
+     * 默认 null，而 IngredientMixin 的 {@code <clinit>} TAIL 钩子 {@code injectCodec} 会读取它 →
+     * 循环初始化 NPE。因此 handler 注册完成后、模组入口点之前，对已加载且挂了 mixin 的
+     * {@code class_1856} 触发一次真实初始化，复现原版顺序。</p>
+     */
+    public void initializeEarlyBootstrapClasses() {
+        if (!realIntermediaryTree()) {
+            return;
+        }
+        final String internal = "net/minecraft/class_1856";
+        final String dotted = "net.minecraft.class_1856";
+        if (findLoadedClass(dotted) == null || registry.applicationsFor(internal).isEmpty()) {
+            return;
+        }
+        try {
+            Class.forName(dotted, true, this);
+        } catch (ClassNotFoundException e) {
+            throw new MixinException("early bootstrap shadow class missing: " + dotted, e);
+        }
+    }
+
     /** 挂接 Access Widener（必须在加载任何影子类之前调用；null 表示不启用）。 */
     public void setAccessWidener(final AccessWidener accessWidener) {
         this.accessWidener = accessWidener;

@@ -25,13 +25,13 @@ import com.mcchajian.rt.mixin.MixinInfo.SugarCapture;
  * subset of the Mixin annotation surface.
  *
  * <p>Supported: class-level {@code @Mixin}, method-level {@code @Inject} with
- * {@code @At("HEAD"|"RETURN"|"TAIL")} and {@code cancellable}, method-level
+ * {@code @At("HEAD"|"RETURN"|"TAIL"|"INVOKE"|"FIELD")} and {@code cancellable}, method-level
  * {@code @ModifyVariable} with {@code @At("HEAD")} and an explicit {@code index}, and
- * {@code @Shadow} declarations on fields/methods.</p>
+ * {@code @Shadow} declarations on fields/methods. Target method arrays are expanded into
+ * one spec per target method (with parallel {@code desc} arrays supported).</p>
  *
- * <p>Everything else — {@code @Redirect}, {@code @Overwrite}, {@code @ModifyArg},
- * {@code @ModifyConstant}, other {@code @At} selectors, multi-target method arrays,
- * {@code locals} capture, handler signatures other than the documented ones — throws
+ * <p>Everything else — other {@code @At} selectors, {@code locals} capture, handler
+ * signatures other than the documented ones — throws
  * {@link UnsupportedMixinFeatureException} with the offending location. Nothing is
  * skipped silently.</p>
  */
@@ -425,27 +425,44 @@ public final class MixinScanner {
                         overwrites.add(new MixinInfo.OverwriteSpec(name, descriptor));
                     }
                     if (inject != null) {
-                        injects.add(buildInject(name, descriptor, inject.values(), location));
+                        for (Map<String, Object> mv : expandMethodArrays(
+                                inject.values(), "@Inject", location)) {
+                            injects.add(buildInject(name, descriptor, mv, location));
+                        }
                     }
                     if (modifyVariable != null) {
-                        modifyVariables.add(buildModifyVariable(name, descriptor,
-                                modifyVariable.values(), location, paramAnnotations));
+                        for (Map<String, Object> mv : expandMethodArrays(
+                                modifyVariable.values(), "@ModifyVariable", location)) {
+                            modifyVariables.add(buildModifyVariable(name, descriptor,
+                                    mv, location, paramAnnotations));
+                        }
                     }
                     if (modifyArg != null) {
-                        modifyArgs.add(buildModifyArg(name, descriptor,
-                                modifyArg.values(), location, paramAnnotations));
+                        for (Map<String, Object> mv : expandMethodArrays(
+                                modifyArg.values(), "@ModifyArg", location)) {
+                            modifyArgs.add(buildModifyArg(name, descriptor,
+                                    mv, location, paramAnnotations));
+                        }
                     }
                     if (redirect != null) {
-                        redirects.add(buildRedirect(name, descriptor,
-                                redirect.values(), location));
+                        for (Map<String, Object> mv : expandMethodArrays(
+                                redirect.values(), "@Redirect", location)) {
+                            redirects.add(buildRedirect(name, descriptor, mv, location));
+                        }
                     }
                     if (modifyConstant != null) {
-                        modifyConstants.add(buildModifyConstant(name, descriptor,
-                                modifyConstant.values(), location));
+                        for (Map<String, Object> mv : expandMethodArrays(
+                                modifyConstant.values(), "@ModifyConstant", location)) {
+                            modifyConstants.add(buildModifyConstant(name, descriptor,
+                                    mv, location));
+                        }
                     }
                     if (modifyReturnValue != null) {
-                        modifyReturnValues.add(buildModifyReturnValue(name, descriptor,
-                                modifyReturnValue.values(), location));
+                        for (Map<String, Object> mv : expandMethodArrays(
+                                modifyReturnValue.values(), "@ModifyReturnValue", location)) {
+                            modifyReturnValues.add(buildModifyReturnValue(name, descriptor,
+                                    mv, location));
+                        }
                     }
                     if (mutable && (accessor == null || invoker != null || shadow != null
                             || inject != null || modifyVariable != null || modifyArg != null
@@ -1223,6 +1240,43 @@ public final class MixinScanner {
          * {@code desc="()V"}、{@code method="foo()V"}（Sponge 常见内联描述符）、
          * {@code method="*"}（任意方法，可再按 desc 过滤）。
          */
+        /**
+         * 第 82 轮：Mixin 的 {@code method} 支持数组（多个目标方法共享同一 handler 与注入点），
+         * {@code desc} 可为单值或与 method 平行的数组。这里把一条注解展开成 N 份单方法
+         * 值表，后续仍走单方法构建/校验；单元素数组/单字符串保持零开销原路径。
+         */
+        private List<Map<String, Object>> expandMethodArrays(final Map<String, Object> values,
+                                                             final String what,
+                                                             final String location) {
+            final Object methodValue = values.get("method");
+            if (!(methodValue instanceof List)) {
+                return java.util.Collections.singletonList(values);
+            }
+            final List<Object> methods = listOrSingle(methodValue);
+            if (methods.size() <= 1) {
+                return java.util.Collections.singletonList(values);
+            }
+            final Object descValue = values.get("desc");
+            final List<Object> descs = listOrSingle(descValue);
+            if (!descs.isEmpty() && descs.size() != 1 && descs.size() != methods.size()) {
+                throw new MixinException(what + ".desc array length " + descs.size()
+                        + " does not match method array length " + methods.size()
+                        + " at " + location);
+            }
+            final List<Map<String, Object>> expanded = new ArrayList<Map<String, Object>>(methods.size());
+            for (int i = 0; i < methods.size(); i++) {
+                final Map<String, Object> copy = new LinkedHashMap<String, Object>(values);
+                copy.put("method", methods.get(i));
+                if (descs.size() == methods.size()) {
+                    copy.put("desc", descs.get(i));
+                } else if (descs.size() == 1) {
+                    copy.put("desc", descs.get(0));
+                }
+                expanded.add(copy);
+            }
+            return expanded;
+        }
+
         private String[] methodAndDesc(Object methodValue, Object descValue, String what,
                                        String location) {
             List<Object> methods = listOrSingle(methodValue);

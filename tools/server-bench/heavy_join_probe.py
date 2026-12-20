@@ -4747,9 +4747,17 @@ def run_slug(slug: str, args) -> dict:
                             time.sleep(0.25)
                         smelt['output'] = (smelt_out or {}).get(2)
                         if smelt_out is not None:
-                            state, sl = mr_click(wid, state, 2, 0, 1, settle=0.85)
-                            smelt['after_take'] = {k: v for k, v in sl.items() if v[1]}
-                            smelt['cooked_in_inventory'] = inv_count(sl, cooked_id)
+                            # 第 82 轮：冶炼完成的那一 tick 会推进 window stateId；点击包若带着
+                            # 刚读到旧 stateId 抵达会被服务端按过期状态拒绝（state=28/29）。
+                            # 真实客户端会应用最新 Set Slot 后重试；这里同样刷新 stateId 重试，
+                            # 避免把状态竞态误报成模组配方失败。
+                            for _take_attempt in range(3):
+                                state, sl = mr_click(wid, state, 2, 0, 1, settle=0.85)
+                                smelt['after_take'] = {k: v for k, v in sl.items() if v[1]}
+                                smelt['cooked_in_inventory'] = inv_count(sl, cooked_id)
+                                if smelt['cooked_in_inventory'] >= 1:
+                                    break
+                                time.sleep(0.25)
                     bot.container_close(wid)
                     time.sleep(0.35)
                 mr.update({'smelt': smelt})
