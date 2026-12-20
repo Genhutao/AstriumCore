@@ -56,7 +56,11 @@ final class InterfaceMixinWeaver implements Opcodes {
         final Map<String, String> ownFieldAliases = new LinkedHashMap<String, String>();
 
         boolean changed() {
-            return !addedInterfaces.isEmpty();
+            // 第 92 轮：接口边可能已由同目标兄弟混入先加入（如 AttachmentTargetImpl 由
+            // AttachmentTargetsMixin 先加，EntityMixin 随后只补方法/字段）；此时 addedMethods/
+            // addedFields 仍代表真实织入，必须算 changed 以记录日志并传递 ownFieldAliases。
+            return !addedInterfaces.isEmpty() || !addedMethods.isEmpty()
+                    || !addedFields.isEmpty();
         }
 
         String summary() {
@@ -74,6 +78,20 @@ final class InterfaceMixinWeaver implements Opcodes {
      * @param resolver loader used to read interface method lists; must see the mod classes
      */
     static Outcome apply(ClassNode target, byte[] mixinBytes, MixinInfo info, ClassLoader resolver) {
+        return apply(target, mixinBytes, info, resolver,
+                java.util.Collections.<String>emptySet());
+    }
+
+    /**
+     * 第 92 轮：{@code siblingMethods} 为同一目标上其它混入将提供的方法签名（{@code name+desc}，
+     * 非 abstract/static）。真实 Mixin 合并同一目标全部混入后统一实现接口；Fabric attachment
+     * 的 {@code AttachmentTargetsMixin} 依赖同目标上的 {@code EntityMixin}/{@code LevelMixin}/
+     * {@code BlockEntityMixin}/{@code ChunkAccessMixin} 提供 {@code fabric_getDynamicRegistryManager}
+     * 与 {@code fabric_shouldTryToSync}，因此接口抽象方法与 helper 只要由兄弟混入提供就
+     * 允许本混入只加接口边/移植自己声明的方法。
+     */
+    static Outcome apply(ClassNode target, byte[] mixinBytes, MixinInfo info, ClassLoader resolver,
+                         Set<String> siblingMethods) {
         Outcome outcome = new Outcome();
         final List<String> allDeclared = info.interfaces();
         // 第 74 轮：接口混入自身可以 extends 目标接口（如 Fabric transfer 的
@@ -116,18 +134,36 @@ final class InterfaceMixinWeaver implements Opcodes {
         for (String iface : declared) {
             ifaceMethods.putAll(interfaceMethods(iface, resolver));
         }
+        // 第 91 轮：目标类可能通过已变换的父目标（如 class_2818 的父类 class_2791
+        // 由 MixinChunk 织入 getComponentContainer）或原始父类链（class_1545 -> ... ->
+        // class_1297 的 method_73183）已经满足接口方法；abstract/interface 目标允许留下
+        // 抽象接口方法由子类实现（如 class_5217 是接口、CCA MixinWorldProperties 只是给
+        // 接口加 ComponentProvider 边）。
+        final boolean targetAbstract = (target.access & (ACC_ABSTRACT | ACC_INTERFACE)) != 0;
         Set<String> wanted = new LinkedHashSet<String>();
         for (Map.Entry<String, Boolean> entry : ifaceMethods.entrySet()) {
             final String sig = entry.getKey();
-            if (implementsMethod(target, sig)) {
+            if (implementsMethodInHierarchy(target, sig, resolver)
+                    || siblingMethods.contains(sig)) {
                 continue;
             }
             final MethodNode impl = findMethod(mixin, sig);
             if (impl == null) {
                 if (entry.getValue()) {
+                    if (targetAbstract) {
+                        continue;
+                    }
                     wanted.add(sig);
                 }
                 continue;
+            }
+            if ((impl.access & ACC_ABSTRACT) != 0) {
+                if (targetAbstract) {
+                    continue;
+                }
+                outcome.refused.add("interface method " + sig
+                        + " is abstract in the mixin but target is concrete");
+                return outcome;
             }
             if (!isShadowMethod(info, sig)) {
                 wanted.add(sig);
@@ -174,15 +210,34 @@ final class InterfaceMixinWeaver implements Opcodes {
                     }
                     if (visited.add(callee)) {
                         MethodNode helper = findMethod(mixin, callee);
+                        // 第 91 轮：helper 引用可能是：
+                        //  1) 目标类/父目标链已有方法（如 class_1937.method_30349、
+                        //     class_1297.method_73183、父目标变换后的 getComponentContainer）；
+                        //  2) 即将加入接口的 default 方法（如 AttachmentTargetImpl.
+                        //     fabric_shouldTryToSync），加入接口边后 invokevirtual 可在运行期
+                        //     解析到 default 实现；
+                        //  3) abstract/interface 目标上的抽象接口方法，留给子类实现。
+                        // retarget() 会把 mixin owner 改成目标 owner，调用无需复制 helper。
+                        final Boolean ifaceAbstract = ifaceMethods.get(callee);
                         if (helper == null) {
+                            if (implementsMethodInHierarchy(target, callee, resolver)
+                                    || siblingMethods.contains(callee)) {
+                                continue;
+                            }
+                            if (ifaceAbstract != null
+                                    && (!ifaceAbstract.booleanValue() || targetAbstract)) {
+                                continue;
+                            }
                             outcome.refused.add("helper " + callee + " is missing from the mixin");
                             return outcome;
                         }
                         if ((helper.access & ACC_ABSTRACT) != 0) {
-                            // An abstract declaration in the mixin (e.g. the interface method
-                            // override declared abstract) is the TARGET's own implementation;
-                            // retarget() points the call at the target, nothing is copied.
-                            if (implementsMethod(target, callee)) {
+                            if (implementsMethodInHierarchy(target, callee, resolver)
+                                    || siblingMethods.contains(callee)) {
+                                continue;
+                            }
+                            if (ifaceAbstract != null
+                                    && (!ifaceAbstract.booleanValue() || targetAbstract)) {
                                 continue;
                             }
                             outcome.refused.add("abstract helper " + callee
@@ -233,12 +288,60 @@ final class InterfaceMixinWeaver implements Opcodes {
             outcome.ownFieldAliases.put(field.name, field.name);
         }
         for (Map.Entry<String, MethodNode> entry : transplants.entrySet()) {
+            if (implementsMethodInHierarchy(target, entry.getKey(), resolver)) {
+                // 同目标先前应用（如兄弟混入）已把该方法合并进目标：不重复添加，避免
+                // 重复 name+desc 触发 ClassFormatError / 覆盖顺序歧义。
+                continue;
+            }
             MethodNode method = entry.getValue();
             retarget(method, mixin.name, target.name);
             target.methods.add(method);
             outcome.addedMethods.add(entry.getKey());
         }
         return outcome;
+    }
+
+    /**
+     * 第 91 轮：目标类自身或父类链是否已实现 {@code name+desc}。父类优先读已变换字节
+     * （{@link ShadowClassLoader#transformedBytes(String)}，父目标先于子目标变换），否则读原始
+     * 影子/模组字节；不加载类、不触发验证。
+     */
+    private static boolean implementsMethodInHierarchy(ClassNode target, String sig,
+                                                       ClassLoader resolver) {
+        if (implementsMethod(target, sig)) {
+            return true;
+        }
+        String sup = target.superName;
+        int guard = 0;
+        while (sup != null && !"java/lang/Object".equals(sup) && guard++ < 64) {
+            final byte[] bytes = targetHierarchyBytes(sup, resolver);
+            if (bytes == null) {
+                break;
+            }
+            final ClassNode node = new ClassNode();
+            new ClassReader(bytes).accept(node, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG
+                    | ClassReader.SKIP_FRAMES);
+            if (implementsMethod(node, sig)) {
+                return true;
+            }
+            sup = node.superName;
+        }
+        return false;
+    }
+
+    private static byte[] targetHierarchyBytes(String internalName, ClassLoader resolver) {
+        if (resolver instanceof ShadowClassLoader) {
+            final ShadowClassLoader shadow = (ShadowClassLoader) resolver;
+            final byte[] transformed = shadow.transformedBytes(internalName);
+            if (transformed != null) {
+                return transformed;
+            }
+            final byte[] raw = shadow.rawClassBytes(internalName);
+            if (raw != null) {
+                return raw;
+            }
+        }
+        return readInterfaceBytes(internalName, resolver);
     }
 
     private static void addInterface(ClassNode target, String iface, Outcome outcome) {

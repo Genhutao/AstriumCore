@@ -157,8 +157,32 @@ public final class MixinTransformer {
                 // interface methods (and the fields/helpers they reference) are transplanted;
                 // see InterfaceMixinWeaver for why a whole-mixin copy is refused.
                 if (interfaceEdges && !application.info().interfaces().isEmpty()) {
+                    // 第 92 轮：收集同一目标上其它混入将合并进目标的方法签名，供接口织入判定
+                    // “抽象接口方法/helper 由兄弟混入实现”（Fabric attachment 同目标多混入）。
+                    final java.util.Set<String> siblingMethods = new java.util.LinkedHashSet<String>();
+                    for (MixinApplication other : applications) {
+                        if (other == application || other.inlineSource == null) {
+                            continue;
+                        }
+                        try {
+                            final ClassNode otherNode = new ClassNode();
+                            new ClassReader(other.inlineSource).accept(otherNode,
+                                    ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG
+                                            | ClassReader.SKIP_FRAMES);
+                            for (MethodNode otherMethod : otherNode.methods) {
+                                if ((otherMethod.access
+                                        & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_STATIC)) != 0) {
+                                    continue;
+                                }
+                                siblingMethods.add(otherMethod.name + otherMethod.desc);
+                            }
+                        } catch (RuntimeException ignored) {
+                            // 兄弟混入字节码不可解析时不影响本混入判定
+                        }
+                    }
                     InterfaceMixinWeaver.Outcome outcome = InterfaceMixinWeaver.apply(
-                            classNode, application.inlineSource, application.info(), typeResolver);
+                            classNode, application.inlineSource, application.info(), typeResolver,
+                            siblingMethods);
                     if (outcome.changed()) {
                         recordInterfaceMixin(application, classNode, outcome);
                         ownFieldAliases = outcome.ownFieldAliases;

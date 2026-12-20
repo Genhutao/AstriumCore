@@ -311,6 +311,34 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                 || name.startsWith("com.mcchajian.");
     }
 
+    /** 第 91 轮：提前装载“有混入的父目标”，保证子目标变换时继承链已含父目标织入。 */
+    private void ensureSuperclassTargetsLoaded(final byte[] classBytes, final String internalName) {
+        try {
+            String superName = new org.objectweb.asm.ClassReader(classBytes).getSuperName();
+            int guard = 0;
+            while (superName != null && !"java/lang/Object".equals(superName) && guard++ < 64) {
+                if (!registry.applicationsFor(superName).isEmpty()) {
+                    if (!superName.equals(internalName) && !transformedBytes.containsKey(superName)
+                            && !inProgress.contains(superName)) {
+                        try {
+                            loadClass(superName.replace('/', '.'), false);
+                        } catch (ClassNotFoundException ignored) {
+                            // 父目标不可用时按 raw 字节回退；不阻断当前目标加载
+                        }
+                    }
+                    return;
+                }
+                final byte[] parentBytes = source.readClass(superName);
+                if (parentBytes == null) {
+                    return;
+                }
+                superName = new org.objectweb.asm.ClassReader(parentBytes).getSuperName();
+            }
+        } catch (RuntimeException ignored) {
+            // 字节码异常时保持既有路径（findClass 后续会给出明确错误）
+        }
+    }
+
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
                 String internalName = name.replace('.', '/');
@@ -387,6 +415,13 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         if (realTree && FireBlockWeaver.BLOCK.equals(internalName)) {
             bytes = FireBlockWeaver.retainStateOwner(bytes);
         }
+        // 第 91 轮：父目标优先的加载期保障。sortedTargetsForLoad() 只覆盖 finishRegistration
+        // 的目标循环；若某目标在注册期/延迟校验/其它类加载中被提前装载（如 class_3218 早于
+        // class_1937），父目标上的 mixin/接口织入（modernerbeta LevelMixin 的
+        // modernerBeta$isModded、CCA MixinChunk 的 getComponentContainer 等）尚未写入
+        // transformedBytes，子目标的接口/字段/方法继承解析会偶发退化。这里在变换前沿着
+        // 原始父类链找到第一个“有混入应用的父目标”，先装载它（其自身会递归保障更上层）。
+        ensureSuperclassTargetsLoaded(bytes, internalName);
         List<MixinApplication> applications = registry.applicationsFor(internalName);
         if (TrackedDataWeaver.TARGET.equals(internalName) && trackedMods == null
                 && applications.stream().anyMatch(app -> TrackedDataWeaver.MIXIN.equals(app.mixinFqn()))) {
