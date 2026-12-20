@@ -190,7 +190,7 @@ public final class PlayerEventDispatcher {
                     join.player, join.player.getName());
             // Fabric：ServerPlayConnectionEvents.JOIN —— 复用同一个真实 join 派发点
             // （不另起一套；无 Fabric 模组时 sets 为空数组，1 次 volatile 读即返回）。
-            com.mcchajian.rt.mod.FabricEventHooks.onJoin();
+            com.mcchajian.rt.mod.FabricEventHooks.onJoin(join.player);
             JOIN_DISPATCHED.incrementAndGet();
         }
         // quit：退服顺序派发（玩家仍 online；PlayerRegistry.onLeave 在入队后才置离线）。
@@ -203,7 +203,7 @@ public final class PlayerEventDispatcher {
             com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerLoggedOut(
                     quit.player, quit.player.getName());
             // Fabric：ServerPlayConnectionEvents.DISCONNECT（同一个真实 quit 派发点）。
-            com.mcchajian.rt.mod.FabricEventHooks.onQuit();
+            com.mcchajian.rt.mod.FabricEventHooks.onQuit(quit.player);
             QUIT_DISPATCHED.incrementAndGet();
         }
     }

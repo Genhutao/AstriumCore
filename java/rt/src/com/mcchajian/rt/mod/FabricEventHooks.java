@@ -156,24 +156,37 @@ public final class FabricEventHooks {
         }
     }
 
-    /** 真实玩家进服（{@code PlayerJoinEvent} 派发之后调用）。 */
+    /** 真实玩家进服（{@code PlayerJoinEvent} 派发之后调用；兼容旧无参调用）。 */
     public static void onJoin() {
+        onJoin(null);
+    }
+
+    /**
+     * 真实玩家进服：第 101 轮起支持传绑定 Bukkit 玩家，为 ServerPlayConnectionEvents.JOIN
+     * 构造真实的 handler 参数（class_3244 壳，field_14140=getPlayer()=玩家壳）与 server 门面，
+     * 不再让模组监听器读到 null handler。
+     */
+    public static void onJoin(final Object bukkitPlayer) {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
             try {
-                current[i].fireJoin();
+                current[i].fireJoin(bukkitPlayer);
             } catch (Throwable failure) {
                 hookFailed("join", failure);
             }
         }
     }
 
-    /** 真实玩家退服（{@code PlayerQuitEvent} 派发之后调用）。 */
+    /** 真实玩家退服（{@code PlayerQuitEvent} 派发之后调用；兼容旧无参调用）。 */
     public static void onQuit() {
+        onQuit(null);
+    }
+
+    public static void onQuit(final Object bukkitPlayer) {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
             try {
-                current[i].fireQuit();
+                current[i].fireQuit(bukkitPlayer);
             } catch (Throwable failure) {
                 hookFailed("quit", failure);
             }
@@ -413,15 +426,15 @@ public final class FabricEventHooks {
             }
         }
 
-        void fireJoin() {
+        void fireJoin(final Object bukkitPlayer) {
             if (join != null) {
-                join.dispatchThreeNull();
+                join.dispatchConnection(bukkitPlayer);
             }
         }
 
-        void fireQuit() {
+        void fireQuit(final Object bukkitPlayer) {
             if (quit != null) {
-                quit.dispatchTwoNull();
+                quit.dispatchConnection(bukkitPlayer);
             }
         }
 
@@ -522,6 +535,41 @@ public final class FabricEventHooks {
                     // 数组/List 当成单个实参 → ClassCastException，实测两次）。
                     handler.invoke(inv, (Object) null);
                 }
+            } catch (Throwable failure) {
+                throw rethrow(failure);
+            }
+        }
+
+        /**
+         * 第 101 轮：ServerPlayConnectionEvents.JOIN/DISCONNECT 参数按 handler 接口签名填充：
+         * class_3244 → 真实连接 handler 壳（field_14140 绑定进服玩家）；MinecraftServer →
+         * 共享门面；PacketSender 仍为 null（宿主暂无出站 PacketSender 语义，如实保留）。
+         */
+        void dispatchConnection(final Object bukkitPlayer) {
+            try {
+                final Object inv = invokerIfListening();
+                if (inv == null) {
+                    return;
+                }
+                final Class<?>[] ptypes = sam.getParameterTypes();
+                final java.util.List<Object> all = new java.util.ArrayList<Object>();
+                all.add(inv);
+                Object conn = null;
+                for (Class<?> ptype : ptypes) {
+                    final String name = ptype.getName();
+                    if ("net.minecraft.class_3244".equals(name)) {
+                        if (conn == null) {
+                            conn = com.mcchajian.rt.mixin.RealShadowRuntime
+                                    .connectionHandler(bukkitPlayer);
+                        }
+                        all.add(conn);
+                    } else if ("net.minecraft.server.MinecraftServer".equals(name)) {
+                        all.add(FabricApiEvents.serverFor(ptype));
+                    } else {
+                        all.add(null);
+                    }
+                }
+                handler.invokeWithArguments(all);
             } catch (Throwable failure) {
                 throw rethrow(failure);
             }

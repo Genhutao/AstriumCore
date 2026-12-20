@@ -88,6 +88,10 @@ public final class RealShadowSemantics {
     private static final String PLAYER = "net/minecraft/class_1657";
     /** 第 100 轮：BlockPos.containing(Position)（命令位置换算）。 */
     private static final String BLOCK_POS = "net/minecraft/class_2338";
+    /** 第 101 轮：实体/玩家身份与 ServerPlayer 系统消息、连接 handler 的玩家读取。 */
+    private static final String ENTITY = "net/minecraft/class_1297";
+    private static final String SERVER_PLAYER = "net/minecraft/class_3222";
+    private static final String CONNECTION = "net/minecraft/class_3244";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -131,6 +135,9 @@ public final class RealShadowSemantics {
         TARGETS.add(MINECRAFT_SERVER);
         TARGETS.add(PLAYER);
         TARGETS.add(BLOCK_POS);
+        TARGETS.add(ENTITY);
+        TARGETS.add(SERVER_PLAYER);
+        TARGETS.add(CONNECTION);
         TRACKED.addAll(TARGETS);
     }
 
@@ -321,6 +328,12 @@ public final class RealShadowSemantics {
             changed = rewritePlayer(cn);
         } else if (BLOCK_POS.equals(internalName)) {
             changed = rewriteBlockPos(cn);
+        } else if (ENTITY.equals(internalName)) {
+            changed = rewriteEntityIdentity(cn);
+        } else if (SERVER_PLAYER.equals(internalName)) {
+            changed = rewriteServerPlayer(cn) + rewriteEntityIdentity(cn);
+        } else if (CONNECTION.equals(internalName)) {
+            changed = rewriteConnection(cn);
         } else {
             changed = 0;
         }
@@ -773,8 +786,50 @@ public final class RealShadowSemantics {
      * NameAndId 对象，供 ComputerCraft UserLevel.isOwner / 权限判定等真实调用链使用。
      */
     private static int rewritePlayer(final ClassNode cn) {
-        return toHelper(cn, "method_72498", "()Lnet/minecraft/class_11560;",
+        int n = 0;
+        n += toHelper(cn, "method_72498", "()Lnet/minecraft/class_11560;",
                 "playerNameAndId", "net/minecraft/class_11560");
+        n += toHelper(cn, "method_7334", "()Lcom/mojang/authlib/GameProfile;",
+                "playerGameProfile", "com/mojang/authlib/GameProfile");
+        n += toHelper(cn, "method_75004", "()Lnet/minecraft/class_12096;",
+                "playerPermissions", "net/minecraft/class_12096");
+        n += rewriteEntityIdentity(cn);
+        return n;
+    }
+
+    /**
+     * 第 101 轮：实体/玩家身份真实语义（名字/UUID/GameProfile）。绑定 Bukkit 玩家壳返回真实
+     * 玩家名/UUID；未绑定实体的 name 返回 null/Unknown，UUID 返回全零（不冒用他人身份）。
+     */
+    private static int rewriteEntityIdentity(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_5477", "()Lnet/minecraft/class_2561;",
+                "entityNameComponent", "net/minecraft/class_2561");
+        n += toHelper(cn, "method_5476", "()Lnet/minecraft/class_2561;",
+                "entityNameComponent", "net/minecraft/class_2561");
+        n += toHelper(cn, "method_5820", "()Ljava/lang/String;", "entityNameString", "S");
+        n += toHelper(cn, "method_74861", "()Ljava/lang/String;", "entityNameString", "S");
+        n += toHelper(cn, "method_5845", "()Ljava/lang/String;", "entityUuidString", "S");
+        n += toHelper(cn, "method_5667", "()Ljava/util/UUID;", "entityUuid", "java/util/UUID");
+        return n;
+    }
+
+    /** 第 101 轮：ServerPlayer.sendSystemMessage(Component[, boolean]) 真实发回玩家聊天。 */
+    private static int rewriteServerPlayer(final ClassNode cn) {
+        int n = 0;
+        n += toVoidHelper(cn, "method_64398", "(Lnet/minecraft/class_2561;)V",
+                "playerSendSystemMessage");
+        n += toVoidHelper(cn, "method_43502", "(Lnet/minecraft/class_2561;Z)V",
+                "playerSendSystemMessage");
+        n += toHelper(cn, "method_75004", "()Lnet/minecraft/class_12096;",
+                "playerPermissions", "net/minecraft/class_12096");
+        return n;
+    }
+
+    /** 第 101 轮：ServerGamePacketListenerImpl.getPlayer() → field_14140（真实玩家壳）。 */
+    private static int rewriteConnection(final ClassNode cn) {
+        return toHelper(cn, "method_32311", "()Lnet/minecraft/class_3222;",
+                "connectionHandlerPlayer", "net/minecraft/class_3222");
     }
 
     /**

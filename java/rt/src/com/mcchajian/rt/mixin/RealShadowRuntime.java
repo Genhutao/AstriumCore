@@ -4711,12 +4711,131 @@ public final class RealShadowRuntime {
         try {
             final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
             final Class<?> cls = Class.forName("net.minecraft.class_3222", true, cl);
-            final Object shell = cls.getDeclaredConstructor().newInstance();
-            PLAYER_SENDERS.put(shell, player);
+            return playerShellFor(player, cls);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 第 101 轮：创建绑定 Bukkit Player 的真实 ServerPlayer 影子壳（指定影子类型，供连接
+     * handler 的 field_14140 等注入）；同名/UUID 查询经 PLAYER_SENDERS 映射回真实玩家。
+     */
+    public static Object playerShellFor(final Object bukkitPlayer, final Class<?> playerClass) {
+        try {
+            final Object shell = playerClass.getDeclaredConstructor().newInstance();
+            if (bukkitPlayer != null) {
+                PLAYER_SENDERS.put(shell, bukkitPlayer);
+            }
             return shell;
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /**
+     * 第 101 轮：ServerPlayConnectionEvents 的 handler 参数（class_3244
+     * ServerGamePacketListenerImpl 影子壳），field_14140 绑定为当前进服玩家壳；使
+     * handler.getPlayer()/handler.field_14140 得到真实玩家（而非 null）。
+     */
+    public static Object connectionHandler(final Object bukkitPlayer) {
+        try {
+            final Class<?> handlerType = shadowClass("net/minecraft/class_3244");
+            final Object handler = handlerType.getDeclaredConstructor().newInstance();
+            final java.lang.reflect.Field playerField = handlerType.getField("field_14140");
+            final Object shell = playerShellFor(bukkitPlayer, playerField.getType());
+            playerField.set(handler, shell);
+            return handler;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 第 101 轮：class_3244.getPlayer() → field_14140。 */
+    public static Object connectionHandlerPlayer(final Object handler) {
+        if (handler == null) {
+            return null;
+        }
+        try {
+            final java.lang.reflect.Field f = handler.getClass().getField("field_14140");
+            return f.get(handler);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 第 101 轮：实体/玩家壳的显示名（绑定 Bukkit Player 时取真实玩家名）。 */
+    private static String entityNameText(final Object entity) {
+        final Object sender = playerSender(entity);
+        if (sender instanceof org.bukkit.entity.Player) {
+            return ((org.bukkit.entity.Player) sender).getName();
+        }
+        return null;
+    }
+
+    /** 第 101 轮：Entity/Player.getName()/getDisplayName() 的真实 Component（文本字面量）。 */
+    public static Object entityNameComponent(final Object entity) {
+        final String name = entityNameText(entity);
+        return newLiteral(name == null ? "Unknown" : name);
+    }
+
+    /** 第 101 轮：Entity/Player.getName() 的文本/字符串查询（playerName/getPlainTextName/getStringUUID）。 */
+    public static String entityNameString(final Object entity) {
+        return entityNameText(entity);
+    }
+
+    /** 第 101 轮：Entity.getUUID()（绑定玩家的真实 UUID）。 */
+    public static Object entityUuid(final Object entity) {
+        final Object sender = playerSender(entity);
+        if (sender instanceof org.bukkit.entity.Player) {
+            return ((org.bukkit.entity.Player) sender).getUniqueId();
+        }
+        return new java.util.UUID(0L, 0L);
+    }
+
+    /** 第 101 轮：Entity.getStringUUID()。 */
+    public static String entityUuidString(final Object entity) {
+        final Object sender = playerSender(entity);
+        if (sender instanceof org.bukkit.entity.Player) {
+            return ((org.bukkit.entity.Player) sender).getUniqueId().toString();
+        }
+        return "00000000-0000-0000-0000-000000000000";
+    }
+
+    /** 第 101 轮：Player.getGameProfile()（真实 authlib GameProfile；不可用时 null）。 */
+    public static Object playerGameProfile(final Object entity) {
+        final Object sender = playerSender(entity);
+        if (!(sender instanceof org.bukkit.entity.Player)) {
+            return null;
+        }
+        final org.bukkit.entity.Player p = (org.bukkit.entity.Player) sender;
+        try {
+            final Class<?> profile = Class.forName("com.mojang.authlib.GameProfile");
+            return profile.getConstructor(java.util.UUID.class, String.class)
+                    .newInstance(p.getUniqueId(), p.getName());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 第 101 轮：Player.permissions() → 绑定 Bukkit 玩家的真实 PermissionSet 代理。 */
+    public static Object playerPermissions(final Object player) {
+        final Object sender = playerSender(player);
+        if (sender instanceof org.bukkit.command.CommandSender) {
+            return permissionSetFor(sender);
+        }
+        return permissionSetFor(player);
+    }
+
+    /** 第 101 轮：ServerPlayer.sendSystemMessage(Component) / sendSystemMessage(Component, boolean)。 */
+    public static void playerSendSystemMessage(final Object serverPlayer, final Object component) {
+        final Object sender = playerSender(serverPlayer);
+        commandSendText(sender, component == null ? "" : componentString(component));
+    }
+
+    public static void playerSendSystemMessage(final Object serverPlayer, final Object component,
+                                               final boolean overlay) {
+        playerSendSystemMessage(serverPlayer, component);
     }
 
     private static final Map<Object, Object> PLAYER_SENDERS =
@@ -4846,10 +4965,19 @@ public final class RealShadowRuntime {
     private static volatile Object SERVER_FACADE;
 
     /**
-     * 第 100 轮：MinecraftServer.registryAccess() 的最小真实接口实现。返回实现
-     * {@code net.minecraft.class_5455$class_6890}（RegistryAccess.Frozen）的动态代理：
-     * lookup 查询按空注册表返回 Optional.empty()/Stream.empty()；写/未建模操作明确抛
-     * UnsupportedOperationException（不伪造条目）。仅用于构造期保存引用与可选查询。
+     * 第 101 轮：MinecraftServer.registryAccess() 的真实 RegistryAccess（class_5455$class_6890）
+     * 动态代理，背后是 BuiltInRegistries 的真实 Registry 句柄（builtinRegistry 代理，读写
+     * RealShadowRuntime 的 RegistryData）：
+     * <ul>
+     *   <li>{@code lookupOrThrow/registryOrThrow}（method_46751/46762/30530）→ 对应内置注册表
+     *       代理；未知 registry key 明确抛 IllegalStateException（不伪造空注册表）；</li>
+     *   <li>{@code lookup}（method_46759）→ Optional.ofNullable(registry)；</li>
+     *   <li>{@code listRegistryKeys}（method_55282）→ 全部内置注册表 key；</li>
+     *   <li>{@code registries/listRegistries}（method_40311/62678）→ 全部真实 Registry 代理；</li>
+     *   <li>{@code freeze}（method_40316）→ 自身。</li>
+     * </ul>
+     * 这样 SERVER_STARTING/STARTED 监听器里的 template pool / biome 等注册表查询得到真实
+     * 注册表内容（含 mod onInitialize 期间注册的条目），而不是空代理返回 null。
      */
     public static Object serverRegistryAccess(final Object server) {
         try {
@@ -4863,23 +4991,39 @@ public final class RealShadowRuntime {
                         final String n = method.getName();
                         switch (n) {
                             case "toString":
-                                return "ShadowRegistryAccess[empty]";
+                                return "ShadowRegistryAccess[builtin]";
                             case "hashCode":
                                 return System.identityHashCode(proxy);
                             case "equals":
                                 return proxy == (args == null || args.length == 0 ? null : args[0]);
-                            case "method_40316":
+                            case "method_40316": // freeze() -> Frozen
                                 return proxy;
-                            case "method_46759":
-                            case "method_58561":
+                            case "method_46751": // lookupOrThrow(ResourceKey)
+                            case "method_46762": // lookupOrThrow(ResourceKey)
+                            case "method_30530": // registryOrThrow(ResourceKey)
+                            {
+                                final Object reg = registryAccessRegistry(args == null ? null : args[0]);
+                                if (reg == null) {
+                                    final String dbg = args == null ? "null" : registryIdText(args[0]);
+                                    final String pth = dbg != null && dbg.startsWith("minecraft:")
+                                            ? dbg.substring(10) : dbg;
+                                    throw new IllegalStateException("Registry " + dbg
+                                            + " not found in BuiltInRegistries [path=" + pth
+                                            + " mapped=" + BUILTIN_PATH_TO_FIELD.get(pth)
+                                            + " keys=" + BUILTIN_PATH_TO_FIELD.size() + "]");
+                                }
+                                return reg;
+                            }
+                            case "method_46759": // lookup(ResourceKey) -> Optional<RegistryLookup>
+                                return java.util.Optional.ofNullable(registryAccessRegistry(
+                                        args == null ? null : args[0]));
+                            case "method_58561": // HolderGetter.get(ResourceKey) -> unsupported element lookup
                                 return java.util.Optional.empty();
-                            case "method_55282":
-                            case "method_62678":
-                            case "method_40311":
-                                return java.util.stream.Stream.empty();
-                            case "method_46751":
-                            case "method_46762":
-                            case "method_30530":
+                            case "method_55282": // listRegistryKeys() -> Stream<ResourceKey<? extends Registry>>
+                                return registryAccessKeys();
+                            case "method_40311": // registries() -> Stream<Registry<?>>
+                            case "method_62678": // listRegistries()
+                                return registryAccessAll().stream();
                             case "method_58562":
                             case "method_46763":
                                 return null;
@@ -4905,6 +5049,83 @@ public final class RealShadowRuntime {
         } catch (Throwable t) {
             throw new IllegalStateException("real-shadow: cannot create RegistryAccess proxy: " + t,
                     t);
+        }
+    }
+
+    /** Registry key（ResourceKey<Registry<T>>）→ 真实 BuiltInRegistries 注册表代理；未知返回 null。 */
+    private static Object registryAccessRegistry(final Object key) {
+        if (key == null) {
+            return null;
+        }
+        final String id;
+        try {
+            id = registryIdText(key);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (id == null) {
+            return null;
+        }
+        final String path = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
+        final String field = BUILTIN_PATH_TO_FIELD.get(path);
+        if (field == null) {
+            return null;
+        }
+        return builtinRegistryProxy(field);
+    }
+
+    private static Object builtinRegistryProxy(final String field) {
+        try {
+            final Class<?> owner = shadowClass("net/minecraft/class_7923");
+            final Class<?> type = owner.getField(field).getType();
+            return builtinRegistry(type, field);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot resolve builtin registry "
+                    + field + ": " + t, t);
+        }
+    }
+
+    /** 全部内置注册表 key（ResourceKey<Registry<?>>），按 BUILTIN_FIELDS 顺序。 */
+    private static java.util.stream.Stream<Object> registryAccessKeys() {
+        try {
+            final Class<?> keyClass = shadowClass("net/minecraft/class_5321");
+            final java.util.List<Object> keys = new java.util.ArrayList<Object>();
+            final java.util.Set<String> seen = new java.util.LinkedHashSet<String>();
+            for (String path : BUILTIN_PATH_TO_FIELD.keySet()) {
+                if (!seen.add(path)) {
+                    continue;
+                }
+                keys.add(newResourceKey(keyClass, "minecraft:root", "minecraft:" + path));
+            }
+            return keys.stream();
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot list registry keys: " + t, t);
+        }
+    }
+
+    private static volatile java.util.List<Object> ALL_BUILTIN_REGISTRIES;
+
+    /** 全部内置注册表代理（惰性构建一次；真实 RegistryData 句柄）。 */
+    private static java.util.List<Object> registryAccessAll() {
+        java.util.List<Object> all = ALL_BUILTIN_REGISTRIES;
+        if (all != null) {
+            return all;
+        }
+        synchronized (RealShadowRuntime.class) {
+            all = ALL_BUILTIN_REGISTRIES;
+            if (all != null) {
+                return all;
+            }
+            final java.util.List<Object> built = new java.util.ArrayList<Object>();
+            final java.util.Set<String> seen = new java.util.LinkedHashSet<String>();
+            for (String field : BUILTIN_PATH_TO_FIELD.values()) {
+                if (!seen.add(field)) {
+                    continue;
+                }
+                built.add(builtinRegistryProxy(field));
+            }
+            ALL_BUILTIN_REGISTRIES = built;
+            return built;
         }
     }
 
