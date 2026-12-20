@@ -55,6 +55,12 @@ public final class MixinInfo {
     private final boolean mixinInterface;
     /** 真实 Sponge 注解 mixin：超出支持子集/目标缺失时按"跳过该 mixin"降级，不阻塞模组加载。 */
     private final boolean tolerant;
+    /**
+     * 第 88 轮：Sponge 混入中超出支持子集的单个注入规格（如 @ModifyVariable @At("INVOKE")、
+     * @At("INVOKE_ASSIGN")、@Inject.locals）改为**按规格跳过**并记录原因，混入其余受支持
+     * handler/接口织入仍可应用；此前单条不支持规格会让整条混入被跳过。
+     */
+    private final List<String> skippedSpecs;
 
     MixinInfo(String mixinFqn,
               String sourceEntry,
@@ -166,7 +172,8 @@ public final class MixinInfo {
               List<ModifyConstantSpec> modifyConstants) {
         this(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows, accessors,
                 overwrites, uniqueFields, uniqueMethods, interfaces, mixinInterface, tolerant,
-                modifyArgs, redirects, modifyConstants, new ArrayList<ModifyReturnValueSpec>());
+                modifyArgs, redirects, modifyConstants, new ArrayList<ModifyReturnValueSpec>(),
+                new ArrayList<String>());
     }
 
     MixinInfo(String mixinFqn,
@@ -185,7 +192,8 @@ public final class MixinInfo {
               List<ModifyArgSpec> modifyArgs,
               List<RedirectSpec> redirects,
               List<ModifyConstantSpec> modifyConstants,
-              List<ModifyReturnValueSpec> modifyReturnValues) {
+              List<ModifyReturnValueSpec> modifyReturnValues,
+              List<String> skippedSpecs) {
         this.mixinFqn = mixinFqn;
         this.mixinInternalName = mixinFqn.replace('.', '/');
         this.sourceEntry = sourceEntry;
@@ -204,6 +212,7 @@ public final class MixinInfo {
         this.uniqueMethods = Collections.unmodifiableList(new ArrayList<UniqueMember>(uniqueMethods));
         this.mixinInterface = mixinInterface;
         this.tolerant = tolerant;
+        this.skippedSpecs = Collections.unmodifiableList(new ArrayList<String>(skippedSpecs));
     }
 
     /** True when the mixin class is an interface (may be implemented by the target class). */
@@ -239,6 +248,11 @@ public final class MixinInfo {
     /** True when the mixin is written against real Sponge annotations (tolerant skip policy). */
     public boolean tolerant() {
         return tolerant;
+    }
+
+    /** 第 88 轮：扫描期按规格跳过（Sponge 混入部分支持）的原因列表。 */
+    public List<String> skippedSpecs() {
+        return skippedSpecs;
     }
 
     /** Fully qualified mixin class name. */

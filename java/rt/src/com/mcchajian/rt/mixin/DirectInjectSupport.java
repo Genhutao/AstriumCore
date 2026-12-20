@@ -291,19 +291,16 @@ final class DirectInjectSupport {
         }
         // 第 86 轮：混入 <clinit> 静态初始化是否可随 direct 复制并入目标；若不可（含未支持
         // 特性），引用非编译期静态字段的 handler 仍被 copyBlockReason 拒绝，其它 handler 不受影响。
-        // 第 86 轮安全边界：
+        // 第 86/88 轮安全边界：
         // 1) 混入没有自有实例字段——自有实例字段的构造器初始化不会被复制（如
         //    MappedRegistryMixin 的 fabric 事件/缓存字段），静态字段放行后这些 handler
         //    被启用会在真实运行时读 null 字段；
-        // 2) 混入父类为 Object 或影子目标类——若继承自另一个模组混入类（如 CCA
-        //    MixinServerScoreboard extends MixinScoreboard），父混入声明的自有/shadow 字段
-        //    不在当前 info 中，复制会误判为继承目标字段，导致全部 handler direct 失败；
-        //    这类混入保持原 abstract 跳过，等待混入类继承建模。
-        final boolean mixinSuperclassModeled = mixin.superName == null
-                || "java/lang/Object".equals(mixin.superName)
-                || mixin.superName.startsWith("net/minecraft/");
-        final boolean staticInitAllowed = (ownStaticFields.isEmpty()
-                || (ownFields.isEmpty() && mixinSuperclassModeled))
+        // 2) 第 88 轮起不再一律拒绝“继承模组父混入”的静态字段：父混入现在可正常应用
+        //    （如 CCA MixinScoreboard -> class_269 织入 components/getComponentContainer），
+        //    子目标通过父目标变换后字节的继承链解析父混入字段/方法（MixinServerScoreboard
+        //    -> class_2995 extends class_269）。父混入自身未应用/无法解析时，prepare 仍按
+        //    handler 记 direct dispatch unavailable，不会崩溃。
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || ownFields.isEmpty())
                 && (ownStaticFields.isEmpty() || mixinClinit == null
                 || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
                 ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,
@@ -756,19 +753,16 @@ final class DirectInjectSupport {
             }
         }
         final MethodNode mixinClinit = findDeclaredMethod(mixin, "<clinit>", "()V");
-        // 第 86 轮安全边界：
+        // 第 86/88 轮安全边界：
         // 1) 混入没有自有实例字段——自有实例字段的构造器初始化不会被复制（如
         //    MappedRegistryMixin 的 fabric 事件/缓存字段），静态字段放行后这些 handler
         //    被启用会在真实运行时读 null 字段；
-        // 2) 混入父类为 Object 或影子目标类——若继承自另一个模组混入类（如 CCA
-        //    MixinServerScoreboard extends MixinScoreboard），父混入声明的自有/shadow 字段
-        //    不在当前 info 中，复制会误判为继承目标字段，导致全部 handler direct 失败；
-        //    这类混入保持原 abstract 跳过，等待混入类继承建模。
-        final boolean mixinSuperclassModeled = mixin.superName == null
-                || "java/lang/Object".equals(mixin.superName)
-                || mixin.superName.startsWith("net/minecraft/");
-        final boolean staticInitAllowed = (ownStaticFields.isEmpty()
-                || (ownFields.isEmpty() && mixinSuperclassModeled))
+        // 2) 第 88 轮起不再一律拒绝“继承模组父混入”的静态字段：父混入现在可正常应用
+        //    （如 CCA MixinScoreboard -> class_269 织入 components/getComponentContainer），
+        //    子目标通过父目标变换后字节的继承链解析父混入字段/方法（MixinServerScoreboard
+        //    -> class_2995 extends class_269）。父混入自身未应用/无法解析时，prepare 仍按
+        //    handler 记 direct dispatch unavailable，不会崩溃。
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || ownFields.isEmpty())
                 && (ownStaticFields.isEmpty() || mixinClinit == null
                 || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
                 ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,

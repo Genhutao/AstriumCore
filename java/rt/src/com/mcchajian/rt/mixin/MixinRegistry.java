@@ -431,6 +431,10 @@ public final class MixinRegistry implements Closeable {
                                       Map<String, String> mixinRefmap) {
         MixinInfo info = MixinScanner.scan(mixinFqn, config.sourceEntry(), bytes,
                 config.defaultRequire(), mixinRefmap);
+        // 第 88 轮：Sponge 混入中超出支持子集的单条规格按规格跳过，并逐条记录（混入其余内容仍应用）。
+        for (String skippedSpec : info.skippedSpecs()) {
+            notes.add("mixin spec skipped " + mixinFqn + ": " + skippedSpec);
+        }
         // 第 77/78 轮：先分析哪些实例 handler（全部已支持注入器）可 target-merged 直接复制进目标类。
         info.setDirectEligibleHandlers(DirectInjectSupport.eligibleDirectHandlers(bytes, info));
 

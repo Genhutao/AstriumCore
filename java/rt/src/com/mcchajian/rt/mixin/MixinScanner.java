@@ -151,6 +151,8 @@ public final class MixinScanner {
                 new ArrayList<MixinInfo.UniqueMember>();
         private final List<MixinInfo.UniqueMember> uniqueMethods =
                 new ArrayList<MixinInfo.UniqueMember>();
+        /** 第 88 轮：Sponge 混入超出支持子集的单条注入规格，按规格跳过并记录（不拖垮整混入）。 */
+        private final List<String> deferredSpecs = new ArrayList<String>();
 
         private Collector classMixin;
         private boolean spongeMixin;
@@ -427,41 +429,45 @@ public final class MixinScanner {
                     if (inject != null) {
                         for (Map<String, Object> mv : expandMethodArrays(
                                 inject.values(), "@Inject", location)) {
-                            injects.add(buildInject(name, descriptor, mv, location));
+                            addOrDefer(injects, "@Inject", location,
+                                    () -> buildInject(name, descriptor, mv, location));
                         }
                     }
                     if (modifyVariable != null) {
                         for (Map<String, Object> mv : expandMethodArrays(
                                 modifyVariable.values(), "@ModifyVariable", location)) {
-                            modifyVariables.add(buildModifyVariable(name, descriptor,
-                                    mv, location, paramAnnotations));
+                            addOrDefer(modifyVariables, "@ModifyVariable", location,
+                                    () -> buildModifyVariable(name, descriptor, mv, location,
+                                            paramAnnotations));
                         }
                     }
                     if (modifyArg != null) {
                         for (Map<String, Object> mv : expandMethodArrays(
                                 modifyArg.values(), "@ModifyArg", location)) {
-                            modifyArgs.add(buildModifyArg(name, descriptor,
-                                    mv, location, paramAnnotations));
+                            addOrDefer(modifyArgs, "@ModifyArg", location,
+                                    () -> buildModifyArg(name, descriptor, mv, location,
+                                            paramAnnotations));
                         }
                     }
                     if (redirect != null) {
                         for (Map<String, Object> mv : expandMethodArrays(
                                 redirect.values(), "@Redirect", location)) {
-                            redirects.add(buildRedirect(name, descriptor, mv, location));
+                            addOrDefer(redirects, "@Redirect", location,
+                                    () -> buildRedirect(name, descriptor, mv, location));
                         }
                     }
                     if (modifyConstant != null) {
                         for (Map<String, Object> mv : expandMethodArrays(
                                 modifyConstant.values(), "@ModifyConstant", location)) {
-                            modifyConstants.add(buildModifyConstant(name, descriptor,
-                                    mv, location));
+                            addOrDefer(modifyConstants, "@ModifyConstant", location,
+                                    () -> buildModifyConstant(name, descriptor, mv, location));
                         }
                     }
                     if (modifyReturnValue != null) {
                         for (Map<String, Object> mv : expandMethodArrays(
                                 modifyReturnValue.values(), "@ModifyReturnValue", location)) {
-                            modifyReturnValues.add(buildModifyReturnValue(name, descriptor,
-                                    mv, location));
+                            addOrDefer(modifyReturnValues, "@ModifyReturnValue", location,
+                                    () -> buildModifyReturnValue(name, descriptor, mv, location));
                         }
                     }
                     if (mutable && (accessor == null || invoker != null || shadow != null
@@ -513,7 +519,27 @@ public final class MixinScanner {
             result = new MixinInfo(mixinFqn, sourceEntry, targets, injects, modifyVariables, shadows,
                     accessors, overwrites, uniqueFields, uniqueMethods, classInterfaces,
                     classInterface, spongeMixin, modifyArgs, redirects, modifyConstants,
-                    modifyReturnValues);
+                    modifyReturnValues, deferredSpecs);
+        }
+
+        /**
+         * 第 88 轮：构建单条注入规格；Sponge 混入遇到未支持的特性（如 @At("INVOKE_ASSIGN")、
+         * @ModifyVariable @At("INVOKE")、@Inject.locals、@At.args 等）时只跳过该规格并记录，
+         * 不放弃同一混入中其它可支持的 handler/接口织入；自研注解混入保持严格失败。
+         */
+        private <T> void addOrDefer(final List<T> list, final String kind,
+                                    final String location,
+                                    final java.util.function.Supplier<T> builder) {
+            try {
+                list.add(builder.get());
+            } catch (UnsupportedMixinFeatureException e) {
+                if (!spongeMixin) {
+                    throw e;
+                }
+                if (deferredSpecs.size() < 128) {
+                    deferredSpecs.add(kind + " " + location + ": " + e.getMessage());
+                }
+            }
         }
 
         // -------------------------------------------------------------- builders
