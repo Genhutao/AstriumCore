@@ -114,7 +114,7 @@ public final class MixinSelfTest {
         Path abstractThisJar = makeModJar("abstractthis.jar",
                 List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
                         "MixinLevelDirectConcrete", "MixinLevelSugar", "MixinDirectCtor",
-                        "MixinLevelField"));
+                        "MixinLevelField", "MixinLevelOwnField"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -854,6 +854,13 @@ public final class MixinSelfTest {
                                 .invoke(fieldLevel)));
                 check("Inject method array handler ran once per target method (2)",
                         "2".equals(System.getProperty("mcchajian.selftest.multi")));
+                Object ownLevel = levelClass.getDeclaredConstructor().newInstance();
+                check("abstract own-field target result unchanged (7)",
+                        Integer.valueOf(7).equals(levelClass.getMethod("ownFieldProbe")
+                                .invoke(ownLevel)));
+                check("abstract own-field merged into target state (42)",
+                        Integer.valueOf(42).equals(levelClass.getField("ownFieldSink")
+                                .get(ownLevel)));
                 for (String prop : new String[] {"field.before", "field.after", "field.static",
                         "invoke.after", "multi"}) {
                     System.clearProperty("mcchajian.selftest." + prop);
@@ -933,6 +940,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevelSugar.java", MIXIN_LEVEL_SUGAR_SOURCE);
         writeSource(root, "test/mixin/MixinDirectCtor.java", MIXIN_DIRECT_CTOR_SOURCE);
         writeSource(root, "test/mixin/MixinLevelField.java", MIXIN_LEVEL_FIELD_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelOwnField.java", MIXIN_LEVEL_OWN_FIELD_SOURCE);
         writeSource(root, "com/llamalad7/mixinextras/sugar/Local.java", LOCAL_SUGAR_ANNOTATION_SOURCE);
     }
 
@@ -1188,6 +1196,7 @@ public final class MixinSelfTest {
                 public String ctorTag;
                 public int ctorValue;
                 public int fieldProbe;
+                public int ownFieldSink;
                 public static int staticFieldProbe;
 
                 public Level() {
@@ -1409,6 +1418,10 @@ public final class MixinSelfTest {
 
                 public int multiProbeB() {
                     return 22;
+                }
+
+                public int ownFieldProbe() {
+                    return 7;
                 }
 
                 public int remappedProbe() {
@@ -1881,6 +1894,29 @@ public final class MixinSelfTest {
                     Level self = (Level) (Object) this;
                     System.setProperty("mcchajian.selftest.invoke.after",
                             String.valueOf(self != null));
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_OWN_FIELD_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelOwnField {
+
+                private int ownCounter;
+
+                @Inject(method = "ownFieldProbe", desc = "()I", at = @At("RETURN"))
+                private void onOwnFieldReturn(CallbackInfo ci) {
+                    ownCounter = ownCounter + 41;
+                    Level self = (Level) (Object) this;
+                    self.ownFieldSink = ownCounter + 1;
                 }
             }
             """;

@@ -52,6 +52,8 @@ final class InterfaceMixinWeaver implements Opcodes {
         final List<String> addedMethods = new ArrayList<String>();
         final List<String> addedFields = new ArrayList<String>();
         final List<String> refused = new ArrayList<String>();
+        /** 第 83 轮：本混入自有字段 → 目标类字段名（当前同名；供 direct handler 复制复用同一字段）。 */
+        final Map<String, String> ownFieldAliases = new LinkedHashMap<String, String>();
 
         boolean changed() {
             return !addedInterfaces.isEmpty();
@@ -228,6 +230,7 @@ final class InterfaceMixinWeaver implements Opcodes {
             }
             target.fields.add(field);
             outcome.addedFields.add(field.name);
+            outcome.ownFieldAliases.put(field.name, field.name);
         }
         for (Map.Entry<String, MethodNode> entry : transplants.entrySet()) {
             MethodNode method = entry.getValue();

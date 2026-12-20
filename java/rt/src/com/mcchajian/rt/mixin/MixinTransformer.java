@@ -145,6 +145,8 @@ public final class MixinTransformer {
             //     （尤其 @Accessor/@Invoker）照常改写。
             // 自研注解 mixin（非 tolerant）保持原有的严格抛错语义（既有门禁/自测依赖）。
             // 每个注入点先暂存 hook，全部校验通过后才并入全局表 → 失败的注入点不留半截字节码。
+            java.util.Map<String, String> ownFieldAliases =
+                    java.util.Collections.<String, String>emptyMap();
             try {
                 validateShadows(application, classNode);
                 if (application.inlineSource != null && SpawnGroupWeaver.candidate(application.info(), application.inlineSource)) {
@@ -159,6 +161,7 @@ public final class MixinTransformer {
                             classNode, application.inlineSource, application.info(), typeResolver);
                     if (outcome.changed()) {
                         recordInterfaceMixin(application, classNode, outcome);
+                        ownFieldAliases = outcome.ownFieldAliases;
                     } else if (!outcome.refused.isEmpty()) {
                         recordTolerantSkip(application, classNode, "interface skipped",
                                 new MixinException(String.join("; ", outcome.refused)));
@@ -179,7 +182,7 @@ public final class MixinTransformer {
                             ? java.util.Collections.<String, DirectInjectSupport.Copy>emptyMap()
                             : DirectInjectSupport.prepare(application.inlineSource,
                                     application.info(), classNode, application.mixinFqn(),
-                                    application.info().directOnlyHandlers());
+                                    application.info().directOnlyHandlers(), ownFieldAliases);
             for (ModifyVariableSpec spec : application.info().modifyVariables()) {
                 try {
                     applyModifyVariable(application, spec, classNode, headHooks, typeResolver,

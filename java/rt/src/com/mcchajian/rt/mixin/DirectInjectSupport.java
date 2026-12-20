@@ -40,8 +40,9 @@ import org.objectweb.asm.tree.VarInsnNode;
  *   <li>handler 与它递归调用的本类 helper 的字节码只访问 {@code @Shadow} 字段/方法（复制到目标
  *       后 owner 重定向到目标类，即访问目标状态）、外部类/目标类型（含 {@code (Target)this}
  *       强转）、以及自身静态/私有 helper（递归复制）；</li>
- *   <li>没有本类自有实例/静态字段、内部类、{@code invokedynamic}/方法句柄、非 @Shadow 的
- *       本类方法调用、其它 Sponge API 类型；</li>
+ *   <li>没有本类自有静态字段、内部类、{@code invokedynamic}/方法句柄、非 @Shadow 的
+ *       本类方法调用、其它 Sponge API 类型；本类自有实例字段会被合并进目标类（第 83 轮，
+ *       若该混入已因接口织入把同名同描述字段加入目标则复用同一字段）；</li>
  *   <li>Sponge {@code CallbackInfo}/{@code CallbackInfoReturnable} 引用整体改写为自研
  *       {@code CallbackInfo}/{@code CallbackInfoReturnable}（handler 与 helper 的描述符、方法
  *       owner、类型指令、try-catch、局部变量表一致改写）。</li>
@@ -254,6 +255,7 @@ final class DirectInjectSupport {
         }
         final Set<String> shadowFields = shadowFieldNames(info);
         final Set<String> shadowMethods = shadowMethodKeys(info);
+        final Map<String, FieldNode> ownFields = ownInstanceFields(mixin, shadowFields);
         final Map<String, MethodNode> allMethods = new LinkedHashMap<String, MethodNode>();
         final Map<String, MethodNode> ownMethods = new LinkedHashMap<String, MethodNode>();
         for (MethodNode m : mixin.methods) {
@@ -270,7 +272,7 @@ final class DirectInjectSupport {
                 continue;
             }
             final String reason = copyBlockReason(mixin.name, handler, shadowFields, shadowMethods,
-                    ownMethods, new LinkedHashSet<String>());
+                    ownFields, ownMethods, new LinkedHashSet<String>());
             if (reason == null) {
                 eligible.add(key);
             }
@@ -281,6 +283,7 @@ final class DirectInjectSupport {
     private static String copyBlockReason(final String mixinInternal, final MethodNode method,
                                           final Set<String> shadowFields,
                                           final Set<String> shadowMethods,
+                                          final Map<String, FieldNode> ownFields,
                                           final Map<String, MethodNode> ownMethods,
                                           final Set<String> visiting) {
         final String key = method.name + method.desc;
@@ -296,9 +299,16 @@ final class DirectInjectSupport {
                 final FieldInsnNode field = (FieldInsnNode) insn;
                 if (field.owner.equals(mixinInternal)) {
                     if (!shadowFields.contains(field.name)) {
-                        return "own field " + field.name + " in " + key;
-                    }
-                    if (containsSpongeType(field.desc)
+                        final FieldNode own = ownFields.get(field.name);
+                        if (own == null || !own.desc.equals(field.desc)) {
+                            return "own static/unknown field " + field.name + " in " + key;
+                        }
+                        if (containsSpongeType(field.desc)
+                                || containsMixinType(field.desc, mixinInternal)) {
+                            return "own field " + field.name + " has unsupported descriptor "
+                                    + field.desc;
+                        }
+                    } else if (containsSpongeType(field.desc)
                             || containsMixinType(field.desc, mixinInternal)) {
                         return "shadow field " + field.name + " has unsupported descriptor "
                                 + field.desc;
@@ -334,7 +344,7 @@ final class DirectInjectSupport {
                         return "helper call " + callee + " passes mixin type in descriptor";
                     }
                     final String nested = copyBlockReason(mixinInternal, helper, shadowFields,
-                            shadowMethods, ownMethods, visiting);
+                            shadowMethods, ownFields, ownMethods, visiting);
                     if (nested != null) {
                         return nested;
                     }
@@ -524,7 +534,8 @@ final class DirectInjectSupport {
      */
     static Map<String, Copy> prepare(final byte[] mixinBytes, final MixinInfo info,
                                      final ClassNode target, final String mixinFqn,
-                                     final Set<String> wantedKeys) {
+                                     final Set<String> wantedKeys,
+                                     final Map<String, String> ownFieldAliases) {
         final Map<String, Copy> out = new LinkedHashMap<String, Copy>();
         if (mixinBytes == null || mixinBytes.length == 0 || wantedKeys == null
                 || wantedKeys.isEmpty() || (target.access & Opcodes.ACC_INTERFACE) != 0) {
@@ -538,6 +549,14 @@ final class DirectInjectSupport {
         }
         final Set<String> shadowFields = shadowFieldNames(info);
         final Set<String> shadowMethods = shadowMethodKeys(info);
+        final Map<String, FieldNode> ownFields = ownInstanceFields(mixin, shadowFields);
+        final Map<String, String> aliases = ownFieldAliases == null
+                ? java.util.Collections.<String, String>emptyMap() : ownFieldAliases;
+        final Map<String, String> mappedOwnFields = new LinkedHashMap<String, String>();
+        final Set<String> usedFieldNames = new LinkedHashSet<String>();
+        for (FieldNode existing : target.fields) {
+            usedFieldNames.add(existing.name);
+        }
         final Map<String, MethodNode> allMethods = new LinkedHashMap<String, MethodNode>();
         final Map<String, MethodNode> ownMethods = new LinkedHashMap<String, MethodNode>();
         for (MethodNode m : mixin.methods) {
@@ -586,14 +605,16 @@ final class DirectInjectSupport {
                     final MethodNode helper = entry.getValue();
                     final String helperName = helperNames.get(helperKey);
                     rewriteMethod(mixin.name, target.name, helper, helperName,
-                            shadowFields, shadowMethods, helperNames, info, mixinFqn);
+                            shadowFields, shadowMethods, helperNames, ownFields, aliases,
+                            mappedOwnFields, usedFieldNames, target, info, mixinFqn);
                     target.methods.add(helper);
                     preparedHelpers.put(helperKey, helperName);
                 }
                 final String handlerName = uniqueMethodName(
                         "mcchajian$direct$" + Integer.toHexString(key.hashCode()), usedNames);
                 rewriteMethod(mixin.name, target.name, handler, handlerName, shadowFields,
-                        shadowMethods, helperNames, info, mixinFqn);
+                        shadowMethods, helperNames, ownFields, aliases, mappedOwnFields,
+                        usedFieldNames, target, info, mixinFqn);
                 target.methods.add(handler);
                 out.put(key, new Copy(target.name, handlerName,
                         rewriteSpongeDescriptor(wantedEntry.getValue())));
@@ -635,11 +656,39 @@ final class DirectInjectSupport {
         }
     }
 
+    /** 混入类声明的非 {@code @Shadow} 实例字段（可随 direct handler 复制合并进目标类）。 */
+    private static Map<String, FieldNode> ownInstanceFields(final ClassNode mixin,
+                                                             final Set<String> shadowFields) {
+        final Map<String, FieldNode> out = new LinkedHashMap<String, FieldNode>();
+        for (FieldNode field : mixin.fields) {
+            if ((field.access & Opcodes.ACC_STATIC) != 0 || shadowFields.contains(field.name)) {
+                continue;
+            }
+            out.put(field.name, field);
+        }
+        return out;
+    }
+
+    private static boolean hasField(final ClassNode target, final String name,
+                                    final String desc) {
+        for (FieldNode field : target.fields) {
+            if (field.name.equals(name) && field.desc.equals(desc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void rewriteMethod(final String mixinInternal, final String targetInternal,
                                       final MethodNode method, final String newName,
                                       final Set<String> shadowFields,
                                       final Set<String> shadowMethods,
                                       final Map<String, String> helperNames,
+                                      final Map<String, FieldNode> ownFields,
+                                      final Map<String, String> ownFieldAliases,
+                                      final Map<String, String> mappedOwnFields,
+                                      final Set<String> usedFieldNames,
+                                      final ClassNode target,
                                       final MixinInfo info, final String mixinFqn) {
         final boolean wasStatic = (method.access & Opcodes.ACC_STATIC) != 0;
         method.name = newName;
@@ -673,11 +722,38 @@ final class DirectInjectSupport {
             if (insn instanceof FieldInsnNode) {
                 final FieldInsnNode field = (FieldInsnNode) insn;
                 if (field.owner.equals(mixinInternal)) {
-                    if (!shadowFields.contains(field.name)) {
-                        throw new MixinException("direct-dispatch reference to own field "
-                                + field.name + " in " + mixinFqn);
+                    if (shadowFields.contains(field.name)) {
+                        field.owner = targetInternal;
+                    } else {
+                        final FieldNode own = ownFields.get(field.name);
+                        if (own == null || !own.desc.equals(field.desc)) {
+                            throw new MixinException("direct-dispatch reference to own "
+                                    + "static/unknown field " + field.name + " in " + mixinFqn);
+                        }
+                        String mapped = mappedOwnFields.get(field.name);
+                        if (mapped == null) {
+                            final String alias = ownFieldAliases.get(field.name);
+                            if (alias != null && hasField(target, alias, field.desc)) {
+                                mapped = alias;
+                            } else {
+                                final String base = "mcchajian$direct$f$"
+                                        + Integer.toHexString((field.name + ":" + field.desc)
+                                        .hashCode());
+                                mapped = base;
+                                int n = 2;
+                                while (usedFieldNames.contains(mapped)) {
+                                    mapped = base + "$" + (n++);
+                                }
+                                usedFieldNames.add(mapped);
+                                target.fields.add(new FieldNode(Opcodes.ACC_PRIVATE
+                                        | Opcodes.ACC_SYNTHETIC, mapped, field.desc, null,
+                                        null));
+                            }
+                            mappedOwnFields.put(field.name, mapped);
+                        }
+                        field.owner = targetInternal;
+                        field.name = mapped;
                     }
-                    field.owner = targetInternal;
                 }
             } else if (insn instanceof MethodInsnNode) {
                 final MethodInsnNode call = (MethodInsnNode) insn;
