@@ -167,18 +167,19 @@ public final class MixinTransformer {
                 recordTolerantSkip(application, classNode, "shadow skipped", e);
                 continue;
             }
-            // 第 77 轮：把该混入的 direct-only 实例 @Inject handler（及 helper）复制进目标类。
-            // 目标为接口/字节码缺失/分析失败时 map 为空，对应 direct-only 注入点在 apply* 中
-            // 明确跳过（不会退回不安全 holder）。
-            final java.util.Map<String, DirectInjectSupport.Copy> directInjects =
-                    application.info().directOnlyInjectHandlers().isEmpty()
+            // 第 77/78 轮：把该混入的 direct-only 实例 handler（及 helper，覆盖全部已支持
+            // 注入器）复制进目标类。目标为接口/字节码缺失/分析失败时 map 为空，对应
+            // direct-only 注入点在 apply* 中明确跳过（不会退回不安全 holder）。
+            final java.util.Map<String, DirectInjectSupport.Copy> directHandlers =
+                    application.info().directOnlyHandlers().isEmpty()
                             ? java.util.Collections.<String, DirectInjectSupport.Copy>emptyMap()
                             : DirectInjectSupport.prepare(application.inlineSource,
                                     application.info(), classNode, application.mixinFqn(),
-                                    application.info().directOnlyInjectHandlers());
+                                    application.info().directOnlyHandlers());
             for (ModifyVariableSpec spec : application.info().modifyVariables()) {
                 try {
-                    applyModifyVariable(application, spec, classNode, headHooks, typeResolver);
+                    applyModifyVariable(application, spec, classNode, headHooks, typeResolver,
+                            directHandlers);
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
                         throw e;
@@ -189,15 +190,15 @@ public final class MixinTransformer {
             for (InjectSpec spec : application.info().injects()) {
                 try {
                     if ("HEAD".equals(spec.at())) {
-                        applyHead(application, spec, classNode, headHooks, directInjects);
+                        applyHead(application, spec, classNode, headHooks, directHandlers);
                     } else if ("INVOKE".equals(spec.at())) {
-                        applyInvoke(application, spec, classNode, directInjects);
+                        applyInvoke(application, spec, classNode, directHandlers);
                     } else if ("TAIL".equals(spec.at())) {
                         applyTail(application, spec, classNode, returnHooks, returnLabels,
-                                directInjects);
+                                directHandlers);
                     } else {
                         applyReturn(application, spec, classNode, returnHooks, returnLabels,
-                                directInjects);
+                                directHandlers);
                     }
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
@@ -208,7 +209,7 @@ public final class MixinTransformer {
             }
             for (ModifyArgSpec spec : application.info().modifyArgs()) {
                 try {
-                    applyModifyArg(application, spec, classNode);
+                    applyModifyArg(application, spec, classNode, directHandlers);
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
                         throw e;
@@ -218,7 +219,7 @@ public final class MixinTransformer {
             }
             for (RedirectSpec spec : application.info().redirects()) {
                 try {
-                    applyRedirect(application, spec, classNode);
+                    applyRedirect(application, spec, classNode, directHandlers);
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
                         throw e;
@@ -228,7 +229,7 @@ public final class MixinTransformer {
             }
             for (ModifyConstantSpec spec : application.info().modifyConstants()) {
                 try {
-                    applyModifyConstant(application, spec, classNode);
+                    applyModifyConstant(application, spec, classNode, directHandlers);
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
                         throw e;
@@ -238,7 +239,8 @@ public final class MixinTransformer {
             }
             for (ModifyReturnValueSpec spec : application.info().modifyReturnValues()) {
                 try {
-                    applyModifyReturnValue(application, spec, classNode, returnHooks, returnLabels);
+                    applyModifyReturnValue(application, spec, classNode, returnHooks, returnLabels,
+                            directHandlers);
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
                         throw e;
@@ -974,7 +976,7 @@ public final class MixinTransformer {
                                   Map<String, DirectInjectSupport.Copy> directInjects) {
         final String directKey = spec.handlerName() + spec.handlerDesc();
         final DirectInjectSupport.Copy direct = directInjects.get(directKey);
-        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+        if (application.info().directOnlyHandlers().contains(directKey) && direct == null) {
             throw new MixinException("@Inject direct dispatch unavailable for " + directKey
                     + " in " + classNode.name
                     + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
@@ -1031,7 +1033,11 @@ public final class MixinTransformer {
                                                final ModifyReturnValueSpec spec,
                                                ClassNode classNode,
                                                Map<ReturnSite, InsnList> returnHooks,
-                                               Map<ReturnSite, LabelNode> returnLabels) {
+                                               Map<ReturnSite, LabelNode> returnLabels,
+                                               Map<String, DirectInjectSupport.Copy> directMap) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directMap.get(directKey);
+        requireDirectAvailable(application, directKey, direct, "@ModifyReturnValue");
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailedModifyReturnValue(application, spec, 0, classNode);
@@ -1049,6 +1055,7 @@ public final class MixinTransformer {
                         location(application, method),
                         "constructor injection is not implemented in v1 (uninitialized-this bytecode)");
             }
+            checkDirectTarget(direct, method, directKey, "@ModifyReturnValue");
             final Type methodRet = Type.getReturnType(method.desc);
             if (methodRet.getSort() == Type.VOID) {
                 throw new UnsupportedMixinFeatureException("@ModifyReturnValue on void method",
@@ -1131,7 +1138,7 @@ public final class MixinTransformer {
                     hooks = new InsnList();
                     stagedHooks.put(site, hooks);
                 }
-                hooks.add(buildModifyReturnValueHook(spec, method, handlerArgs, methodRet));
+                hooks.add(buildModifyReturnValueHook(spec, method, handlerArgs, methodRet, direct));
                 applied++;
             }
         }
@@ -1163,11 +1170,29 @@ public final class MixinTransformer {
     private static InsnList buildModifyReturnValueHook(final ModifyReturnValueSpec spec,
                                                        final MethodNode method,
                                                        final Type[] handlerArgs,
-                                                       final Type methodRet) {
+                                                       final Type methodRet,
+                                                       final DirectInjectSupport.Copy direct) {
         final InsnList code = new InsnList();
         final int retSlot = method.maxLocals;
         method.maxLocals += methodRet.getSize();
         code.add(new VarInsnNode(storeOpcode(methodRet), retSlot));
+        if (direct != null) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            emitDirectLoadParam(code, handlerArgs[0], methodRet, retSlot);
+            final Type[] targetArgs = Type.getArgumentTypes(method.desc);
+            int argSlot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+            for (int i = 1; i < handlerArgs.length; i++) {
+                final Type targetType = targetArgs[i - 1];
+                emitDirectLoadParam(code, handlerArgs[i], targetType, argSlot);
+                argSlot += targetType.getSize();
+            }
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                    direct.desc, false));
+            emitDirectReturn(code, Type.getReturnType(spec.handlerDesc()), methodRet);
+            code.add(new VarInsnNode(storeOpcode(methodRet), retSlot));
+            code.add(new VarInsnNode(loadOpcode(methodRet), retSlot));
+            return code;
+        }
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
         code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
         code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
@@ -1230,7 +1255,11 @@ public final class MixinTransformer {
      */
     private static void applyModifyConstant(MixinApplication application,
                                             final ModifyConstantSpec spec,
-                                            ClassNode classNode) {
+                                            ClassNode classNode,
+                                            Map<String, DirectInjectSupport.Copy> directMap) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directMap.get(directKey);
+        requireDirectAvailable(application, directKey, direct, "@ModifyConstant");
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailedModifyConstant(application, spec, 0, classNode);
@@ -1244,6 +1273,7 @@ public final class MixinTransformer {
                 throw new MixinException("@ModifyConstant at " + location(application, method)
                         + ": target method is abstract/native, nothing to replace");
             }
+            checkDirectTarget(direct, method, directKey, "@ModifyConstant");
             List<AbstractInsnNode> points = findConstantPoints(method, spec.constantKind(),
                     spec.constantValue());
             if (spec.ordinal() >= 0) {
@@ -1257,7 +1287,7 @@ public final class MixinTransformer {
             }
             Map<AbstractInsnNode, InsnList> hooks = new LinkedHashMap<AbstractInsnNode, InsnList>();
             for (AbstractInsnNode point : points) {
-                hooks.put(point, buildModifyConstantHook(application, spec, method));
+                hooks.put(point, buildModifyConstantHook(application, spec, method, direct));
             }
             stagedMethods.add(method);
             staged.add(hooks);
@@ -1385,7 +1415,8 @@ public final class MixinTransformer {
 
     private static InsnList buildModifyConstantHook(final MixinApplication application,
                                                     final ModifyConstantSpec spec,
-                                                    final MethodNode method) {
+                                                    final MethodNode method,
+                                                    final DirectInjectSupport.Copy direct) {
         final String where = "@ModifyConstant " + spec + " in " + method.name + method.desc;
         final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
         final Type[] targetArgs = Type.getArgumentTypes(method.desc);
@@ -1415,6 +1446,44 @@ public final class MixinTransformer {
         }
         final Type valueType = constantType(spec.constantKind());
         final InsnList code = new InsnList();
+        if (direct != null) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            final Type c0 = handlerArgs[0];
+            if (isPrimitive(c0)) {
+                if (!c0.getDescriptor().equals(valueType.getDescriptor())) {
+                    throw new UnsupportedMixinFeatureException("@ModifyConstant handler signature",
+                            where, "handler first parameter " + c0.getDescriptor()
+                                    + " does not match constant type " + valueType.getDescriptor());
+                }
+                pushConstant(code, spec.constantKind(), spec.constantValue());
+            } else {
+                pushConstant(code, spec.constantKind(), spec.constantValue());
+                if (isPrimitive(valueType)) {
+                    box(code, valueType);
+                }
+                if (!"Ljava/lang/Object;".equals(c0.getDescriptor())
+                        && !c0.getDescriptor().equals(valueType.getDescriptor())) {
+                    throw new UnsupportedMixinFeatureException("@ModifyConstant handler signature",
+                            where, "handler first parameter " + c0.getDescriptor()
+                                    + " does not match constant type " + valueType.getDescriptor());
+                }
+            }
+            int slot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+            for (int i = 0; i < captured; i++) {
+                emitDirectLoadParam(code, handlerArgs[1 + i], targetArgs[i], slot);
+                slot += targetArgs[i].getSize();
+            }
+            if (callback) {
+                final int cbSlot = method.maxLocals;
+                method.maxLocals += 1;
+                emitCallbackInfo(code, method, cbSlot);
+                code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
+            }
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                    direct.desc, false));
+            emitDirectReturn(code, Type.getReturnType(spec.handlerDesc()), valueType);
+            return code;
+        }
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
         code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
         code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
@@ -1498,7 +1567,11 @@ public final class MixinTransformer {
      * 抽象或 native 目标按边界明确跳过（tolerant {@code modifyArg skipped}）。</p>
      */
     private static void applyModifyArg(MixinApplication application, final ModifyArgSpec spec,
-                                       ClassNode classNode) {
+                                       ClassNode classNode,
+                                       Map<String, DirectInjectSupport.Copy> directMap) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directMap.get(directKey);
+        requireDirectAvailable(application, directKey, direct, "@ModifyArg");
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailedModifyArg(application, spec, 0, classNode);
@@ -1513,6 +1586,7 @@ public final class MixinTransformer {
         Map<AbstractInsnNode, InsnList> staged = new LinkedHashMap<AbstractInsnNode, InsnList>();
         for (MethodNode method : matches) {
             checkInjectableModifyArg(application, spec, method);
+            checkDirectTarget(direct, method, directKey, "@ModifyArg");
             List<AbstractInsnNode> points = findInvokePoints(method, ref);
             if (points.isEmpty()) {
                 continue;
@@ -1529,7 +1603,7 @@ public final class MixinTransformer {
                     hooks = new InsnList();
                     staged.put(point, hooks);
                 }
-                hooks.add(buildModifyArgHook(method, spec, (MethodInsnNode) point));
+                hooks.add(buildModifyArgHook(method, spec, (MethodInsnNode) point, direct));
                 applied++;
             }
         }
@@ -1548,7 +1622,8 @@ public final class MixinTransformer {
     }
 
     private static InsnList buildModifyArgHook(final MethodNode method, final ModifyArgSpec spec,
-                                               final MethodInsnNode call) {
+                                               final MethodInsnNode call,
+                                               final DirectInjectSupport.Copy direct) {
         if ("<init>".equals(call.name)) {
             throw new UnsupportedMixinFeatureException("@ModifyArg at <init> call",
                     "@ModifyArg " + spec + " in " + method.name + method.desc,
@@ -1626,6 +1701,33 @@ public final class MixinTransformer {
             cbSlot = method.maxLocals;
             method.maxLocals += 1;
             emitCallbackInfo(code, method, cbSlot);
+        }
+        if (direct != null) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            for (int j = 0; j < handlerArgs.length; j++) {
+                if (j == cbIndex) {
+                    code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
+                } else if (j == valueIndex) {
+                    emitDirectLoadParam(code, handlerArgs[j], argType,
+                            argLocals[spec.index()]);
+                } else {
+                    throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
+                            "@ModifyArg " + spec + " in " + method.name + method.desc,
+                            "unsupported extra handler parameter in direct dispatch: "
+                                    + spec.handlerDesc());
+                }
+            }
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                    direct.desc, false));
+            emitDirectReturn(code, handlerRet, argType);
+            code.add(new VarInsnNode(storeOpcode(argType), argLocals[spec.index()]));
+            if (!staticCall) {
+                code.add(new VarInsnNode(Opcodes.ALOAD, recvLocal));
+            }
+            for (int i = 0; i < n; i++) {
+                code.add(new VarInsnNode(loadOpcode(callArgs[i]), argLocals[i]));
+            }
+            return code;
         }
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
         code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
@@ -1714,7 +1816,11 @@ public final class MixinTransformer {
      * {@code <init>} 目标方法/调用点、抽象/native 目标按 tolerant skip 明确跳过。</p>
      */
     private static void applyRedirect(MixinApplication application, final RedirectSpec spec,
-                                      ClassNode classNode) {
+                                      ClassNode classNode,
+                                      Map<String, DirectInjectSupport.Copy> directMap) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directMap.get(directKey);
+        requireDirectAvailable(application, directKey, direct, "@Redirect");
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailedRedirect(application, spec, 0, classNode);
@@ -1729,6 +1835,7 @@ public final class MixinTransformer {
         Map<AbstractInsnNode, InsnList> staged = new LinkedHashMap<AbstractInsnNode, InsnList>();
         for (MethodNode method : matches) {
             checkInjectableRedirect(application, spec, method);
+            checkDirectTarget(direct, method, directKey, "@Redirect");
             List<AbstractInsnNode> points = findInvokePoints(method, ref);
             if (points.isEmpty()) {
                 continue;
@@ -1748,7 +1855,7 @@ public final class MixinTransformer {
                             + " is already redirected by another @Redirect in "
                             + application.mixinFqn());
                 }
-                staged.put(point, buildRedirectHook(method, spec, (MethodInsnNode) point));
+                staged.put(point, buildRedirectHook(method, spec, (MethodInsnNode) point, direct));
                 applied++;
             }
         }
@@ -1768,7 +1875,8 @@ public final class MixinTransformer {
     }
 
     private static InsnList buildRedirectHook(final MethodNode method, final RedirectSpec spec,
-                                              final MethodInsnNode call) {
+                                              final MethodInsnNode call,
+                                              final DirectInjectSupport.Copy direct) {
         final Type[] callArgs = Type.getArgumentTypes(call.desc);
         final Type callRet = Type.getReturnType(call.desc);
         final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
@@ -1837,6 +1945,22 @@ public final class MixinTransformer {
         }
         if (!staticCall) {
             code.add(new VarInsnNode(Opcodes.ASTORE, recvLocal));
+        }
+        if (direct != null) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            for (int j = 0; j < handlerArgs.length; j++) {
+                if (!staticCall && j == 0) {
+                    emitDirectLoadParam(code, handlerArgs[j], Type.getObjectType(call.owner),
+                            recvLocal);
+                } else {
+                    final int i = j - offset;
+                    emitDirectLoadParam(code, handlerArgs[j], callArgs[i], argLocals[i]);
+                }
+            }
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                    direct.desc, false));
+            emitDirectReturn(code, handlerRet, callRet);
+            return code;
         }
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
         code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
@@ -1922,7 +2046,7 @@ public final class MixinTransformer {
                                     Map<String, DirectInjectSupport.Copy> directInjects) {
         final String directKey = spec.handlerName() + spec.handlerDesc();
         final DirectInjectSupport.Copy direct = directInjects.get(directKey);
-        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+        if (application.info().directOnlyHandlers().contains(directKey) && direct == null) {
             throw new MixinException("@Inject direct dispatch unavailable for " + directKey
                     + " in " + classNode.name
                     + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
@@ -2085,7 +2209,7 @@ public final class MixinTransformer {
                                   Map<String, DirectInjectSupport.Copy> directInjects) {
         final String directKey = spec.handlerName() + spec.handlerDesc();
         final DirectInjectSupport.Copy direct = directInjects.get(directKey);
-        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+        if (application.info().directOnlyHandlers().contains(directKey) && direct == null) {
             throw new MixinException("@Inject direct dispatch unavailable for " + directKey
                     + " in " + classNode.name
                     + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
@@ -2157,7 +2281,7 @@ public final class MixinTransformer {
                                     Map<String, DirectInjectSupport.Copy> directInjects) {
         final String directKey = spec.handlerName() + spec.handlerDesc();
         final DirectInjectSupport.Copy direct = directInjects.get(directKey);
-        if (application.info().directOnlyInjectHandlers().contains(directKey) && direct == null) {
+        if (application.info().directOnlyHandlers().contains(directKey) && direct == null) {
             throw new MixinException("@Inject direct dispatch unavailable for " + directKey
                     + " in " + classNode.name
                     + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
@@ -2229,7 +2353,11 @@ public final class MixinTransformer {
 
     private static void applyModifyVariable(MixinApplication application, ModifyVariableSpec spec,
                                             ClassNode classNode, Map<MethodNode, InsnList> headHooks,
-                                            ClassLoader typeResolver) {
+                                            ClassLoader typeResolver,
+                                            Map<String, DirectInjectSupport.Copy> directMap) {
+        final String directKey = spec.handlerName() + spec.handlerDesc();
+        final DirectInjectSupport.Copy direct = directMap.get(directKey);
+        requireDirectAvailable(application, directKey, direct, "@ModifyVariable");
         List<MethodNode> matches = findMethods(classNode, spec.methodName(), spec.methodDesc());
         if (matches.isEmpty()) {
             requireFailedModifyVariable(application, spec, 0, classNode);
@@ -2243,10 +2371,11 @@ public final class MixinTransformer {
                 throw new MixinException("@ModifyVariable at " + location(application, method)
                         + ": target method is abstract/native, nothing to inject into");
             }
+            checkDirectTarget(direct, method, directKey, "@ModifyVariable");
             VarTarget target = resolveModifyVariableTarget(application, spec, method, typeResolver);
             validateHandlerType(application, spec, target.type, typeResolver);
             InsnList hooks = new InsnList();
-            hooks.add(buildModifyVariableHook(spec, target.type, target.slot));
+            hooks.add(buildModifyVariableHook(spec, target.type, target.slot, direct));
             stagedMethods.add(method);
             stagedHooks.add(hooks);
             applied++;
@@ -2413,8 +2542,25 @@ public final class MixinTransformer {
     }
 
     private static InsnList buildModifyVariableHook(ModifyVariableSpec spec, Type localType,
-                                                    int slot) {
+                                                    int slot,
+                                                    DirectInjectSupport.Copy direct) {
         InsnList code = new InsnList();
+        if (direct != null) {
+            final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
+            if (handlerArgs.length != 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
+                        "@ModifyVariable " + spec,
+                        "direct dispatch currently supports single-parameter handlers; got "
+                                + spec.handlerDesc());
+            }
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            emitDirectLoadParam(code, handlerArgs[0], localType, slot);
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                    direct.desc, false));
+            emitDirectReturn(code, Type.getReturnType(spec.handlerDesc()), localType);
+            code.add(new VarInsnNode(storeOpcode(localType), slot));
+            return code;
+        }
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
         code.add(new VarInsnNode(loadOpcode(localType), slot));
         if (isPrimitive(localType)) {
@@ -2525,6 +2671,92 @@ public final class MixinTransformer {
     }
 
     /** 发出注入点对 handler 的派发：简单形态走 invoke(id, ci)，带目标实参走 invokeArgs(id, Object[])。 */
+    /** 第 78 轮：direct-only handler 必须拿到目标类内复制方法，否则明确跳过该注入点。 */
+    private static void requireDirectAvailable(final MixinApplication application,
+                                               final String directKey,
+                                               final DirectInjectSupport.Copy direct,
+                                               final String feature) {
+        if (application.info().directOnlyHandlers().contains(directKey) && direct == null) {
+            throw new MixinException(feature + " direct dispatch unavailable for " + directKey
+                    + " in " + application.targetInternalName()
+                    + " (interface/static/copy-ineligible handler; not falling back to unsafe holder)");
+        }
+    }
+
+    /** target-merged 直接调用要求目标方法是可执行的非静态实例方法（非构造器）。 */
+    private static void checkDirectTarget(final DirectInjectSupport.Copy direct,
+                                          final MethodNode method, final String directKey,
+                                          final String feature) {
+        if (direct != null && ((method.access & Opcodes.ACC_STATIC) != 0
+                || method.name.startsWith("<"))) {
+            throw new MixinException(feature + " direct dispatch unavailable for " + directKey
+                    + ": target method " + method.name + method.desc
+                    + " is static or a constructor");
+        }
+    }
+
+    /**
+     * 第 78 轮：按直接调用 handler 形参加载一个源值（原始类型不装箱；handler 形参为
+     * {@code Object} 而源为原始类型时装箱）。
+     */
+    private static void emitDirectLoadParam(final InsnList code, final Type handlerType,
+                                            final Type sourceType, final int slot) {
+        final boolean hpPrim = isPrimitive(handlerType);
+        final boolean srcPrim = isPrimitive(sourceType);
+        if (hpPrim) {
+            if (!srcPrim || !handlerType.getDescriptor().equals(sourceType.getDescriptor())) {
+                throw new MixinException("direct handler parameter " + handlerType.getDescriptor()
+                        + " cannot load source " + sourceType.getDescriptor());
+            }
+            code.add(new VarInsnNode(loadOpcode(sourceType), slot));
+            return;
+        }
+        if (srcPrim) {
+            if (!"Ljava/lang/Object;".equals(handlerType.getDescriptor())) {
+                throw new MixinException("direct handler parameter " + handlerType.getDescriptor()
+                        + " cannot load primitive source " + sourceType.getDescriptor());
+            }
+            code.add(new VarInsnNode(loadOpcode(sourceType), slot));
+            box(code, sourceType);
+            return;
+        }
+        code.add(new VarInsnNode(Opcodes.ALOAD, slot));
+    }
+
+    /** 第 78 轮：把直接调用 handler 的原始返回值转换成目标所需类型/栈形态。 */
+    private static void emitDirectReturn(final InsnList code, final Type handlerRet,
+                                         final Type dst) {
+        if (dst.getSort() == Type.VOID) {
+            if (handlerRet.getSort() != Type.VOID) {
+                code.add(new InsnNode(handlerRet.getSize() == 2
+                        ? Opcodes.POP2 : Opcodes.POP));
+            }
+            return;
+        }
+        if (handlerRet.getSort() == Type.VOID) {
+            throw new MixinException("direct handler returns void but target expects " + dst);
+        }
+        if (isPrimitive(dst)) {
+            if (isPrimitive(handlerRet)) {
+                if (!handlerRet.getDescriptor().equals(dst.getDescriptor())) {
+                    throw new MixinException("direct handler returns " + handlerRet
+                            + " but target expects " + dst);
+                }
+                return;
+            }
+            unbox(code, dst);
+            return;
+        }
+        if (isPrimitive(handlerRet)) {
+            box(code, handlerRet);
+        }
+        if (!handlerRet.getDescriptor().equals(dst.getDescriptor())) {
+            if (!"Ljava/lang/Object;".equals(dst.getDescriptor())) {
+                code.add(new TypeInsnNode(Opcodes.CHECKCAST, dst.getInternalName()));
+            }
+        }
+    }
+
     private static void emitDispatch(final InsnList code, final MethodNode method,
                                      final InjectSpec spec, final InjectShape shape,
                                      final int callbackSlot,

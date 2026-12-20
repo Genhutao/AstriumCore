@@ -111,7 +111,9 @@ public final class MixinSelfTest {
                 + "\"Lnet/minecraft/world/level/Level;namedHelper()V\":"
                 + "\"Lnet/minecraft/world/level/Level;remappedHelper()V\"}}}";
         Path refmapJar = makeModJar("refmapmod.jar", List.of("MixinRefmap"), refmapJson);
-        Path abstractThisJar = makeModJar("abstractthis.jar", List.of("MixinLevelAbstractThis"));
+        Path abstractThisJar = makeModJar("abstractthis.jar",
+                List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
+                        "MixinLevelDirectConcrete"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -751,6 +753,40 @@ public final class MixinSelfTest {
                 check("direct target method result unchanged (88)", "88".equals(holder[0]));
                 check("direct-only mixin registered no dispatch handler",
                         MixinDispatch.registeredCount() == 0);
+                check("direct @ModifyArg hook result (15+1=16)",
+                        Integer.valueOf(16).equals(levelClass.getMethod("directArgProbe", int.class)
+                                .invoke(level, Integer.valueOf(5))));
+                check("direct @ModifyArg handler ran on target (this cast)",
+                        "true".equals(System.getProperty("mcchajian.selftest.direct.arg_this")));
+                check("direct @ModifyVariable hook result ((5+20)+5=30)",
+                        Integer.valueOf(30).equals(levelClass.getMethod("directVarProbe", int.class)
+                                .invoke(level, Integer.valueOf(5))));
+                check("direct @ModifyVariable handler ran on target (this cast)",
+                        "true".equals(System.getProperty("mcchajian.selftest.direct.var_this")));
+                check("direct @ModifyConstant hook result (5+(7+100)=112)",
+                        Integer.valueOf(112).equals(levelClass.getMethod("directConstProbe", int.class)
+                                .invoke(level, Integer.valueOf(5))));
+                check("direct @ModifyConstant handler ran on target (this cast)",
+                        "true".equals(System.getProperty("mcchajian.selftest.direct.const_this")));
+                check("direct @ModifyReturnValue hook result (3+7=10)",
+                        Integer.valueOf(10).equals(levelClass.getMethod("directReturnProbe")
+                                .invoke(level)));
+                check("direct @ModifyReturnValue handler ran on target (this cast)",
+                        "true".equals(System.getProperty("mcchajian.selftest.direct.return_this")));
+                check("direct @Redirect hook result (redirected)",
+                        "redirected".equals(levelClass.getMethod("directRedirectProbe").invoke(level)));
+                check("direct @Redirect handler ran on target (this cast)",
+                        "true".equals(System.getProperty("mcchajian.selftest.direct.redirect_this")));
+                check("concrete no-arg mixin direct @Inject result unchanged (5)",
+                        Integer.valueOf(5).equals(levelClass.getMethod("directConcreteProbe")
+                                .invoke(level)));
+                check("concrete no-arg mixin handler ran on target (this cast)",
+                        "true".equals(System.getProperty(
+                                "mcchajian.selftest.direct.concrete_this")));
+                for (String prop : new String[] {"arg_this", "var_this", "const_this",
+                        "return_this", "redirect_this", "concrete_this"}) {
+                    System.clearProperty("mcchajian.selftest.direct." + prop);
+                }
             }
         } finally {
             MixinDispatch.clear();
@@ -820,6 +856,9 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinNoCtor.java", MIXIN_NO_CTOR_SOURCE);
         writeSource(root, "test/mixin/MixinNoCtorThis.java", MIXIN_NO_CTOR_THIS_SOURCE);
         writeSource(root, "test/mixin/MixinLevelAbstractBad.java", MIXIN_LEVEL_ABSTRACT_BAD_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelDirectAll.java", MIXIN_LEVEL_DIRECT_ALL_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelDirectConcrete.java",
+                MIXIN_LEVEL_DIRECT_CONCRETE_SOURCE);
     }
 
     private static void writeSource(Path root, String relative, String content) throws IOException {
@@ -1217,6 +1256,34 @@ public final class MixinSelfTest {
                     return 88;
                 }
 
+                public int directArgProbe(int x) {
+                    return directArgHelper(x);
+                }
+
+                private int directArgHelper(int x) {
+                    return x + 1;
+                }
+
+                public int directVarProbe(int x) {
+                    return x + 5;
+                }
+
+                public int directConstProbe(int x) {
+                    return x + 7;
+                }
+
+                public int directReturnProbe() {
+                    return 3;
+                }
+
+                public String directRedirectProbe() {
+                    return String.valueOf(42);
+                }
+
+                public int directConcreteProbe() {
+                    return 5;
+                }
+
                 public int remappedProbe() {
                     System.out.println("[shadow] Level.remappedProbe body before helper");
                     remappedHelper();
@@ -1528,6 +1595,90 @@ public final class MixinSelfTest {
                     System.out.println("[mixin] BAD never runs score=" + this.score);
                     Runnable r = () -> System.out.println("[mixin] BAD lambda");
                     r.run();
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_DIRECT_ALL_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Constant;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.ModifyArg;
+            import com.mcchajian.rt.mixin.annotation.ModifyConstant;
+            import com.mcchajian.rt.mixin.annotation.ModifyReturnValue;
+            import com.mcchajian.rt.mixin.annotation.ModifyVariable;
+            import com.mcchajian.rt.mixin.annotation.Redirect;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelDirectAll {
+
+                @ModifyArg(method = "directArgProbe",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;directArgHelper(I)I"),
+                        index = 0)
+                private int onArg(int value) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.arg_this",
+                            String.valueOf(self != null));
+                    return value + 10;
+                }
+
+                @ModifyVariable(method = "directVarProbe", at = @At("HEAD"), argsOnly = true)
+                private int onVar(int value) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.var_this",
+                            String.valueOf(self != null));
+                    return value + 20;
+                }
+
+                @ModifyConstant(method = "directConstProbe", constant = @Constant(intValue = 7))
+                private int onConst(int value) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.const_this",
+                            String.valueOf(self != null));
+                    return value + 100;
+                }
+
+                @ModifyReturnValue(method = "directReturnProbe", at = @At("RETURN"))
+                private int onReturn(int value) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.return_this",
+                            String.valueOf(self != null));
+                    return value + 7;
+                }
+
+                @Redirect(method = "directRedirectProbe",
+                        at = @At(value = "INVOKE",
+                                target = "Ljava/lang/String;valueOf(I)Ljava/lang/String;"))
+                private String onRedirect(int value) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.redirect_this",
+                            String.valueOf(self != null));
+                    return "redirected";
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_DIRECT_CONCRETE_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinLevelDirectConcrete {
+
+                @Inject(method = "directConcreteProbe", desc = "()I", at = @At("HEAD"))
+                private void onConcreteHead(CallbackInfo ci) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.concrete_this",
+                            String.valueOf(self != null));
                 }
             }
             """;

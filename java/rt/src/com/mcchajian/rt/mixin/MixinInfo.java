@@ -35,13 +35,13 @@ public final class MixinInfo {
      * 第 77 轮：可安全直接复制进目标类的实例 {@code @Inject} handler key 集合
      * （{@code handlerName + handlerDesc}），由 {@link DirectInjectSupport} 在注册期分析。
      */
-    private Set<String> directEligibleInjectHandlers = Collections.emptySet();
+    private Set<String> directEligibleHandlers = Collections.emptySet();
     /**
      * 第 77 轮：必须走 target-merged 直接派发的 {@code @Inject} handler（其 handler 使用了
      * {@code this}/目标状态，独立 holder 不安全或不存在）。这些 handler 注册期不分配
      * dispatch id；{@link MixinTransformer} 把它们复制进目标类后由 hook 直接调用。
      */
-    private final Set<String> directOnlyInjectHandlers = new LinkedHashSet<String>();
+    private final Set<String> directOnlyHandlers = new LinkedHashSet<String>();
     private final List<AccessorSpec> accessors;
     /** {@code @Overwrite} methods: the mixin body replaces the target body. */
     private final List<OverwriteSpec> overwrites;
@@ -297,22 +297,22 @@ public final class MixinInfo {
     }
 
     /** 第 77 轮：可直接复制进目标类的实例 @Inject handler key 集合。 */
-    public Set<String> directEligibleInjectHandlers() {
-        return directEligibleInjectHandlers;
+    public Set<String> directEligibleHandlers() {
+        return directEligibleHandlers;
     }
 
-    public void setDirectEligibleInjectHandlers(final Set<String> keys) {
-        this.directEligibleInjectHandlers = keys == null
+    public void setDirectEligibleHandlers(final Set<String> keys) {
+        this.directEligibleHandlers = keys == null
                 ? Collections.<String>emptySet() : keys;
     }
 
     /** 第 77 轮：必须走 target-merged 直接派发的 @Inject handler key 集合。 */
-    public Set<String> directOnlyInjectHandlers() {
-        return directOnlyInjectHandlers;
+    public Set<String> directOnlyHandlers() {
+        return directOnlyHandlers;
     }
 
-    public void markDirectOnlyInjectHandler(final String handlerKey) {
-        this.directOnlyInjectHandlers.add(handlerKey);
+    public void markDirectOnlyHandler(final String handlerKey) {
+        this.directOnlyHandlers.add(handlerKey);
     }
 
     @Override

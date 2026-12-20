@@ -32,7 +32,10 @@ import org.objectweb.asm.tree.VarInsnNode;
  * <p>此前 abstract/interface 与无无参构造混入只要存在读写 {@code this}/{@code @Shadow} 状态
  * 的实例 handler，就在注册期被整条跳过（125 个 `uses this` 相关混入），因为 v1 的独立 mixin
  * holder 不是目标实例。真实 Mixin 的做法是把 handler 合并进目标类，让 {@code this} 就是目标
- * 对象。本轮对满足下列条件的 {@code @Inject} 实例 handler 实现该语义：</p>
+ * 对象。本轮把该语义从 {@code @Inject} 推广到全部已支持注入器（{@code @Inject/@ModifyVariable/
+ * @ModifyArg/@Redirect/@ModifyConstant/@ModifyReturnValue}），并对 concrete no-arg-ctor 混入中
+ * 使用目标状态的可复制 handler 同样改走直接派发（避免 holder 上的 `this` 强转/字段访问在
+ * 运行期抛 ClassCastException）。对满足下列条件的实例 handler 实现该语义：</p>
  * <ul>
  *   <li>handler 与它递归调用的本类 helper 的字节码只访问 {@code @Shadow} 字段/方法（复制到目标
  *       后 owner 重定向到目标类，即访问目标状态）、外部类/目标类型（含 {@code (Target)this}
@@ -209,13 +212,38 @@ final class DirectInjectSupport {
         return out;
     }
 
+    /** 全部已支持注入器规格的 handler key -> handlerDesc（同名同描述符合并）。 */
+    static Map<String, String> handlerDescriptions(final MixinInfo info) {
+        final Map<String, String> out = new LinkedHashMap<String, String>();
+        for (MixinInfo.InjectSpec spec : info.injects()) {
+            out.putIfAbsent(spec.handlerName() + spec.handlerDesc(), spec.handlerDesc());
+        }
+        for (MixinInfo.ModifyVariableSpec spec : info.modifyVariables()) {
+            out.putIfAbsent(spec.handlerName() + spec.handlerDesc(), spec.handlerDesc());
+        }
+        for (MixinInfo.ModifyArgSpec spec : info.modifyArgs()) {
+            out.putIfAbsent(spec.handlerName() + spec.handlerDesc(), spec.handlerDesc());
+        }
+        for (MixinInfo.RedirectSpec spec : info.redirects()) {
+            out.putIfAbsent(spec.handlerName() + spec.handlerDesc(), spec.handlerDesc());
+        }
+        for (MixinInfo.ModifyConstantSpec spec : info.modifyConstants()) {
+            out.putIfAbsent(spec.handlerName() + spec.handlerDesc(), spec.handlerDesc());
+        }
+        for (MixinInfo.ModifyReturnValueSpec spec : info.modifyReturnValues()) {
+            out.putIfAbsent(spec.handlerName() + spec.handlerDesc(), spec.handlerDesc());
+        }
+        return out;
+    }
+
     /**
-     * 分析混入类字节码，返回可安全直接复制进目标类的实例 {@code @Inject} handler key
-     * （{@code handlerName + handlerDesc}）集合。不修改任何状态；纯字节码判定。
+     * 分析混入类字节码，返回可安全直接复制进目标类的实例 handler key（{@code handlerName +
+     * handlerDesc}）集合（覆盖全部已支持注入器种类）。不修改任何状态；纯字节码判定。
      */
-    static Set<String> eligibleInjectHandlers(final byte[] bytes, final MixinInfo info) {
+    static Set<String> eligibleDirectHandlers(final byte[] bytes, final MixinInfo info) {
         final Set<String> eligible = new LinkedHashSet<String>();
-        if (bytes == null || bytes.length == 0 || info.injects().isEmpty()) {
+        final Map<String, String> keys = handlerDescriptions(info);
+        if (bytes == null || bytes.length == 0 || keys.isEmpty()) {
             return eligible;
         }
         final ClassNode mixin;
@@ -226,8 +254,8 @@ final class DirectInjectSupport {
         }
         final Set<String> shadowFields = shadowFieldNames(info);
         final Set<String> shadowMethods = shadowMethodKeys(info);
-        final Map<String, MethodNode> ownMethods = new LinkedHashMap<String, MethodNode>();
         final Map<String, MethodNode> allMethods = new LinkedHashMap<String, MethodNode>();
+        final Map<String, MethodNode> ownMethods = new LinkedHashMap<String, MethodNode>();
         for (MethodNode m : mixin.methods) {
             final String key = m.name + m.desc;
             allMethods.put(key, m);
@@ -236,8 +264,7 @@ final class DirectInjectSupport {
                 ownMethods.put(key, m);
             }
         }
-        for (MixinInfo.InjectSpec spec : info.injects()) {
-            final String key = handlerKey(spec);
+        for (String key : keys.keySet()) {
             final MethodNode handler = allMethods.get(key);
             if (handler == null || (handler.access & Opcodes.ACC_STATIC) != 0) {
                 continue;
@@ -528,8 +555,9 @@ final class DirectInjectSupport {
         for (MethodNode existing : target.methods) {
             usedNames.add(existing.name);
         }
-        for (MixinInfo.InjectSpec spec : info.injects()) {
-            final String key = handlerKey(spec);
+        final Map<String, String> wanted = handlerDescriptions(info);
+        for (Map.Entry<String, String> wantedEntry : wanted.entrySet()) {
+            final String key = wantedEntry.getKey();
             if (!wantedKeys.contains(key) || out.containsKey(key)) {
                 continue;
             }
@@ -568,7 +596,7 @@ final class DirectInjectSupport {
                         shadowMethods, helperNames, info, mixinFqn);
                 target.methods.add(handler);
                 out.put(key, new Copy(target.name, handlerName,
-                        rewriteSpongeDescriptor(spec.handlerDesc())));
+                        rewriteSpongeDescriptor(wantedEntry.getValue())));
             } catch (RuntimeException e) {
                 // 单个 handler 复制失败不影响其它 handler；其 direct-only 注入点在
                 // MixinTransformer 中会因缺 Copy 而明确跳过。
