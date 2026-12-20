@@ -323,7 +323,7 @@ final class InterfaceMixinWeaver implements Opcodes {
         return result;
     }
 
-    private static byte[] readInterfaceBytes(String internalName, ClassLoader resolver) {
+    static byte[] readInterfaceBytes(String internalName, ClassLoader resolver) {
         if (resolver instanceof ShadowClassLoader) {
             final byte[] bytes = ((ShadowClassLoader) resolver).rawClassBytes(internalName);
             if (bytes != null) {

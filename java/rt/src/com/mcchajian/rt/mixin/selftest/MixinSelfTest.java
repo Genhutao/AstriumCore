@@ -114,7 +114,7 @@ public final class MixinSelfTest {
         Path abstractThisJar = makeModJar("abstractthis.jar",
                 List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
                         "MixinLevelDirectConcrete", "MixinLevelSugar", "MixinDirectCtor",
-                        "MixinLevelField", "MixinLevelOwnField"));
+                        "MixinLevelField", "MixinLevelOwnField", "MixinLevelLambda"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -701,7 +701,7 @@ public final class MixinSelfTest {
                 });
         expectThrow("no-arg-ctor mixin handler using this rejected (Unsafe holder not used)",
                 "uses this", () -> registerOnly(badJars.get("MixinNoCtorThis")));
-        expectThrow("direct-copy-ineligible abstract handler (lambda + shadow) rejected",
+        expectThrow("direct-copy-ineligible abstract handler (own static field + shadow) rejected",
                 "target state is not merged",
                 () -> registerOnly(badJars.get("MixinLevelAbstractBad")));
     }
@@ -861,8 +861,18 @@ public final class MixinSelfTest {
                 check("abstract own-field merged into target state (42)",
                         Integer.valueOf(42).equals(levelClass.getField("ownFieldSink")
                                 .get(ownLevel)));
+                check("abstract inherited target method call + StringConcat (own12)",
+                        "own12".equals(System.getProperty(
+                                "mcchajian.selftest.ownfield.tag")));
+                Object lambdaLevel = levelClass.getDeclaredConstructor().newInstance();
+                check("lambda target result unchanged (5)",
+                        Integer.valueOf(5).equals(levelClass.getMethod("lambdaProbe")
+                                .invoke(lambdaLevel)));
+                check("lambda metafactory copy ran on target state (7)",
+                        Integer.valueOf(7).equals(levelClass.getField("lambdaSink")
+                                .get(lambdaLevel)));
                 for (String prop : new String[] {"field.before", "field.after", "field.static",
-                        "invoke.after", "multi"}) {
+                        "invoke.after", "multi", "ownfield.tag"}) {
                     System.clearProperty("mcchajian.selftest." + prop);
                 }
             }
@@ -941,6 +951,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinDirectCtor.java", MIXIN_DIRECT_CTOR_SOURCE);
         writeSource(root, "test/mixin/MixinLevelField.java", MIXIN_LEVEL_FIELD_SOURCE);
         writeSource(root, "test/mixin/MixinLevelOwnField.java", MIXIN_LEVEL_OWN_FIELD_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelLambda.java", MIXIN_LEVEL_LAMBDA_SOURCE);
         writeSource(root, "com/llamalad7/mixinextras/sugar/Local.java", LOCAL_SUGAR_ANNOTATION_SOURCE);
     }
 
@@ -1197,6 +1208,7 @@ public final class MixinSelfTest {
                 public int ctorValue;
                 public int fieldProbe;
                 public int ownFieldSink;
+                public int lambdaSink;
                 public static int staticFieldProbe;
 
                 public Level() {
@@ -1422,6 +1434,14 @@ public final class MixinSelfTest {
 
                 public int ownFieldProbe() {
                     return 7;
+                }
+
+                public int inheritedHelper() {
+                    return 30;
+                }
+
+                public int lambdaProbe() {
+                    return 5;
                 }
 
                 public int remappedProbe() {
@@ -1727,14 +1747,15 @@ public final class MixinSelfTest {
             @Mixin(targets = "net.minecraft.world.level.Level")
             public abstract class MixinLevelAbstractBad {
 
+                private static final Object BAD_STATIC = new Object();
+
                 @Shadow
                 private int score;
 
                 @Inject(method = "absThisProbe", desc = "()I", at = @At("HEAD"))
                 private void badDirect(CallbackInfo ci) {
-                    System.out.println("[mixin] BAD never runs score=" + this.score);
-                    Runnable r = () -> System.out.println("[mixin] BAD lambda");
-                    r.run();
+                    System.out.println("[mixin] BAD never runs score=" + this.score
+                            + BAD_STATIC);
                 }
             }
             """;
@@ -1912,11 +1933,40 @@ public final class MixinSelfTest {
 
                 private int ownCounter;
 
+                protected abstract int inheritedHelper();
+
                 @Inject(method = "ownFieldProbe", desc = "()I", at = @At("RETURN"))
                 private void onOwnFieldReturn(CallbackInfo ci) {
-                    ownCounter = ownCounter + 41;
+                    ownCounter = ownCounter + 12;
                     Level self = (Level) (Object) this;
-                    self.ownFieldSink = ownCounter + 1;
+                    self.ownFieldSink = ownCounter + inheritedHelper();
+                    System.setProperty("mcchajian.selftest.ownfield.tag",
+                            "own" + ownCounter);
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_LAMBDA_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import java.util.function.IntSupplier;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelLambda {
+
+                private int lambdaCounter;
+
+                @Inject(method = "lambdaProbe", desc = "()I", at = @At("RETURN"))
+                private void onLambdaReturn(CallbackInfo ci) {
+                    IntSupplier supplier = () -> lambdaCounter + 7;
+                    lambdaCounter = supplier.getAsInt();
+                    Level self = (Level) (Object) this;
+                    self.lambdaSink = lambdaCounter;
                 }
             }
             """;

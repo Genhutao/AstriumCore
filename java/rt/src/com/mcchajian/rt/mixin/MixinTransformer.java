@@ -182,7 +182,8 @@ public final class MixinTransformer {
                             ? java.util.Collections.<String, DirectInjectSupport.Copy>emptyMap()
                             : DirectInjectSupport.prepare(application.inlineSource,
                                     application.info(), classNode, application.mixinFqn(),
-                                    application.info().directOnlyHandlers(), ownFieldAliases);
+                                    application.info().directOnlyHandlers(), ownFieldAliases,
+                                    typeResolver);
             for (ModifyVariableSpec spec : application.info().modifyVariables()) {
                 try {
                     applyModifyVariable(application, spec, classNode, headHooks, typeResolver,
