@@ -261,9 +261,19 @@ final class InterfaceMixinWeaver implements Opcodes {
             if (isShadowField(info, name)) {
                 continue;
             }
+            final String desc = fieldSig.substring(fieldSig.indexOf(':') + 1);
             for (FieldNode existing : target.fields) {
                 if (existing.name.equals(name)) {
-                    outcome.refused.add("field " + name + " already exists on the target");
+                    // 第 93 轮：同名同描述符的自有字段可复用（如 ohthetreesyoullgrow 与
+                    // corgilib 的 MixinChunkAccess 都向 class_2791 添加
+                    // private final List<class_2338> scheduledRandomTick；真实 Mixin 合并场景
+                    // 下两者共用同一存储）；同名不同描述符仍拒绝。
+                    if (existing.desc.equals(desc)) {
+                        continue;
+                    }
+                    outcome.refused.add("field " + name
+                            + " already exists on the target with descriptor " + existing.desc
+                            + " (mixin declares " + desc + ")");
                     return outcome;
                 }
             }
@@ -274,8 +284,21 @@ final class InterfaceMixinWeaver implements Opcodes {
             addInterface(target, iface, outcome);
         }
         for (String fieldSig : fields) {
-            final String fieldName = fieldSig.substring(0, fieldSig.indexOf(':'));
+            final int colon = fieldSig.indexOf(':');
+            final String fieldName = fieldSig.substring(0, colon);
+            final String fieldDesc = fieldSig.substring(colon + 1);
             if (isShadowField(info, fieldName)) {
+                continue;
+            }
+            boolean reused = false;
+            for (FieldNode existing : target.fields) {
+                if (existing.name.equals(fieldName) && existing.desc.equals(fieldDesc)) {
+                    reused = true;
+                    break;
+                }
+            }
+            if (reused) {
+                outcome.ownFieldAliases.put(fieldName, fieldName);
                 continue;
             }
             FieldNode field = findField(mixin, fieldSig);

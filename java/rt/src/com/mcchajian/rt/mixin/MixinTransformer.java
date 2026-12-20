@@ -161,7 +161,17 @@ public final class MixinTransformer {
                     // “抽象接口方法/helper 由兄弟混入实现”（Fabric attachment 同目标多混入）。
                     final java.util.Set<String> siblingMethods = new java.util.LinkedHashSet<String>();
                     for (MixinApplication other : applications) {
-                        if (other == application || other.inlineSource == null) {
+                        if (other == application) {
+                            continue;
+                        }
+                        // 第 93 轮：@Accessor/@Invoker 由 AccessorSupport 在全部应用之后才写入
+                        // 目标（如 CCA TeamAccessor.getScoreboard()）；同目标接口织入
+                        // （MixinTeam implements TeamAccessor）需要提前把它们视作兄弟提供。
+                        // 注意 accessor-only 混入的 inlineSource 可能为 null，必须先收集再跳过。
+                        for (MixinInfo.AccessorSpec accessor : other.info().accessors()) {
+                            siblingMethods.add(accessor.methodName() + accessor.methodDesc());
+                        }
+                        if (other.inlineSource == null) {
                             continue;
                         }
                         try {
