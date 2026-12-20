@@ -278,6 +278,12 @@ final class DirectInjectSupport {
                 ownFields.clear();
             }
         }
+        // 第 97 轮：自有实例字段若在混入构造器里被写入（如 MappedRegistry aliases/事件字段、
+        // ChunkHolder fabric_currentEventLevelType），直接复制 handler 无法复制该构造器初始化，
+        // 继续禁止连静态 <clinit> 一起合并；若构造器不写任何自有实例字段（字段仅惰性赋值/
+        // 默认值，如 CarvedPumpkinBlockMixin 的 pattern 缓存），则允许 <clinit> 静态字段 +
+        // handler + 惰性字段一起复制。
+        final boolean ownFieldsCtorInit = ownFieldsInitializedInCtor(mixin, ownFields);
         final Set<String> declaredMixinFields = new LinkedHashSet<String>();
         for (FieldNode declaredField : mixin.fields) {
             declaredMixinFields.add(declaredField.name);
@@ -308,7 +314,7 @@ final class DirectInjectSupport {
         //    子目标通过父目标变换后字节的继承链解析父混入字段/方法（MixinServerScoreboard
         //    -> class_2995 extends class_269）。父混入自身未应用/无法解析时，prepare 仍按
         //    handler 记 direct dispatch unavailable，不会崩溃。
-        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || ownFields.isEmpty())
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || !ownFieldsCtorInit)
                 && (ownStaticFields.isEmpty() || mixinClinit == null
                 || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
                 ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,
@@ -735,6 +741,12 @@ final class DirectInjectSupport {
                 ownFields.clear();
             }
         }
+        // 第 97 轮：自有实例字段若在混入构造器里被写入（如 MappedRegistry aliases/事件字段、
+        // ChunkHolder fabric_currentEventLevelType），直接复制 handler 无法复制该构造器初始化，
+        // 继续禁止连静态 <clinit> 一起合并；若构造器不写任何自有实例字段（字段仅惰性赋值/
+        // 默认值，如 CarvedPumpkinBlockMixin 的 pattern 缓存），则允许 <clinit> 静态字段 +
+        // handler + 惰性字段一起复制。
+        final boolean ownFieldsCtorInit = ownFieldsInitializedInCtor(mixin, ownFields);
         final Map<String, FieldNode> ownStaticConstants = ownStaticConstantFields(mixin,
                 shadowFields);
         final Map<String, FieldNode> ownStaticFields = ownStaticFields(mixin, shadowFields,
@@ -777,7 +789,7 @@ final class DirectInjectSupport {
         //    子目标通过父目标变换后字节的继承链解析父混入字段/方法（MixinServerScoreboard
         //    -> class_2995 extends class_269）。父混入自身未应用/无法解析时，prepare 仍按
         //    handler 记 direct dispatch unavailable，不会崩溃。
-        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || ownFields.isEmpty())
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || !ownFieldsCtorInit)
                 && (ownStaticFields.isEmpty() || mixinClinit == null
                 || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
                 ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,
@@ -1381,6 +1393,35 @@ final class DirectInjectSupport {
             }
         }
         return null;
+    }
+
+    /**
+     * 第 97 轮：混入构造器是否写入任一自有实例字段。abstract 混入可带多参数构造器
+     * （CarvedPumpkinBlockMixin(Properties)/ChunkHolderMixin(ChunkPos) 等），需扫描所有
+     * `&lt;init&gt;` 的 PUTFIELD owner=mixin 且字段名在 ownFields 中。
+     */
+    private static boolean ownFieldsInitializedInCtor(final ClassNode mixin,
+                                                      final Map<String, FieldNode> ownFields) {
+        if (ownFields.isEmpty()) {
+            return false;
+        }
+        for (MethodNode method : mixin.methods) {
+            if (!"<init>".equals(method.name)) {
+                continue;
+            }
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                if (insn instanceof FieldInsnNode) {
+                    final FieldInsnNode field = (FieldInsnNode) insn;
+                    if (field.getOpcode() == Opcodes.PUTFIELD
+                            && field.owner.equals(mixin.name)
+                            && ownFields.containsKey(field.name)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /** 混入类声明的非 {@code @Shadow} 实例字段（可随 direct handler 复制合并进目标类）。 */
