@@ -113,7 +113,7 @@ public final class MixinSelfTest {
         Path refmapJar = makeModJar("refmapmod.jar", List.of("MixinRefmap"), refmapJson);
         Path abstractThisJar = makeModJar("abstractthis.jar",
                 List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
-                        "MixinLevelDirectConcrete"));
+                        "MixinLevelDirectConcrete", "MixinLevelSugar"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -751,8 +751,8 @@ public final class MixinSelfTest {
                 System.clearProperty("mcchajian.selftest.direct.helper_static");
                 System.clearProperty("mcchajian.selftest.direct.helper_instance");
                 check("direct target method result unchanged (88)", "88".equals(holder[0]));
-                check("direct-only mixin registered no dispatch handler",
-                        MixinDispatch.registeredCount() == 0);
+                check("only the indirect static sugar handlers are registered (direct-only none)",
+                        MixinDispatch.registeredCount() == 2);
                 check("direct @ModifyArg hook result (15+1=16)",
                         Integer.valueOf(16).equals(levelClass.getMethod("directArgProbe", int.class)
                                 .invoke(level, Integer.valueOf(5))));
@@ -783,8 +783,27 @@ public final class MixinSelfTest {
                 check("concrete no-arg mixin handler ran on target (this cast)",
                         "true".equals(System.getProperty(
                                 "mcchajian.selftest.direct.concrete_this")));
+                check("direct @ModifyArg @Local capture result ((5+3)+1=9)",
+                        Integer.valueOf(9).equals(levelClass.getMethod("directSugarArgProbe",
+                                String.class, int.class).invoke(level, "abc", Integer.valueOf(5))));
+                check("direct @ModifyArg @Local capture handler ran on target",
+                        "true".equals(System.getProperty(
+                                "mcchajian.selftest.direct.argcap_this")));
+                check("indirect @ModifyVariable implicit capture result ((5+4)+5=14)",
+                        Integer.valueOf(14).equals(levelClass.getMethod("directSugarVarProbe",
+                                int.class, String.class).invoke(level, Integer.valueOf(5), "abcd")));
+                check("indirect @ModifyArg @Local capture result ((5+3)+1=9)",
+                        Integer.valueOf(9).equals(levelClass.getMethod("directSugarArgProbe2",
+                                String.class, int.class).invoke(level, "xyz", Integer.valueOf(5))));
+                check("direct @ModifyVariable implicit capture result ((5+3)+5=13)",
+                        Integer.valueOf(13).equals(levelClass.getMethod("directSugarVarProbe2",
+                                int.class, String.class).invoke(level, Integer.valueOf(5), "abc")));
+                check("direct @ModifyVariable implicit capture handler ran on target",
+                        "true".equals(System.getProperty(
+                                "mcchajian.selftest.direct.varcap_this")));
                 for (String prop : new String[] {"arg_this", "var_this", "const_this",
-                        "return_this", "redirect_this", "concrete_this"}) {
+                        "return_this", "redirect_this", "concrete_this", "argcap_this",
+                        "varcap_this"}) {
                     System.clearProperty("mcchajian.selftest.direct." + prop);
                 }
             }
@@ -859,6 +878,8 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevelDirectAll.java", MIXIN_LEVEL_DIRECT_ALL_SOURCE);
         writeSource(root, "test/mixin/MixinLevelDirectConcrete.java",
                 MIXIN_LEVEL_DIRECT_CONCRETE_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelSugar.java", MIXIN_LEVEL_SUGAR_SOURCE);
+        writeSource(root, "com/llamalad7/mixinextras/sugar/Local.java", LOCAL_SUGAR_ANNOTATION_SOURCE);
     }
 
     private static void writeSource(Path root, String relative, String content) throws IOException {
@@ -1284,6 +1305,22 @@ public final class MixinSelfTest {
                     return 5;
                 }
 
+                public int directSugarArgProbe(String tag, int x) {
+                    return directArgHelper(x);
+                }
+
+                public int directSugarVarProbe(int x, String tag) {
+                    return x + 5;
+                }
+
+                public int directSugarArgProbe2(String tag, int x) {
+                    return directArgHelper(x);
+                }
+
+                public int directSugarVarProbe2(int x, String tag) {
+                    return x + 5;
+                }
+
                 public int remappedProbe() {
                     System.out.println("[shadow] Level.remappedProbe body before helper");
                     remappedHelper();
@@ -1659,6 +1696,26 @@ public final class MixinSelfTest {
                             String.valueOf(self != null));
                     return "redirected";
                 }
+
+                @ModifyArg(method = "directSugarArgProbe",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;directArgHelper(I)I"),
+                        index = 0)
+                private int onArgCapture(int value,
+                        @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) String tag) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.argcap_this",
+                            String.valueOf(self != null));
+                    return value + tag.length();
+                }
+
+                @ModifyVariable(method = "directSugarVarProbe2", at = @At("HEAD"), argsOnly = true)
+                private int onVarCapture(int value, String tag) {
+                    Level self = (Level) (Object) this;
+                    System.setProperty("mcchajian.selftest.direct.varcap_this",
+                            String.valueOf(self != null));
+                    return value + tag.length();
+                }
             }
             """;
 
@@ -1679,6 +1736,52 @@ public final class MixinSelfTest {
                     Level self = (Level) (Object) this;
                     System.setProperty("mcchajian.selftest.direct.concrete_this",
                             String.valueOf(self != null));
+                }
+            }
+            """;
+
+    private static final String LOCAL_SUGAR_ANNOTATION_SOURCE = """
+            package com.llamalad7.mixinextras.sugar;
+
+            import java.lang.annotation.ElementType;
+            import java.lang.annotation.Retention;
+            import java.lang.annotation.RetentionPolicy;
+            import java.lang.annotation.Target;
+
+            @Retention(RetentionPolicy.RUNTIME)
+            @Target(ElementType.PARAMETER)
+            public @interface Local {
+                boolean argsOnly() default false;
+                int index() default -1;
+                int ordinal() default -1;
+                String[] name() default {};
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_SUGAR_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import com.mcchajian.rt.mixin.annotation.ModifyArg;
+            import com.mcchajian.rt.mixin.annotation.ModifyVariable;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public class MixinLevelSugar {
+
+                @ModifyVariable(method = "directSugarVarProbe", at = @At("HEAD"), argsOnly = true)
+                private static int onSugarVar(int value, String tag) {
+                    return value + tag.length();
+                }
+
+                @ModifyArg(method = "directSugarArgProbe2",
+                        at = @At(value = "INVOKE",
+                                target = "Lnet/minecraft/world/level/Level;directArgHelper(I)I"),
+                        index = 0)
+                private static int onSugarArg(int value,
+                        @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) String tag) {
+                    return value + tag.length();
                 }
             }
             """;

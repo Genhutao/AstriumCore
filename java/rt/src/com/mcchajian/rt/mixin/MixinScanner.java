@@ -13,10 +13,12 @@ import org.objectweb.asm.FieldVisitor;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AnnotationNode;
 
 import com.mcchajian.rt.mixin.MixinInfo.InjectSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ModifyVariableSpec;
 import com.mcchajian.rt.mixin.MixinInfo.ShadowMember;
+import com.mcchajian.rt.mixin.MixinInfo.SugarCapture;
 
 /**
  * Reads a mixin class with ASM (no code loading required) and extracts the supported
@@ -44,6 +46,10 @@ public final class MixinScanner {
      * 抛出，由 {@code MixinRegistry} 降级为"跳过该 mixin 并记录原因"（不阻塞模组加载）。
      */
     private static final String SPONGE_PKG = "Lorg/spongepowered/asm/mixin/";
+    /** 第 79 轮：MixinExtras sugar 注解/引用类型。 */
+    private static final String EXTRAS_LOCAL = "Lcom/llamalad7/mixinextras/sugar/Local;";
+    private static final String EXTRAS_SHARE = "Lcom/llamalad7/mixinextras/sugar/Share;";
+    private static final String EXTRAS_REF_PACKAGE = "com/llamalad7/mixinextras/sugar/ref/";
     private static final String SPONGE_SUB = "Lorg/spongepowered/asm/mixin/injection/";
 
     static final String DESC_MIXIN = PKG + "Mixin;";
@@ -280,6 +286,21 @@ public final class MixinScanner {
                 private boolean mutable;
                 private boolean overwrite;
                 private boolean uniqueMethod;
+                private final Map<Integer, List<AnnotationNode>> paramAnnotations =
+                        new LinkedHashMap<Integer, List<AnnotationNode>>();
+
+                @Override
+                public AnnotationVisitor visitParameterAnnotation(int parameter, String descriptor,
+                                                                  boolean visible) {
+                    final AnnotationNode node = new AnnotationNode(descriptor);
+                    List<AnnotationNode> list = paramAnnotations.get(Integer.valueOf(parameter));
+                    if (list == null) {
+                        list = new ArrayList<AnnotationNode>();
+                        paramAnnotations.put(Integer.valueOf(parameter), list);
+                    }
+                    list.add(node);
+                    return node;
+                }
 
                 @Override
                 public AnnotationVisitor visitAnnotation(String annotationDesc, boolean visible) {
@@ -397,11 +418,11 @@ public final class MixinScanner {
                     }
                     if (modifyVariable != null) {
                         modifyVariables.add(buildModifyVariable(name, descriptor,
-                                modifyVariable.values(), location));
+                                modifyVariable.values(), location, paramAnnotations));
                     }
                     if (modifyArg != null) {
                         modifyArgs.add(buildModifyArg(name, descriptor,
-                                modifyArg.values(), location));
+                                modifyArg.values(), location, paramAnnotations));
                     }
                     if (redirect != null) {
                         redirects.add(buildRedirect(name, descriptor,
@@ -528,7 +549,8 @@ public final class MixinScanner {
         }
 
         private ModifyVariableSpec buildModifyVariable(String handlerName, String handlerDesc,
-                                                       Map<String, Object> values, String location) {
+                                                       Map<String, Object> values, String location,
+                                                       Map<Integer, List<AnnotationNode>> paramAnns) {
             String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
                     "@ModifyVariable", location);
             String methodName = methodRef[0];
@@ -560,12 +582,14 @@ public final class MixinScanner {
             }
             // 第 65 轮：index 缺省 (-1) 时在 HEAD 按 handler 参数类型从目标方法参数中选槽位
             // （at=HEAD 时已初始化的局部变量只有参数，argsOnly 语义等价；ordinal 选择第 N 个
-            // 同类型参数；ordinal=-1 时仅唯一匹配可接受，由变换期校验）。MixinExtras 多参
-            // handler 仍由 validateModifyVariableHandler 拒绝。
-            validateModifyVariableHandler(handlerDesc, location);
+            // 同类型参数；ordinal=-1 时仅唯一匹配可接受，由变换期校验）。
+            // 第 79 轮：MixinExtras 多参 handler 的额外参数按 @Local/隐式实参捕获处理。
+            List<SugarCapture> captures = parseModifyVariableCaptures(handlerDesc, paramAnns,
+                    argsOnly, location);
+            validateModifyVariableHandler(handlerDesc, captures, location);
             int resolvedRequire = require >= 0 ? require : defaultRequire;
             return new ModifyVariableSpec(handlerName, handlerDesc, methodName, methodDesc, at,
-                    index, ordinal, argsOnly, resolvedRequire);
+                    index, ordinal, argsOnly, resolvedRequire, captures);
         }
 
         private MixinInfo.AccessorSpec buildAccessor(String methodName, String methodDesc, int access,
@@ -928,7 +952,8 @@ public final class MixinScanner {
          * {@code (arg[, CallbackInfo]) -> arg}（arg 类型在变换期按被调用方法 index 处实参校验）。
          */
         private MixinInfo.ModifyArgSpec buildModifyArg(String handlerName, String handlerDesc,
-                                                       Map<String, Object> values, String location) {
+                                                       Map<String, Object> values, String location,
+                                                       Map<Integer, List<AnnotationNode>> paramAnns) {
             String[] methodRef = methodAndDesc(values.get("method"), values.get("desc"),
                     "@ModifyArg", location);
             String methodName = methodRef[0];
@@ -963,41 +988,161 @@ public final class MixinScanner {
             }
             final int require = intValue(values.get("require"), -1);
             final int expect = intValue(values.get("expect"), -1);
-            validateModifyArgHandler(handlerDesc, location);
+            List<SugarCapture> captures = parseModifyArgCaptures(handlerDesc, paramAnns, location);
+            validateModifyArgHandler(handlerDesc, captures, location);
             final int resolvedRequire = require >= 0 ? require : defaultRequire;
             if (expect >= 0 && resolvedRequire > expect) {
                 throw new MixinException("@ModifyArg at " + location
                         + ": require(" + resolvedRequire + ") > expect(" + expect + ")");
             }
             return new MixinInfo.ModifyArgSpec(handlerName, handlerDesc, methodName, methodDesc,
-                    atSpec.target, atSpec.ordinal, index, resolvedRequire, expect);
+                    atSpec.target, atSpec.ordinal, index, resolvedRequire, expect, captures);
         }
 
-        private void validateModifyArgHandler(String handlerDesc, String location) {
+        private List<SugarCapture> parseModifyArgCaptures(String handlerDesc,
+                                                          Map<Integer, List<AnnotationNode>> paramAnns,
+                                                          String location) {
             final Type[] args = Type.getArgumentTypes(handlerDesc);
+            final List<SugarCapture> captures = new ArrayList<SugarCapture>();
+            int valueCount = 0;
             int callbacks = 0;
-            int valueArgs = 0;
-            for (Type arg : args) {
+            for (int j = 0; j < args.length; j++) {
+                final Type arg = args[j];
                 final String d = arg.getDescriptor();
                 if (CALLBACK_INFO_DESC.equals(d) || SPONGE_CALLBACK_INFO.equals(d)) {
                     ++callbacks;
-                } else if (SPONGE_CALLBACK_INFO_RETURNABLE.equals(d)
+                    continue;
+                }
+                if (SPONGE_CALLBACK_INFO_RETURNABLE.equals(d)
                         || CALLBACK_INFO_RETURNABLE_DESC.equals(d)) {
                     throw new UnsupportedMixinFeatureException("@ModifyArg CallbackInfoReturnable",
                             location, "CallbackInfoReturnable is not supported for @ModifyArg in v1");
-                } else {
-                    ++valueArgs;
                 }
+                if (isExtrasRefType(arg)) {
+                    throw new UnsupportedMixinFeatureException("@ModifyArg @Share/LocalRef",
+                            location, "MixinExtras @Share/LocalRef sugar is not implemented in v1: "
+                                    + handlerDesc);
+                }
+                final AnnotationNode share = paramAnnotation(paramAnns, j, EXTRAS_SHARE);
+                if (share != null) {
+                    throw new UnsupportedMixinFeatureException("@ModifyArg @Share",
+                            location, "MixinExtras @Share/LocalRef sugar is not implemented in v1: "
+                                    + handlerDesc);
+                }
+                final AnnotationNode local = paramAnnotation(paramAnns, j, EXTRAS_LOCAL);
+                if (local != null) {
+                    captures.add(localCapture(j, local));
+                    continue;
+                }
+                ++valueCount;
             }
-            if (callbacks > 1 || valueArgs != 1) {
+            if (callbacks > 1 || valueCount != 1) {
                 throw new UnsupportedMixinFeatureException("@ModifyArg handler signature", location,
-                        "v1 supports (arg[, CallbackInfo]) -> arg; got " + handlerDesc);
+                        "v1 supports (arg[, @Local(...) captures...][, CallbackInfo]) -> arg; got "
+                                + handlerDesc);
             }
+            return captures;
+        }
+
+        private void validateModifyArgHandler(String handlerDesc, List<SugarCapture> captures,
+                                              String location) {
             if (Type.getReturnType(handlerDesc).getSort() == Type.VOID) {
                 throw new UnsupportedMixinFeatureException("@ModifyArg handler signature", location,
                         "handler must return the replacement argument value (got void): "
                                 + handlerDesc);
             }
+        }
+
+        private List<SugarCapture> parseModifyVariableCaptures(
+                String handlerDesc, Map<Integer, List<AnnotationNode>> paramAnns,
+                boolean argsOnly, String location) {
+            final Type[] args = Type.getArgumentTypes(handlerDesc);
+            if (args.length < 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
+                        location, "handler needs at least the value parameter: " + handlerDesc);
+            }
+            final String first = args[0].getDescriptor();
+            if (CALLBACK_INFO_DESC.equals(first) || SPONGE_CALLBACK_INFO.equals(first)
+                    || SPONGE_CALLBACK_INFO_RETURNABLE.equals(first)
+                    || CALLBACK_INFO_RETURNABLE_DESC.equals(first)
+                    || isExtrasRefType(args[0])
+                    || paramAnnotation(paramAnns, 0, EXTRAS_LOCAL) != null
+                    || paramAnnotation(paramAnns, 0, EXTRAS_SHARE) != null) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
+                        location, "value parameter must be the first plain parameter: "
+                                + handlerDesc);
+            }
+            final List<SugarCapture> captures = new ArrayList<SugarCapture>();
+            int callbacks = 0;
+            for (int j = 1; j < args.length; j++) {
+                final Type arg = args[j];
+                final String d = arg.getDescriptor();
+                if (CALLBACK_INFO_DESC.equals(d) || SPONGE_CALLBACK_INFO.equals(d)) {
+                    ++callbacks;
+                    continue;
+                }
+                if (SPONGE_CALLBACK_INFO_RETURNABLE.equals(d)
+                        || CALLBACK_INFO_RETURNABLE_DESC.equals(d)) {
+                    throw new UnsupportedMixinFeatureException("@ModifyVariable CallbackInfoReturnable",
+                            location, "CallbackInfoReturnable is not supported for @ModifyVariable");
+                }
+                if (isExtrasRefType(arg) || paramAnnotation(paramAnns, j, EXTRAS_SHARE) != null) {
+                    throw new UnsupportedMixinFeatureException("@ModifyVariable @Share/LocalRef",
+                            location, "MixinExtras @Share/LocalRef sugar is not implemented in v1: "
+                                    + handlerDesc);
+                }
+                final AnnotationNode local = paramAnnotation(paramAnns, j, EXTRAS_LOCAL);
+                if (local != null) {
+                    captures.add(localCapture(j, local));
+                } else {
+                    // 第 79 轮：@ModifyVariable(argsOnly=true) 的额外无注解参数是 MixinExtras
+                    // 隐式实参捕获（HEAD 注入点下局部变量只可能是目标实参或 this）。
+                    captures.add(new SugarCapture(j, SugarCapture.KIND_IMPLICIT, argsOnly, -1, -1));
+                }
+            }
+            if (callbacks > 1) {
+                throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
+                        location, "multiple CallbackInfo parameters in " + handlerDesc);
+            }
+            return captures;
+        }
+
+        private static AnnotationNode paramAnnotation(Map<Integer, List<AnnotationNode>> anns,
+                                                      int index, String desc) {
+            final List<AnnotationNode> list = anns == null ? null : anns.get(Integer.valueOf(index));
+            if (list == null) {
+                return null;
+            }
+            for (AnnotationNode node : list) {
+                if (desc.equals(node.desc)) {
+                    return node;
+                }
+            }
+            return null;
+        }
+
+        private static Object annotationValue(AnnotationNode node, String key) {
+            if (node == null || node.values == null) {
+                return null;
+            }
+            for (int i = 0; i + 1 < node.values.size(); i += 2) {
+                if (key.equals(node.values.get(i))) {
+                    return node.values.get(i + 1);
+                }
+            }
+            return null;
+        }
+
+        private static SugarCapture localCapture(int handlerIndex, AnnotationNode local) {
+            final boolean argsOnly = boolValue(annotationValue(local, "argsOnly"), false);
+            final int index = intValue(annotationValue(local, "index"), -1);
+            final int ordinal = intValue(annotationValue(local, "ordinal"), -1);
+            return new SugarCapture(handlerIndex, SugarCapture.KIND_LOCAL, argsOnly, index, ordinal);
+        }
+
+        private static boolean isExtrasRefType(Type type) {
+            return type.getSort() == Type.OBJECT
+                    && type.getInternalName().startsWith(EXTRAS_REF_PACKAGE);
         }
 
         /**
@@ -1118,15 +1263,12 @@ public final class MixinScanner {
                             + targetArgCount + " argument(s) and no callback: " + handlerDesc);
         }
 
-        private void validateModifyVariableHandler(String handlerDesc, String location) {
-            Type methodType = Type.getMethodType(handlerDesc);
-            if (methodType.getReturnType().getSort() == Type.VOID) {
+        private void validateModifyVariableHandler(String handlerDesc,
+                                                    List<SugarCapture> captures,
+                                                    String location) {
+            if (Type.getReturnType(handlerDesc).getSort() == Type.VOID) {
                 throw new UnsupportedMixinFeatureException("@ModifyVariable handler return type", location,
                         "handler must return the modified value, got " + handlerDesc);
-            }
-            if (methodType.getArgumentTypes().length != 1) {
-                throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature", location,
-                        "v1 supports exactly one parameter (the local value), got " + handlerDesc);
             }
         }
 

@@ -423,6 +423,59 @@ public final class MixinInfo {
     }
 
     /** One {@code @ModifyVariable} request plus the runtime handler id. */
+    /**
+     * 第 79 轮：MixinExtras handler 的 sugar 捕获参数（{@code @Local(argsOnly=true)} 目标方法
+     * 实参捕获，或 {@code @ModifyVariable(argsOnly=true)} 的隐式实参捕获）。由变换期按目标方法
+     * 签名/局部槽解析为具体参数；无法解析时该注入点 tolerant skip，绝不猜测错误值。
+     */
+    public static final class SugarCapture {
+        public static final String KIND_LOCAL = "LOCAL";
+        public static final String KIND_IMPLICIT = "IMPLICIT";
+        private final int handlerIndex;
+        private final String kind;
+        private final boolean argsOnly;
+        private final int index;
+        private final int ordinal;
+
+        SugarCapture(int handlerIndex, String kind, boolean argsOnly, int index, int ordinal) {
+            this.handlerIndex = handlerIndex;
+            this.kind = kind;
+            this.argsOnly = argsOnly;
+            this.index = index;
+            this.ordinal = ordinal;
+        }
+
+        /** handler 形参下标（第几个参数）。 */
+        public int handlerIndex() {
+            return handlerIndex;
+        }
+
+        public String kind() {
+            return kind;
+        }
+
+        public boolean argsOnly() {
+            return argsOnly;
+        }
+
+        /** {@code @Local(index=...)} 指定的目标局部槽；-1 表示未指定。 */
+        public int index() {
+            return index;
+        }
+
+        /** {@code @Local(ordinal=...)} 指定的同类型参数序数；-1 表示未指定。 */
+        public int ordinal() {
+            return ordinal;
+        }
+
+        @Override
+        public String toString() {
+            return kind + "{param=" + handlerIndex + (argsOnly ? ",argsOnly" : "")
+                    + (index >= 0 ? ",index=" + index : "")
+                    + (ordinal >= 0 ? ",ordinal=" + ordinal : "") + "}";
+        }
+    }
+
     public static final class ModifyVariableSpec {
 
         private final String handlerName;
@@ -435,10 +488,12 @@ public final class MixinInfo {
         private final int ordinal;
         private final boolean argsOnly;
         private final int require;
+        private final List<SugarCapture> captures;
         private int handlerId = -1;
 
         ModifyVariableSpec(String handlerName, String handlerDesc, String methodName, String methodDesc,
-                           String at, int index, int ordinal, boolean argsOnly, int require) {
+                           String at, int index, int ordinal, boolean argsOnly, int require,
+                           List<SugarCapture> captures) {
             this.handlerName = handlerName;
             this.handlerDesc = handlerDesc;
             this.methodName = methodName;
@@ -448,6 +503,7 @@ public final class MixinInfo {
             this.ordinal = ordinal;
             this.argsOnly = argsOnly;
             this.require = require;
+            this.captures = captures == null ? Collections.<SugarCapture>emptyList() : captures;
         }
 
         public String handlerName() {
@@ -486,6 +542,11 @@ public final class MixinInfo {
             return require;
         }
 
+        /** 第 79 轮：sugar 捕获参数（按 handler 形参顺序）。 */
+        public List<SugarCapture> captures() {
+            return captures;
+        }
+
         public int handlerId() {
             return handlerId;
         }
@@ -498,6 +559,7 @@ public final class MixinInfo {
         public String toString() {
             return "@ModifyVariable(handler=" + handlerName + handlerDesc + ", method=" + methodName
                     + (methodDesc.isEmpty() ? "" : methodDesc) + ", at=" + at
+                    + (captures.isEmpty() ? "" : ", captures=" + captures)
                     + (index >= 0 ? ", index=" + index
                             : ", ordinal=" + ordinal + (argsOnly ? ", argsOnly" : ""))
                     + ", require=" + require + ")";
@@ -851,11 +913,12 @@ public final class MixinInfo {
         private final int index;
         private final int require;
         private final int expect;
+        private final List<SugarCapture> captures;
         private int handlerId = -1;
 
         ModifyArgSpec(String handlerName, String handlerDesc, String methodName,
                       String methodDesc, String atTarget, int ordinal, int index,
-                      int require, int expect) {
+                      int require, int expect, List<SugarCapture> captures) {
             this.handlerName = handlerName;
             this.handlerDesc = handlerDesc;
             this.methodName = methodName;
@@ -865,6 +928,7 @@ public final class MixinInfo {
             this.index = index;
             this.require = require;
             this.expect = expect;
+            this.captures = captures == null ? Collections.<SugarCapture>emptyList() : captures;
         }
 
         public String handlerName() {
@@ -903,6 +967,11 @@ public final class MixinInfo {
             return expect;
         }
 
+        /** 第 79 轮：sugar 捕获参数（按 handler 形参顺序，不含 value/CallbackInfo）。 */
+        public List<SugarCapture> captures() {
+            return captures;
+        }
+
         public int handlerId() {
             return handlerId;
         }
@@ -916,7 +985,8 @@ public final class MixinInfo {
             return "@ModifyArg(handler=" + handlerName + handlerDesc + ", method=" + methodName
                     + methodDesc + ", at=INVOKE, target=" + atTarget + ", ordinal=" + ordinal
                     + ", index=" + index + ", require=" + require
-                    + (expect >= 0 ? ", expect=" + expect : "") + ")";
+                    + (expect >= 0 ? ", expect=" + expect : "")
+                    + (captures.isEmpty() ? "" : ", captures=" + captures) + ")";
         }
     }
 

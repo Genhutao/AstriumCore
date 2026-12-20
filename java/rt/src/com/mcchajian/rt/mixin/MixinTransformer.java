@@ -1,10 +1,13 @@
 package com.mcchajian.rt.mixin;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
@@ -209,7 +212,7 @@ public final class MixinTransformer {
             }
             for (ModifyArgSpec spec : application.info().modifyArgs()) {
                 try {
-                    applyModifyArg(application, spec, classNode, directHandlers);
+                    applyModifyArg(application, spec, classNode, typeResolver, directHandlers);
                 } catch (MixinException e) {
                     if (!application.info().tolerant()) {
                         throw e;
@@ -1567,7 +1570,7 @@ public final class MixinTransformer {
      * 抽象或 native 目标按边界明确跳过（tolerant {@code modifyArg skipped}）。</p>
      */
     private static void applyModifyArg(MixinApplication application, final ModifyArgSpec spec,
-                                       ClassNode classNode,
+                                       ClassNode classNode, ClassLoader typeResolver,
                                        Map<String, DirectInjectSupport.Copy> directMap) {
         final String directKey = spec.handlerName() + spec.handlerDesc();
         final DirectInjectSupport.Copy direct = directMap.get(directKey);
@@ -1587,6 +1590,9 @@ public final class MixinTransformer {
         for (MethodNode method : matches) {
             checkInjectableModifyArg(application, spec, method);
             checkDirectTarget(direct, method, directKey, "@ModifyArg");
+            final Map<Integer, CapturedValue> captured = resolveSugarCaptures(classNode, method,
+                    spec.handlerDesc(), spec.captures(),
+                    "@ModifyArg " + spec + " in " + method.name + method.desc, typeResolver);
             List<AbstractInsnNode> points = findInvokePoints(method, ref);
             if (points.isEmpty()) {
                 continue;
@@ -1603,7 +1609,7 @@ public final class MixinTransformer {
                     hooks = new InsnList();
                     staged.put(point, hooks);
                 }
-                hooks.add(buildModifyArgHook(method, spec, (MethodInsnNode) point, direct));
+                hooks.add(buildModifyArgHook(method, spec, (MethodInsnNode) point, direct, captured));
                 applied++;
             }
         }
@@ -1623,7 +1629,8 @@ public final class MixinTransformer {
 
     private static InsnList buildModifyArgHook(final MethodNode method, final ModifyArgSpec spec,
                                                final MethodInsnNode call,
-                                               final DirectInjectSupport.Copy direct) {
+                                               final DirectInjectSupport.Copy direct,
+                                               final Map<Integer, CapturedValue> captured) {
         if ("<init>".equals(call.name)) {
             throw new UnsupportedMixinFeatureException("@ModifyArg at <init> call",
                     "@ModifyArg " + spec + " in " + method.name + method.desc,
@@ -1641,18 +1648,30 @@ public final class MixinTransformer {
         final Type handlerRet = Type.getReturnType(spec.handlerDesc());
         int cbIndex = -1;
         int valueIndex = -1;
+        int callbacks = 0;
         for (int j = 0; j < handlerArgs.length; j++) {
             final String d = handlerArgs[j].getDescriptor();
             if (CI_DESC.equals(d) || SPONGE_CI_DESC.equals(d)) {
                 cbIndex = j;
-            } else {
-                valueIndex = j;
+                ++callbacks;
+                continue;
             }
+            if (captured.containsKey(Integer.valueOf(j))) {
+                continue;
+            }
+            if (valueIndex >= 0) {
+                throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
+                        "@ModifyArg " + spec + " in " + method.name + method.desc,
+                        "multiple value parameters in handler " + spec.handlerDesc()
+                                + " (extra @Local captures must be annotated)");
+            }
+            valueIndex = j;
         }
-        if (valueIndex < 0 || handlerArgs.length > 2) {
+        if (valueIndex < 0 || callbacks > 1) {
             throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
                     "@ModifyArg " + spec + " in " + method.name + method.desc,
-                    "expected (arg[, CallbackInfo]) -> arg; got " + spec.handlerDesc());
+                    "expected (arg[, @Local(...) captures...][, CallbackInfo]) -> arg; got "
+                            + spec.handlerDesc());
         }
         final Type valueType = handlerArgs[valueIndex];
         final boolean objectParam = "Ljava/lang/Object;".equals(valueType.getDescriptor());
@@ -1711,10 +1730,18 @@ public final class MixinTransformer {
                     emitDirectLoadParam(code, handlerArgs[j], argType,
                             argLocals[spec.index()]);
                 } else {
-                    throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
-                            "@ModifyArg " + spec + " in " + method.name + method.desc,
-                            "unsupported extra handler parameter in direct dispatch: "
-                                    + spec.handlerDesc());
+                    final CapturedValue cap = captured.get(Integer.valueOf(j));
+                    if (cap == null) {
+                        throw new UnsupportedMixinFeatureException("@ModifyArg handler signature",
+                                "@ModifyArg " + spec + " in " + method.name + method.desc,
+                                "unresolved sugar parameter " + j + " in direct dispatch: "
+                                        + spec.handlerDesc());
+                    }
+                    if (cap.isThis) {
+                        code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                    } else {
+                        emitDirectLoadParam(code, handlerArgs[j], cap.type, cap.slot);
+                    }
                 }
             }
             code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
@@ -1737,6 +1764,16 @@ public final class MixinTransformer {
             code.add(new LdcInsnNode(Integer.valueOf(j)));
             if (j == cbIndex) {
                 code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
+            } else if (captured.containsKey(Integer.valueOf(j))) {
+                final CapturedValue cap = captured.get(Integer.valueOf(j));
+                if (cap.isThis) {
+                    code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                } else {
+                    code.add(new VarInsnNode(loadOpcode(cap.type), cap.slot));
+                    if (isPrimitive(cap.type)) {
+                        box(code, cap.type);
+                    }
+                }
             } else {
                 code.add(new VarInsnNode(loadOpcode(argType), argLocals[spec.index()]));
                 if (isPrimitive(argType)) {
@@ -2372,10 +2409,14 @@ public final class MixinTransformer {
                         + ": target method is abstract/native, nothing to inject into");
             }
             checkDirectTarget(direct, method, directKey, "@ModifyVariable");
+            final Map<Integer, CapturedValue> captured = resolveSugarCaptures(classNode, method,
+                    spec.handlerDesc(), spec.captures(),
+                    "@ModifyVariable " + spec + " in " + method.name + method.desc, typeResolver);
             VarTarget target = resolveModifyVariableTarget(application, spec, method, typeResolver);
             validateHandlerType(application, spec, target.type, typeResolver);
             InsnList hooks = new InsnList();
-            hooks.add(buildModifyVariableHook(spec, target.type, target.slot, direct));
+            hooks.add(buildModifyVariableHook(method, spec, target.type, target.slot, direct,
+                    captured));
             stagedMethods.add(method);
             stagedHooks.add(hooks);
             applied++;
@@ -2541,32 +2582,111 @@ public final class MixinTransformer {
         return code;
     }
 
-    private static InsnList buildModifyVariableHook(ModifyVariableSpec spec, Type localType,
-                                                    int slot,
-                                                    DirectInjectSupport.Copy direct) {
-        InsnList code = new InsnList();
-        if (direct != null) {
-            final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
-            if (handlerArgs.length != 1) {
-                throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
-                        "@ModifyVariable " + spec,
-                        "direct dispatch currently supports single-parameter handlers; got "
-                                + spec.handlerDesc());
+    private static InsnList buildModifyVariableHook(MethodNode method, ModifyVariableSpec spec,
+                                                    Type localType, int slot,
+                                                    DirectInjectSupport.Copy direct,
+                                                    Map<Integer, CapturedValue> captured) {
+        final Type[] handlerArgs = Type.getArgumentTypes(spec.handlerDesc());
+        final Type handlerRet = Type.getReturnType(spec.handlerDesc());
+        int cbIndex = -1;
+        int callbacks = 0;
+        for (int j = 1; j < handlerArgs.length; j++) {
+            final String d = handlerArgs[j].getDescriptor();
+            if (CI_DESC.equals(d) || SPONGE_CI_DESC.equals(d)) {
+                cbIndex = j;
+                ++callbacks;
             }
-            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
-            emitDirectLoadParam(code, handlerArgs[0], localType, slot);
-            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
-                    direct.desc, false));
-            emitDirectReturn(code, Type.getReturnType(spec.handlerDesc()), localType);
+        }
+        if (callbacks > 1) {
+            throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
+                    "@ModifyVariable " + spec, "multiple CallbackInfo parameters");
+        }
+        final boolean extras = handlerArgs.length > 1 || !captured.isEmpty();
+        final InsnList code = new InsnList();
+        if (!extras && direct == null) {
+            code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
+            code.add(new VarInsnNode(loadOpcode(localType), slot));
+            if (isPrimitive(localType)) {
+                box(code, localType);
+            }
+            code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "modify", MODIFY_DESC,
+                    false));
+            if (isPrimitive(localType)) {
+                unbox(code, localType);
+            } else {
+                code.add(new TypeInsnNode(Opcodes.CHECKCAST, localType.getInternalName()));
+            }
             code.add(new VarInsnNode(storeOpcode(localType), slot));
             return code;
         }
-        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
-        code.add(new VarInsnNode(loadOpcode(localType), slot));
-        if (isPrimitive(localType)) {
-            box(code, localType);
+        int cbSlot = -1;
+        if (cbIndex >= 0) {
+            cbSlot = method.maxLocals;
+            method.maxLocals += 1;
+            emitCallbackInfo(code, method, cbSlot);
         }
-        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "modify", MODIFY_DESC, false));
+        if (direct != null) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            for (int j = 0; j < handlerArgs.length; j++) {
+                if (j == 0) {
+                    emitDirectLoadParam(code, handlerArgs[0], localType, slot);
+                } else if (j == cbIndex) {
+                    code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
+                } else {
+                    final CapturedValue cap = captured.get(Integer.valueOf(j));
+                    if (cap == null) {
+                        throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
+                                "@ModifyVariable " + spec,
+                                "unresolved sugar parameter " + j + " in direct dispatch: "
+                                        + spec.handlerDesc());
+                    }
+                    if (cap.isThis) {
+                        code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                    } else {
+                        emitDirectLoadParam(code, handlerArgs[j], cap.type, cap.slot);
+                    }
+                }
+            }
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                    direct.desc, false));
+            emitDirectReturn(code, handlerRet, localType);
+            code.add(new VarInsnNode(storeOpcode(localType), slot));
+            return code;
+        }
+        // 非 direct：带 sugar 捕获/CI 的多参 handler 走 Object[] 派发（反射适配 CI/拆箱）。
+        code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));
+        code.add(new LdcInsnNode(Integer.valueOf(handlerArgs.length)));
+        code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        for (int j = 0; j < handlerArgs.length; j++) {
+            code.add(new InsnNode(Opcodes.DUP));
+            code.add(new LdcInsnNode(Integer.valueOf(j)));
+            if (j == 0) {
+                code.add(new VarInsnNode(loadOpcode(localType), slot));
+                if (isPrimitive(localType)) {
+                    box(code, localType);
+                }
+            } else if (j == cbIndex) {
+                code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
+            } else {
+                final CapturedValue cap = captured.get(Integer.valueOf(j));
+                if (cap == null) {
+                    throw new UnsupportedMixinFeatureException("@ModifyVariable handler signature",
+                            "@ModifyVariable " + spec,
+                            "unresolved sugar parameter " + j + ": " + spec.handlerDesc());
+                }
+                if (cap.isThis) {
+                    code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                } else {
+                    code.add(new VarInsnNode(loadOpcode(cap.type), cap.slot));
+                    if (isPrimitive(cap.type)) {
+                        box(code, cap.type);
+                    }
+                }
+            }
+            code.add(new InsnNode(Opcodes.AASTORE));
+        }
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DISPATCH, "invokeModifyArg",
+                INVOKE_MODIFY_ARG_DESC, false));
         if (isPrimitive(localType)) {
             unbox(code, localType);
         } else {
@@ -2671,6 +2791,120 @@ public final class MixinTransformer {
     }
 
     /** 发出注入点对 handler 的派发：简单形态走 invoke(id, ci)，带目标实参走 invokeArgs(id, Object[])。 */
+    /** 第 79 轮：sugar 捕获参数解析结果（目标方法实参槽或 {@code this}）。 */
+    private static final class CapturedValue {
+        final int slot;
+        final Type type;
+        final boolean isThis;
+
+        CapturedValue(final int slot, final Type type, final boolean isThis) {
+            this.slot = slot;
+            this.type = type;
+            this.isThis = isThis;
+        }
+
+        @Override
+        public String toString() {
+            return (isThis ? "this" : ("slot" + slot)) + ":" + type.getDescriptor();
+        }
+    }
+
+    /**
+     * 第 79 轮：把 {@code @Local}/{隐式} sugar 捕获解析到目标方法参数槽或 {@code this}。
+     *
+     * <p>解析规则：{@code argsOnly=true} 只搜索目标方法实参；{@code argsOnly=false} 额外允许
+     * {@code this}（类型匹配目标类，如 ReloadableServerResourcesMixin 的 {@code @Local} 实例
+     * 捕获）。按 handler 形参顺序逐个匹配、已用槽不可复用；先精确描述符匹配，再在非 Object
+     * 引用类型上用既有 assignability 检查。{@code @Local(index=...)} 只接受对应目标槽；
+     * {@code ordinal} 选同类型候选中第 N 个。无匹配则抛可识别异常由 per-spec tolerant catch 记
+     * skip（不猜测错误值）。</p>
+     */
+    private static Map<Integer, CapturedValue> resolveSugarCaptures(
+            final ClassNode classNode, final MethodNode method, final String handlerDesc,
+            final List<MixinInfo.SugarCapture> captures, final String where,
+            final ClassLoader typeResolver) {
+        final Map<Integer, CapturedValue> out = new LinkedHashMap<Integer, CapturedValue>();
+        if (captures == null || captures.isEmpty()) {
+            return out;
+        }
+        final Type[] handlerArgs = Type.getArgumentTypes(handlerDesc);
+        final Type[] targetArgs = Type.getArgumentTypes(method.desc);
+        final boolean isStatic = (method.access & Opcodes.ACC_STATIC) != 0;
+        final List<CapturedValue> argCands = new ArrayList<CapturedValue>();
+        int slot = isStatic ? 0 : 1;
+        for (Type t : targetArgs) {
+            argCands.add(new CapturedValue(slot, t, false));
+            slot += t.getSize();
+        }
+        final CapturedValue thisCand = isStatic ? null
+                : new CapturedValue(0, Type.getObjectType(classNode.name), true);
+        final Set<Integer> used = new HashSet<Integer>();
+        for (MixinInfo.SugarCapture cap : captures) {
+            final int j = cap.handlerIndex();
+            if (j < 0 || j >= handlerArgs.length) {
+                throw new MixinException("@ModifyArg/@ModifyVariable sugar capture index invalid in "
+                        + handlerDesc + " (" + where + ")");
+            }
+            final Type hp = handlerArgs[j];
+            final List<CapturedValue> pool = new ArrayList<CapturedValue>();
+            if (cap.index() >= 0) {
+                for (CapturedValue c : argCands) {
+                    if (c.slot == cap.index() && !used.contains(c.slot)) {
+                        pool.add(c);
+                    }
+                }
+                if (!cap.argsOnly() && thisCand != null && thisCand.slot == cap.index()
+                        && !used.contains(thisCand.slot)) {
+                    pool.add(thisCand);
+                }
+            } else {
+                for (CapturedValue c : argCands) {
+                    if (!used.contains(c.slot)) {
+                        pool.add(c);
+                    }
+                }
+                if (!cap.argsOnly() && thisCand != null && !used.contains(thisCand.slot)) {
+                    pool.add(thisCand);
+                }
+            }
+            final List<CapturedValue> exact = new ArrayList<CapturedValue>();
+            for (CapturedValue c : pool) {
+                if (c.type.getDescriptor().equals(hp.getDescriptor())) {
+                    exact.add(c);
+                }
+            }
+            List<CapturedValue> matches = exact;
+            if (matches.isEmpty() && !isPrimitive(hp)) {
+                if ("Ljava/lang/Object;".equals(hp.getDescriptor())) {
+                    if (cap.index() >= 0) {
+                        matches = new ArrayList<CapturedValue>(pool);
+                    }
+                } else {
+                    matches = new ArrayList<CapturedValue>();
+                    for (CapturedValue c : pool) {
+                        if (isCompatibleReferenceType(hp, c.type, typeResolver)) {
+                            matches.add(c);
+                        }
+                    }
+                }
+            }
+            CapturedValue chosen = null;
+            final int pick = cap.ordinal() >= 0 ? cap.ordinal() : 0;
+            if (pick < matches.size()) {
+                chosen = matches.get(pick);
+            }
+            if (chosen == null) {
+                throw new UnsupportedMixinFeatureException("@ModifyArg/@ModifyVariable sugar capture",
+                        where, "cannot resolve capture " + cap + " (handler param " + j
+                                + " type " + hp.getDescriptor() + ") against target args "
+                                + argCands + (thisCand != null ? " + this" : ""));
+            }
+            used.add(chosen.slot);
+            out.put(Integer.valueOf(j), chosen);
+        }
+        return out;
+    }
+
     /** 第 78 轮：direct-only handler 必须拿到目标类内复制方法，否则明确跳过该注入点。 */
     private static void requireDirectAvailable(final MixinApplication application,
                                                final String directKey,
