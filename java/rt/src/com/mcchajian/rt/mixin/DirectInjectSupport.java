@@ -1104,7 +1104,13 @@ final class DirectInjectSupport {
         byte[] bytes = null;
         try {
             if (resolver instanceof ShadowClassLoader) {
-                bytes = ((ShadowClassLoader) resolver).readShadowBytes(internalName);
+                final ShadowClassLoader shadow = (ShadowClassLoader) resolver;
+                // 第 87 轮：父目标类若已先加载并完成混入/接口织入，优先读其变换后字节，
+                // 使子类 handler 能解析父类由其它混入新增的方法（如 CCA MixinChunk 在
+                // class_2791 上织入的 getComponentContainer()）。
+                final byte[] transformed = shadow.transformedBytes(internalName);
+                bytes = transformed != null ? transformed
+                        : shadow.readShadowBytes(internalName);
             } else {
                 try (java.io.InputStream in = resolver.getResourceAsStream(
                         internalName + ".class")) {

@@ -1061,9 +1061,23 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
      * Fails loudly when a target is missing from the shadow tree (config/shadow namespace
      * mismatch).
      */
+    /**
+     * 第 87 轮：按影子继承深度父类优先的 target 加载顺序。父目标先完成混入/接口织入后，
+     * 子目标的 direct handler 才能通过 transformedBytes 解析父类上由其它混入新增的方法/接口。
+     */
+    public List<String> sortedTargetsForLoad() {
+        final List<String> ordered = new ArrayList<String>(registry.targets());
+        final Map<String, Integer> depthCache = new LinkedHashMap<String, Integer>();
+        for (String target : ordered) {
+            depthCache.put(target, shadowHierarchyDepth(target, new LinkedHashSet<String>()));
+        }
+        ordered.sort((a, b) -> Integer.compare(depthCache.get(a), depthCache.get(b)));
+        return ordered;
+    }
+
     public Map<String, Class<?>> preloadAllTargets() throws ClassNotFoundException {
         Map<String, Class<?>> loaded = new LinkedHashMap<String, Class<?>>();
-        for (String target : registry.targets()) {
+        for (String target : sortedTargetsForLoad()) {
             String name = target.replace('/', '.');
             if (!source.has(target)) {
                 throw new MixinException("mixin target class " + name
@@ -1074,6 +1088,31 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
             loaded.put(name, loadShadowClass(name));
         }
         return loaded;
+    }
+
+    /** Raw shadow superclass depth (Object/ShadowBase = 0); reads bytes only, no class loading. */
+    private int shadowHierarchyDepth(final String internalName, final Set<String> visiting) {
+        if (internalName == null || !visiting.add(internalName)) {
+            return 0;
+        }
+        final byte[] bytes = source.readClass(internalName);
+        if (bytes == null) {
+            return 0;
+        }
+        final org.objectweb.asm.tree.ClassNode node = new org.objectweb.asm.tree.ClassNode();
+        try {
+            new org.objectweb.asm.ClassReader(bytes).accept(node, org.objectweb.asm.ClassReader.SKIP_CODE
+                    | org.objectweb.asm.ClassReader.SKIP_DEBUG
+                    | org.objectweb.asm.ClassReader.SKIP_FRAMES);
+        } catch (RuntimeException e) {
+            return 0;
+        }
+        final String superName = node.superName;
+        if (superName == null || "java/lang/Object".equals(superName)
+                || "gen_nms/shadow/ShadowBase".equals(superName)) {
+            return 0;
+        }
+        return 1 + shadowHierarchyDepth(superName, visiting);
     }
 
     /** Raw (untransformed) bytes of a shadow class, or null. */

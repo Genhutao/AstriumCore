@@ -278,7 +278,8 @@ final class ModMixinBinder implements Closeable {
                     "mixin 目标类 " + dotted + " 不在影子树 " + source.description()
                             + " 中（mixin 配置命名空间与生成树不匹配）"));
         }
-        for (String target : new ArrayList<String>(registry.targets())) {
+        // 第 87 轮：父目标优先加载，保证子目标变换时父类已完成混入/接口织入。
+        for (String target : shadowLoader.sortedTargetsForLoad()) {
             final String dotted = target.replace('/', '.');
             if (missingTargets.contains(dotted)) {
                 continue;
