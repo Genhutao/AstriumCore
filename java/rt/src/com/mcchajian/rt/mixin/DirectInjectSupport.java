@@ -284,6 +284,11 @@ final class DirectInjectSupport {
         // 默认值，如 CarvedPumpkinBlockMixin 的 pattern 缓存），则允许 <clinit> 静态字段 +
         // handler + 惰性字段一起复制。
         final boolean ownFieldsCtorInit = ownFieldsInitializedInCtor(mixin, ownFields);
+        // 第 99 轮：若混入构造器对自有字段的初始化可安全抽取（仅 ALOAD0/NEW/DUP/外部
+        // <init>/外部 GETSTATIC/常量/自有字段 PUTFIELD），prepare 会把初始化合并进目标
+        // 构造器；此时允许连静态 <clinit> 一起直接复制（MappedRegistry / ChunkHolder）。
+        final boolean ctorInitSupported = !ownFieldsCtorInit
+                || extractCtorOwnFieldInit(mixin, ownFields) != null;
         final Set<String> declaredMixinFields = new LinkedHashSet<String>();
         for (FieldNode declaredField : mixin.fields) {
             declaredMixinFields.add(declaredField.name);
@@ -314,7 +319,8 @@ final class DirectInjectSupport {
         //    子目标通过父目标变换后字节的继承链解析父混入字段/方法（MixinServerScoreboard
         //    -> class_2995 extends class_269）。父混入自身未应用/无法解析时，prepare 仍按
         //    handler 记 direct dispatch unavailable，不会崩溃。
-        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || !ownFieldsCtorInit)
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || !ownFieldsCtorInit
+                || ctorInitSupported)
                 && (ownStaticFields.isEmpty() || mixinClinit == null
                 || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
                 ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,
@@ -747,6 +753,11 @@ final class DirectInjectSupport {
         // 默认值，如 CarvedPumpkinBlockMixin 的 pattern 缓存），则允许 <clinit> 静态字段 +
         // handler + 惰性字段一起复制。
         final boolean ownFieldsCtorInit = ownFieldsInitializedInCtor(mixin, ownFields);
+        // 第 99 轮：若混入构造器对自有字段的初始化可安全抽取（仅 ALOAD0/NEW/DUP/外部
+        // <init>/外部 GETSTATIC/常量/自有字段 PUTFIELD），prepare 会把初始化合并进目标
+        // 构造器；此时允许连静态 <clinit> 一起直接复制（MappedRegistry / ChunkHolder）。
+        final boolean ctorInitSupported = !ownFieldsCtorInit
+                || extractCtorOwnFieldInit(mixin, ownFields) != null;
         final Map<String, FieldNode> ownStaticConstants = ownStaticConstantFields(mixin,
                 shadowFields);
         final Map<String, FieldNode> ownStaticFields = ownStaticFields(mixin, shadowFields,
@@ -789,7 +800,8 @@ final class DirectInjectSupport {
         //    子目标通过父目标变换后字节的继承链解析父混入字段/方法（MixinServerScoreboard
         //    -> class_2995 extends class_269）。父混入自身未应用/无法解析时，prepare 仍按
         //    handler 记 direct dispatch unavailable，不会崩溃。
-        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || !ownFieldsCtorInit)
+        final boolean staticInitAllowed = (ownStaticFields.isEmpty() || !ownFieldsCtorInit
+                || ctorInitSupported)
                 && (ownStaticFields.isEmpty() || mixinClinit == null
                 || copyBlockReason(mixin.name, mixinClinit, shadowFields, shadowMethods,
                 ownFields, ownStaticConstants, ownStaticFields, true, ownMethods,
@@ -801,12 +813,65 @@ final class DirectInjectSupport {
         for (MethodNode existing : target.methods) {
             usedNames.add(existing.name);
         }
+        // 第 99 轮：混入构造器对自有实例字段的初始化（如 MappedRegistry aliases=new HashMap、
+        // ChunkHolder fabric_currentEventLevelType=field_19334）合并进目标类全部构造器：
+        // 先映射/声明自有字段，再把抽取的初始化序列作为 synthetic 实例方法 ctorInit 并在
+        // 每个目标构造器 super() 调用之后调用之。初始化必须在 handler 注入前生效。
+        if (ownFieldsCtorInit && ctorInitSupported) {
+            final java.util.List<CtorInitOp> ctorInitOps =
+                    extractCtorOwnFieldInit(mixin, ownFields);
+            if (ctorInitOps != null && !ctorInitOps.isEmpty()) {
+                for (FieldNode own : ownFields.values()) {
+                    if (mappedOwnFields.containsKey(own.name)) {
+                        continue;
+                    }
+                    final String alias = aliases.get(own.name);
+                    String mapped = alias != null && hasField(target, alias, own.desc)
+                            ? alias : null;
+                    if (mapped == null) {
+                        final String base = "mcchajian$direct$f$"
+                                + Integer.toHexString((own.name + ":" + own.desc).hashCode());
+                        mapped = base;
+                        int n = 2;
+                        while (usedFieldNames.contains(mapped)) {
+                            mapped = base + "$" + (n++);
+                        }
+                        usedFieldNames.add(mapped);
+                        target.fields.add(new FieldNode(Opcodes.ACC_PRIVATE
+                                | Opcodes.ACC_SYNTHETIC, mapped, own.desc, null, null));
+                    }
+                    mappedOwnFields.put(own.name, mapped);
+                }
+                emitCtorOwnFieldInit(target, mixin.name, ctorInitOps, ownFields,
+                        mappedOwnFields);
+            }
+        }
         // 第 86 轮：把混入 <clinit> 的静态字段初始化复制进目标类。先声明目标静态字段并登记映射，
         // 再复制 <clinit> 可达 helper/lambda，同步重写 <clinit> 为合成静态方法，并在目标
         // <clinit> 的每个 RETURN 前调用它（无 <clinit> 时创建）。
         if (staticInitAllowed && (!ownStaticFields.isEmpty() || mixinClinit != null)) {
             try {
                 for (FieldNode staticField : ownStaticFields.values()) {
+                    // 第 99 轮：接口织入已复制过同名同描述符的静态字段（如
+                    // MappedRegistryMixin FABRIC_LOGGER，供 addAlias/remap 等非 handler 方法
+                    // 直接读取）时复用原字段：clinit 复制写入同一字段，避免出现“映射副本已
+                    // 初始化、原字段仍为 null”的双份状态。
+                    FieldNode reusable = null;
+                    for (FieldNode existing : target.fields) {
+                        if (existing.name.equals(staticField.name)
+                                && existing.desc.equals(staticField.desc)) {
+                            reusable = existing;
+                            break;
+                        }
+                    }
+                    if (reusable != null) {
+                        // 接口织入复制过来的静态字段可能仍是 final；静态初始化由目标类内的
+                        // synthetic <clinit> helper 方法写入（JVM 只允许 <clinit> 本身写
+                        // final static），必须去掉 ACC_FINAL 才能复用同一字段。
+                        reusable.access &= ~Opcodes.ACC_FINAL;
+                        mappedStaticFields.put(staticField.name, staticField.name);
+                        continue;
+                    }
                     final String base = "mcchajian$direct$s$"
                             + Integer.toHexString((staticField.name + ":" + staticField.desc)
                             .hashCode());
@@ -1393,6 +1458,221 @@ final class DirectInjectSupport {
             }
         }
         return null;
+    }
+
+    /** 第 99 轮：可合并的混入构造器自有字段初始化单条指令。 */
+    private static final class CtorInitOp {
+        final int kind; // 0=aload0 1=new 2=dup 3=invokespecial 4=getstatic 5=putfield 6=ldc
+        final String owner;
+        final String name;
+        final String desc;
+        final Object cst;
+
+        CtorInitOp(int kind, String owner, String name, String desc, Object cst) {
+            this.kind = kind;
+            this.owner = owner;
+            this.name = name;
+            this.desc = desc;
+            this.cst = cst;
+        }
+    }
+
+    /**
+     * 第 99 轮：从混入构造器抽取“自有实例字段初始化”指令序列。仅接受安全子集：
+     * ALOAD 0 / NEW(非混入) / DUP / 外部 &lt;init&gt; 的 INVOKESPECIAL / 外部 GETSTATIC /
+     * LDC 常量 / 混入自有字段 PUTFIELD（或寄存器常量 ICONST 等）。任一构造器在写入自有字段
+     * 之外出现其它指令则返回 null（不支持合并，保持旧门控）。无自有字段写入返回空列表。
+     */
+    private static java.util.List<CtorInitOp> extractCtorOwnFieldInit(
+            final ClassNode mixin, final Map<String, FieldNode> ownFields) {
+        final java.util.List<CtorInitOp> ops = new java.util.ArrayList<CtorInitOp>();
+        boolean anyWrite = false;
+        for (MethodNode ctor : mixin.methods) {
+            if (!"<init>".equals(ctor.name)) {
+                continue;
+            }
+            boolean writesOwn = false;
+            for (AbstractInsnNode insn = ctor.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                if (insn instanceof FieldInsnNode) {
+                    final FieldInsnNode f = (FieldInsnNode) insn;
+                    if (f.getOpcode() == Opcodes.PUTFIELD && f.owner.equals(mixin.name)
+                            && ownFields.containsKey(f.name)) {
+                        writesOwn = true;
+                    }
+                }
+            }
+            if (!writesOwn) {
+                continue;
+            }
+            anyWrite = true;
+            AbstractInsnNode first = ctor.instructions.getFirst();
+            MethodInsnNode superCall = null;
+            for (AbstractInsnNode insn = first; insn != null; insn = insn.getNext()) {
+                if (insn instanceof MethodInsnNode) {
+                    final MethodInsnNode call = (MethodInsnNode) insn;
+                    if (call.getOpcode() == Opcodes.INVOKESPECIAL && "<init>".equals(call.name)
+                            && !call.owner.equals(mixin.name)) {
+                        superCall = call;
+                        break;
+                    }
+                }
+            }
+            if (superCall == null) {
+                return null;
+            }
+            boolean sawReturn = false;
+            for (AbstractInsnNode insn = superCall.getNext(); insn != null;
+                 insn = insn.getNext()) {
+                if (insn.getOpcode() < 0) {
+                    continue;
+                }
+                if (sawReturn) {
+                    return null;
+                }
+                if (insn instanceof VarInsnNode) {
+                    final VarInsnNode v = (VarInsnNode) insn;
+                    if (v.getOpcode() == Opcodes.ALOAD && v.var == 0) {
+                        ops.add(new CtorInitOp(0, null, null, null, null));
+                        continue;
+                    }
+                    return null;
+                }
+                if (insn.getOpcode() == Opcodes.RETURN) {
+                    sawReturn = true;
+                    continue;
+                }
+                if (insn.getOpcode() == Opcodes.DUP) {
+                    ops.add(new CtorInitOp(2, null, null, null, null));
+                    continue;
+                }
+                if (insn instanceof TypeInsnNode) {
+                    final TypeInsnNode t = (TypeInsnNode) insn;
+                    if (t.getOpcode() == Opcodes.NEW && !t.desc.equals(mixin.name)
+                            && !t.desc.startsWith(mixin.name + "$")) {
+                        ops.add(new CtorInitOp(1, t.desc, null, null, null));
+                        continue;
+                    }
+                    return null;
+                }
+                if (insn instanceof MethodInsnNode) {
+                    final MethodInsnNode call = (MethodInsnNode) insn;
+                    if (call.getOpcode() == Opcodes.INVOKESPECIAL && "<init>".equals(call.name)
+                            && !call.owner.equals(mixin.name)) {
+                        ops.add(new CtorInitOp(3, call.owner, call.name, call.desc, null));
+                        continue;
+                    }
+                    return null;
+                }
+                if (insn instanceof FieldInsnNode) {
+                    final FieldInsnNode f = (FieldInsnNode) insn;
+                    if (f.getOpcode() == Opcodes.PUTFIELD && f.owner.equals(mixin.name)
+                            && ownFields.containsKey(f.name)) {
+                        ops.add(new CtorInitOp(5, f.owner, f.name, f.desc, null));
+                        continue;
+                    }
+                    if (f.getOpcode() == Opcodes.GETSTATIC && !f.owner.equals(mixin.name)) {
+                        ops.add(new CtorInitOp(4, f.owner, f.name, f.desc, null));
+                        continue;
+                    }
+                    return null;
+                }
+                if (insn instanceof LdcInsnNode) {
+                    ops.add(new CtorInitOp(6, null, null, null, ((LdcInsnNode) insn).cst));
+                    continue;
+                }
+                // 整数常量（putfield 到 int/boolean 自有字段等）走默认拒绝，保守处理。
+                return null;
+            }
+            if (!sawReturn) {
+                return null;
+            }
+        }
+        return anyWrite ? ops : java.util.Collections.<CtorInitOp>emptyList();
+    }
+
+    /** 第 99 轮：把抽取的自有字段构造器初始化写入目标类并注入到每个目标构造器 super() 后。 */
+    private static void emitCtorOwnFieldInit(final ClassNode target, final String mixinInternal,
+                                             final java.util.List<CtorInitOp> ops,
+                                             final Map<String, FieldNode> ownFields,
+                                             final Map<String, String> mappedOwnFields) {
+        final String methodName = "mcchajian$direct$ctor$init";
+        for (MethodNode existing : target.methods) {
+            if (existing.name.equals(methodName) && "()V".equals(existing.desc)) {
+                break;
+            }
+        }
+        boolean exists = false;
+        for (MethodNode m : target.methods) {
+            if (m.name.equals(methodName) && "()V".equals(m.desc)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            final MethodNode init = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC,
+                    methodName, "()V", null, null);
+            for (CtorInitOp op : ops) {
+                switch (op.kind) {
+                    case 0:
+                        init.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                        break;
+                    case 1:
+                        init.instructions.add(new TypeInsnNode(Opcodes.NEW, op.owner));
+                        break;
+                    case 2:
+                        init.instructions.add(new InsnNode(Opcodes.DUP));
+                        break;
+                    case 3:
+                        init.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,
+                                op.owner, op.name, op.desc, false));
+                        break;
+                    case 4:
+                        init.instructions.add(new FieldInsnNode(Opcodes.GETSTATIC,
+                                op.owner, op.name, op.desc));
+                        break;
+                    case 5:
+                        final String mapped = mappedOwnFields.get(op.name);
+                        init.instructions.add(new FieldInsnNode(Opcodes.PUTFIELD, target.name,
+                                mapped == null ? op.name : mapped, op.desc));
+                        break;
+                    case 6:
+                        init.instructions.add(new LdcInsnNode(op.cst));
+                        break;
+                    default:
+                        break;
+                }
+            }
+            init.instructions.add(new InsnNode(Opcodes.RETURN));
+            init.maxStack = 4;
+            init.maxLocals = 1;
+            target.methods.add(init);
+        }
+        for (MethodNode ctor : target.methods) {
+            if (!"<init>".equals(ctor.name)) {
+                continue;
+            }
+            MethodInsnNode superCall = null;
+            for (AbstractInsnNode insn = ctor.instructions.getFirst(); insn != null;
+                 insn = insn.getNext()) {
+                if (insn instanceof MethodInsnNode) {
+                    final MethodInsnNode call = (MethodInsnNode) insn;
+                    if (call.getOpcode() == Opcodes.INVOKESPECIAL && "<init>".equals(call.name)) {
+                        superCall = call;
+                        break;
+                    }
+                }
+            }
+            if (superCall == null || superCall.owner.equals(target.name)) {
+                // this(...) 委托构造器会走到被委托构造器；不重复初始化。
+                continue;
+            }
+            final org.objectweb.asm.tree.InsnList call = new org.objectweb.asm.tree.InsnList();
+            call.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            call.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, target.name, methodName, "()V",
+                    false));
+            ctor.instructions.insert(superCall, call);
+        }
     }
 
     /**

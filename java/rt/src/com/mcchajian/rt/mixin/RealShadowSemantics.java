@@ -431,7 +431,10 @@ public final class RealShadowSemantics {
         final Type[] args = Type.getArgumentTypes(m.desc);
         final String helperRet;
         final String cast;
-        if ("Z".equals(retKind)) {
+        if ("V".equals(retKind)) {
+            helperRet = "V";
+            cast = null;
+        } else if ("Z".equals(retKind)) {
             helperRet = "Z";
             cast = null;
         } else if ("I".equals(retKind)) {
@@ -484,7 +487,9 @@ public final class RealShadowSemantics {
             list.add(new TypeInsnNode(Opcodes.CHECKCAST, cast));
         }
         final int retOp;
-        if ("Z".equals(retKind) || "I".equals(retKind)) {
+        if ("V".equals(retKind)) {
+            retOp = Opcodes.RETURN;
+        } else if ("Z".equals(retKind) || "I".equals(retKind)) {
             retOp = Opcodes.IRETURN;
         } else if ("J".equals(retKind)) {
             retOp = Opcodes.LRETURN;
@@ -712,6 +717,11 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_10204", "()I", "registrySize", "I");
         n += toHelper(cn, "method_35863", "()Z", "registryEmpty", "Z");
         n += toHelper(cn, "iterator", "()Ljava/util/Iterator;", "registryIterator", "java/util/Iterator");
+        // 第 99 轮：validateWrite()/validateWrite(ResourceKey) 在真实 MappedRegistry 中只做
+        // frozen 检查；shadow 注册表不维护 frozen 状态，且 Fabric RemappableRegistry.addAlias
+        // 等接口方法会调用它（未 curated 的 dispatch 会抛 UnsupportedOperationException）。
+        n += toHelper(cn, "method_45939", "()V", "registryValidateWrite", "V");
+        n += toHelper(cn, "method_40274", "(L" + RESOURCE_KEY + ";)V", "registryValidateWrite", "V");
         return n;
     }
 

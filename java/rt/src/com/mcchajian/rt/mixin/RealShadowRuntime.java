@@ -1093,6 +1093,12 @@ public final class RealShadowRuntime {
             result = holder ? data.reference(id) : value;
             events = data.events;
             recordContent(data, id, value);
+            // 第 99 轮：Fabric MappedRegistryMixin 的 set/onChange 等 handler 直接读取目标
+            // MappedRegistry 影子字段 field_26683(toId)/field_26682(byId list)/field_11107/
+            // field_25067；真实 MappedRegistry 构造器初始化这些容器，而 shadow 构造器省略了
+            // 初始化。这里在注册时惰性创建并同步这些影子字段，使 MappedRegistry 直接 handler
+            // 得到正确 id/引用，不因 null 容器崩溃。
+            syncMappedRegistryShadowFields(registry, data, id, rawId, value);
         }
         if (events != null) {
             final Object location = key instanceof String ? identifierParse(id)
@@ -1100,6 +1106,91 @@ public final class RealShadowRuntime {
             events.added(rawId, location, value);
         }
         return result;
+    }
+
+    /** 第 99 轮：同步 MappedRegistry 影子字段（toId/byId/byLocation/byKey）；缺失时惰性创建容器。 */
+    private static void syncMappedRegistryShadowFields(final Object registry,
+                                                       final RegistryData data,
+                                                       final String id, final int rawId,
+                                                       final Object value) {
+        try {
+            final Class<?> cls = registry.getClass();
+            final java.lang.reflect.Field fToId = fieldOrNull(cls, "field_26683");
+            if (fToId == null) {
+                return; // 非 MappedRegistry shadow 目标
+            }
+            Object holder = null;
+            try {
+                holder = data.reference(id);
+            } catch (RuntimeException ignored) {
+                // 引用尚未可构造时仅同步 toId
+            }
+            Object toId = fToId.get(registry);
+            if (toId == null) {
+                toId = Class.forName("it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap",
+                        true, cls.getClassLoader()).getDeclaredConstructor().newInstance();
+                fToId.set(registry, toId);
+            }
+            toId.getClass().getMethod("put", Object.class, int.class).invoke(toId, value, rawId);
+            final java.lang.reflect.Field fById = fieldOrNull(cls, "field_26682");
+            if (fById != null) {
+                Object byId = fById.get(registry);
+                if (byId == null) {
+                    byId = Class.forName("it.unimi.dsi.fastutil.objects.ObjectArrayList",
+                            true, cls.getClassLoader()).getDeclaredConstructor().newInstance();
+                    fById.set(registry, byId);
+                }
+                if (holder != null) {
+                    byId.getClass().getMethod("add", Object.class).invoke(byId, holder);
+                }
+            }
+            final java.lang.reflect.Field fByLoc = fieldOrNull(cls, "field_11107");
+            if (fByLoc != null && holder != null) {
+                Object map = fByLoc.get(registry);
+                if (map == null) {
+                    map = new java.util.HashMap<Object, Object>();
+                    fByLoc.set(registry, map);
+                }
+                map.getClass().getMethod("put", Object.class, Object.class)
+                        .invoke(map, identifierParse(id), holder);
+            }
+            final java.lang.reflect.Field fByKey = fieldOrNull(cls, "field_25067");
+            if (fByKey != null && holder != null) {
+                Object map = fByKey.get(registry);
+                if (map == null) {
+                    map = new java.util.HashMap<Object, Object>();
+                    fByKey.set(registry, map);
+                }
+                map.getClass().getMethod("put", Object.class, Object.class)
+                        .invoke(map, resourceKeyFor(data, id), holder);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("real-shadow: cannot sync MappedRegistry shadow fields ",
+                    e);
+        }
+    }
+
+    private static java.lang.reflect.Field fieldOrNull(final Class<?> cls, final String name) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            try {
+                final java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    /** 第 99 轮：shadow MappedRegistry 无 frozen 状态，validateWrite 按未冻结处理（no-op）。 */
+    public static void registryValidateWrite(final Object registry) {
+        // no-op
+    }
+
+    public static void registryValidateWrite(final Object registry, final Object key) {
+        // no-op
     }
 
     /** Bootstrap lookups allow forward references; ordinary get() must still report absent until bound. */
