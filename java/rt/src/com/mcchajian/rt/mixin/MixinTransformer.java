@@ -125,8 +125,17 @@ public final class MixinTransformer {
 
         // 第 94 轮：同目标子类的混入方法（如 ServerCommon 的 getAddon 由ServerGame/
         // ServerConfiguration mixin 在子类目标实现），供接口织入对抽象接口方法放行。
+        // 第 95 轮：仅当本目标确有接口混入时才计算/查询子类方法集合，避免对全部带混入
+        // 目标做整表子类扫描（r94 big-globe 进服 281 s 偏慢的可疑开销）。
+        boolean hasInterfaceApplication = false;
+        for (MixinApplication candidateApp : applications) {
+            if (!candidateApp.info().interfaces().isEmpty()) {
+                hasInterfaceApplication = true;
+                break;
+            }
+        }
         final java.util.Set<String> descendantMixinMethods =
-                typeResolver instanceof ShadowClassLoader
+                hasInterfaceApplication && typeResolver instanceof ShadowClassLoader
                         ? ((ShadowClassLoader) typeResolver)
                         .descendantMixinMethods(classNode.name)
                         : java.util.Collections.<String>emptySet();
@@ -1237,8 +1246,7 @@ public final class MixinTransformer {
                 emitDirectLoadParam(code, handlerArgs[i], targetType, argSlot);
                 argSlot += targetType.getSize();
             }
-            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
-                    direct.desc, false));
+            code.add(directCall(direct));
             emitDirectReturn(code, Type.getReturnType(spec.handlerDesc()), methodRet);
             code.add(new VarInsnNode(storeOpcode(methodRet), retSlot));
             code.add(new VarInsnNode(loadOpcode(methodRet), retSlot));
@@ -1530,8 +1538,7 @@ public final class MixinTransformer {
                 emitCallbackInfo(code, method, cbSlot);
                 code.add(new VarInsnNode(Opcodes.ALOAD, cbSlot));
             }
-            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
-                    direct.desc, false));
+            code.add(directCall(direct));
             emitDirectReturn(code, Type.getReturnType(spec.handlerDesc()), valueType);
             return code;
         }
@@ -1792,8 +1799,7 @@ public final class MixinTransformer {
                     }
                 }
             }
-            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
-                    direct.desc, false));
+            code.add(directCall(direct));
             emitDirectReturn(code, handlerRet, argType);
             code.add(new VarInsnNode(storeOpcode(argType), argLocals[spec.index()]));
             if (!staticCall) {
@@ -2042,8 +2048,7 @@ public final class MixinTransformer {
                     emitDirectLoadParam(code, handlerArgs[j], callArgs[i], argLocals[i]);
                 }
             }
-            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
-                    direct.desc, false));
+            code.add(directCall(direct));
             emitDirectReturn(code, handlerRet, callRet);
             return code;
         }
@@ -2903,8 +2908,7 @@ public final class MixinTransformer {
                     }
                 }
             }
-            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
-                    direct.desc, false));
+            code.add(directCall(direct));
             emitDirectReturn(code, handlerRet, localType);
             code.add(new VarInsnNode(storeOpcode(localType), slot));
             return code;
@@ -3174,6 +3178,16 @@ public final class MixinTransformer {
     }
 
     /** target-merged 直接调用要求目标方法是可执行的非静态实例方法（非构造器）。 */
+    /** 第 95 轮：目标接口上复制的 handler 是 default 方法，须用 INVOKEINTERFACE 调用。 */
+    private static MethodInsnNode directCall(final DirectInjectSupport.Copy direct) {
+        if (direct.interfaceOwner) {
+            return new MethodInsnNode(Opcodes.INVOKEINTERFACE, direct.owner, direct.name,
+                    direct.desc, true);
+        }
+        return new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
+                direct.desc, false);
+    }
+
     private static void checkDirectTarget(final DirectInjectSupport.Copy direct,
                                           final MethodNode method, final String directKey,
                                           final String feature) {
@@ -3264,8 +3278,7 @@ public final class MixinTransformer {
                     code.add(new VarInsnNode(loadOpcode(argType), shape.targetArgSlots[argIndex]));
                 }
             }
-            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, direct.owner, direct.name,
-                    direct.desc, false));
+            code.add(directCall(direct));
             return;
         }
         code.add(new LdcInsnNode(Integer.valueOf(spec.handlerId())));

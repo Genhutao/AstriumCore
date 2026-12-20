@@ -73,11 +73,19 @@ final class DirectInjectSupport {
         final String owner;
         final String name;
         final String desc;
+        /** 第 95 轮：目标为接口（handler 作为 default 方法复制）时 hook 用 INVOKEINTERFACE。 */
+        final boolean interfaceOwner;
 
         Copy(final String owner, final String name, final String desc) {
+            this(owner, name, desc, false);
+        }
+
+        Copy(final String owner, final String name, final String desc,
+             final boolean interfaceOwner) {
             this.owner = owner;
             this.name = name;
             this.desc = desc;
+            this.interfaceOwner = interfaceOwner;
         }
     }
 
@@ -702,9 +710,10 @@ final class DirectInjectSupport {
                                      final ClassLoader typeResolver) {
         final Map<String, Copy> out = new LinkedHashMap<String, Copy>();
         if (mixinBytes == null || mixinBytes.length == 0 || wantedKeys == null
-                || wantedKeys.isEmpty() || (target.access & Opcodes.ACC_INTERFACE) != 0) {
+                || wantedKeys.isEmpty()) {
             return out;
         }
+        final boolean interfaceTarget = (target.access & Opcodes.ACC_INTERFACE) != 0;
         final ClassNode mixin;
         try {
             mixin = parse(mixinBytes, 0);
@@ -729,6 +738,11 @@ final class DirectInjectSupport {
                 shadowFields);
         final Map<String, FieldNode> ownStaticFields = ownStaticFields(mixin, shadowFields,
                 ownStaticConstants);
+        if (interfaceTarget && (!ownFields.isEmpty() || !ownStaticFields.isEmpty()
+                || !ownStaticConstants.isEmpty())) {
+            // 接口字段必须 public static final；带任何自有字段的混入不在接口目标上直接复制。
+            return out;
+        }
         final Set<String> declaredMixinFields = new LinkedHashSet<String>();
         for (FieldNode declaredField : mixin.fields) {
             declaredMixinFields.add(declaredField.name);
@@ -888,7 +902,7 @@ final class DirectInjectSupport {
                         ownMethods, info, mixinFqn);
                 target.methods.add(handler);
                 out.put(key, new Copy(target.name, handlerName,
-                        rewriteSpongeDescriptor(wantedEntry.getValue())));
+                        rewriteSpongeDescriptor(wantedEntry.getValue()), interfaceTarget));
             } catch (RuntimeException e) {
                 // 单个 handler 复制失败不影响其它 handler；其 direct-only 注入点在
                 // MixinTransformer 中会因缺 Copy 而明确跳过。
@@ -1189,6 +1203,20 @@ final class DirectInjectSupport {
      * 返回 default 方法所在接口 internal name；目标/父类方法由调用方用 hasMethodInHierarchy
      * 判断。接口根集合沿混入与目标继承链收集（class_1309 的接口来自 class_1297 等）。
      */
+    /** 第 95 轮：调用是否为当前混入声明的 @Accessor/@Invoker 生成方法。 */
+    private static boolean isOwnAccessor(final MixinInfo info, final String name,
+                                         final String desc) {
+        if (info.accessors() == null) {
+            return false;
+        }
+        for (MixinInfo.AccessorSpec accessor : info.accessors()) {
+            if (accessor.methodName().equals(name) && accessor.methodDesc().equals(desc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static String findInterfaceDefaultMethod(final ClassNode mixin, final ClassNode target,
                                                      final String name, final String desc,
                                                      final ClassLoader resolver) {
@@ -1507,6 +1535,18 @@ final class DirectInjectSupport {
                                 throw new MixinException("direct-dispatch inherited target call "
                                         + callee + " has unsupported descriptor in " + mixinFqn);
                             }
+                            if (isOwnAccessor(info, call.name, call.desc)) {
+                                // 第 95 轮：同混入 @Accessor/@Invoker 的抽象声明由 AccessorSupport
+                                // 在全部应用后生成到目标类（如 artifacts LivingEntityMixin
+                                // @Accessor("field_55951") getLastEquipmentItems）；直接 handler
+                                // 调用改为目标类虚调用，等 accessor 方法落地后解析。
+                                call.owner = targetInternal;
+                                call.setOpcode(Opcodes.INVOKEVIRTUAL);
+                                call.itf = false;
+                                call.desc = rewriteMixinDescriptor(call.desc, mixinInternal,
+                                        targetInternal);
+                                continue;
+                            }
                             if (hasMethodInHierarchy(target, call.name, call.desc,
                                     typeResolver)) {
                                 call.owner = targetInternal;
@@ -1573,6 +1613,9 @@ final class DirectInjectSupport {
                             indy.bsmArgs[1] = new Handle(
                                     staticHandle ? Opcodes.H_INVOKESTATIC
                                             : Opcodes.H_INVOKEVIRTUAL,
+                                    targetInternal, impl.getName(), implDesc, false);
+                        } else if (isOwnAccessor(info, impl.getName(), impl.getDesc())) {
+                            indy.bsmArgs[1] = new Handle(Opcodes.H_INVOKEVIRTUAL,
                                     targetInternal, impl.getName(), implDesc, false);
                         } else if (mappedHelper != null) {
                             indy.bsmArgs[1] = new Handle(

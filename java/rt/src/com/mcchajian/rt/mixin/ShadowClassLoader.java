@@ -315,6 +315,26 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
 
     private final Map<String, Set<String>> descendantMixinMethodsCache =
             new java.util.concurrent.ConcurrentHashMap<String, Set<String>>();
+    private final Map<String, String> immediateSuperCache =
+            new java.util.concurrent.ConcurrentHashMap<String, String>();
+
+    private String cachedSuperName(final String internalName) {
+        final String cached = immediateSuperCache.get(internalName);
+        if (cached != null) {
+            return cached;
+        }
+        final byte[] bytes = source.readClass(internalName);
+        if (bytes == null) {
+            return null;
+        }
+        try {
+            final String sup = new org.objectweb.asm.ClassReader(bytes).getSuperName();
+            immediateSuperCache.put(internalName, sup == null ? "" : sup);
+            return sup;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
 
     /**
      * 第 94 轮：收集“本目标的子类目标”上各混入将提供的具体方法签名（name+desc，非
@@ -378,17 +398,9 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
         String current = candidate;
         int guard = 0;
         while (current != null && guard++ < 128) {
-            final byte[] bytes = source.readClass(current);
-            if (bytes == null) {
-                return false;
-            }
-            final String superName;
-            try {
-                superName = new org.objectweb.asm.ClassReader(bytes).getSuperName();
-            } catch (RuntimeException e) {
-                return false;
-            }
-            if (superName == null || "java/lang/Object".equals(superName)) {
+            final String superName = cachedSuperName(current);
+            if (superName == null || superName.isEmpty()
+                    || "java/lang/Object".equals(superName)) {
                 return false;
             }
             if (superName.equals(ancestor)) {
