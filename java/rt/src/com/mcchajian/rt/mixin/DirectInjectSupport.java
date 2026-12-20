@@ -3,6 +3,7 @@ package com.mcchajian.rt.mixin;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -268,8 +269,10 @@ final class DirectInjectSupport {
                 ownFields.clear();
             }
         }
-        final boolean subclassOfShadowTarget = mixin.superName != null
-                && mixin.superName.startsWith("net/minecraft/");
+        final Set<String> declaredMixinFields = new LinkedHashSet<String>();
+        for (FieldNode declaredField : mixin.fields) {
+            declaredMixinFields.add(declaredField.name);
+        }
         final Map<String, FieldNode> ownStaticConstants = ownStaticConstantFields(mixin,
                 shadowFields);
         final Map<String, MethodNode> allMethods = new LinkedHashMap<String, MethodNode>();
@@ -288,7 +291,7 @@ final class DirectInjectSupport {
                 continue;
             }
             final String reason = copyBlockReason(mixin.name, handler, shadowFields, shadowMethods,
-                    ownFields, ownStaticConstants, ownMethods, subclassOfShadowTarget,
+                    ownFields, ownStaticConstants, ownMethods, declaredMixinFields,
                     new LinkedHashSet<String>());
             if (reason == null) {
                 eligible.add(key);
@@ -303,7 +306,7 @@ final class DirectInjectSupport {
                                           final Map<String, FieldNode> ownFields,
                                           final Map<String, FieldNode> ownStaticConstants,
                                           final Map<String, MethodNode> ownMethods,
-                                          final boolean subclassOfShadowTarget,
+                                          final Set<String> declaredMixinFields,
                                           final Set<String> visiting) {
         final String key = method.name + method.desc;
         if (!visiting.add(key)) {
@@ -331,18 +334,30 @@ final class DirectInjectSupport {
                             }
                         } else {
                             final FieldNode constant = ownStaticConstants.get(field.name);
-                            if (constant == null || !constant.desc.equals(field.desc)) {
+                            if (constant != null) {
+                                if (!constant.desc.equals(field.desc)) {
+                                    return "own static field " + field.name
+                                            + " descriptor mismatch in " + key;
+                                }
+                                if (field.getOpcode() != Opcodes.GETSTATIC) {
+                                    return "write to own static constant field " + field.name
+                                            + " in " + key;
+                                }
+                                if (containsSpongeType(field.desc)
+                                        || containsMixinType(field.desc, mixinInternal)) {
+                                    return "own constant field " + field.name
+                                            + " has unsupported descriptor " + field.desc;
+                                }
+                            } else if (declaredMixinFields.contains(field.name)) {
                                 return "own static field " + field.name + " in " + key;
-                            }
-                            if (field.getOpcode() != Opcodes.GETSTATIC) {
-                                return "write to own static constant field " + field.name
-                                        + " in " + key;
-                            }
-                            if (containsSpongeType(field.desc)
-                                    || containsMixinType(field.desc, mixinInternal)) {
-                                return "own constant field " + field.name
+                            } else if (containsSpongeType(field.desc)
+                                    || containsMixinInnerType(field.desc, mixinInternal)) {
+                                return "inherited target field " + field.name
                                         + " has unsupported descriptor " + field.desc;
                             }
+                            // 其余：混入 extends 目标父类时未加 @Shadow 直接引用的继承目标字段
+                            // （如 field_6660、field_6201），prepare()/rewriteMethod 解析到目标
+                            // 继承链后改写 owner；不在此处凭混入局部声明拒绝。
                         }
                     } else if (containsSpongeType(field.desc)
                             || containsMixinType(field.desc, mixinInternal)) {
@@ -383,13 +398,8 @@ final class DirectInjectSupport {
                             return "inherited target call " + callee
                                     + " has unsupported descriptor";
                         }
-                        if (subclassOfShadowTarget) {
-                            // 影子树不保留原版继承链（子类影子类 extends ShadowBase，未继承父类
-                            // 影子方法）；extend 目标类的混入调用未声明的目标父类方法无法在目标
-                            // 实例上解析，保持整混入跳过，不产生 phantom direct-only hook。
-                            return "inherited target superclass method call " + callee
-                                    + " in " + key + " (shadow tree has no superclass methods)";
-                        }
+                        // 第 85 轮：影子树实际保留原版父类链（如 class_1309 extends
+                        // class_1297）；此处放行，prepare()/rewriteMethod 沿目标继承链解析。
                         continue;
                     }
                     if (containsSpongeType(call.desc)
@@ -398,7 +408,7 @@ final class DirectInjectSupport {
                     }
                     final String nested = copyBlockReason(mixinInternal, helper, shadowFields,
                             shadowMethods, ownFields, ownStaticConstants, ownMethods,
-                            subclassOfShadowTarget, visiting);
+                            declaredMixinFields, visiting);
                     if (nested != null) {
                         return nested;
                     }
@@ -449,7 +459,7 @@ final class DirectInjectSupport {
                 }
                 final String lambdaReason = lambdaBlockReason(mixinInternal, indy, shadowFields,
                         shadowMethods, ownFields, ownStaticConstants, ownMethods,
-                        subclassOfShadowTarget, visiting, key);
+                        declaredMixinFields, visiting, key);
                 if (lambdaReason == null) {
                     continue;
                 }
@@ -648,8 +658,6 @@ final class DirectInjectSupport {
                 ownFields.clear();
             }
         }
-        final boolean subclassOfShadowTarget = mixin.superName != null
-                && mixin.superName.startsWith("net/minecraft/");
         final Map<String, FieldNode> ownStaticConstants = ownStaticConstantFields(mixin,
                 shadowFields);
         final Map<String, String> aliases = ownFieldAliases == null
@@ -851,7 +859,7 @@ final class DirectInjectSupport {
                                             final Map<String, FieldNode> ownFields,
                                             final Map<String, FieldNode> ownStaticConstants,
                                             final Map<String, MethodNode> ownMethods,
-                                            final boolean subclassOfShadowTarget,
+                                            final Set<String> declaredMixinFields,
                                             final Set<String> visiting,
                                             final String key) {
         if (!isLambdaMetafactory(indy)) {
@@ -881,15 +889,11 @@ final class DirectInjectSupport {
             final MethodNode helper = ownMethods.get(callee);
             if (helper == null
                     || (helper.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
-                if (subclassOfShadowTarget) {
-                    return "LambdaMetafactory inherited target superclass method " + callee
-                            + " in " + key;
-                }
                 return null;
             }
             final String nested = copyBlockReason(mixinInternal, helper, shadowFields,
                     shadowMethods, ownFields, ownStaticConstants, ownMethods,
-                    subclassOfShadowTarget, visiting);
+                    declaredMixinFields, visiting);
             if (nested != null) {
                 return "LambdaMetafactory helper " + callee + ": " + nested;
             }
@@ -920,15 +924,112 @@ final class DirectInjectSupport {
     }
 
     /**
-     * 第 84 轮：解析未在混入类声明的方法调用——目标父类方法或混入接口 default 方法。
-     * 返回 default 方法所在接口 internal name；目标类自身方法由调用方先查 target.methods。
+     * 第 85 轮：按影子树真实父类链读取原始字节码（不触发类加载/初始化/混入转换）。
+     * 影子生成器保留了原版继承（如 class_1309 extends class_1297、class_1588 extends
+     * class_1314 extends class_1308）；readShadowBytes 直接读源文件，避免在 transform 内
+     * 递归 loadClass 造成重入。
+     */
+    private static ClassNode readHierarchyNode(final String internalName,
+                                               final ClassLoader resolver) {
+        if (internalName == null || resolver == null
+                || "java/lang/Object".equals(internalName)
+                || "gen_nms/shadow/ShadowBase".equals(internalName)) {
+            return null;
+        }
+        byte[] bytes = null;
+        try {
+            if (resolver instanceof ShadowClassLoader) {
+                bytes = ((ShadowClassLoader) resolver).readShadowBytes(internalName);
+            } else {
+                try (java.io.InputStream in = resolver.getResourceAsStream(
+                        internalName + ".class")) {
+                    if (in != null) {
+                        bytes = in.readAllBytes();
+                    }
+                }
+            }
+        } catch (RuntimeException | java.io.IOException e) {
+            return null;
+        }
+        if (bytes == null || bytes.length == 0) {
+            return null;
+        }
+        final ClassNode node = new ClassNode();
+        try {
+            new ClassReader(bytes).accept(node,
+                    ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        return node;
+    }
+
+    private static boolean hasMethodInHierarchy(final ClassNode target, final String name,
+                                                final String desc, final ClassLoader resolver) {
+        ClassNode current = target;
+        final Set<String> seen = new HashSet<String>();
+        while (current != null && seen.add(current.name)) {
+            for (MethodNode method : current.methods) {
+                if (method.name.equals(name) && method.desc.equals(desc)) {
+                    return true;
+                }
+            }
+            final String superName = current.superName;
+            if (superName == null || "java/lang/Object".equals(superName)
+                    || "gen_nms/shadow/ShadowBase".equals(superName)) {
+                return false;
+            }
+            current = readHierarchyNode(superName, resolver);
+        }
+        return false;
+    }
+
+    private static boolean findFieldInHierarchy(final ClassNode target, final String name,
+                                                final String desc, final ClassLoader resolver) {
+        ClassNode current = target;
+        final Set<String> seen = new HashSet<String>();
+        while (current != null && seen.add(current.name)) {
+            for (FieldNode field : current.fields) {
+                if (field.name.equals(name) && field.desc.equals(desc)) {
+                    return true;
+                }
+            }
+            final String superName = current.superName;
+            if (superName == null || "java/lang/Object".equals(superName)
+                    || "gen_nms/shadow/ShadowBase".equals(superName)) {
+                return false;
+            }
+            current = readHierarchyNode(superName, resolver);
+        }
+        return false;
+    }
+
+    private static void collectInterfaceRoots(final ClassNode start, final ClassLoader resolver,
+                                              final Set<String> out) {
+        ClassNode current = start;
+        final Set<String> seen = new HashSet<String>();
+        while (current != null && seen.add(current.name)) {
+            out.addAll(current.interfaces);
+            final String superName = current.superName;
+            if (superName == null || "java/lang/Object".equals(superName)
+                    || "gen_nms/shadow/ShadowBase".equals(superName)) {
+                break;
+            }
+            current = readHierarchyNode(superName, resolver);
+        }
+    }
+
+    /**
+     * 第 84/85 轮：解析未在混入类声明的方法调用——目标类/父类方法或接口 default 方法。
+     * 返回 default 方法所在接口 internal name；目标/父类方法由调用方用 hasMethodInHierarchy
+     * 判断。接口根集合沿混入与目标继承链收集（class_1309 的接口来自 class_1297 等）。
      */
     private static String findInterfaceDefaultMethod(final ClassNode mixin, final ClassNode target,
                                                      final String name, final String desc,
                                                      final ClassLoader resolver) {
         final Set<String> roots = new LinkedHashSet<String>();
-        roots.addAll(mixin.interfaces);
-        roots.addAll(target.interfaces);
+        collectInterfaceRoots(mixin, resolver, roots);
+        collectInterfaceRoots(target, resolver, roots);
         for (String iface : roots) {
             final String found = findDefaultInInterface(iface, name, desc, resolver,
                     new LinkedHashSet<String>());
@@ -1076,31 +1177,55 @@ final class DirectInjectSupport {
                             field.name = mapped;
                         } else {
                             final FieldNode constant = ownStaticConstants.get(field.name);
-                            if (constant == null || !constant.desc.equals(field.desc)
-                                    || field.getOpcode() != Opcodes.GETSTATIC) {
-                                throw new MixinException("direct-dispatch reference to own "
-                                        + "static/unknown field " + field.name + " in "
-                                        + mixinFqn);
-                            }
-                            String mapped = mappedStaticConstants.get(field.name);
-                            if (mapped == null) {
-                                final String base = "mcchajian$direct$c$"
-                                        + Integer.toHexString((field.name + ":" + field.desc)
-                                        .hashCode());
-                                mapped = base;
-                                int n = 2;
-                                while (usedFieldNames.contains(mapped)) {
-                                    mapped = base + "$" + (n++);
+                            if (constant != null) {
+                                if (!constant.desc.equals(field.desc)
+                                        || field.getOpcode() != Opcodes.GETSTATIC) {
+                                    throw new MixinException("direct-dispatch reference to own "
+                                            + "static/unknown field " + field.name + " in "
+                                            + mixinFqn);
                                 }
-                                usedFieldNames.add(mapped);
-                                target.fields.add(new FieldNode(Opcodes.ACC_PRIVATE
-                                        | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL
-                                        | Opcodes.ACC_SYNTHETIC, mapped, field.desc, null,
-                                        constant.value));
-                                mappedStaticConstants.put(field.name, mapped);
+                                String mapped = mappedStaticConstants.get(field.name);
+                                if (mapped == null) {
+                                    final String base = "mcchajian$direct$c$"
+                                            + Integer.toHexString((field.name + ":" + field.desc)
+                                            .hashCode());
+                                    mapped = base;
+                                    int n = 2;
+                                    while (usedFieldNames.contains(mapped)) {
+                                        mapped = base + "$" + (n++);
+                                    }
+                                    usedFieldNames.add(mapped);
+                                    target.fields.add(new FieldNode(Opcodes.ACC_PRIVATE
+                                            | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL
+                                            | Opcodes.ACC_SYNTHETIC, mapped, field.desc, null,
+                                            constant.value));
+                                    mappedStaticConstants.put(field.name, mapped);
+                                }
+                                field.owner = targetInternal;
+                                field.name = mapped;
+                            } else {
+                                boolean declaredHere = false;
+                                for (FieldNode mixinField : mixin.fields) {
+                                    if (mixinField.name.equals(field.name)) {
+                                        declaredHere = true;
+                                        break;
+                                    }
+                                }
+                                if (declaredHere) {
+                                    throw new MixinException("direct-dispatch reference to own "
+                                            + "static/unknown field " + field.name + " in "
+                                            + mixinFqn);
+                                }
+                                if (!findFieldInHierarchy(target, field.name, field.desc,
+                                        typeResolver)) {
+                                    throw new MixinException("direct-dispatch unresolved "
+                                            + "inherited target field " + field.name + " "
+                                            + field.desc + " in " + mixinFqn);
+                                }
+                                // 未加 @Shadow 的继承目标字段（混入 extends 目标类）：
+                                // owner 改为目标类，JVM 字段解析沿目标父类链查找。
+                                field.owner = targetInternal;
                             }
-                            field.owner = targetInternal;
-                            field.name = mapped;
                         }
                     }
                 }
@@ -1142,7 +1267,8 @@ final class DirectInjectSupport {
                                 throw new MixinException("direct-dispatch inherited target call "
                                         + callee + " has unsupported descriptor in " + mixinFqn);
                             }
-                            if (hasMethod(target, call.name, call.desc)) {
+                            if (hasMethodInHierarchy(target, call.name, call.desc,
+                                    typeResolver)) {
                                 call.owner = targetInternal;
                                 if (call.getOpcode() == Opcodes.INVOKESPECIAL) {
                                     call.setOpcode(Opcodes.INVOKEVIRTUAL);
@@ -1196,8 +1322,7 @@ final class DirectInjectSupport {
                                 mixinInternal, targetInternal);
                         final boolean staticHandle = impl.getTag() == Opcodes.H_INVOKESTATIC;
                         final String mappedHelper = helperNames.get(callee);
-                        if (shadowMethods.contains(callee)
-                                || hasMethod(target, impl.getName(), impl.getDesc())) {
+                        if (shadowMethods.contains(callee)) {
                             indy.bsmArgs[1] = new Handle(
                                     staticHandle ? Opcodes.H_INVOKESTATIC
                                             : Opcodes.H_INVOKEVIRTUAL,
@@ -1207,6 +1332,12 @@ final class DirectInjectSupport {
                                     staticHandle ? Opcodes.H_INVOKESTATIC
                                             : Opcodes.H_INVOKEVIRTUAL,
                                     targetInternal, mappedHelper, implDesc, false);
+                        } else if (hasMethodInHierarchy(target, impl.getName(), impl.getDesc(),
+                                typeResolver)) {
+                            indy.bsmArgs[1] = new Handle(
+                                    staticHandle ? Opcodes.H_INVOKESTATIC
+                                            : Opcodes.H_INVOKEVIRTUAL,
+                                    targetInternal, impl.getName(), implDesc, false);
                         } else if (findInterfaceDefaultMethod(mixin, target, impl.getName(),
                                 impl.getDesc(), typeResolver) != null) {
                             indy.bsmArgs[1] = new Handle(

@@ -114,7 +114,8 @@ public final class MixinSelfTest {
         Path abstractThisJar = makeModJar("abstractthis.jar",
                 List.of("MixinLevelAbstractThis", "MixinLevelDirectAll",
                         "MixinLevelDirectConcrete", "MixinLevelSugar", "MixinDirectCtor",
-                        "MixinLevelField", "MixinLevelOwnField", "MixinLevelLambda"));
+                        "MixinLevelField", "MixinLevelOwnField", "MixinLevelLambda",
+                        "MixinLevelInherited"));
         Path abstractBadJar = makeModJar("abstractbad.jar", List.of("MixinLevelAbstractBad"));
         Path realJar = makeModJar("realmod.jar", List.of("MixinAdvancementProgress"));
         Map<String, Path> badJars = new LinkedHashMap<String, Path>();
@@ -871,6 +872,13 @@ public final class MixinSelfTest {
                 check("lambda metafactory copy ran on target state (7)",
                         Integer.valueOf(7).equals(levelClass.getField("lambdaSink")
                                 .get(lambdaLevel)));
+                Object inheritedLevel = levelClass.getDeclaredConstructor().newInstance();
+                check("inherited target method result unchanged (5)",
+                        Integer.valueOf(5).equals(levelClass.getMethod("inheritedProbe")
+                                .invoke(inheritedLevel)));
+                check("inherited target field + method copy ran on target state (41)",
+                        Integer.valueOf(41).equals(levelClass.getField("inheritedSink")
+                                .get(inheritedLevel)));
                 for (String prop : new String[] {"field.before", "field.after", "field.static",
                         "invoke.after", "multi", "ownfield.tag"}) {
                     System.clearProperty("mcchajian.selftest." + prop);
@@ -920,6 +928,7 @@ public final class MixinSelfTest {
 
     private static void writeShadowSources() throws IOException {
         Path root = work.resolve("src/shadow");
+        writeSource(root, "net/minecraft/world/level/LevelBase.java", SHADOW_LEVEL_BASE_SOURCE);
         writeSource(root, "net/minecraft/world/level/Level.java", SHADOW_LEVEL_SOURCE);
     }
 
@@ -952,6 +961,7 @@ public final class MixinSelfTest {
         writeSource(root, "test/mixin/MixinLevelField.java", MIXIN_LEVEL_FIELD_SOURCE);
         writeSource(root, "test/mixin/MixinLevelOwnField.java", MIXIN_LEVEL_OWN_FIELD_SOURCE);
         writeSource(root, "test/mixin/MixinLevelLambda.java", MIXIN_LEVEL_LAMBDA_SOURCE);
+        writeSource(root, "test/mixin/MixinLevelInherited.java", MIXIN_LEVEL_INHERITED_SOURCE);
         writeSource(root, "com/llamalad7/mixinextras/sugar/Local.java", LOCAL_SUGAR_ANNOTATION_SOURCE);
     }
 
@@ -1026,6 +1036,22 @@ public final class MixinSelfTest {
                 zip.putNextEntry(new ZipEntry(entryName));
                 zip.write(Files.readAllBytes(classFile));
                 zip.closeEntry();
+            }
+            if ("abstractthis.jar".equals(jarName)) {
+                // MixinLevelInherited extends the target class; registration loads the mixin
+                // class via the mod classloader, so ship the synthetic shadow target classes
+                // in the test jar (direct handlers still transform the real shadow target).
+                for (String shadowEntry : new String[] {
+                        "net/minecraft/world/level/LevelBase.class",
+                        "net/minecraft/world/level/Level.class"}) {
+                    final Path shadowClass = shadowClasses.resolve(shadowEntry);
+                    if (!Files.isRegularFile(shadowClass)) {
+                        throw new IllegalStateException("shadow class missing: " + shadowClass);
+                    }
+                    zip.putNextEntry(new ZipEntry(shadowEntry));
+                    zip.write(Files.readAllBytes(shadowClass));
+                    zip.closeEntry();
+                }
             }
         }
         return jar;
@@ -1195,10 +1221,27 @@ public final class MixinSelfTest {
             }
             """;
 
+    private static final String SHADOW_LEVEL_BASE_SOURCE = """
+            package net.minecraft.world.level;
+
+            public class LevelBase {
+                public int baseField = 11;
+
+                public int baseMethod() {
+                    System.out.println("[shadow] LevelBase.baseMethod body");
+                    return 30;
+                }
+
+                public int inheritedHelper() {
+                    return 30;
+                }
+            }
+            """;
+
     private static final String SHADOW_LEVEL_SOURCE = """
             package net.minecraft.world.level;
 
-            public class Level {
+            public class Level extends LevelBase {
                 static {
                     System.out.println("[shadow] Level.<clinit> body");
                 }
@@ -1209,6 +1252,7 @@ public final class MixinSelfTest {
                 public int fieldProbe;
                 public int ownFieldSink;
                 public int lambdaSink;
+                public int inheritedSink;
                 public static int staticFieldProbe;
 
                 public Level() {
@@ -1436,11 +1480,11 @@ public final class MixinSelfTest {
                     return 7;
                 }
 
-                public int inheritedHelper() {
-                    return 30;
+                public int lambdaProbe() {
+                    return 5;
                 }
 
-                public int lambdaProbe() {
+                public int inheritedProbe() {
                     return 5;
                 }
 
@@ -1942,6 +1986,27 @@ public final class MixinSelfTest {
                     self.ownFieldSink = ownCounter + inheritedHelper();
                     System.setProperty("mcchajian.selftest.ownfield.tag",
                             "own" + ownCounter);
+                }
+            }
+            """;
+
+    private static final String MIXIN_LEVEL_INHERITED_SOURCE = """
+            package test.mixin;
+
+            import com.mcchajian.rt.mixin.CallbackInfo;
+            import com.mcchajian.rt.mixin.annotation.At;
+            import com.mcchajian.rt.mixin.annotation.Inject;
+            import com.mcchajian.rt.mixin.annotation.Mixin;
+            import net.minecraft.world.level.Level;
+
+            @Mixin(targets = "net.minecraft.world.level.Level")
+            public abstract class MixinLevelInherited extends Level {
+
+                @Inject(method = "inheritedProbe", desc = "()I", at = @At("RETURN"))
+                private void onInheritedProbe(CallbackInfo ci) {
+                    this.baseField = this.baseField + this.baseMethod();
+                    Level self = (Level) (Object) this;
+                    self.inheritedSink = this.baseField;
                 }
             }
             """;
