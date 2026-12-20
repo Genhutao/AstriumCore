@@ -92,6 +92,18 @@ final class InterfaceMixinWeaver implements Opcodes {
      */
     static Outcome apply(ClassNode target, byte[] mixinBytes, MixinInfo info, ClassLoader resolver,
                          Set<String> siblingMethods) {
+        return apply(target, mixinBytes, info, resolver, siblingMethods,
+                java.util.Collections.<String>emptySet());
+    }
+
+    /**
+     * 第 94 轮：{@code descendantMethods} 为同目标**子类目标**上的混入将提供的方法签名。
+     * 当前目标为真实 abstract 但 shadow 树丢失 ACC_ABSTRACT 时（如 class_8609），其接口
+     * 抽象方法（NetworkHandlerExtensions.getAddon）可由子类目标混入实现，允许当前目标只
+     * 加接口边、不移植/不拒绝抽象方法。
+     */
+    static Outcome apply(ClassNode target, byte[] mixinBytes, MixinInfo info, ClassLoader resolver,
+                         Set<String> siblingMethods, Set<String> descendantMethods) {
         Outcome outcome = new Outcome();
         final List<String> allDeclared = info.interfaces();
         // 第 74 轮：接口混入自身可以 extends 目标接口（如 Fabric transfer 的
@@ -150,7 +162,7 @@ final class InterfaceMixinWeaver implements Opcodes {
             final MethodNode impl = findMethod(mixin, sig);
             if (impl == null) {
                 if (entry.getValue()) {
-                    if (targetAbstract) {
+                    if (targetAbstract || descendantMethods.contains(sig)) {
                         continue;
                     }
                     wanted.add(sig);
@@ -228,6 +240,10 @@ final class InterfaceMixinWeaver implements Opcodes {
                                     && (!ifaceAbstract.booleanValue() || targetAbstract)) {
                                 continue;
                             }
+                            if (ifaceAbstract != null && ifaceAbstract.booleanValue()
+                                    && descendantMethods.contains(callee)) {
+                                continue;
+                            }
                             outcome.refused.add("helper " + callee + " is missing from the mixin");
                             return outcome;
                         }
@@ -238,6 +254,10 @@ final class InterfaceMixinWeaver implements Opcodes {
                             }
                             if (ifaceAbstract != null
                                     && (!ifaceAbstract.booleanValue() || targetAbstract)) {
+                                continue;
+                            }
+                            if (ifaceAbstract != null && ifaceAbstract.booleanValue()
+                                    && descendantMethods.contains(callee)) {
                                 continue;
                             }
                             outcome.refused.add("abstract helper " + callee

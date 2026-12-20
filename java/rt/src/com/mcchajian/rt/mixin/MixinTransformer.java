@@ -123,6 +123,13 @@ public final class MixinTransformer {
         Map<ReturnSite, InsnList> returnHooks = new LinkedHashMap<ReturnSite, InsnList>();
         Map<ReturnSite, LabelNode> returnLabels = new LinkedHashMap<ReturnSite, LabelNode>();
 
+        // 第 94 轮：同目标子类的混入方法（如 ServerCommon 的 getAddon 由ServerGame/
+        // ServerConfiguration mixin 在子类目标实现），供接口织入对抽象接口方法放行。
+        final java.util.Set<String> descendantMixinMethods =
+                typeResolver instanceof ShadowClassLoader
+                        ? ((ShadowClassLoader) typeResolver)
+                        .descendantMixinMethods(classNode.name)
+                        : java.util.Collections.<String>emptySet();
         for (MixinApplication application : applications) {
             if (!application.targetInternalName().equals(classNode.name)) {
                 throw new MixinException("mixin target mismatch: " + application.mixinFqn()
@@ -192,7 +199,7 @@ public final class MixinTransformer {
                     }
                     InterfaceMixinWeaver.Outcome outcome = InterfaceMixinWeaver.apply(
                             classNode, application.inlineSource, application.info(), typeResolver,
-                            siblingMethods);
+                            siblingMethods, descendantMixinMethods);
                     if (outcome.changed()) {
                         recordInterfaceMixin(application, classNode, outcome);
                         ownFieldAliases = outcome.ownFieldAliases;

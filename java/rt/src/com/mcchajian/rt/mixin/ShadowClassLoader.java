@@ -311,6 +311,94 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                 || name.startsWith("com.mcchajian.");
     }
 
+    // ------------------------------------------------------ 第 94 轮：子类混入实现的方法
+
+    private final Map<String, Set<String>> descendantMixinMethodsCache =
+            new java.util.concurrent.ConcurrentHashMap<String, Set<String>>();
+
+    /**
+     * 第 94 轮：收集“本目标的子类目标”上各混入将提供的具体方法签名（name+desc，非
+     * abstract/static，含 accessor 生成方法）。典型：class_8609
+     * （ServerCommonPacketListenerImpl，真实 abstract，但 shadow 树丢失 ACC_ABSTRACT 标志）
+     * 需要接口 NetworkHandlerExtensions 的抽象 getAddon()，实现分散在子类目标
+     * class_3244/class_8610 的 ServerGame/ServerConfiguration mixin 上。接口织入据此允许
+     * 在当前目标只加接口边、把抽象方法留给子类实现。
+     */
+    public Set<String> descendantMixinMethods(final String targetInternal) {
+        final Set<String> cached = descendantMixinMethodsCache.get(targetInternal);
+        if (cached != null) {
+            return cached;
+        }
+        final Set<String> out = new LinkedHashSet<String>();
+        try {
+            for (String candidate : registry.targets()) {
+                if (candidate == null || candidate.equals(targetInternal)) {
+                    continue;
+                }
+                if (!isStrictSubclassOf(candidate, targetInternal)) {
+                    continue;
+                }
+                for (MixinApplication app : registry.applicationsFor(candidate)) {
+                    final MixinInfo appInfo = app.info();
+                    for (MixinInfo.AccessorSpec accessor : appInfo.accessors()) {
+                        out.add(accessor.methodName() + accessor.methodDesc());
+                    }
+                    final byte[] src = app.inlineSource;
+                    if (src == null) {
+                        continue;
+                    }
+                    try {
+                        final org.objectweb.asm.tree.ClassNode node =
+                                new org.objectweb.asm.tree.ClassNode();
+                        new org.objectweb.asm.ClassReader(src).accept(node,
+                                org.objectweb.asm.ClassReader.SKIP_CODE
+                                        | org.objectweb.asm.ClassReader.SKIP_DEBUG
+                                        | org.objectweb.asm.ClassReader.SKIP_FRAMES);
+                        for (org.objectweb.asm.tree.MethodNode m : node.methods) {
+                            if ((m.access & (org.objectweb.asm.Opcodes.ACC_ABSTRACT
+                                    | org.objectweb.asm.Opcodes.ACC_STATIC)) != 0) {
+                                continue;
+                            }
+                            out.add(m.name + m.desc);
+                        }
+                    } catch (RuntimeException ignored) {
+                        // 兄弟混入字节码不可解析时忽略该混入
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // 注册表尚未就绪或异常时返回已收集部分
+        }
+        final Set<String> frozen = java.util.Collections.unmodifiableSet(out);
+        descendantMixinMethodsCache.put(targetInternal, frozen);
+        return frozen;
+    }
+
+    private boolean isStrictSubclassOf(final String candidate, final String ancestor) {
+        String current = candidate;
+        int guard = 0;
+        while (current != null && guard++ < 128) {
+            final byte[] bytes = source.readClass(current);
+            if (bytes == null) {
+                return false;
+            }
+            final String superName;
+            try {
+                superName = new org.objectweb.asm.ClassReader(bytes).getSuperName();
+            } catch (RuntimeException e) {
+                return false;
+            }
+            if (superName == null || "java/lang/Object".equals(superName)) {
+                return false;
+            }
+            if (superName.equals(ancestor)) {
+                return true;
+            }
+            current = superName;
+        }
+        return false;
+    }
+
     /** 第 91 轮：提前装载“有混入的父目标”，保证子目标变换时继承链已含父目标织入。 */
     private void ensureSuperclassTargetsLoaded(final byte[] classBytes, final String internalName) {
         try {

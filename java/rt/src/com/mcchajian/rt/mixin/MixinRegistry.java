@@ -1631,6 +1631,14 @@ public final class MixinRegistry implements Closeable {
                 final MethodNode helper = all.get(call.name + call.desc);
                 if (helper != null) {
                     checkThisUsage(cn, helper, all, shadowFields, mixinFqn, visiting);
+                } else {
+                    // 第 94 轮：handler 通过 this 调用混入自身未声明的方法（继承自目标或
+                    // 接口抽象方法，如 ServerCommon handler 调 getAddon()）；holder 实例没有
+                    // 目标状态/子类实现，必须在 direct-eligible 时改走 target-merged 复制
+                    // （onPlayPong 因而与 handle 一样被标 direct-only），否则不能安全运行。
+                    throw new MixinException("abstract/interface mixin " + mixinFqn
+                            + " handler " + key + " calls inherited/interface method " + call.name
+                            + call.desc + " via this (needs target-merged dispatch)");
                 }
             } else if (next instanceof org.objectweb.asm.tree.TypeInsnNode
                     && next.getOpcode() == Opcodes.CHECKCAST) {

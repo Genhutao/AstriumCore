@@ -1192,12 +1192,24 @@ final class DirectInjectSupport {
     private static String findInterfaceDefaultMethod(final ClassNode mixin, final ClassNode target,
                                                      final String name, final String desc,
                                                      final ClassLoader resolver) {
+        return findInterfaceMethod(mixin, target, name, desc, resolver, false);
+    }
+
+    /**
+     * 第 94 轮：在混入/目标实现的接口中查找方法声明；{@code allowAbstract} 时也接受抽象接口
+     * 方法（如 NetworkHandlerExtensions.getAddon，由子类目标混入实现：ServerCommon handler
+     * 复制进 class_8609 后以 invokeinterface 调用，具体实例的子类覆盖实现负责落点）。
+     */
+    private static String findInterfaceMethod(final ClassNode mixin, final ClassNode target,
+                                              final String name, final String desc,
+                                              final ClassLoader resolver,
+                                              final boolean allowAbstract) {
         final Set<String> roots = new LinkedHashSet<String>();
         collectInterfaceRoots(mixin, resolver, roots);
         collectInterfaceRoots(target, resolver, roots);
         for (String iface : roots) {
-            final String found = findDefaultInInterface(iface, name, desc, resolver,
-                    new LinkedHashSet<String>());
+            final String found = findMethodInInterface(iface, name, desc, resolver,
+                    new LinkedHashSet<String>(), allowAbstract);
             if (found != null) {
                 return found;
             }
@@ -1205,9 +1217,10 @@ final class DirectInjectSupport {
         return null;
     }
 
-    private static String findDefaultInInterface(final String iface, final String name,
-                                                 final String desc, final ClassLoader resolver,
-                                                 final Set<String> visiting) {
+    private static String findMethodInInterface(final String iface, final String name,
+                                                final String desc, final ClassLoader resolver,
+                                                final Set<String> visiting,
+                                                final boolean allowAbstract) {
         if (iface == null || !visiting.add(iface)) {
             return null;
         }
@@ -1223,13 +1236,20 @@ final class DirectInjectSupport {
             return null;
         }
         for (MethodNode method : node.methods) {
-            if (method.name.equals(name) && method.desc.equals(desc)
-                    && (method.access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT)) == 0) {
-                return iface;
+            if (!method.name.equals(name) || !method.desc.equals(desc)) {
+                continue;
             }
+            if ((method.access & (Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE)) != 0) {
+                continue;
+            }
+            if ((method.access & Opcodes.ACC_ABSTRACT) != 0 && !allowAbstract) {
+                continue;
+            }
+            return iface;
         }
         for (String parent : node.interfaces) {
-            final String found = findDefaultInInterface(parent, name, desc, resolver, visiting);
+            final String found = findMethodInInterface(parent, name, desc, resolver, visiting,
+                    allowAbstract);
             if (found != null) {
                 return found;
             }
@@ -1494,8 +1514,15 @@ final class DirectInjectSupport {
                                     call.setOpcode(Opcodes.INVOKEVIRTUAL);
                                 }
                             } else {
-                                final String iface = findInterfaceDefaultMethod(mixin, target,
+                                String iface = findInterfaceDefaultMethod(mixin, target,
                                         call.name, call.desc, typeResolver);
+                                if (iface == null) {
+                                    // 第 94 轮：抽象接口方法（目标类实现该接口，具体实现在
+                                    // 子类覆盖）；invokeinterface 解析到接口方法，运行期由
+                                    // 接收者实际类型选中覆盖实现。
+                                    iface = findInterfaceMethod(mixin, target, call.name,
+                                            call.desc, typeResolver, true);
+                                }
                                 if (iface == null) {
                                     throw new MixinException("direct-dispatch unresolved method "
                                             + callee + " in " + mixinFqn);
