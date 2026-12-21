@@ -223,6 +223,15 @@ struct BlockPalette {
     std::uint16_t birch_leaves = 0;
     std::uint16_t spruce_log = 0;
     std::uint16_t spruce_leaves = 0;
+    // 第 112b 轮：深层深板岩（y<0）与深板岩矿；深层洞穴岩浆囊。
+    std::uint16_t deepslate = 0;
+    std::uint16_t deepslate_coal_ore = 0;
+    std::uint16_t deepslate_iron_ore = 0;
+    std::uint16_t deepslate_copper_ore = 0;
+    std::uint16_t deepslate_gold_ore = 0;
+    std::uint16_t deepslate_redstone_ore = 0;
+    std::uint16_t deepslate_diamond_ore = 0;
+    std::uint16_t deepslate_lapis_ore = 0;
     std::uint16_t short_grass = 0;
     std::uint16_t short_upper = 0;
     std::uint16_t dandelion = 0;
@@ -282,6 +291,14 @@ const BlockPalette& palette() {
         out.diamond_ore = default_state_of("diamond_ore");
         out.lapis_ore = default_state_of("lapis_ore");
         out.emerald_ore = default_state_of("emerald_ore");
+        out.deepslate = default_state_of("deepslate");
+        out.deepslate_coal_ore = default_state_of("deepslate_coal_ore");
+        out.deepslate_iron_ore = default_state_of("deepslate_iron_ore");
+        out.deepslate_copper_ore = default_state_of("deepslate_copper_ore");
+        out.deepslate_gold_ore = default_state_of("deepslate_gold_ore");
+        out.deepslate_redstone_ore = default_state_of("deepslate_redstone_ore");
+        out.deepslate_diamond_ore = default_state_of("deepslate_diamond_ore");
+        out.deepslate_lapis_ore = default_state_of("deepslate_lapis_ore");
         {
             const char* keys[] = {"axis"};
             const char* vals[] = {"y"};
@@ -336,17 +353,37 @@ const BlockPalette& palette() {
 std::uint16_t stone_or_ore(std::uint64_t seed, int wx, int y, int wz,
                            const BlockPalette& p, Biome biome) noexcept {
     const double r = unit01(hash3(seed, wx, y, wz, 80));
-    if (p.coal_ore != 0 && y < 96 && r < 0.0055) return p.coal_ore;
-    if (p.iron_ore != 0 && y < 64 && r < 0.0090) return p.iron_ore;
-    if (p.copper_ore != 0 && y >= -16 && y < 96 && r < 0.0120) return p.copper_ore;
+    const bool deep = y < 0;
+    auto pick = [&](std::uint16_t deep_state, std::uint16_t normal) -> std::uint16_t {
+        return (deep && deep_state != 0) ? deep_state : normal;
+    };
+    if (p.coal_ore != 0 && y < 96 && r < 0.0055) {
+        return pick(p.deepslate_coal_ore, p.coal_ore);
+    }
+    if (p.iron_ore != 0 && y < 64 && r < 0.0090) {
+        return pick(p.deepslate_iron_ore, p.iron_ore);
+    }
+    if (p.copper_ore != 0 && y >= -16 && y < 96 && r < 0.0120) {
+        return pick(p.deepslate_copper_ore, p.copper_ore);
+    }
     // 第 112 轮：扩展矿种（累计概率；保持既有 coal/iron/copper 阈值不变）。
-    if (p.gold_ore != 0 && y < 32 && r < 0.0150) return p.gold_ore;
-    if (p.redstone_ore != 0 && y < 16 && r < 0.0185) return p.redstone_ore;
-    if (p.diamond_ore != 0 && y < 16 && r < 0.0205) return p.diamond_ore;
-    if (p.lapis_ore != 0 && y >= -32 && y < 32 && r < 0.0220) return p.lapis_ore;
+    if (p.gold_ore != 0 && y < 32 && r < 0.0150) {
+        return pick(p.deepslate_gold_ore, p.gold_ore);
+    }
+    if (p.redstone_ore != 0 && y < 16 && r < 0.0185) {
+        return pick(p.deepslate_redstone_ore, p.redstone_ore);
+    }
+    if (p.diamond_ore != 0 && y < 16 && r < 0.0205) {
+        return pick(p.deepslate_diamond_ore, p.diamond_ore);
+    }
+    if (p.lapis_ore != 0 && y >= -32 && y < 32 && r < 0.0220) {
+        return pick(p.deepslate_lapis_ore, p.lapis_ore);
+    }
     if (p.emerald_ore != 0 && biome == Biome::Hills && y >= 32 && y < 120 && r < 0.0228) {
         return p.emerald_ore;
     }
+    // 第 112b 轮：y<0 基岩层为深板岩（无 deepslate 时回退 stone）。
+    if (deep && p.deepslate != 0) return p.deepslate;
     return p.stone;
 }
 
@@ -659,7 +696,13 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                         else state = p.dirt;
                     }
                 } else if (y >= -56 && y <= h - 8 && is_cave(s, wx, y, wz)) {
-                    state = 0; // 洞穴（空气，不回调）
+                    // 第 112b 轮：深层洞穴（-56..-40）少量岩浆囊（真实 lava[level=0]）。
+                    if (y <= -40 && p.lava != 0
+                            && unit01(hash3(s, wx, y, wz, 82)) < 0.040) {
+                        state = p.lava;
+                    } else {
+                        state = 0; // 洞穴（空气，不回调）
+                    }
                 } else {
                     state = stone_or_ore(s, wx, y, wz, p, b);
                 }

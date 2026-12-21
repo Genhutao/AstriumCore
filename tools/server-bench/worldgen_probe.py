@@ -595,7 +595,11 @@ def check_generated_terrain(b, store, seed, chunks, checks):
 
 
 ORE_NAMES = ('coal_ore', 'iron_ore', 'copper_ore', 'gold_ore', 'redstone_ore',
-             'diamond_ore', 'lapis_ore', 'emerald_ore')
+             'diamond_ore', 'lapis_ore', 'emerald_ore',
+             'deepslate_coal_ore', 'deepslate_iron_ore', 'deepslate_copper_ore',
+             'deepslate_gold_ore', 'deepslate_redstone_ore', 'deepslate_diamond_ore',
+             'deepslate_lapis_ore')
+DEEPSLATE_ORE_NAMES = tuple(n for n in ORE_NAMES if n.startswith('deepslate_'))
 LOG_NAMES = ('oak_log', 'birch_log', 'spruce_log')
 LEAF_NAMES = ('oak_leaves', 'birch_leaves', 'spruce_leaves')
 VEG_NAMES = ('short_grass', 'dandelion', 'poppy', 'cornflower')
@@ -618,14 +622,19 @@ def scan_features(b, store, seed, chunks):
                 # Caves: air strictly below the protected top 8 layers, y>=-56.
                 if h - 8 >= -56:
                     for y in range(-56, h - 7):
-                        if b.get(store, wx, y, wz) == 0:
+                        st = b.get(store, wx, y, wz)
+                        if st == 0:
                             cave += 1
+                        elif b.block_name(st) == 'lava':
+                            counts['lava'] += 1
                 # Ores: scan the stone body (below top 8 layers down to -57).
                 y_lo = max(-57, -64)
                 y_hi = h - 8
                 for y in range(y_lo, y_hi + 1):
                     name = b.block_name(b.get(store, wx, y, wz))
-                    if name in ORE_NAMES:
+                    if name == 'deepslate':
+                        counts['deepslate'] += 1
+                    elif name in ORE_NAMES:
                         counts[name] += 1
                 # protected top: y in [h-7, h] must be solid (no cave / no air).
                 for y in range(h - 7, h + 1):
@@ -1195,6 +1204,14 @@ def main():
                          counts['short_grass'] > 20
                          and counts['dandelion'] + counts['poppy'] + counts['cornflower'] > 0,
                          {n: counts[n] for n in VEG_NAMES})
+            # ---- 第 112b 轮：深板岩层 / 深板岩矿 / 深层岩浆囊 ----
+            deep_ores = {n: counts[n] for n in DEEPSLATE_ORE_NAMES}
+            checks.check('features.deepslate_present',
+                         counts['deepslate'] > 500 and sum(deep_ores.values()) > 20,
+                         {'deepslate': counts['deepslate'], **deep_ores})
+            checks.check('features.lava_pockets_present',
+                         counts['lava'] > 0,
+                         {'lava': counts['lava']})
 
             # ---- B9: chunk encode / biome hook / heightmaps / light ----
             cells = b.store_biome_cells(store, 16, 0)
