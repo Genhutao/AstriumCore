@@ -6635,6 +6635,130 @@ public final class RealShadowRuntime {
             new java.util.IdentityHashMap<Object, Object>();
 
     // =====================================================================
+    // 第 108 轮：真实方块破坏事件参数（World/Player/BlockPos/BlockState）
+    // =====================================================================
+
+    private static final java.util.Map<Integer, Object> EVENT_BLOCK_STATES =
+            new java.util.concurrent.ConcurrentHashMap<Integer, Object>();
+    private static final java.util.Map<String, Object> EVENT_BLOCKS =
+            new java.util.concurrent.ConcurrentHashMap<String, Object>();
+
+    /** 真实 ServerLevel 壳（按 Bukkit 世界环境取维度）；无世界回退 overworld。 */
+    public static Object eventWorldLevel(final Object bukkitWorld) {
+        String dimension = "overworld";
+        if (bukkitWorld instanceof org.bukkit.World) {
+            try {
+                switch (((org.bukkit.World) bukkitWorld).getEnvironment()) {
+                    case NETHER:
+                        dimension = "the_nether";
+                        break;
+                    case THE_END:
+                        dimension = "the_end";
+                        break;
+                    default:
+                        break;
+                }
+            } catch (Throwable ignored) {
+                // overworld
+            }
+        }
+        try {
+            return serverLevelFor(dimension);
+        } catch (Throwable t) {
+            // 无 shadow 层的纯插件宿主（REL/plugin-only）：不存在 Fabric 破块监听器，
+            // 事件参数无法（也不需要）构造 → 返回 null，不阻断原版/插件破块路径。
+            return null;
+        }
+    }
+
+    /** 真实 ServerPlayer 连接绑定壳（actor 为 null 时返回 null，不伪造玩家）。 */
+    public static Object eventPlayer(final Object bukkitPlayer) {
+        if (!(bukkitPlayer instanceof org.bukkit.entity.Player)) {
+            return null;
+        }
+        try {
+            return playerShellFor(bukkitPlayer, shadowClass("net/minecraft/class_3222"));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 真实 BlockPos(int,int,int)。 */
+    public static Object eventBlockPos(final int x, final int y, final int z) {
+        try {
+            return shadowClass("net/minecraft/class_2338")
+                    .getConstructor(int.class, int.class, int.class).newInstance(x, y, z);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 运行时 state id → 真实 BlockState 壳：绑定 296B shadow 内存，写入真实 shadowStateId，
+     * 并把 StateHolder.owner（field_24739）设为对应真实 Block 对象，使 getBlock() 直接返回。
+     */
+    public static Object eventBlockState(final int stateId) {
+        final Integer key = Integer.valueOf(stateId);
+        final Object cached = EVENT_BLOCK_STATES.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            final Class<?> stateType = shadowClass("net/minecraft/class_2680");
+            final Object state = allocateShadowInstance(stateType, 296);
+            stateType.getMethod("shadowStateId", int.class).invoke(state, stateId);
+            final Object block = eventBlock(runtimeBlockIdForState(stateId));
+            if (block != null) {
+                final Class<?> holder = shadowClass("net/minecraft/class_2688");
+                final java.lang.reflect.Field owner;
+                try {
+                    owner = holder.getField("field_24739");
+                } catch (NoSuchFieldException nsf) {
+                    final java.lang.reflect.Field f = holder.getDeclaredField("field_24739");
+                    f.setAccessible(true);
+                    f.set(state, block);
+                    EVENT_BLOCK_STATES.put(key, state);
+                    return state;
+                }
+                owner.set(state, block);
+            }
+            EVENT_BLOCK_STATES.put(key, state);
+            return state;
+        } catch (Throwable t) {
+            // 事件参数构造失败不得让宿主破块路径崩溃；返回 null（有真实监听器时会如实报错）。
+            return null;
+        }
+    }
+
+    /** 运行时 state 对应方块：优先模组真实注册对象；原版/未知方块用真实 Block 影子壳。 */
+    private static Object eventBlock(final String blockId) {
+        final String id = (blockId == null || blockId.isEmpty()) ? "minecraft:air" : blockId;
+        final Object cached = EVENT_BLOCKS.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        Object block = null;
+        try {
+            final ContentEntry entry = contentFind("minecraft:block", id);
+            if (entry != null && entry.value != null) {
+                block = entry.value;
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        if (block == null) {
+            try {
+                block = allocateShadowInstance(shadowClass("net/minecraft/class_2248"), 160);
+            } catch (Throwable t) {
+                throw new IllegalStateException("real-shadow: cannot create Block shell for "
+                        + id + ": " + t, t);
+            }
+        }
+        EVENT_BLOCKS.put(id, block);
+        return block;
+    }
+
+    // =====================================================================
     // 第 106 轮：LayeredRegistryAccess / WorldOptions（registries()/seed）
     // =====================================================================
 

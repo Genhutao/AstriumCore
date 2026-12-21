@@ -265,12 +265,14 @@ public final class FabricEventHooks {
      *
      * @return {@code true} = 允许破坏；{@code false} = 拒绝（调用方回滚）
      */
-    public static boolean allowBlockBreak() {
+    public static boolean allowBlockBreak(final Object world, final Object player,
+                                          final Object pos, final Object state,
+                                          final Object blockEntity) {
         final HookSet[] current = sets;
         boolean allowed = true;
         for (int i = 0; i < current.length; i++) {
             try {
-                if (!current[i].fireAllowBlockBreak()) {
+                if (!current[i].fireAllowBlockBreak(world, player, pos, state, blockEntity)) {
                     allowed = false;
                 }
             } catch (Throwable failure) {
@@ -467,11 +469,13 @@ public final class FabricEventHooks {
             }
         }
 
-        boolean fireAllowBlockBreak() {
+        boolean fireAllowBlockBreak(final Object world, final Object player,
+                                    final Object pos, final Object state,
+                                    final Object blockEntity) {
             if (allowBlockBreak == null) {
                 return true;
             }
-            return allowBlockBreak.allowFiveNull();
+            return allowBlockBreak.allowArguments(world, player, pos, state, blockEntity);
         }
 
         void fireBlockBreakAfter() {
@@ -645,13 +649,18 @@ public final class FabricEventHooks {
         }
 
         boolean allowFiveNull() {
+            return allowArguments(null, null, null, null, null);
+        }
+
+        /** 五参 boolean "allow" 事件（如 PlayerBlockBreakEvents.BEFORE）：传入真实事件实参。 */
+        boolean allowArguments(final Object a, final Object b, final Object c, final Object d,
+                               final Object e) {
             try {
                 final Object inv = invokerIfListening();
                 if (inv == null) {
                     return true;
                 }
-                return (boolean) (Boolean) handler.invoke(inv, (Object) null, (Object) null,
-                        (Object) null, (Object) null, (Object) null);
+                return (boolean) (Boolean) handler.invoke(inv, a, b, c, d, e);
             } catch (Throwable failure) {
                 throw rethrow(failure);
             }

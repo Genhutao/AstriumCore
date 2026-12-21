@@ -1811,7 +1811,10 @@ public final class Bootstrap {
         final boolean forgeCancelled = com.mcchajian.rt.mod.forge.ForgeGameEvents.postBlockBreak(
                 bukkitWorld, be.x, be.y, be.z, be.prevState, null, null);
         // Fabric：PlayerBlockBreakEvents.BEFORE（真实可取消语义；无模组时返回 true）。
-        final boolean fabricCancelled = !com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak();
+        final boolean fabricCancelled = !com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak(
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld), null,
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(be.x, be.y, be.z),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(be.prevState), null);
         bukkitDispatched++;
         pm.call(event);
         if (event.isCancelled() || forgeCancelled || fabricCancelled) {
@@ -1861,7 +1864,11 @@ public final class Bootstrap {
                 bukkitWorld, x, y, z, prevState, eventPlayer,
                 (eventPlayer != null) ? eventPlayer.getName() : null);
         // Fabric：PlayerBlockBreakEvents.BEFORE（同一个真实破块派发点；无模组时返回 true）。
-        final boolean fabricCancelled = !com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak();
+        final boolean fabricCancelled = !com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak(
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventPlayer(eventPlayer),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(x, y, z),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(prevState), null);
         bukkitDispatched++;
         pm.call(event);
         if (event.isCancelled() || forgeCancelled || fabricCancelled) {
@@ -2206,7 +2213,11 @@ public final class Bootstrap {
         }
         final boolean forgeCancelled = com.mcchajian.rt.mod.forge.ForgeGameEvents.postBlockBreak(
                 bukkitWorld, x, y, z, oldState, player, player.getName());
-        final boolean fabricAllowed = com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak();
+        final boolean fabricAllowed = com.mcchajian.rt.mod.FabricEventHooks.allowBlockBreak(
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventPlayer(player),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(x, y, z),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(oldState), null);
         final SimplePluginManager pm = bukkitPluginManager;
         final BlockBreakEvent event = new BlockBreakEvent(BukkitBridge.createBlock(x, y, z), player);
         if (pm != null) {
