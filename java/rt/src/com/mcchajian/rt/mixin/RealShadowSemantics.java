@@ -943,6 +943,8 @@ public final class RealShadowSemantics {
         // 第 107 轮：ServerLevel.getLevel() 返回自身（streams 噪声引擎等通过 LevelReader.getLevel 取关卡）。
         n += toHelper(cn, "method_8410", "()Lnet/minecraft/class_3218;",
                 "serverLevelSelf", "net/minecraft/class_3218");
+        // 第 109 轮：ServerLevel.getSeed() 真实世界种子（与 WorldOptions.seed 同源）。
+        n += toHelper(cn, "method_8412", "()J", "serverLevelSeed", "J");
         return n;
     }
 

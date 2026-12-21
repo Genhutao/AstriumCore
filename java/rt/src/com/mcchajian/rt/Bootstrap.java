@@ -1826,7 +1826,10 @@ public final class Bootstrap {
             }
         } else {
             // Fabric：PlayerBlockBreakEvents.AFTER（只观察）—— 破坏真的发生后才派发。
-            com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter();
+            com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(
+                    com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld), null,
+                    com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(be.x, be.y, be.z),
+                    com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(be.prevState), null);
         }
     }
 
@@ -1880,7 +1883,11 @@ public final class Bootstrap {
             return;
         }
         // Fabric：PlayerBlockBreakEvents.AFTER（破坏真的发生后才派发）。
-        com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter();
+        com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventWorldLevel(bukkitWorld),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventPlayer(eventPlayer),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockPos(x, y, z),
+                com.mcchajian.rt.mixin.RealShadowRuntime.eventBlockState(prevState), null);
         // P0：BlockBreakEvent#setDropItems(false) → 方块照破坏但不掉物品。
         // 只有**网络破块**才有掉落确认路径（连接线程 sweep 的 break_drop 观察记录）；
         // store 写入/覆盖层 commit 没有掉落路径，若也下发抑制会误伤同坐标后续网络破块，
@@ -2232,7 +2239,8 @@ public final class Bootstrap {
     }
 
     private static void afterManagedBreak() {
-        com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter();
+        // 无参保留（当前无调用点；网络破块路径在 decideManagedBreak 之后由调用方处理）。
+        com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(null, null, null, null, null);
     }
 
     // Called on the host tick thread while the proposed block is still uncommitted.

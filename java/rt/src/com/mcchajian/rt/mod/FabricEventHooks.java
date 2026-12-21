@@ -282,12 +282,14 @@ public final class FabricEventHooks {
         return allowed;
     }
 
-    /** 方块破坏已发生（{@code PlayerBlockBreakEvents.AFTER}）。 */
-    public static void fireBlockBreakAfter() {
+    /** 方块破坏已发生（{@code PlayerBlockBreakEvents.AFTER}；真实五参数）。 */
+    public static void fireBlockBreakAfter(final Object world, final Object player,
+                                           final Object pos, final Object state,
+                                           final Object blockEntity) {
         final HookSet[] current = sets;
         for (int i = 0; i < current.length; i++) {
             try {
-                current[i].fireBlockBreakAfter();
+                current[i].fireBlockBreakAfter(world, player, pos, state, blockEntity);
             } catch (Throwable failure) {
                 hookFailed("block-break-after", failure);
             }
@@ -478,9 +480,10 @@ public final class FabricEventHooks {
             return allowBlockBreak.allowArguments(world, player, pos, state, blockEntity);
         }
 
-        void fireBlockBreakAfter() {
+        void fireBlockBreakAfter(final Object world, final Object player, final Object pos,
+                                 final Object state, final Object blockEntity) {
             if (blockBreakAfter != null) {
-                blockBreakAfter.dispatchFiveNull();
+                blockBreakAfter.dispatchArguments(world, player, pos, state, blockEntity);
             }
         }
 
@@ -623,11 +626,16 @@ public final class FabricEventHooks {
         }
 
         void dispatchFiveNull() {
+            dispatchArguments(null, null, null, null, null);
+        }
+
+        /** 五参 void 事件（如 PlayerBlockBreakEvents.AFTER）：传入真实事件实参。 */
+        void dispatchArguments(final Object a, final Object b, final Object c, final Object d,
+                               final Object e) {
             try {
                 final Object inv = invokerIfListening();
                 if (inv != null) {
-                    handler.invoke(inv, (Object) null, (Object) null, (Object) null, (Object) null,
-                            (Object) null);
+                    handler.invoke(inv, a, b, c, d, e);
                 }
             } catch (Throwable failure) {
                 throw rethrow(failure);

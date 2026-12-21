@@ -7505,6 +7505,11 @@ public final class RealShadowRuntime {
         }
     }
 
+    /** ServerLevel.getSeed()（method_8412）：真实世界种子（level.dat / 世界单例）。 */
+    public static long serverLevelSeed(final Object level) {
+        return worldSeed();
+    }
+
     /** ServerLevel.getLevel()（method_8410）：ServerLevel 返回自身（真实语义）。 */
     public static Object serverLevelSelf(final Object level) {
         return level;
