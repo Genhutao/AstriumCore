@@ -7704,6 +7704,18 @@ public final class RealShadowRuntime {
                 } catch (NoSuchFieldException ignored) {
                     // 非 Entity 或已初始化
                 }
+                // 第 114 轮：补齐 shadow 构造链未初始化的 Entity.entityData
+                // （field_6011，SynchedEntityData）；模组 finalizeSpawn 会 set/get 它。
+                try {
+                    final java.lang.reflect.Field dataField =
+                            entity.getClass().getField("field_6011");
+                    if (dataField.get(entity) == null) {
+                        dataField.set(entity, allocateShadowInstance(
+                                shadowClass("net/minecraft/class_2945"), 128));
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // 非 Entity 或已初始化
+                }
                 final String typeId = entityTypeRegistryId(type);
                 if (typeId != null) {
                     ENTITY_TYPE_IDS.put(entity, typeId);
@@ -7724,6 +7736,121 @@ public final class RealShadowRuntime {
             }
             throw new IllegalStateException("real-shadow: EntityType.create failed: " + t, t);
         }
+    }
+
+    private static final java.util.Map<Object, java.util.Map<Object, Object>> ENTITY_EQUIPMENT =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, java.util.Map<Object, Object>>());
+
+    /**
+     * 第 114 轮：LivingEntity 装备槽（setItemSlot/setItemInHand/getItemBySlot/getMainHandItem/
+     * getOffhandItem）在 Java 构造实体 finalizeSpawn 中的调用。Java 侧真实记录槽位物品供
+     * get 读回；实际生成走 native worldSummon（native 生物初始化自己的装备/属性），因此
+     * Java finalizeSpawn 设置的武器/装备不会进入 native 生物（诚实边界）。
+     */
+    public static void livingEntitySetItemSlot(final Object entity, final Object slot,
+                                               final Object stack) {
+        if (entity != null && slot != null) {
+            java.util.Map<Object, Object> m;
+            synchronized (ENTITY_EQUIPMENT) {
+                m = ENTITY_EQUIPMENT.get(entity);
+                if (m == null) {
+                    m = java.util.Collections.synchronizedMap(
+                            new java.util.IdentityHashMap<Object, Object>());
+                    ENTITY_EQUIPMENT.put(entity, m);
+                }
+            }
+            m.put(String.valueOf(slot), stack);
+        }
+    }
+
+    public static void livingEntitySetItemInHand(final Object entity, final Object hand,
+                                                 final Object stack) {
+        livingEntitySetItemSlot(entity, String.valueOf(hand), stack);
+    }
+
+    public static Object livingEntityGetItemBySlot(final Object entity, final Object slot) {
+        if (entity != null && slot != null && ENTITY_EQUIPMENT.containsKey(entity)) {
+            final Object v = ENTITY_EQUIPMENT.get(entity).get(String.valueOf(slot));
+            if (v != null) {
+                return v;
+            }
+        }
+        return emptyItemStack();
+    }
+
+    public static Object livingEntityGetMainHandItem(final Object entity) {
+        return livingEntityGetItemBySlot(entity, "MAINHAND");
+    }
+
+    public static Object livingEntityGetOffhandItem(final Object entity) {
+        return livingEntityGetItemBySlot(entity, "OFFHAND");
+    }
+
+    private static Object emptyItemStack() {
+        try {
+            return shadowClass("net/minecraft/class_1799").getField("field_8037").get(null);
+        } catch (Throwable ignored) {
+            try {
+                return allocateShadowInstance(shadowClass("net/minecraft/class_1799"), 64);
+            } catch (Throwable t2) {
+                return null;
+            }
+        }
+    }
+
+    private static final java.util.Map<Object, java.util.Map<Object, Object>> SYNCHED_DATA =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, java.util.Map<Object, Object>>());
+
+    /**
+     * 第 114 轮：SynchedEntityData 影子壳的 set/get 重写。Java 构造的模组实体在
+     * finalizeSpawn 中会写 entityData（如 AnimatedCorruptedIllager 写 Decay/Claws/生成计时）；
+     * 这里用真实 Map 保存参数值（get 可读回），不触碰 C++ 同步数据包编码——
+     * 实际生成走 native worldSummon（native 生物自带同步数据），Java 侧 entityData 仅作
+     * 模组 finalizeSpawn 的可运行存储。
+     */
+    private static java.util.Map<Object, Object> synchedDataMap(final Object data) {
+        synchronized (SYNCHED_DATA) {
+            java.util.Map<Object, Object> m = SYNCHED_DATA.get(data);
+            if (m == null) {
+                m = java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+                SYNCHED_DATA.put(data, m);
+            }
+            return m;
+        }
+    }
+
+    public static void synchedDataSet(final Object data, final Object param, final Object value) {
+        if (data != null && param != null) {
+            synchedDataMap(data).put(param, value);
+        }
+    }
+
+    public static void synchedDataSetForced(final Object data, final Object param, final Object value,
+                                            final boolean force) {
+        synchedDataSet(data, param, value);
+    }
+
+    public static Object synchedDataGet(final Object data, final Object param) {
+        if (data == null || param == null) {
+            return null;
+        }
+        return synchedDataMap(data).get(param);
+    }
+
+    public static boolean synchedDataIsDirty(final Object data) {
+        return false;
+    }
+
+    public static Object synchedDataGetItem(final Object data, final Object param) {
+        return null;
+    }
+
+    public static java.util.List<Object> synchedDataPackDirty(final Object data, final Object buf) {
+        return java.util.Collections.emptyList();
+    }
+
+    public static void synchedDataAssignValues(final Object data, final java.util.List<?> list) {
+        // no-op：Java 侧同步数据不落 native 包
     }
 
     private static final java.util.concurrent.atomic.AtomicLong ENTITY_SEQ =

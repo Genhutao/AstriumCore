@@ -79,6 +79,8 @@ public final class RealShadowSemantics {
     private static final String COMMAND_SOURCE = "net/minecraft/class_2168";
     private static final String COMMON_LEVEL_ACCESSOR = "net/minecraft/class_5423";
     private static final String ENTITY_TYPE = "net/minecraft/class_1299";
+    private static final String SYNCHED_ENTITY_DATA = "net/minecraft/class_2945";
+    private static final String LIVING_ENTITY = "net/minecraft/class_1309";
     private static final String SERVER_LEVEL_ACCESSOR = "net/minecraft/class_5425";
     private static final String MOB = "net/minecraft/class_1308";
     private static final String PATH_NAVIGATION = "net/minecraft/class_1408";
@@ -155,6 +157,8 @@ public final class RealShadowSemantics {
         TARGETS.add(COMMAND_SOURCE);
         TARGETS.add(COMMON_LEVEL_ACCESSOR);
         TARGETS.add(ENTITY_TYPE);
+        TARGETS.add(SYNCHED_ENTITY_DATA);
+        TARGETS.add(LIVING_ENTITY);
         TARGETS.add(SERVER_LEVEL_ACCESSOR);
         TARGETS.add(ENTITY);
         TARGETS.add(MOB);
@@ -359,6 +363,10 @@ public final class RealShadowSemantics {
             changed = rewriteCommonLevelAccessor(cn);
         } else if (ENTITY_TYPE.equals(internalName)) {
             changed = rewriteEntityType(cn);
+        } else if (SYNCHED_ENTITY_DATA.equals(internalName)) {
+            changed = rewriteSynchedEntityData(cn);
+        } else if (LIVING_ENTITY.equals(internalName)) {
+            changed = rewriteLivingEntityEquipment(cn);
         } else if (SERVER_LEVEL_ACCESSOR.equals(internalName)) {
             changed = toHelper(cn, "method_30771", "(Lnet/minecraft/class_1297;)V",
                     "levelAddFreshEntityWithPassengers", "V");
@@ -1610,6 +1618,42 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_75660", "()" + attr,
                 "environmentAttributeBuild", ENV_ATTRIBUTE);
         return n;
+    }
+
+    private static int rewriteSynchedEntityData(final ClassNode cn) {
+        // 第 114 轮：SynchedEntityData set/get 走 Java 侧真实 Map 存储（模组 finalizeSpawn 可运行）。
+        return toHelper(cn, "method_12778",
+                "(Lnet/minecraft/class_2940;Ljava/lang/Object;)V", "synchedDataSet", "V")
+                + toHelper(cn, "method_49743",
+                "(Lnet/minecraft/class_2940;Ljava/lang/Object;Z)V",
+                "synchedDataSetForced", "V")
+                + toHelper(cn, "method_12789",
+                "(Lnet/minecraft/class_2940;)Ljava/lang/Object;", "synchedDataGet", "O")
+                + toHelper(cn, "method_12786", "()Z", "synchedDataIsDirty", "Z")
+                + toHelper(cn, "method_12783",
+                "(Lnet/minecraft/class_2940;)Lnet/minecraft/class_2945$class_2946;",
+                "synchedDataGetItem", "net/minecraft/class_2945$class_2946")
+                + toHelper(cn, "method_12781",
+                "(Lnet/minecraft/class_2540;)Ljava/util/List;", "synchedDataPackDirty", "O")
+                + toHelper(cn, "method_12779",
+                "(Ljava/util/List;)V", "synchedDataAssignValues", "V");
+    }
+
+    private static int rewriteLivingEntityEquipment(final ClassNode cn) {
+        // 第 114 轮：装备槽 set/get 走 Java 侧记录（模组 finalizeSpawn 可运行；native 侧装备独立）。
+        return toHelper(cn, "method_5673",
+                "(Lnet/minecraft/class_1304;Lnet/minecraft/class_1799;)V",
+                "livingEntitySetItemSlot", "V")
+                + toHelper(cn, "method_6122",
+                "(Lnet/minecraft/class_1268;Lnet/minecraft/class_1799;)V",
+                "livingEntitySetItemInHand", "V")
+                + toHelper(cn, "method_6118",
+                "(Lnet/minecraft/class_1304;)Lnet/minecraft/class_1799;",
+                "livingEntityGetItemBySlot", "net/minecraft/class_1799")
+                + toHelper(cn, "method_6047", "()Lnet/minecraft/class_1799;",
+                "livingEntityGetMainHandItem", "net/minecraft/class_1799")
+                + toHelper(cn, "method_6079", "()Lnet/minecraft/class_1799;",
+                "livingEntityGetOffhandItem", "net/minecraft/class_1799");
     }
 
     private static int rewriteEntityType(final ClassNode cn) {
