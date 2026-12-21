@@ -421,6 +421,9 @@ def classify_mod_command(reply: str, expected: str = 'registered'):
 # HeavyBot: functional_probe.Bot subclass that also records login/config frames
 # and parses the real 1.21.11 configuration exchange.
 # ---------------------------------------------------------------------------
+CUSTOM_PAYLOAD_EVIDENCE = []  # 本次运行所有 HeavyBot 收到的 0x18 custom_payload 证据
+
+
 class HeavyBot(fp.Bot):
     def __init__(self, port: int, index: int, name: str, log: list,
                  known_packs: str = 'core'):
@@ -430,6 +433,7 @@ class HeavyBot(fp.Bot):
         self.login_pids = []
         self.config_pids = []
         self.play_pids = []
+        self.custom_payloads = []   # Clientbound Custom Payload (0x18) channels/bytes
         self.registry_frames = []   # raw 0x07 bodies (config)
         self.tags_frames = []       # raw 0x0D bodies (config)
         self.join_game_body = None
@@ -512,6 +516,14 @@ class HeavyBot(fp.Bot):
             self.command_tree_body = body
         elif pid == PID_PLAY_CHUNK_DATA:
             self.chunks += 1
+        elif pid == 0x18:  # Clientbound Custom Payload (Fabric S2C / plugin message)
+            try:
+                ch, off2 = read_mcstr(body, 0)
+                rec = {'channel': ch, 'bytes': len(body) - off2}
+                self.custom_payloads.append(rec)
+                CUSTOM_PAYLOAD_EVIDENCE.append(rec)
+            except Exception as err:  # noqa: BLE001 - evidence only, never fail the bot
+                self.custom_payloads.append({'channel': None, 'error': str(err), 'bytes': len(body)})
         elif pid == PID_PLAY_DISCONNECT:
             self.kicked = True
             self.server_disconnect = body[:200].decode('utf8', 'replace')
@@ -1492,6 +1504,7 @@ def parse_join_game(body: bytes):
 # One slug
 # ---------------------------------------------------------------------------
 def run_slug(slug: str, args) -> dict:
+    CUSTOM_PAYLOAD_EVIDENCE.clear()  # 每根独立：--all 同进程运行时证据不串根
     t_start = time.monotonic()
     tgt = TARGETS[slug]
     modid = tgt['modid']
@@ -1566,7 +1579,8 @@ def run_slug(slug: str, args) -> dict:
     env = {k: v for k, v in os.environ.items()
            if k.upper() in ('SYSTEMROOT', 'PATH', 'JAVA_HOME', 'WINDIR', 'COMSPEC',
                             'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
-                            'MCCHAJIAN_MOBS_DIAG', 'MCCHAJIAN_BLOCK_STATES_DIAG')}
+                            'MCCHAJIAN_MOBS_DIAG', 'MCCHAJIAN_BLOCK_STATES_DIAG',
+                            'MCCHAJIAN_CMD_DEBUG')}
     env.update(ASTRIUM_LITE='1',
                MCCHAJIAN_SHADOW_CLASSES=str(shadow),
                MCCHAJIAN_SHADOW_DIR_INTERMEDIARY=str(inter),
@@ -1723,6 +1737,7 @@ def run_slug(slug: str, args) -> dict:
             'login_pids': ['0x%02X' % p for p in bot.login_pids],
             'config_pids': ['0x%02X' % p for p in bot.config_pids],
             'play_pids_head': ['0x%02X' % p for p in bot.play_pids[:40]],
+            'custom_payloads': bot.custom_payloads[:20],
             'known_packs_reply': bot.cfg_known_packs_reply,
             'server_disconnect': bot.server_disconnect,
         }
@@ -1744,6 +1759,7 @@ def run_slug(slug: str, args) -> dict:
             'login_pids': ['0x%02X' % p for p in bot.login_pids],
             'config_pids': ['0x%02X' % p for p in bot.config_pids],
             'play_pids_head': ['0x%02X' % p for p in bot.play_pids[:40]],
+            'custom_payloads': bot.custom_payloads[:20],
             'known_packs_reply': bot.cfg_known_packs_reply,
             'join_game_bytes': len(bot.join_game_body or b''),
             'entity_id': bot.entity_id,
@@ -5576,6 +5592,7 @@ def run_slug(slug: str, args) -> dict:
     wire = [{'state': s, 'pid': '0x%02X' % p, 'bytes': n} for s, p, n in
             (wire_src.wire if wire_src is not None else [])]
     (out / 'wire.json').write_text(json.dumps(wire, indent=1), encoding='utf8')
+    result['evidence']['custom_payloads_received'] = CUSTOM_PAYLOAD_EVIDENCE[:40]
     (out / 'result.json').write_text(json.dumps(result, indent=2, ensure_ascii=False),
                                      encoding='utf8')
     print('[heavy-join] %s -> %s | %s | failed_checks=%s | %.1fs'

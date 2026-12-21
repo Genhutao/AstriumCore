@@ -1177,6 +1177,9 @@ public final class Bootstrap {
         // 放在 tick0 合成 Join 之前：真实进服先于"无连接基线合成"，两者计数独立。
         // 无网络连接时队列恒空：1 次 volatile 读 + isEmpty，默认输出/计数逐字不变。
         com.mcchajian.rt.event.PlayerEventDispatcher.pump(bukkitPluginManager);
+        // 第 102 轮：JOIN 事件可能早于 native 为本连接建立 PlaySlot；槽就绪后重发
+        // Fabric custom_payload（真实出站载荷）。
+        com.mcchajian.rt.mixin.RealShadowRuntime.flushPendingFabricPackets();
 
         // P6a：tick 0 合成一次 PlayerJoinEvent —— **仅作为"完全无真实连接"的门禁基线**。
         // 诚实边界（审计报告 B-1 附带项）：C++ 无玩家源时该 join 是<b>合成事件</b>，

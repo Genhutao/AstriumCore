@@ -4711,7 +4711,15 @@ public final class RealShadowRuntime {
         try {
             final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
             final Class<?> cls = Class.forName("net.minecraft.class_3222", true, cl);
-            return playerShellFor(player, cls);
+            // 命令源/展示用的合成 ServerPlayer 视图：不绑定连接 handler（field_13987 保持
+            // null）。真实连接绑定由 connectionHandler/playerShellFor 建立（JOIN 等事件）；
+            // 这样依赖 PlatformHelper.isFakePlayer（检查 field_13987）的模组（如 CC 命令
+            // 表格）会把命令源识别为合成视图并走真实文本回退，而不是把它当在线连接发网络包。
+            final Object shell = cls.getDeclaredConstructor().newInstance();
+            if (player != null) {
+                PLAYER_SENDERS.put(shell, player);
+            }
+            return shell;
         } catch (Throwable t) {
             return null;
         }
@@ -4726,10 +4734,37 @@ public final class RealShadowRuntime {
             final Object shell = playerClass.getDeclaredConstructor().newInstance();
             if (bukkitPlayer != null) {
                 PLAYER_SENDERS.put(shell, bukkitPlayer);
+                linkPlayerConnection(shell);
             }
             return shell;
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * 第 102 轮：建立真实 ServerPlayer ↔ ServerGamePacketListenerImpl 双向引用
+     * （ServerPlayer.field_13987 ↔ handler.field_14140）。Fabric
+     * {@code ServerPlayNetworking.send(player, payload)} 正是读
+     * {@code player.field_13987} 后调 {@code handler.send(packet)}；缺此字段会在真实
+     * Fabric API 内部直接 NPE。
+     */
+    private static void linkPlayerConnection(final Object playerShell) {
+        if (playerShell == null) {
+            return;
+        }
+        try {
+            final java.lang.reflect.Field connField = playerShell.getClass().getField("field_13987");
+            if (connField.get(playerShell) != null) {
+                return;
+            }
+            final Class<?> handlerType = shadowClass("net/minecraft/class_3244");
+            final Object handler = handlerType.getDeclaredConstructor().newInstance();
+            final java.lang.reflect.Field playerField = handlerType.getField("field_14140");
+            playerField.set(handler, playerShell);
+            connField.set(playerShell, handler);
+        } catch (Throwable ignored) {
+            // 非 ServerPlayer 壳（如普通 Entity）没有该字段：不伪造连接。
         }
     }
 
@@ -4741,9 +4776,16 @@ public final class RealShadowRuntime {
     public static Object connectionHandler(final Object bukkitPlayer) {
         try {
             final Class<?> handlerType = shadowClass("net/minecraft/class_3244");
-            final Object handler = handlerType.getDeclaredConstructor().newInstance();
             final java.lang.reflect.Field playerField = handlerType.getField("field_14140");
             final Object shell = playerShellFor(bukkitPlayer, playerField.getType());
+            if (shell == null) {
+                return null;
+            }
+            final Object linked = shell.getClass().getField("field_13987").get(shell);
+            if (linked != null && handlerType.isInstance(linked)) {
+                return linked;
+            }
+            final Object handler = handlerType.getDeclaredConstructor().newInstance();
             playerField.set(handler, shell);
             return handler;
         } catch (Throwable t) {
@@ -4777,6 +4819,23 @@ public final class RealShadowRuntime {
     public static Object entityNameComponent(final Object entity) {
         final String name = entityNameText(entity);
         return newLiteral(name == null ? "Unknown" : name);
+    }
+
+    /**
+     * 第 102 轮：Entity.toString() 的真实语义（名字['uuid']）；避免阴影类未建模 toString 落入
+     * C++ dispatch 抛错。未绑定实体用类名/全零 UUID，不冒用身份。
+     */
+    public static String entityToString(final Object entity) {
+        if (entity == null) {
+            return "null";
+        }
+        final String name = entityNameText(entity);
+        final String uuid = entityUuidString(entity);
+        if (name != null) {
+            return name + "['" + uuid + "']";
+        }
+        final String simple = entity.getClass().getSimpleName();
+        return (simple == null || simple.isEmpty() ? "Entity" : simple) + "['" + uuid + "']";
     }
 
     /** 第 101 轮：Entity/Player.getName() 的文本/字符串查询（playerName/getPlainTextName/getStringUUID）。 */
@@ -4836,6 +4895,297 @@ public final class RealShadowRuntime {
     public static void playerSendSystemMessage(final Object serverPlayer, final Object component,
                                                final boolean overlay) {
         playerSendSystemMessage(serverPlayer, component);
+    }
+    /**
+     * 第 102 轮：ServerGamePacketListenerImpl.send(Packet)（method_14364）。
+     *
+     * <p>真实 Fabric API 的 {@code ServerPlayNetworking.send(player, payload)} 在内部构造
+     * {@code ClientboundCustomPayloadPacket(class_2658)} 后调用本方法；这里把载荷按 Fabric
+     * {@code PayloadType} 的 codec 编码成 wire 字节，再经
+     * {@link com.mcchajian.rt.NativeBridge#sendPlayPacket} 以真实 PLAY custom_payload
+     * (0x18) 帧发给该玩家连接（不要求 Bukkit 插件通道注册；与 Fabric/vanilla 行为一致）。
+     * 非 custom_payload 包暂未建模：明确抛 UnsupportedOperationException，不静默丢弃。
+     */
+    public static void connectionSendPacket(final Object handler, final Object packet) {
+        if (handler == null || packet == null) {
+            return;
+        }
+        final String packetClass = packet.getClass().getName();
+        if (!packetClass.endsWith("class_2658")) {
+            throw new UnsupportedOperationException("shadow: ServerGamePacketListenerImpl.send("
+                    + packetClass + ") is not modeled (only ClientboundCustomPayloadPacket)");
+        }
+        final Object payload;
+        try {
+            final java.lang.reflect.Field payloadField = packet.getClass().getField("comp_1646");
+            payloadField.setAccessible(true);
+            payload = payloadField.get(packet);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot read custom payload packet", t);
+        }
+        if (payload == null) {
+            return;
+        }
+        final Object playerShell = connectionHandlerPlayer(handler);
+        final Object sender = playerSender(playerShell);
+        int target = 0;
+        if (sender instanceof com.mcchajian.rt.bukkit.McPlayer) {
+            target = ((com.mcchajian.rt.bukkit.McPlayer) sender).getNetworkEntityId();
+        } else if (sender instanceof org.bukkit.entity.Player) {
+            // 命令源等路径可能用等价的 Bukkit Player 视图：按 UUID 解析到真实在线 McPlayer，
+            // 仍只对真实连接发包（不做身份猜测）。
+            final java.util.UUID uuid = ((org.bukkit.entity.Player) sender).getUniqueId();
+            for (com.mcchajian.rt.bukkit.McPlayer online
+                    : com.mcchajian.rt.player.PlayerRegistry.online()) {
+                if (online.getUniqueId().equals(uuid)) {
+                    target = online.getNetworkEntityId();
+                    break;
+                }
+            }
+        }
+        if (target <= 0) {
+            System.out.println("[mod] fabric send skipped: handler=" + handler.getClass().getName()
+                    + " playerClass=" + (playerShell == null ? "null"
+                            : playerShell.getClass().getName())
+                    + " senderClass=" + (sender == null ? "null" : sender.getClass().getName())
+                    + " packet=" + payload.getClass().getName());
+            return;
+        }
+        final String channel;
+        final byte[] data;
+        try {
+            final Object[] encoded = fabricPayloadChannelBytes(payload);
+            channel = (String) encoded[0];
+            data = (byte[]) encoded[1];
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot encode Fabric payload "
+                    + payload.getClass().getName() + ": " + t, t);
+        }
+        final byte[] channelBytes;
+        try {
+            channelBytes = channel.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: bad channel " + channel, t);
+        }
+        final java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream(
+                16 + channelBytes.length + data.length);
+        writeVarInt(body, channelBytes.length);
+        body.write(channelBytes, 0, channelBytes.length);
+        body.write(data, 0, data.length);
+        final int sent = com.mcchajian.rt.NativeBridge.sendPlayPacket(target, 0x18, body.toByteArray());
+        if (sent > 0) {
+            System.out.println("[mod] fabric send channel=" + channel + " target=" + target
+                    + " bytes=" + data.length + " rc=" + sent);
+        } else {
+            // 真实时序：Fabic JOIN 事件早于 native 为本连接创建 PlaySlot（在线槽）——
+            // 此刻按 entity_id 查不到连接。与真实服务端"进服事件后可发包"语义一致：先入队，
+            // 在后续 tick 槽就绪后重发（最多 60 tick；仍失败如实记录丢弃，不伪称已发送）。
+            PENDING_FABRIC_SENDS.add(new PendingFabricSend(target,
+                    "0x18", body.toByteArray(), channel, 0));
+            System.out.println("[mod] fabric send queued channel=" + channel + " target=" + target
+                    + " bytes=" + data.length + " (connection slot not ready yet)");
+        }
+    }
+
+    private static final Map<Object, Object[]> PAYLOAD_CODECS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object[]>());
+
+    /**
+     * 第 102 轮：{@code CustomPacketPayload.codec(StreamEncoder, StreamDecoder)}
+     * （class_8710.method_56484）真实语义。影子树里它是 C++ 占位（返回无 encoder/decoder 的
+     * class_10185$_1），会让模组用 Fabric 官方方式声明的 payload CODEC 丢失编码器；这里返回
+     * 一个持有真实 encoder/decoder 的 {@code class_9139} 代理：encode(B,V) → encoder 的
+     * 真实 lambda（模组类里的 write 方法），decode(B) → decoder 的 lambda；其它组合子方法
+     * 不做假语义（返回 proxy 自身/默认值或抛 UOE）。
+     */
+    public static Object customPayloadCodec(final Object encoder, final Object decoder) {
+        try {
+            final Class<?> codecIface = shadowClass("net/minecraft/class_9139");
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    codecIface.getClassLoader(), new Class<?>[] {codecIface},
+                    (p, method, args) -> {
+                        final String n = method.getName();
+                        switch (n) {
+                            case "encode":
+                                encodeFabricPayload(encoder, args[0], args[1]);
+                                return null;
+                            case "decode":
+                                return decodeFabricPayload(decoder, args[0]);
+                            case "toString":
+                                return "ShadowPacketCodec[" + encoder.getClass().getName() + "]";
+                            case "hashCode":
+                                return System.identityHashCode(p);
+                            case "equals":
+                                return p == (args == null || args.length == 0 ? null : args[0]);
+                            default:
+                                if (method.getReturnType() == boolean.class) return Boolean.FALSE;
+                                if (method.getReturnType() == int.class) return Integer.valueOf(0);
+                                if (method.getReturnType() == codecIface) return p;
+                                throw new UnsupportedOperationException(
+                                        "shadow PacketCodec." + n + " is not modeled");
+                        }
+                    });
+            PAYLOAD_CODECS.put(proxy, new Object[] {encoder, decoder});
+            return proxy;
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot build payload codec: " + t, t);
+        }
+    }
+
+    private static void encodeFabricPayload(final Object encoder, final Object buf,
+                                            final Object payload) throws Throwable {
+        if (encoder == null) {
+            throw new IllegalStateException("payload encoder is null");
+        }
+        try {
+            final Class<?> encIface = Class.forName("net.minecraft.class_9143", true,
+                    encoder.getClass().getClassLoader());
+            // class_9143.encode(O value, T buf)：模组 lambda 的参数顺序是 (payload, buf)，
+            // 与 class_9142.encode(buf, value) 相反。
+            encIface.getMethod("encode", Object.class, Object.class).invoke(encoder, payload, buf);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            throw ite.getCause() == null ? ite : ite.getCause();
+        }
+    }
+
+    private static Object decodeFabricPayload(final Object decoder, final Object buf)
+            throws Throwable {
+        if (decoder == null) {
+            throw new IllegalStateException("payload decoder is null");
+        }
+        try {
+            final Class<?> decIface = Class.forName("net.minecraft.class_9141", true,
+                    decoder.getClass().getClassLoader());
+            return decIface.getMethod("decode", Object.class).invoke(decoder, buf);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            throw ite.getCause() == null ? ite : ite.getCause();
+        }
+    }
+
+    private static final class PendingFabricSend {
+        final int target;
+        final String packetId;
+        final byte[] body;
+        final String channel;
+        int attempts;
+
+        PendingFabricSend(int target, String packetId, byte[] body, String channel, int attempts) {
+            this.target = target;
+            this.packetId = packetId;
+            this.body = body;
+            this.channel = channel;
+            this.attempts = attempts;
+        }
+    }
+
+    private static final java.util.concurrent.ConcurrentLinkedQueue<PendingFabricSend> PENDING_FABRIC_SENDS =
+            new java.util.concurrent.ConcurrentLinkedQueue<PendingFabricSend>();
+
+    /**
+     * 第 102 轮：tick 线程 flush 早于 PlaySlot 创建的出站 Fabric custom_payload
+     * （JOIN 事件在 native 创建在线槽之前派发；槽就绪后按 entity_id 重发）。
+     */
+    public static void flushPendingFabricPackets() {
+        if (PENDING_FABRIC_SENDS.isEmpty()) {
+            return;
+        }
+        final java.util.Iterator<PendingFabricSend> it = PENDING_FABRIC_SENDS.iterator();
+        while (it.hasNext()) {
+            final PendingFabricSend pending = it.next();
+            final int sent;
+            try {
+                sent = com.mcchajian.rt.NativeBridge.sendPlayPacket(pending.target, 0x18, pending.body);
+            } catch (Throwable t) {
+                it.remove();
+                System.out.println("[mod] fabric send flush failed channel=" + pending.channel
+                        + " target=" + pending.target + ": " + t);
+                continue;
+            }
+            if (sent > 0) {
+                it.remove();
+                System.out.println("[mod] fabric send flushed channel=" + pending.channel
+                        + " target=" + pending.target + " bytes=" + pending.body.length
+                        + " attempts=" + (pending.attempts + 1));
+            } else if (++pending.attempts >= 60) {
+                it.remove();
+                System.out.println("[mod] fabric send dropped channel=" + pending.channel
+                        + " target=" + pending.target + " after " + pending.attempts
+                        + " ticks (connection slot never became ready)");
+            }
+        }
+    }
+
+    private static void writeVarInt(final java.io.ByteArrayOutputStream out, int value) {
+        while ((value & ~0x7F) != 0) {
+            out.write((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        out.write(value);
+    }
+
+    private static volatile Object FABRIC_PAYLOAD_REGISTRY_ACCESS;
+
+    /**
+     * 第 102 轮：Fabric {@code CustomPayload} → {channel, wire-encoded payload bytes}。
+     * 通过真实 {@code PayloadTypeRegistryImpl.PLAY_S2C} 查 id 对应的 {@code PayloadType}
+     * (class_8710$class_9155) codec，在 RegistryFriendlyByteBuf(class_9129) 上调用
+     * PacketCodec.encode（与 Fabric 线上编码同一 codec）；不猜测 payload 字段布局。
+     */
+    private static Object[] fabricPayloadChannelBytes(final Object payload) throws Exception {
+        final ClassLoader loader = payload.getClass().getClassLoader();
+        final java.lang.reflect.Method idMethod = payload.getClass().getMethod("method_56479");
+        idMethod.setAccessible(true);
+        final Object idObj = idMethod.invoke(payload);
+        if (idObj == null) {
+            throw new IllegalStateException("payload id is null");
+        }
+        final java.lang.reflect.Field idField = idObj.getClass().getField("comp_2242");
+        idField.setAccessible(true);
+        final Object identifier = idField.get(idObj);
+        final String channel = registryIdText(identifier);
+        final Class<?> registryImpl = Class.forName(
+                "net.fabricmc.fabric.impl.networking.PayloadTypeRegistryImpl", true, loader);
+        final Object playS2C = registryImpl.getField("PLAY_S2C").get(null);
+        final java.lang.reflect.Field typesField = registryImpl.getDeclaredField("packetTypes");
+        typesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final java.util.Map<Object, Object> types = (java.util.Map<Object, Object>) typesField.get(playS2C);
+        final Object type = types == null ? null : types.get(identifier);
+        if (type == null) {
+            throw new IllegalStateException("payload channel " + channel
+                    + " is not registered in PayloadTypeRegistry.playS2C()");
+        }
+        final java.lang.reflect.Field codecField = type.getClass().getField("comp_2244");
+        codecField.setAccessible(true);
+        final Object codec = codecField.get(type);
+        if (codec == null) {
+            throw new IllegalStateException("payload channel " + channel + " has null codec");
+        }
+        Object registryAccess = FABRIC_PAYLOAD_REGISTRY_ACCESS;
+        if (registryAccess == null) {
+            registryAccess = serverRegistryAccess(null);
+            FABRIC_PAYLOAD_REGISTRY_ACCESS = registryAccess;
+        }
+        final Class<?> byteBufClass = Class.forName("io.netty.buffer.ByteBuf", true, loader);
+        final Class<?> unpooled = Class.forName("io.netty.buffer.Unpooled", true, loader);
+        final Object raw = unpooled.getMethod("buffer").invoke(null);
+        try {
+            final Class<?> friendlyClass = Class.forName("net.minecraft.class_9129", true, loader);
+            final Object buf = friendlyClass.getConstructor(byteBufClass,
+                    Class.forName("net.minecraft.class_5455", true, loader))
+                    .newInstance(raw, registryAccess);
+            final Class<?> encoder = Class.forName("net.minecraft.class_9142", true, loader);
+            encoder.getMethod("encode", Object.class, Object.class).invoke(codec, buf, payload);
+            final int length = ((Number) byteBufClass.getMethod("writerIndex").invoke(raw)).intValue();
+            final byte[] data = new byte[length];
+            final java.lang.reflect.Method getBytes = byteBufClass.getMethod("getBytes", int.class, byte[].class);
+            getBytes.invoke(raw, 0, data);
+            return new Object[] {channel, data};
+        } finally {
+            byteBufClass.getMethod("release").invoke(raw);
+        }
     }
 
     private static final Map<Object, Object> PLAYER_SENDERS =

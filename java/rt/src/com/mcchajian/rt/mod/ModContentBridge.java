@@ -624,6 +624,10 @@ public final class ModContentBridge {
                                 + " [line=" + line + "]");
                 return false;
             } catch (Throwable t) {
+                if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                    t.printStackTrace(System.out);
+                    if (t.getCause() != null) t.getCause().printStackTrace(System.out);
+                }
                 final String msg = describe(t);
                 RealShadowRuntime.commandSendText(sender, "Command failed: " + msg);
                 return false;

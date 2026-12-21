@@ -92,6 +92,10 @@ public final class RealShadowSemantics {
     private static final String ENTITY = "net/minecraft/class_1297";
     private static final String SERVER_PLAYER = "net/minecraft/class_3222";
     private static final String CONNECTION = "net/minecraft/class_3244";
+    /** 第 102 轮：ServerGamePacketListenerImpl 的父类，声明 send(Packet)（method_14364）。 */
+    private static final String SERVER_COMMON_LISTENER = "net/minecraft/class_8609";
+    /** 第 102 轮：CustomPacketPayload.codec(encoder, decoder)（Fabric 1.21.11 payload codec）。 */
+    private static final String CUSTOM_PAYLOAD = "net/minecraft/class_8710";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -138,6 +142,8 @@ public final class RealShadowSemantics {
         TARGETS.add(ENTITY);
         TARGETS.add(SERVER_PLAYER);
         TARGETS.add(CONNECTION);
+        TARGETS.add(SERVER_COMMON_LISTENER);
+        TARGETS.add(CUSTOM_PAYLOAD);
         TRACKED.addAll(TARGETS);
     }
 
@@ -332,8 +338,10 @@ public final class RealShadowSemantics {
             changed = rewriteEntityIdentity(cn);
         } else if (SERVER_PLAYER.equals(internalName)) {
             changed = rewriteServerPlayer(cn) + rewriteEntityIdentity(cn);
-        } else if (CONNECTION.equals(internalName)) {
+        } else if (CONNECTION.equals(internalName) || SERVER_COMMON_LISTENER.equals(internalName)) {
             changed = rewriteConnection(cn);
+        } else if (CUSTOM_PAYLOAD.equals(internalName)) {
+            changed = rewriteCustomPayload(cn);
         } else {
             changed = 0;
         }
@@ -811,6 +819,7 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_74861", "()Ljava/lang/String;", "entityNameString", "S");
         n += toHelper(cn, "method_5845", "()Ljava/lang/String;", "entityUuidString", "S");
         n += toHelper(cn, "method_5667", "()Ljava/util/UUID;", "entityUuid", "java/util/UUID");
+        n += toHelper(cn, "toString", "()Ljava/lang/String;", "entityToString", "S");
         return n;
     }
 
@@ -826,10 +835,24 @@ public final class RealShadowSemantics {
         return n;
     }
 
+    /**
+     * 第 102 轮：CustomPacketPayload.codec(StreamEncoder, StreamDecoder) 真实语义：
+     * 返回保存 encoder/decoder 的 PacketCodec 代理（供 Fabric payload 出站编码使用）。
+     */
+    private static int rewriteCustomPayload(final ClassNode cn) {
+        return toHelper(cn, "method_56484",
+                "(Lnet/minecraft/class_9143;Lnet/minecraft/class_9141;)Lnet/minecraft/class_9139;",
+                "customPayloadCodec", "net/minecraft/class_9139");
+    }
+
     /** 第 101 轮：ServerGamePacketListenerImpl.getPlayer() → field_14140（真实玩家壳）。 */
     private static int rewriteConnection(final ClassNode cn) {
-        return toHelper(cn, "method_32311", "()Lnet/minecraft/class_3222;",
+        int n = 0;
+        n += toHelper(cn, "method_32311", "()Lnet/minecraft/class_3222;",
                 "connectionHandlerPlayer", "net/minecraft/class_3222");
+        n += toVoidHelper(cn, "method_14364", "(Lnet/minecraft/class_2596;)V",
+                "connectionSendPacket");
+        return n;
     }
 
     /**

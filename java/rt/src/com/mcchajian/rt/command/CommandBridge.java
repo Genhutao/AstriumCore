@@ -269,6 +269,9 @@ public final class CommandBridge {
                     pending.reply = pending.dispatch(tick);
                 }
             } catch (final Throwable failure) {
+                if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                    failure.printStackTrace(System.out);
+                }
                 pending.reply = "Command failed: " + describe(failure);
             } finally {
                 pending.latch.countDown();
@@ -341,6 +344,9 @@ public final class CommandBridge {
             try {
                 handled = CommandRegistry.dispatch(capture.proxy(), this.commandLine);
             } catch (final Throwable thrown) {
+                if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                    thrown.printStackTrace(System.out);
+                }
                 failure = describe(thrown);
             }
             final long elapsedNs = System.nanoTime() - startNs;
