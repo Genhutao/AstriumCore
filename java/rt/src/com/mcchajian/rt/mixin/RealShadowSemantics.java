@@ -108,6 +108,11 @@ public final class RealShadowSemantics {
     private static final String SAVED_DATA = "net/minecraft/class_18";
     /** 第 105 轮：LevelData.RespawnData（出生点/维度/朝向真实视图）。 */
     private static final String RESPAWN_DATA = "net/minecraft/class_5217$class_12064";
+    /** 第 106 轮：CreativeModeTabs（创造模式标签页重建）。 */
+    private static final String CREATIVE_MODE_TABS = "net/minecraft/class_7706";
+    /** 第 106 轮：LayeredRegistryAccess（MinecraftServer.registries）与 WorldOptions（世界种子）。 */
+    private static final String LAYERED_REGISTRIES = "net/minecraft/class_7780";
+    private static final String WORLD_OPTIONS = "net/minecraft/class_5285";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -164,6 +169,9 @@ public final class RealShadowSemantics {
         TARGETS.add(CHUNK_CACHE);
         TARGETS.add(SAVED_DATA);
         TARGETS.add(RESPAWN_DATA);
+        TARGETS.add(CREATIVE_MODE_TABS);
+        TARGETS.add(LAYERED_REGISTRIES);
+        TARGETS.add(WORLD_OPTIONS);
         TRACKED.addAll(TARGETS);
     }
 
@@ -378,6 +386,12 @@ public final class RealShadowSemantics {
             changed = rewriteSavedData(cn);
         } else if (RESPAWN_DATA.equals(internalName)) {
             changed = rewriteRespawnData(cn);
+        } else if (CREATIVE_MODE_TABS.equals(internalName)) {
+            changed = rewriteCreativeModeTabs(cn);
+        } else if (LAYERED_REGISTRIES.equals(internalName)) {
+            changed = rewriteLayeredRegistries(cn);
+        } else if (WORLD_OPTIONS.equals(internalName)) {
+            changed = rewriteWorldOptions(cn);
         } else {
             changed = 0;
         }
@@ -831,6 +845,14 @@ public final class RealShadowSemantics {
                 "serverOverworld", "net/minecraft/class_3218");
         n += toHelper(cn, "method_3760", "()Lnet/minecraft/class_3324;",
                 "serverGetPlayerList", "net/minecraft/class_3324");
+        // 第 106 轮：WorldData / Scoreboard 真实状态视图。
+        n += toHelper(cn, "method_27728", "()Lnet/minecraft/class_5219;",
+                "serverWorldData", "net/minecraft/class_5219");
+        n += toHelper(cn, "method_3845", "()Lnet/minecraft/class_2995;",
+                "serverGetScoreboard", "net/minecraft/class_2995");
+        // 第 106 轮：MinecraftServer.registries() → LayeredRegistryAccess 壳。
+        n += toHelper(cn, "method_46221", "()Lnet/minecraft/class_7780;",
+                "serverRegistries", "net/minecraft/class_7780");
         return n;
     }
 
@@ -948,6 +970,28 @@ public final class RealShadowSemantics {
         n += toVoidHelper(cn, "method_80", "()V", "savedDataSetDirty");
         n += toVoidHelper(cn, "method_78", "(Z)V", "savedDataSetDirtyFlag");
         return n;
+    }
+
+    /** 第 106 轮：LayeredRegistryAccess.compositeAccess() → 真实 RegistryAccess。 */
+    private static int rewriteLayeredRegistries(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_45926", "()Lnet/minecraft/class_5455$class_6890;",
+                "layeredRegistryComposite", "net/minecraft/class_5455$class_6890");
+        return n;
+    }
+
+    /** 第 106 轮：WorldOptions.seed()（method_28028）→ 真实世界种子字段。 */
+    private static int rewriteWorldOptions(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_28028", "()J", "worldOptionsSeed", "J");
+        return n;
+    }
+
+    /** 第 106 轮：CreativeModeTabs.tryRebuildTabContents 无操作（Java 创造标签页未建模）。 */
+    private static int rewriteCreativeModeTabs(final ClassNode cn) {
+        return toHelper(cn, "method_47330",
+                "(Lnet/minecraft/class_7699;ZLnet/minecraft/class_7225$class_7874;)Z",
+                "creativeTabsTryRebuild", "Z");
     }
 
     /** 第 105 轮：RespawnData 访问器（pos/dimension/globalPos/yaw/pitch）。 */

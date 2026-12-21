@@ -6524,6 +6524,416 @@ public final class RealShadowRuntime {
             new java.util.IdentityHashMap<Object, Object>();
 
     // =====================================================================
+    // 第 106 轮：LayeredRegistryAccess / WorldOptions（registries()/seed）
+    // =====================================================================
+
+    private static volatile Object LAYERED_REGISTRIES;
+    private static volatile Object WORLD_OPTIONS;
+
+    private static long worldSeed() {
+        try {
+            final Object world = com.mcchajian.rt.bukkit.BukkitBridge.world();
+            if (world instanceof org.bukkit.World) {
+                return ((org.bukkit.World) world).getSeed();
+            }
+        } catch (Throwable ignored) {
+            // 世界种子不可用：回退 0（不伪装成 level.dat 种子）
+        }
+        return 0L;
+    }
+
+    /** MinecraftServer.registries()（method_46221）→ 真实 LayeredRegistryAccess 壳。 */
+    public static Object serverRegistries(final Object server) {
+        Object layered = LAYERED_REGISTRIES;
+        if (layered != null) {
+            return layered;
+        }
+        synchronized (RealShadowRuntime.class) {
+            layered = LAYERED_REGISTRIES;
+            if (layered == null) {
+                try {
+                    final Class<?> type = shadowClass("net/minecraft/class_7780");
+                    layered = allocateShadowInstance(type, 24);
+                    type.getField("field_40583").set(layered, serverRegistryAccess(server));
+                    type.getField("field_40581").set(layered,
+                            java.util.Collections.emptyList());
+                    type.getField("field_40582").set(layered,
+                            java.util.Collections.emptyList());
+                    LAYERED_REGISTRIES = layered;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create LayeredRegistryAccess: " + t, t);
+                }
+            }
+        }
+        return layered;
+    }
+
+    /** LayeredRegistryAccess.compositeAccess()（method_45926）→ field_40583 / serverRegistryAccess。 */
+    public static Object layeredRegistryComposite(final Object layered) {
+        if (layered != null) {
+            try {
+                final Object access = layered.getClass().getField("field_40583").get(layered);
+                if (access != null) {
+                    return access;
+                }
+            } catch (Throwable ignored) {
+                // fall through
+            }
+        }
+        return serverRegistryAccess(null);
+    }
+
+    /** WorldData.getWorldOptions()（method_28057）→ 真实 WorldOptions 壳（真实世界种子）。 */
+    private static Object worldOptions() {
+        Object options = WORLD_OPTIONS;
+        if (options != null) {
+            return options;
+        }
+        synchronized (RealShadowRuntime.class) {
+            options = WORLD_OPTIONS;
+            if (options == null) {
+                final long seed = worldSeed();
+                try {
+                    final Class<?> type = shadowClass("net/minecraft/class_5285");
+                    Object built = null;
+                    try {
+                        built = type.getConstructor(long.class, boolean.class, boolean.class)
+                                .newInstance(seed, Boolean.TRUE, Boolean.FALSE);
+                    } catch (Throwable ctorFailure) {
+                        built = allocateShadowInstance(type, 32);
+                        type.getField("field_24526").setLong(built, seed);
+                        type.getField("field_24527").setBoolean(built, true);
+                        type.getField("field_24528").setBoolean(built, false);
+                        type.getField("field_24532").set(built, java.util.Optional.empty());
+                    }
+                    options = built;
+                    WORLD_OPTIONS = built;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create WorldOptions: " + t, t);
+                }
+            }
+        }
+        return options;
+    }
+
+    /** WorldOptions.seed()（method_28028）→ field_24526。 */
+    public static long worldOptionsSeed(final Object options) {
+        if (options == null) {
+            return 0L;
+        }
+        try {
+            return options.getClass().getField("field_24526").getLong(options);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    // =====================================================================
+    // 第 106 轮：WorldData / Scoreboard / CreativeModeTabs 运行时接口
+    // =====================================================================
+
+    private static volatile Object WORLD_DATA_PROXY;
+    private static volatile Object WORLD_FEATURE_FLAGS;
+    private static volatile Object WORLD_GAME_RULES;
+    private static volatile Object SERVER_SCOREBOARD;
+
+    /** WorldData.enabledFeatures()：真实 FeatureFlagSet 壳（空掩码，不伪称已启用特性）。 */
+    private static Object worldEnabledFeatures() {
+        Object flags = WORLD_FEATURE_FLAGS;
+        if (flags != null) {
+            return flags;
+        }
+        synchronized (RealShadowRuntime.class) {
+            flags = WORLD_FEATURE_FLAGS;
+            if (flags == null) {
+                try {
+                    final Class<?> type = shadowClass("net/minecraft/class_7699");
+                    flags = allocateShadowInstance(type, 24);
+                    type.getField("field_40175").setLong(flags, 0L);
+                    WORLD_FEATURE_FLAGS = flags;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create FeatureFlagSet: " + t, t);
+                }
+            }
+        }
+        return flags;
+    }
+
+    private static String worldFolderName() {
+        try {
+            final Object p = serverWorldPath(null, null);
+            if (p instanceof java.nio.file.Path) {
+                final java.nio.file.Path fn = ((java.nio.file.Path) p).getFileName();
+                if (fn != null && !fn.toString().isEmpty()) {
+                    return fn.toString();
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        return "world";
+    }
+
+    /** WorldData.getGameRules()：GameRules 代理（原版常用默认值；未接 level.dat 实际规则表）。 */
+    private static Object worldGameRules() {
+        Object rules = WORLD_GAME_RULES;
+        if (rules != null) {
+            return rules;
+        }
+        synchronized (RealShadowRuntime.class) {
+            rules = WORLD_GAME_RULES;
+            if (rules == null) {
+                try {
+                    final Class<?> iface;
+                    try {
+                        iface = shadowClass("net/minecraft/class_1928");
+                    } catch (Throwable t) {
+                        return null;
+                    }
+                    if (!iface.isInterface()) {
+                        return null;
+                    }
+                    rules = java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(),
+                            new Class<?>[] {iface}, (p, method, args) -> {
+                                final String n = method.getName();
+                                final Class<?> rt = method.getReturnType();
+                                if ("toString".equals(n)) {
+                                    return "ShadowGameRules[defaults]";
+                                }
+                                if ("hashCode".equals(n)) {
+                                    return System.identityHashCode(p);
+                                }
+                                if ("equals".equals(n)) {
+                                    return p == (args == null || args.length == 0
+                                            ? null : args[0]);
+                                }
+                                if ("method_..." .equals(n)) {
+                                    return null;
+                                }
+                                if (rt == boolean.class) {
+                                    // 原版常用默认：多数开关为 true；保留物品/立即重生为 false。
+                                    if (args != null && args.length > 0 && args[0] != null) {
+                                        final String rule = String.valueOf(args[0]);
+                                        if (rule.contains("keepInventory")
+                                                || rule.contains("immediateRespawn")
+                                                || rule.contains("forgiveDeadPlayers")
+                                                || rule.contains("universalAnger")
+                                                || rule.contains("spectatorsGenerateChunks"))
+                                        {
+                                            return Boolean.FALSE;
+                                        }
+                                    }
+                                    return Boolean.TRUE;
+                                }
+                                if (rt == int.class) {
+                                    return 0;
+                                }
+                                if (rt == long.class) {
+                                    return 0L;
+                                }
+                                if (rt == float.class) {
+                                    return 0.0f;
+                                }
+                                if (rt == double.class) {
+                                    return 0.0d;
+                                }
+                                if (java.util.Optional.class.isAssignableFrom(rt)) {
+                                    return java.util.Optional.empty();
+                                }
+                                return null;
+                            });
+                    WORLD_GAME_RULES = rules;
+                } catch (Throwable t) {
+                    return null;
+                }
+            }
+        }
+        return rules;
+    }
+
+    /** MinecraftServer.getWorldData()（method_27728）→ WorldData 接口代理（真实状态视图）。 */
+    public static Object serverWorldData(final Object server) {
+        Object proxy = WORLD_DATA_PROXY;
+        if (proxy != null) {
+            return proxy;
+        }
+        synchronized (RealShadowRuntime.class) {
+            proxy = WORLD_DATA_PROXY;
+            if (proxy == null) {
+                try {
+                    final Class<?> iface = shadowClass("net/minecraft/class_5219");
+                    proxy = java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(),
+                            new Class<?>[] {iface}, (p, method, args) -> {
+                                switch (method.getName()) {
+                                    case "toString":
+                                        return "ShadowWorldData[world]";
+                                    case "hashCode":
+                                        return System.identityHashCode(p);
+                                    case "equals":
+                                        return p == (args == null || args.length == 0
+                                                ? null : args[0]);
+                                    case "method_45560": // enabledFeatures()
+                                        return worldEnabledFeatures();
+                                    case "method_150": // getLevelName()
+                                        return worldFolderName();
+                                    case "method_146": // getGameRules()
+                                        return worldGameRules();
+                                    case "method_207": // getDifficulty()
+                                        return nativeDifficulty();
+                                    case "method_152": // isHardcore()
+                                    case "method_197": // isDifficultyLocked()
+                                        return Boolean.FALSE;
+                                    case "method_28057": // getWorldOptions()
+                                        return worldOptions();
+                                    case "method_228": // createTag(...)
+                                    case "method_29036":
+                                        return null;
+                                    default:
+                                        break;
+                                }
+                                final Class<?> rt = method.getReturnType();
+                                if (rt == boolean.class) {
+                                    return Boolean.FALSE;
+                                }
+                                if (rt == int.class) {
+                                    return 0;
+                                }
+                                if (rt == long.class) {
+                                    return 0L;
+                                }
+                                if (rt == float.class) {
+                                    return 0.0f;
+                                }
+                                if (rt == double.class) {
+                                    return 0.0d;
+                                }
+                                if (java.util.Optional.class.isAssignableFrom(rt)) {
+                                    return java.util.Optional.empty();
+                                }
+                                return null;
+                            });
+                    WORLD_DATA_PROXY = proxy;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create WorldData proxy: " + t, t);
+                }
+            }
+        }
+        return proxy;
+    }
+
+    /** CreativeModeTabs.tryRebuildTabContents(...)（method_47330）：Java 侧创造模式标签页重建未实现，返回 false。 */
+    public static boolean creativeTabsTryRebuild(final Object flags, final boolean bl,
+                                                  final Object registryAccess) {
+        return false;
+    }
+
+    /**
+     * CCA Scoreboard 组件容器：构造器注入未在无参构造路径落地时，按 CCA 自身的
+     * StaticScoreboardComponentPlugin 工厂创建 ComponentContainer 并写入 mixin 注入字段。
+     */
+    private static void initCcaScoreboardComponents(final Object scoreboard, final Object server) {
+        try {
+            final ClassLoader cl = Thread.currentThread().getContextClassLoader();
+            final Class<?> plugin = Class.forName(
+                    "org.ladysnake.cca.internal.scoreboard.StaticScoreboardComponentPlugin",
+                    true, cl);
+            Object supplier = null;
+            try {
+                supplier = plugin.getField("scoreboardComponentsContainerFactory").get(null);
+            } catch (NoSuchFieldException nsf) {
+                supplier = null;
+            }
+            Object factory = null;
+            if (supplier instanceof java.util.function.Supplier) {
+                factory = ((java.util.function.Supplier<?>) supplier).get();
+            }
+            if (factory == null) {
+                try {
+                    final java.lang.reflect.Method ensure = plugin.getMethod("ensureInitialized");
+                    ensure.invoke(plugin.getField("INSTANCE").get(null));
+                    supplier = plugin.getField("scoreboardComponentsContainerFactory").get(null);
+                    if (supplier instanceof java.util.function.Supplier) {
+                        factory = ((java.util.function.Supplier<?>) supplier).get();
+                    }
+                } catch (Throwable ignored) {
+                    // fall through
+                }
+            }
+            if (factory == null) {
+                System.out.println("[world] CCA scoreboard factory unavailable");
+                return;
+            }
+            final Class<?> scoreboardType = shadowClass("net/minecraft/class_269");
+            final Class<?> serverType = shadowClass("net/minecraft/server/MinecraftServer");
+            final Class<?> factoryIface = Class.forName(
+                    "org.ladysnake.cca.internal.scoreboard.ScoreboardComponentContainerFactory",
+                    true, cl);
+            final java.lang.reflect.Method create = factoryIface.getMethod(
+                    "create", scoreboardType, serverType);
+            create.setAccessible(true);
+            final Object container = create.invoke(factory, scoreboard, serverFacade());
+            if (container == null) {
+                System.out.println("[world] CCA scoreboard container create returned null");
+                return;
+            }
+            final java.lang.reflect.Field components = scoreboardType.getDeclaredField("components");
+            components.setAccessible(true);
+            components.set(scoreboard, container);
+            try {
+                scoreboard.getClass().getField("field_13428").set(scoreboard, serverFacade());
+            } catch (Throwable ignored) {
+                // optional field
+            }
+        } catch (Throwable t) {
+            System.out.println("[world] CCA scoreboard components init failed: " + t);
+        }
+    }
+
+    /** MinecraftServer.getScoreboard()（method_3845）：真实 ServerScoreboard（CCA mixin 已织入）。 */
+    public static Object serverGetScoreboard(final Object server) {
+        Object sb = SERVER_SCOREBOARD;
+        if (sb != null) {
+            return sb;
+        }
+        synchronized (RealShadowRuntime.class) {
+            sb = SERVER_SCOREBOARD;
+            if (sb == null) {
+                try {
+                    final Class<?> type = shadowClass("net/minecraft/class_2995");
+                    try {
+                        // 真实构造器：触发 CCA MixinScoreboard 的 initComponents 注入，
+                        // 使 getComponentContainer() 持有真实组件容器。
+                        sb = type.getDeclaredConstructor().newInstance();
+                    } catch (Throwable ctorFailure) {
+                        sb = allocateShadowInstance(type, 112);
+                        // 构造器不可用时尝试调用 CCA mixin 注入方法（若存在）。
+                        try {
+                            final java.lang.reflect.Method init = type.getDeclaredMethod(
+                                    "initComponents",
+                                    Class.forName("org.spongepowered.asm.mixin.injection.callback.CallbackInfo"));
+                            init.setAccessible(true);
+                            // 无 CallbackInfo 实例，跳过；保留真实失败后续暴露。
+                        } catch (Throwable ignored) {
+                            // mixin 方法名/签名因注入不同而异
+                        }
+                        System.out.println("[world] ServerScoreboard ctor failed, allocated: " + ctorFailure);
+                    }
+                    initCcaScoreboardComponents(sb, server);
+                    SERVER_SCOREBOARD = sb;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create ServerScoreboard: " + t, t);
+                }
+            }
+        }
+        return sb;
+    }
+
+    // =====================================================================
     // 第 105 轮：LevelData / RespawnData 真实世界状态视图
     // =====================================================================
 
