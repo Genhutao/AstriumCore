@@ -570,8 +570,11 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         if b.block_name(b.get(store, wx, y, wz)) != sub:
                             bad.append(f'subsurface({wx},{y},{wz})={b.block_name(b.get(store, wx, y, wz))} want {sub} biome={biome}')
                             break
-                    # A neighbouring tree's canopy may overhang a lower column at h+1.
-                    if b.block_name(b.get(store, wx, h + 1, wz)) not in ('air', 'oak_log', 'oak_leaves'):
+                    # 第 112 轮：树冠/树干/短草/花可出现在地表上方 h+1。
+                    above_ok = ('air', 'oak_log', 'oak_leaves', 'birch_log', 'birch_leaves',
+                                'spruce_log', 'spruce_leaves', 'short_grass',
+                                'dandelion', 'poppy', 'cornflower')
+                    if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
                     for y in (-60, -59, -58, -57):
@@ -591,9 +594,15 @@ def check_generated_terrain(b, store, seed, chunks, checks):
     return biome_count
 
 
+ORE_NAMES = ('coal_ore', 'iron_ore', 'copper_ore', 'gold_ore', 'redstone_ore',
+             'diamond_ore', 'lapis_ore', 'emerald_ore')
+LOG_NAMES = ('oak_log', 'birch_log', 'spruce_log')
+LEAF_NAMES = ('oak_leaves', 'birch_leaves', 'spruce_leaves')
+VEG_NAMES = ('short_grass', 'dandelion', 'poppy', 'cornflower')
+
+
 def scan_features(b, store, seed, chunks):
-    """Count caves / ores / trees in generated chunks."""
-    names = ('air', 'coal_ore', 'iron_ore', 'copper_ore', 'oak_log', 'oak_leaves')
+    """Count caves / ores / trees / vegetation in generated chunks."""
     counts = collections.Counter()
     cave_chunks = 0
     tree_chunks = 0
@@ -616,33 +625,35 @@ def scan_features(b, store, seed, chunks):
                 y_hi = h - 8
                 for y in range(y_lo, y_hi + 1):
                     name = b.block_name(b.get(store, wx, y, wz))
-                    if name in ('coal_ore', 'iron_ore', 'copper_ore'):
+                    if name in ORE_NAMES:
                         counts[name] += 1
                 # protected top: y in [h-7, h] must be solid (no cave / no air).
                 for y in range(h - 7, h + 1):
                     if b.get(store, wx, y, wz) == 0:
                         tree_bad += 1  # reuse counter: protected-top hole
                         break
-                # Trees: logs/leaves above surface (bounded to h+10).
+                # Trees/vegetation above surface (bounded to h+10).
                 top_y = min(h + 10, 319)
                 for y in range(h + 1, top_y + 1):
                     name = b.block_name(b.get(store, wx, y, wz))
-                    if name == 'oak_log':
+                    if name in LOG_NAMES:
                         logs += 1
-                        # trunk base must sit on grass
+                        counts[name] += 1
+                        # trunk base must sit on grass surface
                         if b.block_name(b.get(store, wx, h, wz)) != 'grass_block':
                             tree_bad += 1
-                    elif name == 'oak_leaves':
+                    elif name in LEAF_NAMES:
                         leaves += 1
-        counts['oak_log'] += logs
-        counts['oak_leaves'] += leaves
+                        counts[name] += 1
+                    elif name in VEG_NAMES:
+                        counts[name] += 1
         # ores must never sit in the protected surface layers
         for lz in range(0, 16, 4):
             for lx in range(0, 16, 4):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
                 h = b.lib.mc_worldgen_height(seed, wx, wz)
                 for y in range(h - 2, min(h + 2, 319)):
-                    if b.block_name(b.get(store, wx, y, wz)) in ('coal_ore', 'iron_ore', 'copper_ore'):
+                    if b.block_name(b.get(store, wx, y, wz)) in ORE_NAMES:
                         ore_above_surface += 1
         if cave > 0:
             cave_chunks += 1
@@ -1168,6 +1179,22 @@ def main():
             checks.check('features.oak_trees_present',
                          tree_chunks >= 2 and counts['oak_log'] > 0 and counts['oak_leaves'] > 0,
                          f'tree_chunks={tree_chunks}/{len(feature_chunks)} logs={counts["oak_log"]} leaves={counts["oak_leaves"]}')
+            # ---- 第 112 轮：扩展矿种 / 新树种 / 地表植被 ----
+            checks.check('features.expanded_ores_present',
+                         all(counts[n] > 50 for n in ('gold_ore', 'redstone_ore',
+                                                      'diamond_ore', 'lapis_ore')),
+                         {n: counts[n] for n in ('gold_ore', 'redstone_ore',
+                                                 'diamond_ore', 'lapis_ore',
+                                                 'emerald_ore')})
+            checks.check('features.birch_spruce_trees_present',
+                         counts['birch_log'] > 0 and counts['birch_leaves'] > 0
+                         and counts['spruce_log'] > 0 and counts['spruce_leaves'] > 0,
+                         {n: counts[n] for n in ('birch_log', 'birch_leaves',
+                                                 'spruce_log', 'spruce_leaves')})
+            checks.check('features.vegetation_present',
+                         counts['short_grass'] > 20
+                         and counts['dandelion'] + counts['poppy'] + counts['cornflower'] > 0,
+                         {n: counts[n] for n in VEG_NAMES})
 
             # ---- B9: chunk encode / biome hook / heightmaps / light ----
             cells = b.store_biome_cells(store, 16, 0)

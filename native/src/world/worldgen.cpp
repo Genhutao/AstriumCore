@@ -210,8 +210,24 @@ struct BlockPalette {
     std::uint16_t coal_ore = 0;
     std::uint16_t iron_ore = 0;
     std::uint16_t copper_ore = 0;
+    // 第 112 轮：扩展矿种（gold/redstone/diamond/lapis/emerald）。
+    std::uint16_t gold_ore = 0;
+    std::uint16_t redstone_ore = 0;
+    std::uint16_t diamond_ore = 0;
+    std::uint16_t lapis_ore = 0;
+    std::uint16_t emerald_ore = 0;
     std::uint16_t oak_log = 0;
     std::uint16_t oak_leaves = 0;
+    // 第 112 轮：树种（birch/spruce）与地表植被（short_grass/花）。
+    std::uint16_t birch_log = 0;
+    std::uint16_t birch_leaves = 0;
+    std::uint16_t spruce_log = 0;
+    std::uint16_t spruce_leaves = 0;
+    std::uint16_t short_grass = 0;
+    std::uint16_t short_upper = 0;
+    std::uint16_t dandelion = 0;
+    std::uint16_t poppy = 0;
+    std::uint16_t cornflower = 0;
     // B2 维度方块（nether / end）
     std::uint16_t netherrack = 0;
     std::uint16_t soul_sand = 0;
@@ -261,17 +277,40 @@ const BlockPalette& palette() {
         out.coal_ore = default_state_of("coal_ore");
         out.iron_ore = default_state_of("iron_ore");
         out.copper_ore = default_state_of("copper_ore");
+        out.gold_ore = default_state_of("gold_ore");
+        out.redstone_ore = default_state_of("redstone_ore");
+        out.diamond_ore = default_state_of("diamond_ore");
+        out.lapis_ore = default_state_of("lapis_ore");
+        out.emerald_ore = default_state_of("emerald_ore");
         {
             const char* keys[] = {"axis"};
             const char* vals[] = {"y"};
             out.oak_log = state_with("oak_log", keys, vals, 1, default_state_of("oak_log"));
+            out.birch_log = state_with("birch_log", keys, vals, 1, default_state_of("birch_log"));
+            out.spruce_log = state_with("spruce_log", keys, vals, 1, default_state_of("spruce_log"));
         }
         {
             const char* keys[] = {"distance", "persistent", "waterlogged"};
             const char* vals[] = {"1", "false", "false"};
             out.oak_leaves = state_with("oak_leaves", keys, vals, 3,
                                         default_state_of("oak_leaves"));
+            out.birch_leaves = state_with("birch_leaves", keys, vals, 3,
+                                          default_state_of("birch_leaves"));
+            out.spruce_leaves = state_with("spruce_leaves", keys, vals, 3,
+                                           default_state_of("spruce_leaves"));
         }
+        {
+            const char* keys[] = {"half"};
+            const char* vals[] = {"lower"};
+            out.short_grass = state_with("short_grass", keys, vals, 1,
+                                         default_state_of("short_grass"));
+            const char* ukeys[] = {"half"};
+            const char* uvals[] = {"upper"};
+            out.short_upper = state_with("short_grass", ukeys, uvals, 1, 0);
+        }
+        out.dandelion = default_state_of("dandelion");
+        out.poppy = default_state_of("poppy");
+        out.cornflower = default_state_of("cornflower");
         out.netherrack = default_state_of("netherrack");
         out.soul_sand = default_state_of("soul_sand");
         out.soul_soil = default_state_of("soul_soil");
@@ -295,11 +334,19 @@ const BlockPalette& palette() {
 }
 
 std::uint16_t stone_or_ore(std::uint64_t seed, int wx, int y, int wz,
-                           const BlockPalette& p) noexcept {
+                           const BlockPalette& p, Biome biome) noexcept {
     const double r = unit01(hash3(seed, wx, y, wz, 80));
     if (p.coal_ore != 0 && y < 96 && r < 0.0055) return p.coal_ore;
     if (p.iron_ore != 0 && y < 64 && r < 0.0090) return p.iron_ore;
     if (p.copper_ore != 0 && y >= -16 && y < 96 && r < 0.0120) return p.copper_ore;
+    // 第 112 轮：扩展矿种（累计概率；保持既有 coal/iron/copper 阈值不变）。
+    if (p.gold_ore != 0 && y < 32 && r < 0.0150) return p.gold_ore;
+    if (p.redstone_ore != 0 && y < 16 && r < 0.0185) return p.redstone_ore;
+    if (p.diamond_ore != 0 && y < 16 && r < 0.0205) return p.diamond_ore;
+    if (p.lapis_ore != 0 && y >= -32 && y < 32 && r < 0.0220) return p.lapis_ore;
+    if (p.emerald_ore != 0 && biome == Biome::Hills && y >= 32 && y < 120 && r < 0.0228) {
+        return p.emerald_ore;
+    }
     return p.stone;
 }
 
@@ -614,20 +661,58 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 } else if (y >= -56 && y <= h - 8 && is_cave(s, wx, y, wz)) {
                     state = 0; // 洞穴（空气，不回调）
                 } else {
-                    state = stone_or_ore(s, wx, y, wz, p);
+                    state = stone_or_ore(s, wx, y, wz, p, b);
                 }
                 if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
             }
         }
     }
 
-    // ---- 2) 橡树（只取本地 x,z∈[2,13]；树冠半径 2 不出区块） ----------------
+    // ---- 2) 地表植被：短草（双格）+ 花（只长在草地；树后放置覆盖冲突格） ----
+    if (p.short_grass != 0 || p.dandelion != 0 || p.poppy != 0 || p.cornflower != 0) {
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const int wx = base_x + lx;
+                const int wz = base_z + lz;
+                const Biome b = biomes[lz][lx];
+                const int h = heights[lz][lx];
+                if (b == Biome::Ocean || b == Biome::DeepOcean || b == Biome::Beach) continue;
+                if (h < kSeaLevel + 3) continue;
+                const int y = h + 1;
+                if (y > kMaxY) continue;
+                const double grass_p = (b == Biome::Plains) ? 0.14
+                                       : (b == Biome::Forest ? 0.08 : 0.10);
+                const double roll = unit01(hash3(s, wx, 3, wz, 53));
+                bool grass_here = false;
+                if (p.short_grass != 0 && roll < grass_p) {
+                    sink.emit(sink.ctx, lx, y, lz, p.short_grass);
+                    if (y + 1 <= kMaxY && p.short_upper != 0) {
+                        sink.emit(sink.ctx, lx, y + 1, lz, p.short_upper);
+                    }
+                    grass_here = true;
+                }
+                const double froll = unit01(hash3(s, wx, 4, wz, 54));
+                const double flower_p = (b == Biome::Plains) ? 0.014 : 0.010;
+                if (!grass_here && froll < flower_p) {
+                    const std::uint64_t pick = hash3(s, wx, 5, wz, 55) % 3;
+                    std::uint16_t fl = 0;
+                    if (pick == 0) fl = p.dandelion;
+                    else if (pick == 1) fl = p.poppy;
+                    else fl = p.cornflower != 0 ? p.cornflower : p.poppy;
+                    if (fl != 0) sink.emit(sink.ctx, lx, y, lz, fl);
+                }
+            }
+        }
+    }
+
+    // ---- 3) 树（橡树/白桦/云杉；只取本地 x,z∈[2,13]，半径 2 树冠不出区块） ----
     if (p.oak_log != 0 && p.oak_leaves != 0) {
         struct Tree {
             int lx;
             int lz;
             int base_y;
             int trunk_h;
+            int kind; // 0 oak, 1 birch, 2 spruce
         };
         std::vector<Tree> trees;
         std::vector<TreeCell> trunks;
@@ -644,44 +729,83 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (h < kSeaLevel + 3) continue; // 不在水/滩上长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
-                const int trunk_h = 4 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 3);
-                trees.push_back(Tree{lx, lz, h, trunk_h});
+                int kind = 0;
+                const double kr = unit01(hash3(s, wx, 2, wz, 52));
+                if (b == Biome::Forest) {
+                    if (kr < 0.22) kind = 1;
+                    else if (kr < 0.38) kind = 2;
+                } else if (b == Biome::Hills) {
+                    if (kr < 0.30) kind = 2;
+                    else if (kr < 0.42) kind = 1;
+                } else {
+                    if (kr < 0.15) kind = 1;
+                    else if (kr < 0.22) kind = 2;
+                }
+                int trunk_h = 4 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 3);
+                if (kind == 1) trunk_h = 5 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 3);
+                else if (kind == 2) trunk_h = 6 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 4);
+                trees.push_back(Tree{lx, lz, h, trunk_h, kind});
             }
         }
+        auto log_state = [&](int kind) -> std::uint16_t {
+            if (kind == 1 && p.birch_log != 0) return p.birch_log;
+            if (kind == 2 && p.spruce_log != 0) return p.spruce_log;
+            return p.oak_log;
+        };
+        auto leaf_state = [&](int kind) -> std::uint16_t {
+            if (kind == 1 && p.birch_leaves != 0) return p.birch_leaves;
+            if (kind == 2 && p.spruce_leaves != 0) return p.spruce_leaves;
+            return p.oak_leaves;
+        };
         // 先放全部树干（记录占用，避免后放的树叶覆盖先放的树干）。
         for (const auto& t : trees) {
+            const std::uint16_t log = log_state(t.kind);
             for (int dy = 1; dy <= t.trunk_h; ++dy) {
                 const int y = t.base_y + dy;
                 if (y > kMaxY) continue;
-                sink.emit(sink.ctx, t.lx, y, t.lz, p.oak_log);
+                sink.emit(sink.ctx, t.lx, y, t.lz, log);
                 trunks.push_back(TreeCell{t.lx, y, t.lz});
             }
         }
-        // 再放树叶：标准橡树冠（top-1/top 5×5 去角；top+1 3×3；top+2 十字）。
-        auto emit_leaf = [&](int lx, int y, int lz) {
+        // 再放树叶：阔叶树（橡/白桦）同橡树冠；云杉为分层锥形冠。
+        auto emit_leaf = [&](int lx, int y, int lz, std::uint16_t leaves) {
             if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > kMaxY) return;
             if (is_trunk_cell(trunks, lx, y, lz)) return;
-            sink.emit(sink.ctx, lx, y, lz, p.oak_leaves);
+            sink.emit(sink.ctx, lx, y, lz, leaves);
         };
         for (const auto& t : trees) {
+            const std::uint16_t leaves = leaf_state(t.kind);
             const int top = t.base_y + t.trunk_h;
+            if (t.kind == 2) {
+                // 云杉：从顶向下半径 1/2/2/1 的锥形层（去角），跨 4 层。
+                for (int dy = 0; dy <= 3; ++dy) {
+                    const int rad = (dy == 0 || dy == 3) ? 1 : 2;
+                    for (int dx = -rad; dx <= rad; ++dx) {
+                        for (int dz = -rad; dz <= rad; ++dz) {
+                            if (std::abs(dx) == rad && std::abs(dz) == rad) continue;
+                            emit_leaf(t.lx + dx, top - dy, t.lz + dz, leaves);
+                        }
+                    }
+                }
+                continue;
+            }
             for (int dy = -1; dy <= 0; ++dy) {
                 for (int dx = -2; dx <= 2; ++dx) {
                     for (int dz = -2; dz <= 2; ++dz) {
                         if (std::abs(dx) == 2 && std::abs(dz) == 2) continue; // 去角
-                        emit_leaf(t.lx + dx, top + dy, t.lz + dz);
+                        emit_leaf(t.lx + dx, top + dy, t.lz + dz, leaves);
                     }
                 }
             }
             for (int dx = -1; dx <= 1; ++dx) {
                 for (int dz = -1; dz <= 1; ++dz) {
-                    emit_leaf(t.lx + dx, top + 1, t.lz + dz);
+                    emit_leaf(t.lx + dx, top + 1, t.lz + dz, leaves);
                 }
             }
             for (int dx = -1; dx <= 1; ++dx) {
                 for (int dz = -1; dz <= 1; ++dz) {
                     if (std::abs(dx) + std::abs(dz) > 1) continue; // 十字
-                    emit_leaf(t.lx + dx, top + 2, t.lz + dz);
+                    emit_leaf(t.lx + dx, top + 2, t.lz + dz, leaves);
                 }
             }
         }
