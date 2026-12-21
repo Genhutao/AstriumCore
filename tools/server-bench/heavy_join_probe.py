@@ -131,7 +131,7 @@ TARGETS = {
             ],
         },
         'commands': ['chronicle reset', 'horde trigger'],
-        'command_expect': {'chronicle reset': 'registered_failure', 'horde trigger': 'registered'},
+        'command_expect': {'chronicle reset': 'usable', 'horde trigger': 'registered'},
         'command_tokens': ['chronicle', 'horde'],
         'javadoc': 'blocks=167 items=40 entities=19; commands /chronicle ... /horde trigger',
     },
@@ -383,7 +383,8 @@ def classify_content_entry(reply: str, kind: str) -> str:
     return 'other'
 
 
-def classify_mod_command(reply: str, expected: str = 'registered'):
+def classify_mod_command(reply: str, expected: str = 'registered',
+                         allow_silent_side_effect: bool = False):
     """Classify a mod command reply into a tri-state.
 
     usable              = command really executed (expected success text, e.g.
@@ -396,7 +397,14 @@ def classify_mod_command(reply: str, expected: str = 'registered'):
     """
     cls = classify_command(reply)
     low = reply.lower()
-    if cls in ('unknown_command', 'no_reply'):
+    if cls == 'no_reply':
+        # 第 110 轮：成功但无聊天回执的命令（如 graveyard /chronicle reset：只同步 payload）。
+        # 仅当 expected=usable 且调用方已实测到对应侧效 payload 时才可视为 usable；
+        # 其它 no_reply 仍按 unknown 处理（不把静默当成功）。
+        if expected == 'usable' and allow_silent_side_effect:
+            return 'usable', 'executed_no_reply'
+        return 'unknown', cls
+    if cls == 'unknown_command':
         return 'unknown', cls
     # A reply that first prints a success line and then "Command failed: ..." is a
     # partial failure, not a clean success (e.g. graveyard `/horde trigger` prints
@@ -3497,19 +3505,26 @@ def run_slug(slug: str, args) -> dict:
         mod_commands = []
         cmd_expect = tgt.get('command_expect', {})
         for cmd in tgt['commands']:
+            payloads_before = len(CUSTOM_PAYLOAD_EVIDENCE)
             r = run_cmd(bot, '/' + cmd, timeout=5.0)
+            # 该命令期间新到的自定义载荷（命令源玩家连接绑定后，Fabric
+            # ServerPlayNetworking.send 会真实下发；/chronicle reset 正是这种静默成功命令）。
+            new_payloads = CUSTOM_PAYLOAD_EVIDENCE[payloads_before:]
             exp = cmd_expect.get(cmd, 'registered')
-            st, cls = classify_mod_command(r['reply'], exp)
+            allow_silent = bool(exp == 'usable' and new_payloads)
+            st, cls = classify_mod_command(r['reply'], exp, allow_silent)
             r['classification'] = cls
             r['state'] = st
             r['expect'] = exp
+            r['side_effect_payloads'] = new_payloads
             r['explicit_failure'] = (st == 'registered_failure')
             r['partial_success'] = bool(
                 ('spawned a graveyard horde' in r['reply'].lower()
                  or 'configurations reloaded' in r['reply'].lower())
                 and r['explicit_failure'])
             if exp == 'usable':
-                r['expect_met'] = (st == 'usable')
+                r['expect_met'] = (st == 'usable'
+                                   and (bool(r['reply'].strip()) or bool(new_payloads)))
             else:
                 r['expect_met'] = st not in ('unknown', 'no_reply')
             mod_commands.append(r)

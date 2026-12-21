@@ -4349,9 +4349,53 @@ public final class RealShadowRuntime {
         return featureFlagEmptySet();
     }
 
-    /** CommandSourceStack.getLevel：宿主没有真实 ServerLevel 对象 → null（不伪造）。 */
+    /**
+     * 第 110 轮：CommandSourceStack.getLevel()：优先真实 field_9828；否则按源玩家/实体取
+     * 真实维度 ServerLevel 壳；console/无源回退 overworld（宿主世界主维度）。不再返回 null。
+     */
     public static Object commandSourceLevel(final Object stack) {
-        return null;
+        if (stack == null) {
+            try {
+                return serverLevelFor("overworld");
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        try {
+            final java.lang.reflect.Field levelField;
+            try {
+                levelField = stack.getClass().getField("field_9828");
+            } catch (NoSuchFieldException nsf) {
+                return null;
+            }
+            final Object level = levelField.get(stack);
+            if (level != null) {
+                return level;
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        try {
+            final Object player = commandSourcePlayer(stack);
+            if (player != null) {
+                return serverPlayerLevel(player);
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        try {
+            final Object entity = stack.getClass().getField("field_9820").get(stack);
+            if (entity != null) {
+                return serverPlayerLevel(entity);
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        try {
+            return serverLevelFor("overworld");
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     public static String registryToString(final Object registry) {
@@ -4741,15 +4785,87 @@ public final class RealShadowRuntime {
         return null;
     }
 
+    private static volatile Class<?> COMMAND_PLAYER_SHELL_CLASS;
+
+    /**
+     * 第 110 轮：命令源 ServerPlayer 子类（class_3222 的真实子类）：
+     * - 绑定连接 handler（field_13987 非空）→ 模组命令（如 graveyard /chronicle reset）
+     *   经 Fabric ServerPlayNetworking.send 可真实回包；
+     * - 但 getClass() != class_3222 → CC PlatformHelper.isFakePlayer 仍识别为命令源合成视图，
+     *   /computercraft dump 保持文本回退（不撞未建模的 Component 流 codec）；
+     * - instanceof/ServerPlayer 类型仍成立（继承自 class_3222）。
+     */
+    private static Class<?> commandPlayerShellClass(final ClassLoader parent) throws Exception {
+        Class<?> existing = COMMAND_PLAYER_SHELL_CLASS;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (RealShadowRuntime.class) {
+            existing = COMMAND_PLAYER_SHELL_CLASS;
+            if (existing != null) {
+                return existing;
+            }
+            final String superName = "net/minecraft/class_3222";
+            final String name = "net/minecraft/class_3222$CommandSourceShell";
+            final org.objectweb.asm.ClassWriter cw =
+                    new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+            cw.visit(org.objectweb.asm.Opcodes.V21,
+                    org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_FINAL,
+                    name, null, superName, null);
+            final org.objectweb.asm.MethodVisitor mv = cw.visitMethod(
+                    org.objectweb.asm.Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+            mv.visitCode();
+            mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+            mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESPECIAL, superName, "<init>",
+                    "()V", false);
+            mv.visitInsn(org.objectweb.asm.Opcodes.RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+            cw.visitEnd();
+            final byte[] bytes = cw.toByteArray();
+            class DefLoader extends ClassLoader {
+                DefLoader(final ClassLoader p) {
+                    super(p);
+                }
+
+                Class<?> define() {
+                    return defineClass(name.replace('/', '.'), bytes, 0, bytes.length);
+                }
+            }
+            existing = new DefLoader(parent).define();
+            COMMAND_PLAYER_SHELL_CLASS = existing;
+            return existing;
+        }
+    }
+
+    private static Object newCommandSourcePlayerShell(final Class<?> baseClass) throws Exception {
+        final Class<?> sub = commandPlayerShellClass(baseClass.getClassLoader());
+        final Object shell = sub.getDeclaredConstructor().newInstance();
+        linkPlayerConnection(shell);
+        return shell;
+    }
+
     private static Object playerForSender(final Object player) {
         try {
             final ClassLoader cl = shadowClass("net/minecraft/class_2168").getClassLoader();
             final Class<?> cls = Class.forName("net.minecraft.class_3222", true, cl);
-            // 命令源/展示用的合成 ServerPlayer 视图：不绑定连接 handler（field_13987 保持
-            // null）。真实连接绑定由 connectionHandler/playerShellFor 建立（JOIN 等事件）；
-            // 这样依赖 PlatformHelper.isFakePlayer（检查 field_13987）的模组（如 CC 命令
-            // 表格）会把命令源识别为合成视图并走真实文本回退，而不是把它当在线连接发网络包。
-            final Object shell = cls.getDeclaredConstructor().newInstance();
+            Object shell = null;
+            if (player != null) {
+                try {
+                    shell = newCommandSourcePlayerShell(cls);
+                } catch (Throwable subclassFailure) {
+                    if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                        System.out.println("[real-shadow] command source player subclass failed: "
+                                + subclassFailure);
+                        subclassFailure.printStackTrace(System.out);
+                    }
+                    shell = null;
+                }
+            }
+            if (shell == null) {
+                // 子类生成失败时回退旧的未绑定连接合成壳（CC 文本回退仍可用）。
+                shell = cls.getDeclaredConstructor().newInstance();
+            }
             if (player != null) {
                 PLAYER_SENDERS.put(shell, player);
             }
@@ -7502,6 +7618,192 @@ public final class RealShadowRuntime {
             } else {
                 SAVED_DATA_VALUES.put(savedDataKey(factory), data);
             }
+        }
+    }
+
+    /**
+     * 第 110 轮：CommonLevelAccessor.getHeightmapPos(Heightmap.Types, BlockPos) 默认方法 →
+     * 真实主世界列高度（从世界顶扫描 NativeBridge.storeGet 找到最高非空气方块，返回 y+1）。
+     * 边界：heightmap 类型（motion blocking/leaves/fluids 等）未区分，近似 world surface；
+     * 仅主世界 store。
+     */
+    public static Object levelGetHeightmapPos(final Object level, final Object heightmapType,
+                                              final Object pos) {
+        int x;
+        int z;
+        try {
+            x = ((Number) blockPosField(pos, "field_11175")).intValue();
+            z = ((Number) blockPosField(pos, "field_11173")).intValue();
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: getHeightmapPos bad BlockPos", t);
+        }
+        try {
+            for (int y = 319; y >= -64; y--) {
+                final int state = NativeBridge.storeGet(x, y, z);
+                if (state != 0 && !blockStateIsAirId(state)) {
+                    return eventBlockPos(x, y + 1, z);
+                }
+            }
+            return eventBlockPos(x, -63, z);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: getHeightmapPos store unavailable at ("
+                    + x + "," + z + "): " + t, t);
+        }
+    }
+
+    private static Object blockPosField(final Object pos, final String field) throws Exception {
+        final java.lang.reflect.Field f = pos.getClass().getField(field);
+        return f.get(pos);
+    }
+
+    private static boolean blockStateIsAirId(final int stateId) {
+        try {
+            final String s = NativeBridge.blockStateString(stateId);
+            if (s == null) {
+                return false;
+            }
+            final String id = s.split("\\[", 2)[0];
+            return id.equals("minecraft:air") || id.equals("minecraft:cave_air")
+                    || id.equals("minecraft:void_air");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static final java.util.Map<Object, Object> LEVEL_RANDOM_SOURCES =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
+
+    /**
+     * ServerLevel.getRandom()（method_8409）：真实 RandomSource 接口代理，背后是
+     * java.util.Random（以世界真实种子为基线；fork 派生新流）。真实随机行为，但序列不是
+     * 原版 Xoroshiro/位级同序（诚实边界）。
+     */
+    public static Object serverLevelRandom(final Object level) {
+        if (level == null) {
+            return newRandomSource(worldSeed() ^ 0x9E3779B97F4A7C15L);
+        }
+        Object rng = LEVEL_RANDOM_SOURCES.get(level);
+        if (rng != null) {
+            return rng;
+        }
+        synchronized (LEVEL_RANDOM_SOURCES) {
+            rng = LEVEL_RANDOM_SOURCES.get(level);
+            if (rng == null) {
+                final long seed = worldSeed() ^ (31L * level.hashCode() + 0x5DEECE66DL);
+                rng = newRandomSource(seed);
+                LEVEL_RANDOM_SOURCES.put(level, rng);
+            }
+        }
+        return rng;
+    }
+
+    private static Object newRandomSource(final long seed) {
+        try {
+            final Class<?> iface = shadowClass("net/minecraft/class_5819");
+            final java.util.Random random = new java.util.Random(seed);
+            final Object[] holder = new Object[1];
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(),
+                    new Class<?>[] {iface}, (p, method, args) -> {
+                        final String n = method.getName();
+                        final Class<?> rt = method.getReturnType();
+                        final int argc = args == null ? 0 : args.length;
+                        switch (n) {
+                            case "toString":
+                                return "ShadowRandomSource[java.util.Random]";
+                            case "hashCode":
+                                return System.identityHashCode(p);
+                            case "equals":
+                                return p == (argc == 0 ? null : args[0]);
+                            case "method_43052": // setSeed(long)
+                                if (argc == 1 && args[0] instanceof Number) {
+                                    random.setSeed(((Number) args[0]).longValue());
+                                }
+                                return null;
+                            case "method_33650": // consumeCount(int)
+                                if (argc == 1 && args[0] instanceof Number) {
+                                    for (int i = 0; i < ((Number) args[0]).intValue(); i++) {
+                                        random.nextInt();
+                                    }
+                                }
+                                return null;
+                            case "method_43055": // nextLong()
+                                return Long.valueOf(random.nextLong());
+                            case "method_43056": // nextBoolean()
+                                return Boolean.valueOf(random.nextBoolean());
+                            case "method_43057": // nextFloat()
+                                return Float.valueOf(random.nextFloat());
+                            case "method_43058": // nextDouble()
+                                return Double.valueOf(random.nextDouble());
+                            case "method_43059": // nextGaussian()
+                                return Double.valueOf(random.nextGaussian());
+                            case "method_43054": // nextInt()
+                                return Integer.valueOf(random.nextInt());
+                            case "method_43048": // nextInt(int bound)
+                                if (argc == 1 && args[0] instanceof Number) {
+                                    final int bound = ((Number) args[0]).intValue();
+                                    if (bound <= 0) {
+                                        return Integer.valueOf(0);
+                                    }
+                                    return Integer.valueOf(random.nextInt(bound));
+                                }
+                                return Integer.valueOf(0);
+                            case "method_43051": // nextInt(int origin, int bound)
+                                if (argc == 2 && args[0] instanceof Number
+                                        && args[1] instanceof Number) {
+                                    final int origin = ((Number) args[0]).intValue();
+                                    final int bound = ((Number) args[1]).intValue();
+                                    if (bound <= origin) {
+                                        return Integer.valueOf(origin);
+                                    }
+                                    return Integer.valueOf(origin + random.nextInt(bound - origin));
+                                }
+                                return Integer.valueOf(0);
+                            case "method_39332": // nextIntBetweenInclusive(int min, int max)
+                                if (argc == 2 && args[0] instanceof Number
+                                        && args[1] instanceof Number) {
+                                    final int min = ((Number) args[0]).intValue();
+                                    final int max = ((Number) args[1]).intValue();
+                                    if (max < min) {
+                                        return Integer.valueOf(min);
+                                    }
+                                    return Integer.valueOf(min + random.nextInt(max - min + 1));
+                                }
+                                return Integer.valueOf(0);
+                            case "method_38420": // fork()
+                            case "method_43047":
+                            case "method_43050":
+                            case "method_43053":
+                                return newRandomSource(random.nextLong());
+                            default:
+                                break;
+                        }
+                        if (rt == boolean.class) {
+                            return Boolean.valueOf(random.nextBoolean());
+                        }
+                        if (rt == int.class) {
+                            return Integer.valueOf(random.nextInt());
+                        }
+                        if (rt == long.class) {
+                            return Long.valueOf(random.nextLong());
+                        }
+                        if (rt == float.class) {
+                            return Float.valueOf(random.nextFloat());
+                        }
+                        if (rt == double.class) {
+                            return Double.valueOf(random.nextDouble());
+                        }
+                        if (rt == void.class) {
+                            return null;
+                        }
+                        if (rt.getName().equals("net.minecraft.class_5819")) {
+                            return newRandomSource(random.nextLong());
+                        }
+                        return null;
+                    });
+            holder[0] = proxy;
+            return proxy;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot create RandomSource: " + t, t);
         }
     }
 

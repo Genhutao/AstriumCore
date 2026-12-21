@@ -77,6 +77,7 @@ public final class RealShadowSemantics {
     private static final String ENV_ATTRIBUTE = "net/minecraft/class_12197";
     private static final String ENV_ATTRIBUTE_BUILDER = "net/minecraft/class_12197$class_12198";
     private static final String COMMAND_SOURCE = "net/minecraft/class_2168";
+    private static final String COMMON_LEVEL_ACCESSOR = "net/minecraft/class_5423";
     private static final String PERMISSION_PROVIDER_CHECK = "net/minecraft/class_12095";
     private static final String PERMISSION_SET = "net/minecraft/class_12096";
     private static final String PERMISSION_CHECK = "net/minecraft/class_12090";
@@ -148,6 +149,7 @@ public final class RealShadowSemantics {
         TARGETS.add(ENV_ATTRIBUTE);
         TARGETS.add(ENV_ATTRIBUTE_BUILDER);
         TARGETS.add(COMMAND_SOURCE);
+        TARGETS.add(COMMON_LEVEL_ACCESSOR);
         TARGETS.add(PERMISSION_PROVIDER_CHECK);
         TARGETS.add(PERMISSION_SET);
         TARGETS.add(PERMISSION_CHECK);
@@ -344,6 +346,8 @@ public final class RealShadowSemantics {
             changed = rewriteEnvironmentAttributeBuilder(cn);
         } else if (COMMAND_SOURCE.equals(internalName)) {
             changed = rewriteCommandSource(cn);
+        } else if (COMMON_LEVEL_ACCESSOR.equals(internalName)) {
+            changed = rewriteCommonLevelAccessor(cn);
         } else if (PERMISSION_PROVIDER_CHECK.equals(internalName)) {
             changed = rewritePermissionProviderCheck(cn);
         } else if (PERMISSION_SET.equals(internalName)) {
@@ -926,6 +930,8 @@ public final class RealShadowSemantics {
                 "levelRegistryAccess", "net/minecraft/class_5455");
         n += toHelper(cn, "method_8401", "()Lnet/minecraft/class_5217;",
                 "serverLevelData", "net/minecraft/class_5217");
+        n += toHelper(cn, "method_8409", "()Lnet/minecraft/class_5819;",
+                "serverLevelRandom", "net/minecraft/class_5819");
         return n;
     }
 
@@ -945,6 +951,9 @@ public final class RealShadowSemantics {
                 "serverLevelSelf", "net/minecraft/class_3218");
         // 第 109 轮：ServerLevel.getSeed() 真实世界种子（与 WorldOptions.seed 同源）。
         n += toHelper(cn, "method_8412", "()J", "serverLevelSeed", "J");
+        // 第 110 轮：ServerLevel.getRandom() 真实 RandomSource（java.util.Random 代理）。
+        n += toHelper(cn, "method_8409", "()Lnet/minecraft/class_5819;",
+                "serverLevelRandom", "net/minecraft/class_5819");
         return n;
     }
 
@@ -1564,6 +1573,13 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_75660", "()" + attr,
                 "environmentAttributeBuild", ENV_ATTRIBUTE);
         return n;
+    }
+
+    private static int rewriteCommonLevelAccessor(final ClassNode cn) {
+        // 第 110 轮：高度图默认方法（getHeightmapPos）要求真实列高度（graveyard /horde）。
+        return toHelper(cn, "method_8598",
+                "(Lnet/minecraft/class_2902$class_2903;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2338;",
+                "levelGetHeightmapPos", "net/minecraft/class_2338");
     }
 
     private static int rewriteCommandSource(final ClassNode cn) {
