@@ -940,6 +940,9 @@ public final class RealShadowSemantics {
                 "serverLevelChunkSource", "net/minecraft/class_3215");
         n += toHelper(cn, "method_8401", "()Lnet/minecraft/class_5217;",
                 "serverLevelData", "net/minecraft/class_5217");
+        // 第 107 轮：ServerLevel.getLevel() 返回自身（streams 噪声引擎等通过 LevelReader.getLevel 取关卡）。
+        n += toHelper(cn, "method_8410", "()Lnet/minecraft/class_3218;",
+                "serverLevelSelf", "net/minecraft/class_3218");
         return n;
     }
 

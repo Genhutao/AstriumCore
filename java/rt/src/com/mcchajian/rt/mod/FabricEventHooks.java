@@ -129,6 +129,9 @@ public final class FabricEventHooks {
         if (WARNED.add(where)) {
             System.out.println("[mod] WARN fabric-hook " + where + " listener failed: "
                     + describe(failure));
+            if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                failure.printStackTrace(System.out);
+            }
         }
     }
 

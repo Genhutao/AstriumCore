@@ -5457,12 +5457,74 @@ public final class RealShadowRuntime {
             // 但内容来自数据包；本宿主原生世界生成在 C++ 侧，Java 侧未桥接条目。这里暴露
             // 真实存在的“空注册表视图”（query 不抛 not found；条目为空，不伪造内容）；
             // 自定义/未知注册表（如模组自建 thermoo:environment）仍返回 null → 明确 not found。
-            if (isDynamicRegistryId(id)) {
+            if (isDynamicRegistryId(id) || isFabricDynamicRegistryId(id)) {
                 return emptyRegistryProxy(key, id);
+            }
+            // 第 107 轮：模组自定义注册表（如 FabricRegistryBuilder.createSimple(...).buildAndRegister()
+            // 注册进 BuiltInRegistries 根注册表的 thermoo:environment）：从根注册表查找真实对象，
+            // 有则返回该真实 Registry（含模组已注册条目），无则 null → 明确 not found。
+            final Object custom = lookupCustomRegistry(id);
+            if (custom != null) {
+                return custom;
             }
             return null;
         }
         return builtinRegistryProxy(field);
+    }
+
+    private static final java.util.Map<String, Object> CUSTOM_REGISTRY_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<String, Object>();
+
+    /** 从 BuiltInRegistries 根（WRITABLE_REGISTRY / REGISTRY）按 registry id 查找模组自定义注册表。 */
+    private static Object lookupCustomRegistry(final String fullId) {
+        final Object cached = CUSTOM_REGISTRY_CACHE.get(fullId);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            final int colon = fullId.indexOf(':');
+            if (colon <= 0 || colon >= fullId.length() - 1) {
+                return null;
+            }
+            final Object loc = newIdentifier(fullId.substring(0, colon), fullId.substring(colon + 1));
+            final Class<?> owner = shadowClass("net/minecraft/class_7923");
+            final Class<?> rl = shadowClass("net/minecraft/class_2960");
+            final Class<?> regIface = shadowClass("net/minecraft/class_2378");
+            for (String field : new String[] {"field_41170", "field_41167"}) {
+                final Object root;
+                try {
+                    root = owner.getField(field).get(null);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (root == null) {
+                    continue;
+                }
+                Object value = null;
+                try {
+                    value = root.getClass().getMethod("method_63535", rl).invoke(root, loc);
+                } catch (Throwable ignored) {
+                    try {
+                        final java.lang.reflect.Method getOptional = root.getClass()
+                                .getMethod("method_10223", rl);
+                        getOptional.setAccessible(true);
+                        value = getOptional.invoke(root, loc);
+                    } catch (Throwable ignored2) {
+                        // try next root
+                    }
+                }
+                if (value instanceof java.util.Optional) {
+                    value = ((java.util.Optional<?>) value).orElse(null);
+                }
+                if (value != null && regIface.isInstance(value)) {
+                    CUSTOM_REGISTRY_CACHE.put(fullId, value);
+                    return value;
+                }
+            }
+        } catch (Throwable ignored) {
+            // 查找失败按未注册处理
+        }
+        return null;
     }
 
     /** 原版数据驱动（dynamic）注册表路径：Java 侧以空注册表视图暴露。 */
@@ -5503,6 +5565,55 @@ public final class RealShadowRuntime {
             return false;
         }
         return DYNAMIC_REGISTRY_PATHS.contains(id.substring("minecraft:".length()));
+    }
+
+    private static final java.util.Map<String, Boolean> FABRIC_DYNAMIC_REGISTRY_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<String, Boolean>();
+
+    /**
+     * 第 107 轮：Fabric API DynamicRegistries.register(...) 注册的模组动态注册表（如
+     * thermoo:environment）：真实服务端存在（数据驱动、Java 侧未加载数据包），返回空注册表
+     * 视图而非 not found。读取 DynamicRegistriesImpl 的公开 key 集合（不猜测、不伪造条目）。
+     */
+    private static boolean isFabricDynamicRegistryId(final String fullId) {
+        final Boolean cached = FABRIC_DYNAMIC_REGISTRY_CACHE.get(fullId);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean found = false;
+        try {
+            final ClassLoader cl = Thread.currentThread().getContextClassLoader();
+            final Class<?> impl = Class.forName(
+                    "net.fabricmc.fabric.impl.registry.sync.DynamicRegistriesImpl", true, cl);
+            for (String fieldName : new String[] {"DYNAMIC_REGISTRY_KEYS",
+                    "FABRIC_DYNAMIC_REGISTRY_KEYS"}) {
+                final Object set;
+                try {
+                    set = impl.getField(fieldName).get(null);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (set instanceof java.lang.Iterable) {
+                    for (Object key : (java.lang.Iterable<?>) set) {
+                        try {
+                            if (fullId.equals(registryIdText(key))) {
+                                found = true;
+                                break;
+                            }
+                        } catch (Throwable ignored) {
+                            // continue
+                        }
+                    }
+                }
+                if (found) {
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fabric API 不在类路径（自测/最小宿主）：按未注册处理
+        }
+        FABRIC_DYNAMIC_REGISTRY_CACHE.put(fullId, Boolean.valueOf(found));
+        return found;
     }
 
     private static final java.util.Map<String, Object> DYNAMIC_REGISTRY_PROXIES =
@@ -7268,6 +7379,11 @@ public final class RealShadowRuntime {
                 SAVED_DATA_VALUES.put(savedDataKey(factory), data);
             }
         }
+    }
+
+    /** ServerLevel.getLevel()（method_8410）：ServerLevel 返回自身（真实语义）。 */
+    public static Object serverLevelSelf(final Object level) {
+        return level;
     }
 
     /** ServerLevel.getChunkSource()（method_14178）：真实 class_3215 壳（Java 侧无已加载区块）。 */
