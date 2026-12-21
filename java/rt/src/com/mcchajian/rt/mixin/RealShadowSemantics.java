@@ -101,6 +101,11 @@ public final class RealShadowSemantics {
     private static final String SERVER_LEVEL = "net/minecraft/class_3218";
     private static final String PLAYER_LIST = "net/minecraft/class_3324";
     private static final String CHUNK_POS = "net/minecraft/class_1923";
+    /** 第 104 轮：DimensionDataStorage / ServerChunkCache 真实壳。 */
+    private static final String DATA_STORAGE = "net/minecraft/class_26";
+    private static final String CHUNK_CACHE = "net/minecraft/class_3215";
+    /** 第 104 轮：SavedData 脏标记（内存态）。 */
+    private static final String SAVED_DATA = "net/minecraft/class_18";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -153,6 +158,9 @@ public final class RealShadowSemantics {
         TARGETS.add(SERVER_LEVEL);
         TARGETS.add(PLAYER_LIST);
         TARGETS.add(CHUNK_POS);
+        TARGETS.add(DATA_STORAGE);
+        TARGETS.add(CHUNK_CACHE);
+        TARGETS.add(SAVED_DATA);
         TRACKED.addAll(TARGETS);
     }
 
@@ -359,6 +367,12 @@ public final class RealShadowSemantics {
             changed = rewritePlayerList(cn);
         } else if (CHUNK_POS.equals(internalName)) {
             changed = rewriteChunkPos(cn);
+        } else if (DATA_STORAGE.equals(internalName)) {
+            changed = rewriteDataStorage(cn);
+        } else if (CHUNK_CACHE.equals(internalName)) {
+            changed = rewriteChunkCache(cn);
+        } else if (SAVED_DATA.equals(internalName)) {
+            changed = rewriteSavedData(cn);
         } else {
             changed = 0;
         }
@@ -887,8 +901,44 @@ public final class RealShadowSemantics {
     }
 
     private static int rewriteLevelServer(final ClassNode cn) {
-        return toHelper(cn, "method_8503", "()Lnet/minecraft/server/MinecraftServer;",
+        int n = 0;
+        n += toHelper(cn, "method_8503", "()Lnet/minecraft/server/MinecraftServer;",
                 "levelServer", "net/minecraft/server/MinecraftServer");
+        // 第 104 轮：世界数据存储与区块源（真实空存储/无已加载区块语义）。
+        n += toHelper(cn, "method_17983", "()Lnet/minecraft/class_26;",
+                "serverLevelDataStorage", "net/minecraft/class_26");
+        n += toHelper(cn, "method_14178", "()Lnet/minecraft/class_3215;",
+                "serverLevelChunkSource", "net/minecraft/class_3215");
+        return n;
+    }
+
+    /** 第 104 轮：DimensionDataStorage（computeIfAbsent/get/set）真实工厂创建与缓存。 */
+    private static int rewriteDataStorage(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_17924",
+                "(Lnet/minecraft/class_10741;)Lnet/minecraft/class_18;",
+                "dataStorageComputeIfAbsent", "net/minecraft/class_18");
+        n += toHelper(cn, "method_20786",
+                "(Lnet/minecraft/class_10741;)Lnet/minecraft/class_18;",
+                "dataStorageGet", "net/minecraft/class_18");
+        n += toVoidHelper(cn, "method_123",
+                "(Lnet/minecraft/class_10741;Lnet/minecraft/class_18;)V", "dataStorageSet");
+        return n;
+    }
+
+    /** 第 104 轮：ServerChunkCache.getChunkNow(x,z) → null（Java 侧无已加载区块）。 */
+    private static int rewriteChunkCache(final ClassNode cn) {
+        return toHelper(cn, "method_21730", "(II)Lnet/minecraft/class_2818;",
+                "serverChunkNow", "net/minecraft/class_2818");
+    }
+
+    /** 第 104 轮：SavedData.isDirty/setDirty（field_72 内存脏标记；未实现磁盘持久化）。 */
+    private static int rewriteSavedData(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_79", "()Z", "savedDataIsDirty", "Z");
+        n += toVoidHelper(cn, "method_80", "()V", "savedDataSetDirty");
+        n += toVoidHelper(cn, "method_78", "(Z)V", "savedDataSetDirtyFlag");
+        return n;
     }
 
     /** 第 103 轮：PlayerList.getPlayers()（method_14571）→ 当前在线真实玩家连接壳列表。 */

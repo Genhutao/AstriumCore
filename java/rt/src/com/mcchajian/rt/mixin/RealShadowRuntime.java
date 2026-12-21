@@ -6069,6 +6069,11 @@ public final class RealShadowRuntime {
      * 世界方法仍按真实 C++ dispatch 处理（而不是 nativePtr=0 的未绑定错误）。
      */
     private static Object allocateShadowInstance(final Class<?> type) throws Exception {
+        return allocateShadowInstance(type, 680);
+    }
+
+    private static Object allocateShadowInstance(final Class<?> type, final int shadowBytes)
+            throws Exception {
         try {
             final Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
             final java.lang.reflect.Field f = unsafeClass.getDeclaredField("theUnsafe");
@@ -6080,12 +6085,12 @@ public final class RealShadowRuntime {
                 final Class<?> memory = Class.forName("gen_nms.shadow.ShadowMemory", true,
                         type.getClassLoader());
                 final long ptr = ((Number) memory.getMethod("allocate", int.class)
-                        .invoke(null, 680)).longValue();
+                        .invoke(null, shadowBytes)).longValue();
                 if (ptr != 0L) {
                     type.getMethod("shadowBind", long.class).invoke(instance, ptr);
                 }
             } catch (Throwable bindFailure) {
-                System.out.println("[world] shadowBind for ServerLevel failed: " + bindFailure);
+                System.out.println("[world] shadowBind for " + type.getName() + " failed: " + bindFailure);
             }
             return instance;
         } catch (Throwable unsafeFailure) {
@@ -6321,6 +6326,155 @@ public final class RealShadowRuntime {
 
     public static int chunkPosMaxBlockZ(final Object chunkPos) {
         return (chunkPosField(chunkPos, "field_9180") << 4) + 15;
+    }
+
+    // =====================================================================
+    // 第 104 轮：ServerLevel 数据存储（DimensionDataStorage）与区块源（ServerChunkCache）
+    // =====================================================================
+
+    private static volatile Object SERVER_DATA_STORAGE;
+    private static volatile Object SERVER_CHUNK_CACHE;
+    private static final java.util.IdentityHashMap<Object, Object> SAVED_DATA_VALUES =
+            new java.util.IdentityHashMap<Object, Object>();
+
+    // ---- SavedData (class_18) dirty 标记真实语义（内存态；不持久化到磁盘） ----
+    public static boolean savedDataIsDirty(final Object data) {
+        if (data == null) {
+            return false;
+        }
+        try {
+            return data.getClass().getField("field_72").getBoolean(data);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static void savedDataSetDirty(final Object data) {
+        savedDataSetDirtyFlag(data, true);
+    }
+
+    public static void savedDataSetDirtyFlag(final Object data, final boolean dirty) {
+        if (data == null) {
+            return;
+        }
+        try {
+            data.getClass().getField("field_72").setBoolean(data, dirty);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot set SavedData.dirty", t);
+        }
+    }
+
+    /** ServerLevel.getDataStorage()（method_17983）：真实 class_26 壳（空数据存储）。 */
+    public static Object serverLevelDataStorage(final Object level) {
+        Object storage = SERVER_DATA_STORAGE;
+        if (storage != null) {
+            return storage;
+        }
+        synchronized (RealShadowRuntime.class) {
+            storage = SERVER_DATA_STORAGE;
+            if (storage == null) {
+                try {
+                    final Class<?> storageType = shadowClass("net/minecraft/class_26");
+                    storage = allocateShadowInstance(storageType, 40);
+                    final java.lang.reflect.Field cacheField = storageType.getField("field_134");
+                    cacheField.set(storage, SAVED_DATA_VALUES);
+                    SERVER_DATA_STORAGE = storage;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create DimensionDataStorage shell", t);
+                }
+            }
+        }
+        return storage;
+    }
+
+    private static Object savedDataKey(final Object factory) {
+        if (factory != null) {
+            try {
+                final Object type = factory.getClass().getField("comp_3644").get(factory);
+                if (type != null) {
+                    return type;
+                }
+            } catch (Throwable ignored) {
+                // fall through
+            }
+        }
+        return factory;
+    }
+
+    /**
+     * DimensionDataStorage.computeIfAbsent(factory)（method_17924）：按 factory.type 缓存；
+     * 未命中时调用 factory.constructor().get() 创建真实 SavedData（空存储语义，不读磁盘/不伪造旧数据）。
+     */
+    public static Object dataStorageComputeIfAbsent(final Object storage, final Object factory) {
+        final Object key = savedDataKey(factory);
+        synchronized (SAVED_DATA_VALUES) {
+            final Object cached = SAVED_DATA_VALUES.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            Object created = null;
+            try {
+                final Object supplier = factory.getClass().getField("comp_3642").get(factory);
+                if (supplier instanceof java.util.function.Supplier) {
+                    created = ((java.util.function.Supplier<?>) supplier).get();
+                } else if (supplier != null) {
+                    created = supplier.getClass().getMethod("get").invoke(supplier);
+                }
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                final Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+                throw new IllegalStateException("real-shadow: SavedData factory failed: " + cause, cause);
+            } catch (Throwable t) {
+                throw new IllegalStateException("real-shadow: SavedData factory failed: " + t, t);
+            }
+            if (created != null) {
+                SAVED_DATA_VALUES.put(key, created);
+            }
+            return created;
+        }
+    }
+
+    public static Object dataStorageGet(final Object storage, final Object factory) {
+        synchronized (SAVED_DATA_VALUES) {
+            return SAVED_DATA_VALUES.get(savedDataKey(factory));
+        }
+    }
+
+    public static void dataStorageSet(final Object storage, final Object factory, final Object data) {
+        synchronized (SAVED_DATA_VALUES) {
+            if (data == null) {
+                SAVED_DATA_VALUES.remove(savedDataKey(factory));
+            } else {
+                SAVED_DATA_VALUES.put(savedDataKey(factory), data);
+            }
+        }
+    }
+
+    /** ServerLevel.getChunkSource()（method_14178）：真实 class_3215 壳（Java 侧无已加载区块）。 */
+    public static Object serverLevelChunkSource(final Object level) {
+        Object cache = SERVER_CHUNK_CACHE;
+        if (cache != null) {
+            return cache;
+        }
+        synchronized (RealShadowRuntime.class) {
+            cache = SERVER_CHUNK_CACHE;
+            if (cache == null) {
+                try {
+                    final Class<?> cacheType = shadowClass("net/minecraft/class_3215");
+                    cache = allocateShadowInstance(cacheType, 204);
+                    SERVER_CHUNK_CACHE = cache;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create ServerChunkCache shell", t);
+                }
+            }
+        }
+        return cache;
+    }
+
+    /** ServerChunkCache.getChunkNow(x,z)（method_21730）：Java 侧没有已加载 LevelChunk → null。 */
+    public static Object serverChunkNow(final Object chunkSource, final int chunkX, final int chunkZ) {
+        return null;
     }
 
     /**
