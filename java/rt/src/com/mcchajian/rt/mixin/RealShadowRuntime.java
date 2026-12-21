@@ -5453,9 +5453,179 @@ public final class RealShadowRuntime {
         final String path = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
         final String field = BUILTIN_PATH_TO_FIELD.get(path);
         if (field == null) {
+            // 第 105 轮：数据驱动的动态注册表（worldgen/*、enchantment 等）在真实服务端存在
+            // 但内容来自数据包；本宿主原生世界生成在 C++ 侧，Java 侧未桥接条目。这里暴露
+            // 真实存在的“空注册表视图”（query 不抛 not found；条目为空，不伪造内容）；
+            // 自定义/未知注册表（如模组自建 thermoo:environment）仍返回 null → 明确 not found。
+            if (isDynamicRegistryId(id)) {
+                return emptyRegistryProxy(key, id);
+            }
             return null;
         }
         return builtinRegistryProxy(field);
+    }
+
+    /** 原版数据驱动（dynamic）注册表路径：Java 侧以空注册表视图暴露。 */
+    private static final java.util.Set<String> DYNAMIC_REGISTRY_PATHS =
+            new java.util.LinkedHashSet<String>(java.util.Arrays.asList(
+                    "worldgen/biome",
+                    "worldgen/configured_carver",
+                    "worldgen/configured_feature",
+                    "worldgen/placed_feature",
+                    "worldgen/processor_list",
+                    "worldgen/structure",
+                    "worldgen/structure_set",
+                    "worldgen/template_pool",
+                    "worldgen/noise",
+                    "worldgen/noise_settings",
+                    "worldgen/density_function",
+                    "worldgen/flat_level_generator_preset",
+                    "worldgen/world_preset",
+                    "worldgen/multi_noise_biome_source_parameter_list",
+                    "dimension",
+                    "dimension_type",
+                    "enchantment",
+                    "jukebox_song",
+                    "painting_variant",
+                    "banner_pattern",
+                    "wolf_variant",
+                    "cat_variant",
+                    "frog_variant",
+                    "chicken_variant",
+                    "cow_variant",
+                    "pig_variant",
+                    "trim_pattern",
+                    "trim_material",
+                    "damage_type"));
+
+    private static boolean isDynamicRegistryId(final String id) {
+        if (id == null || !id.startsWith("minecraft:")) {
+            return false;
+        }
+        return DYNAMIC_REGISTRY_PATHS.contains(id.substring("minecraft:".length()));
+    }
+
+    private static final java.util.Map<String, Object> DYNAMIC_REGISTRY_PROXIES =
+            new java.util.concurrent.ConcurrentHashMap<String, Object>();
+
+    /**
+     * 第 105 轮：空动态注册表真实视图（实现 class_2378 Registry 接口）。
+     * 保留真实 key、迭代/集合/查询为空、getValueOrThrow 明确抛缺失；不伪造任何条目。
+     */
+    private static Object emptyRegistryProxy(final Object key, final String id) {
+        final Object existing = DYNAMIC_REGISTRY_PROXIES.get(id);
+        if (existing != null) {
+            return existing;
+        }
+        try {
+            final Class<?> iface = shadowClass("net/minecraft/class_2378");
+            if (!iface.isInterface()) {
+                throw new IllegalStateException("class_2378 is not an interface");
+            }
+            final ClassLoader loader = iface.getClassLoader();
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(loader,
+                    new Class<?>[] {iface}, (p, method, args) -> {
+                        final String n = method.getName();
+                        final Class<?> rt = method.getReturnType();
+                        switch (n) {
+                            case "toString":
+                                return "ShadowRegistry[empty:" + id + "]";
+                            case "hashCode":
+                                return id.hashCode();
+                            case "equals":
+                                return p == (args == null || args.length == 0 ? null : args[0]);
+                            case "iterator":
+                                return java.util.Collections.emptyIterator();
+                            case "method_46765": // key()
+                                return key;
+                            case "method_40276": // freeze()
+                                return p;
+                            case "method_10250": // containsKey(ResourceLocation)
+                            case "method_35842": // containsKey(ResourceKey)
+                                return Boolean.FALSE;
+                            case "method_10223": // get(ResourceLocation)
+                            case "method_17966": // getOptional(ResourceLocation)
+                            case "method_31189": // getOptional(ResourceKey)
+                            case "method_40265": // get(int)
+                            case "method_60385": // getAny()
+                            case "method_10240": // getRandom(RandomSource)
+                            case "method_29113": // getResourceKey(T)
+                                return java.util.Optional.empty();
+                            case "method_31140": // getValueOrThrow(ResourceKey)
+                                throw new IllegalStateException(
+                                        "Missing element in empty registry " + id);
+                            case "method_29107": // getValue(ResourceKey)
+                            case "method_63535": // getValue(ResourceLocation)
+                            case "method_10221": // getKey(T)
+                            case "method_40269": // createIntrusiveHolder
+                            case "method_47983": // wrapAsHolder
+                            case "method_40295": // asHolderIdMap
+                            case "method_39673": // byNameCodec
+                            case "method_40294": // holderByNameCodec
+                                return null;
+                            case "method_10235": // keySet()
+                            case "method_29722": // entrySet()
+                            case "method_42021": // registryKeySet()
+                            case "method_40272": // getTags() -> Stream
+                                return "method_40272".equals(n)
+                                        ? java.util.stream.Stream.empty()
+                                        : java.util.Collections.emptySet();
+                            case "method_10220": // stream()
+                            case "keys":
+                                return java.util.stream.Stream.empty();
+                            case "method_40286": // getTagOrEmpty(TagKey)
+                                return java.util.Collections.emptyList();
+                            case "method_10206": // getId(T)
+                                return -1;
+                            case "method_10230":
+                            case "method_39197":
+                            case "method_10226":
+                            case "method_47984":
+                            case "method_47985":
+                                return null;
+                            default:
+                                break;
+                        }
+                        if (rt == boolean.class) {
+                            return Boolean.FALSE;
+                        }
+                        if (rt == int.class) {
+                            return 0;
+                        }
+                        if (rt == long.class) {
+                            return 0L;
+                        }
+                        if (rt == double.class) {
+                            return 0.0d;
+                        }
+                        if (rt == float.class) {
+                            return 0.0f;
+                        }
+                        if (rt == void.class) {
+                            return null;
+                        }
+                        if (java.util.Optional.class.isAssignableFrom(rt)) {
+                            return java.util.Optional.empty();
+                        }
+                        if (java.util.stream.Stream.class.isAssignableFrom(rt)) {
+                            return java.util.stream.Stream.empty();
+                        }
+                        if (java.util.Collection.class.isAssignableFrom(rt)) {
+                            return java.util.Collections.emptyList();
+                        }
+                        if (java.lang.Iterable.class.isAssignableFrom(rt)) {
+                            return java.util.Collections.emptyList();
+                        }
+                        return null;
+                    });
+            DYNAMIC_REGISTRY_PROXIES.put(id, proxy);
+            return proxy;
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot create empty registry proxy "
+                    + id + ": " + t, t);
+        }
     }
 
     private static Object builtinRegistryProxy(final String field) {
@@ -5476,6 +5646,13 @@ public final class RealShadowRuntime {
             final java.util.List<Object> keys = new java.util.ArrayList<Object>();
             final java.util.Set<String> seen = new java.util.LinkedHashSet<String>();
             for (String path : BUILTIN_PATH_TO_FIELD.keySet()) {
+                if (!seen.add(path)) {
+                    continue;
+                }
+                keys.add(newResourceKey(keyClass, "minecraft:root", "minecraft:" + path));
+            }
+            // 动态注册表同样存在于 RegistryAccess 的 key 集合（空视图；见 emptyRegistryProxy）。
+            for (String path : DYNAMIC_REGISTRY_PATHS) {
                 if (!seen.add(path)) {
                     continue;
                 }
@@ -5507,6 +5684,15 @@ public final class RealShadowRuntime {
                     continue;
                 }
                 built.add(builtinRegistryProxy(field));
+            }
+            final Class<?> keyClass = shadowClass("net/minecraft/class_5321");
+            for (String path : DYNAMIC_REGISTRY_PATHS) {
+                if (!seen.add("dynamic:" + path)) {
+                    continue;
+                }
+                final Object key = newResourceKey(keyClass, "minecraft:root",
+                        "minecraft:" + path);
+                built.add(emptyRegistryProxy(key, "minecraft:" + path));
             }
             ALL_BUILTIN_REGISTRIES = built;
             return built;
@@ -6336,6 +6522,230 @@ public final class RealShadowRuntime {
     private static volatile Object SERVER_CHUNK_CACHE;
     private static final java.util.IdentityHashMap<Object, Object> SAVED_DATA_VALUES =
             new java.util.IdentityHashMap<Object, Object>();
+
+    // =====================================================================
+    // 第 105 轮：LevelData / RespawnData 真实世界状态视图
+    // =====================================================================
+
+    private static volatile Object LEVEL_DATA_PROXY;
+    private static volatile Object RESPAWN_DATA;
+
+    private static long nativeGameTimeOrZero(final boolean dayTime) {
+        try {
+            return dayTime ? NativeBridge.worldtimeDayTime() : NativeBridge.worldtimeGameTime();
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    private static Object nativeDifficulty() {
+        try {
+            final int id = NativeBridge.worldDifficulty();
+            final String field;
+            switch (id) {
+                case 0:
+                    field = "field_5801"; // PEACEFUL
+                    break;
+                case 1:
+                    field = "field_5805"; // EASY
+                    break;
+                case 3:
+                    field = "field_5807"; // HARD
+                    break;
+                default:
+                    field = "field_5802"; // NORMAL
+                    break;
+            }
+            final Class<?> diff = shadowClass("net/minecraft/class_1267");
+            return diff.getField(field).get(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Object respawnDataField(final Object data, final String field) {
+        try {
+            return data.getClass().getField(field).get(data);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot read RespawnData." + field, t);
+        }
+    }
+
+    /** RespawnData.pos()（method_74897）→ comp_4915(GlobalPos).comp_2208(BlockPos)。 */
+    public static Object respawnDataPos(final Object data) {
+        final Object globalPos = respawnDataField(data, "comp_4915");
+        if (globalPos == null) {
+            return null;
+        }
+        try {
+            return globalPos.getClass().getField("comp_2208").get(globalPos);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** RespawnData.dimension()（method_74894）→ comp_4915(GlobalPos).comp_2207(ResourceKey)。 */
+    public static Object respawnDataDimension(final Object data) {
+        final Object globalPos = respawnDataField(data, "comp_4915");
+        if (globalPos == null) {
+            return null;
+        }
+        try {
+            return globalPos.getClass().getField("comp_2207").get(globalPos);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static Object respawnDataGlobalPos(final Object data) {
+        return respawnDataField(data, "comp_4915");
+    }
+
+    public static float respawnDataYaw(final Object data) {
+        try {
+            return data.getClass().getField("comp_4917").getFloat(data);
+        } catch (Throwable t) {
+            return 0.0f;
+        }
+    }
+
+    public static float respawnDataPitch(final Object data) {
+        try {
+            return data.getClass().getField("comp_4916").getFloat(data);
+        } catch (Throwable t) {
+            return 0.0f;
+        }
+    }
+
+    /** Level.getLevelData()（method_8401）：真实 LevelData 接口代理（世界时间/难度/出生点）。 */
+    public static Object serverLevelData(final Object level) {
+        Object proxy = LEVEL_DATA_PROXY;
+        if (proxy != null) {
+            return proxy;
+        }
+        synchronized (RealShadowRuntime.class) {
+            proxy = LEVEL_DATA_PROXY;
+            if (proxy == null) {
+                try {
+                    final Class<?> iface = shadowClass("net/minecraft/class_5217");
+                    final Object owner = level;
+                    proxy = java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(),
+                            new Class<?>[] {iface}, (p, method, args) -> {
+                                switch (method.getName()) {
+                                    case "toString":
+                                        return "ShadowLevelData[world]";
+                                    case "hashCode":
+                                        return System.identityHashCode(p);
+                                    case "equals":
+                                        return p == (args == null || args.length == 0
+                                                ? null : args[0]);
+                                    case "method_74893": // getRespawnData()
+                                        return levelRespawnData(owner);
+                                    case "method_188": // getGameTime()
+                                        return nativeGameTimeOrZero(false);
+                                    case "method_217": // getDayTime()
+                                        return nativeGameTimeOrZero(true);
+                                    case "method_207": // getDifficulty()
+                                        return nativeDifficulty();
+                                    case "method_203": // isThundering()
+                                    case "method_156": // isRaining()
+                                    case "method_152": // isHardcore()
+                                    case "method_197": // isDifficultyLocked()
+                                        return Boolean.FALSE;
+                                    case "method_157": // setRaining(boolean)
+                                    case "method_151": // fillCrashReportCategory
+                                        return null;
+                                    default:
+                                        break;
+                                }
+                                final Class<?> rt = method.getReturnType();
+                                if (rt == boolean.class) {
+                                    return Boolean.FALSE;
+                                }
+                                if (rt == int.class) {
+                                    return 0;
+                                }
+                                if (rt == long.class) {
+                                    return 0L;
+                                }
+                                if (rt == float.class) {
+                                    return 0.0f;
+                                }
+                                if (rt == double.class) {
+                                    return 0.0d;
+                                }
+                                if (java.util.Optional.class.isAssignableFrom(rt)) {
+                                    return java.util.Optional.empty();
+                                }
+                                return null;
+                            });
+                    LEVEL_DATA_PROXY = proxy;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create LevelData proxy: " + t, t);
+                }
+            }
+        }
+        return proxy;
+    }
+
+    /** LevelData.getRespawnData()（method_74893）：真实 RespawnData（出生点/维度/朝向）。 */
+    private static Object levelRespawnData(final Object level) {
+        Object data = RESPAWN_DATA;
+        if (data != null) {
+            return data;
+        }
+        synchronized (RealShadowRuntime.class) {
+            data = RESPAWN_DATA;
+            if (data == null) {
+                try {
+                    final Class<?> respawnType = shadowClass("net/minecraft/class_5217$class_12064");
+                    data = allocateShadowInstance(respawnType, 16);
+                    int sx = 0;
+                    int sy = 64;
+                    int sz = 0;
+                    float yaw = 0.0f;
+                    float pitch = 0.0f;
+                    try {
+                        final double[] spawn = NativeBridge.worldSpawn();
+                        if (spawn != null && spawn.length >= 5) {
+                            sx = (int) Math.floor(spawn[0]);
+                            sy = (int) Math.floor(spawn[1]);
+                            sz = (int) Math.floor(spawn[2]);
+                            yaw = (float) spawn[3];
+                            pitch = (float) spawn[4];
+                        }
+                    } catch (Throwable ignored) {
+                        // 原生出生点不可用：使用 (0,64,0) 初始值，不伪装 level.dat 记录
+                    }
+                    Object dimKey = dimensionKey("overworld");
+                    try {
+                        final Object levelDim = levelDimensionKey(level);
+                        if (levelDim != null) {
+                            dimKey = levelDim;
+                        }
+                    } catch (Throwable ignored) {
+                        // fall through overworld
+                    }
+                    final Class<?> blockPos = shadowClass("net/minecraft/class_2338");
+                    final Object pos = blockPos.getConstructor(int.class, int.class, int.class)
+                            .newInstance(sx, sy, sz);
+                    final Class<?> globalPos = shadowClass("net/minecraft/class_4208");
+                    final Object gp = globalPos.getConstructor(
+                            shadowClass("net/minecraft/class_5321"), blockPos)
+                            .newInstance(dimKey, pos);
+                    respawnType.getField("comp_4915").set(data, gp);
+                    respawnType.getField("comp_4917").setFloat(data, yaw);
+                    respawnType.getField("comp_4916").setFloat(data, pitch);
+                    RESPAWN_DATA = data;
+                } catch (Throwable t) {
+                    throw new IllegalStateException(
+                            "real-shadow: cannot create RespawnData: " + t, t);
+                }
+            }
+        }
+        return data;
+    }
 
     // ---- SavedData (class_18) dirty 标记真实语义（内存态；不持久化到磁盘） ----
     public static boolean savedDataIsDirty(final Object data) {

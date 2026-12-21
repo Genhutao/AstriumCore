@@ -106,6 +106,8 @@ public final class RealShadowSemantics {
     private static final String CHUNK_CACHE = "net/minecraft/class_3215";
     /** 第 104 轮：SavedData 脏标记（内存态）。 */
     private static final String SAVED_DATA = "net/minecraft/class_18";
+    /** 第 105 轮：LevelData.RespawnData（出生点/维度/朝向真实视图）。 */
+    private static final String RESPAWN_DATA = "net/minecraft/class_5217$class_12064";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -161,6 +163,7 @@ public final class RealShadowSemantics {
         TARGETS.add(DATA_STORAGE);
         TARGETS.add(CHUNK_CACHE);
         TARGETS.add(SAVED_DATA);
+        TARGETS.add(RESPAWN_DATA);
         TRACKED.addAll(TARGETS);
     }
 
@@ -373,6 +376,8 @@ public final class RealShadowSemantics {
             changed = rewriteChunkCache(cn);
         } else if (SAVED_DATA.equals(internalName)) {
             changed = rewriteSavedData(cn);
+        } else if (RESPAWN_DATA.equals(internalName)) {
+            changed = rewriteRespawnData(cn);
         } else {
             changed = 0;
         }
@@ -897,6 +902,8 @@ public final class RealShadowSemantics {
                 "levelServer", "net/minecraft/server/MinecraftServer");
         n += toHelper(cn, "method_30349", "()Lnet/minecraft/class_5455;",
                 "levelRegistryAccess", "net/minecraft/class_5455");
+        n += toHelper(cn, "method_8401", "()Lnet/minecraft/class_5217;",
+                "serverLevelData", "net/minecraft/class_5217");
         return n;
     }
 
@@ -909,6 +916,8 @@ public final class RealShadowSemantics {
                 "serverLevelDataStorage", "net/minecraft/class_26");
         n += toHelper(cn, "method_14178", "()Lnet/minecraft/class_3215;",
                 "serverLevelChunkSource", "net/minecraft/class_3215");
+        n += toHelper(cn, "method_8401", "()Lnet/minecraft/class_5217;",
+                "serverLevelData", "net/minecraft/class_5217");
         return n;
     }
 
@@ -938,6 +947,20 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_79", "()Z", "savedDataIsDirty", "Z");
         n += toVoidHelper(cn, "method_80", "()V", "savedDataSetDirty");
         n += toVoidHelper(cn, "method_78", "(Z)V", "savedDataSetDirtyFlag");
+        return n;
+    }
+
+    /** 第 105 轮：RespawnData 访问器（pos/dimension/globalPos/yaw/pitch）。 */
+    private static int rewriteRespawnData(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_74897", "()Lnet/minecraft/class_2338;",
+                "respawnDataPos", "net/minecraft/class_2338");
+        n += toHelper(cn, "method_74894", "()Lnet/minecraft/class_5321;",
+                "respawnDataDimension", "net/minecraft/class_5321");
+        n += toHelper(cn, "comp_4915", "()Lnet/minecraft/class_4208;",
+                "respawnDataGlobalPos", "net/minecraft/class_4208");
+        n += toHelper(cn, "comp_4917", "()F", "respawnDataYaw", "F");
+        n += toHelper(cn, "comp_4916", "()F", "respawnDataPitch", "F");
         return n;
     }
 
