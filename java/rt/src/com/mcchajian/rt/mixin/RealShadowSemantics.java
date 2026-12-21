@@ -78,6 +78,10 @@ public final class RealShadowSemantics {
     private static final String ENV_ATTRIBUTE_BUILDER = "net/minecraft/class_12197$class_12198";
     private static final String COMMAND_SOURCE = "net/minecraft/class_2168";
     private static final String COMMON_LEVEL_ACCESSOR = "net/minecraft/class_5423";
+    private static final String ENTITY_TYPE = "net/minecraft/class_1299";
+    private static final String SERVER_LEVEL_ACCESSOR = "net/minecraft/class_5425";
+    private static final String MOB = "net/minecraft/class_1308";
+    private static final String PATH_NAVIGATION = "net/minecraft/class_1408";
     private static final String PERMISSION_PROVIDER_CHECK = "net/minecraft/class_12095";
     private static final String PERMISSION_SET = "net/minecraft/class_12096";
     private static final String PERMISSION_CHECK = "net/minecraft/class_12090";
@@ -150,6 +154,11 @@ public final class RealShadowSemantics {
         TARGETS.add(ENV_ATTRIBUTE_BUILDER);
         TARGETS.add(COMMAND_SOURCE);
         TARGETS.add(COMMON_LEVEL_ACCESSOR);
+        TARGETS.add(ENTITY_TYPE);
+        TARGETS.add(SERVER_LEVEL_ACCESSOR);
+        TARGETS.add(ENTITY);
+        TARGETS.add(MOB);
+        TARGETS.add(PATH_NAVIGATION);
         TARGETS.add(PERMISSION_PROVIDER_CHECK);
         TARGETS.add(PERMISSION_SET);
         TARGETS.add(PERMISSION_CHECK);
@@ -348,6 +357,26 @@ public final class RealShadowSemantics {
             changed = rewriteCommandSource(cn);
         } else if (COMMON_LEVEL_ACCESSOR.equals(internalName)) {
             changed = rewriteCommonLevelAccessor(cn);
+        } else if (ENTITY_TYPE.equals(internalName)) {
+            changed = rewriteEntityType(cn);
+        } else if (SERVER_LEVEL_ACCESSOR.equals(internalName)) {
+            changed = toHelper(cn, "method_30771", "(Lnet/minecraft/class_1297;)V",
+                    "levelAddFreshEntityWithPassengers", "V");
+        } else if (MOB.equals(internalName)) {
+            final int mobHelpers = toHelper(cn, "method_5942", "()Lnet/minecraft/class_1408;",
+                    "mobGetNavigation", "net/minecraft/class_1408")
+                    + toHelper(cn, "method_5943",
+                    "(Lnet/minecraft/class_5425;Lnet/minecraft/class_1266;Lnet/minecraft/class_3730;Lnet/minecraft/class_1315;)Lnet/minecraft/class_1315;",
+                    "mobFinalizeSpawn", "net/minecraft/class_1315")
+                    + toHelper(cn, "method_5964",
+                    "(Lnet/minecraft/class_5819;Lnet/minecraft/class_1266;)V",
+                    "mobPopulateDefaultEquipmentSlots", "V")
+                    + toHelper(cn, "method_5984",
+                    "(Lnet/minecraft/class_5425;Lnet/minecraft/class_5819;Lnet/minecraft/class_1266;)V",
+                    "mobPopulateDefaultEquipmentEnchantments", "V");
+            changed = mobHelpers;
+        } else if (PATH_NAVIGATION.equals(internalName)) {
+            changed = toHelper(cn, "method_6340", "()V", "pathNavStop", "V");
         } else if (PERMISSION_PROVIDER_CHECK.equals(internalName)) {
             changed = rewritePermissionProviderCheck(cn);
         } else if (PERMISSION_SET.equals(internalName)) {
@@ -367,7 +396,10 @@ public final class RealShadowSemantics {
         } else if (BLOCK_POS.equals(internalName)) {
             changed = rewriteBlockPos(cn);
         } else if (ENTITY.equals(internalName)) {
-            changed = rewriteEntityIdentity(cn);
+            changed = rewriteEntityIdentity(cn)
+                    + toHelper(cn, "method_5814", "(DDD)V", "entitySetPos", "V")
+                    + toHelper(cn, "method_24515", "()Lnet/minecraft/class_2338;",
+                    "entityTrackedBlockPosition", "net/minecraft/class_2338");
         } else if (SERVER_PLAYER.equals(internalName)) {
             changed = rewriteServerPlayer(cn) + rewriteEntityIdentity(cn);
         } else if (CONNECTION.equals(internalName) || SERVER_COMMON_LISTENER.equals(internalName)) {
@@ -954,6 +986,9 @@ public final class RealShadowSemantics {
         // 第 110 轮：ServerLevel.getRandom() 真实 RandomSource（java.util.Random 代理）。
         n += toHelper(cn, "method_8409", "()Lnet/minecraft/class_5819;",
                 "serverLevelRandom", "net/minecraft/class_5819");
+        // 第 111 轮：ServerLevel.getCurrentDifficultyAt(BlockPos) → 真实 DifficultyInstance。
+        n += toHelper(cn, "method_8404", "(Lnet/minecraft/class_2338;)Lnet/minecraft/class_1266;",
+                "levelCurrentDifficultyAt", "net/minecraft/class_1266");
         return n;
     }
 
@@ -1068,7 +1103,9 @@ public final class RealShadowSemantics {
      */
     private static int rewriteBlockPos(final ClassNode cn) {
         return toHelper(cn, "method_49638", "(Lnet/minecraft/class_2374;)Lnet/minecraft/class_2338;",
-                "blockPosContaining", "net/minecraft/class_2338");
+                "blockPosContaining", "net/minecraft/class_2338")
+                + toHelper(cn, "method_10069", "(III)Lnet/minecraft/class_2338;",
+                "blockPosOffset", "net/minecraft/class_2338");
     }
 
     private static int rewriteBuiltinRegistries(final ClassNode cn) {
@@ -1573,6 +1610,13 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_75660", "()" + attr,
                 "environmentAttributeBuild", ENV_ATTRIBUTE);
         return n;
+    }
+
+    private static int rewriteEntityType(final ClassNode cn) {
+        // 第 111 轮：EntityType.create(Level, EntitySpawnReason) 走真实 factory 实例化。
+        return toHelper(cn, "method_5883",
+                "(Lnet/minecraft/class_1937;Lnet/minecraft/class_3730;)Lnet/minecraft/class_1297;",
+                "entityTypeCreate", "net/minecraft/class_1297");
     }
 
     private static int rewriteCommonLevelAccessor(final ClassNode cn) {

@@ -7670,6 +7670,225 @@ public final class RealShadowRuntime {
         }
     }
 
+    /**
+     * 第 111 轮：EntityType.create(Level, EntitySpawnReason)（method_5883）：
+     * 读真实 factory 字段（field_6101 / EntityType$EntityFactory）并调用其
+     * create(EntityType, Level)。失败时抛出含根因的真实异常（供 /horde trigger 等模组
+     * 命令如实暴露阻塞，不伪造实体）。
+     */
+    public static Object entityTypeCreate(final Object type, final Object level, final Object reason) {
+        if (type == null) {
+            return null;
+        }
+        try {
+            final Object factory = type.getClass().getField("field_6101").get(type);
+            if (factory == null) {
+                throw new IllegalStateException("EntityType.create: factory (field_6101) is null");
+            }
+            final ClassLoader cl = shadowClass("net/minecraft/class_1299").getClassLoader();
+            final Class<?> factoryIface = Class.forName("net.minecraft.class_1299$class_4049", true, cl);
+            final java.lang.reflect.Method create = factoryIface.getMethod("create",
+                    shadowClass("net/minecraft/class_1299"), shadowClass("net/minecraft/class_1937"));
+            create.setAccessible(true);
+            final Object entity = create.invoke(factory, type, level);
+            if (entity != null) {
+                // 真实 factory 构造出的实体：补齐 shadow 构造函数未初始化的 Entity.random
+                // （field_5974），并把实体类型注册名/位置记录给 addFreshEntityWithPassengers。
+                try {
+                    final java.lang.reflect.Field randomField =
+                            entity.getClass().getField("field_5974");
+                    if (randomField.get(entity) == null) {
+                        randomField.set(entity, newRandomSource(worldSeed() ^ 0x632BE59BD9B4E019L
+                                ^ (ENTITY_SEQ.incrementAndGet() * 0x9E3779B97F4A7C15L)));
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // 非 Entity 或已初始化
+                }
+                final String typeId = entityTypeRegistryId(type);
+                if (typeId != null) {
+                    ENTITY_TYPE_IDS.put(entity, typeId);
+                }
+            }
+            return entity;
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            final Throwable cause = ite.getCause() == null ? ite : ite.getCause();
+            if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                System.out.println("[real-shadow] EntityType.create failed: " + cause);
+                cause.printStackTrace(System.out);
+            }
+            throw new IllegalStateException("real-shadow: EntityType.create failed: " + cause, cause);
+        } catch (Throwable t) {
+            if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                System.out.println("[real-shadow] EntityType.create failed: " + t);
+                t.printStackTrace(System.out);
+            }
+            throw new IllegalStateException("real-shadow: EntityType.create failed: " + t, t);
+        }
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong ENTITY_SEQ =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.Map<Object, String> ENTITY_TYPE_IDS =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, String>());
+    private static final java.util.Map<Object, double[]> ENTITY_POS =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, double[]>());
+
+    private static String entityTypeRegistryId(final Object type) {
+        if (type == null) {
+            return null;
+        }
+        try {
+            for (final Map.Entry<String, ContentEntry> e
+                    : contentByRegistry("minecraft:entity_type").entrySet()) {
+                final ContentEntry ce = e.getValue();
+                if (ce != null && ce.value == type) {
+                    return e.getKey();
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        return null;
+    }
+
+    /** 第 111 轮：ServerLevel.getCurrentDifficultyAt(BlockPos)（method_8404）：真实
+     * DifficultyInstance（真实难度枚举 + 世界时间；区域难度因子按 0 基线，未做 moon/区域缩放）。 */
+    public static Object levelCurrentDifficultyAt(final Object level, final Object pos) {
+        try {
+            final Class<?> diffCls = shadowClass("net/minecraft/class_1267");
+            final Object[] vals = diffCls.getEnumConstants();
+            Object diff = null;
+            if (vals != null && vals.length > 0) {
+                int idx = NativeBridge.worldDifficulty();
+                if (idx < 0 || idx >= vals.length) {
+                    idx = 2;
+                }
+                diff = vals[idx];
+            }
+            if (diff == null) {
+                try {
+                    diff = diffCls.getField("field_5802").get(null);
+                } catch (Throwable ignored) {
+                    diff = vals == null ? null : vals[0];
+                }
+            }
+            final long dayTime = NativeBridge.worldtimeDayTime();
+            final Class<?> instCls = shadowClass("net/minecraft/class_1266");
+            return instCls.getConstructor(diffCls, long.class, long.class, float.class)
+                    .newInstance(diff, dayTime, dayTime, 0.0F);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: getCurrentDifficultyAt failed: " + t, t);
+        }
+    }
+
+    /** 第 111 轮：Entity.blockPosition（method_24515）→ 由记录坐标构造真实 BlockPos。 */
+    public static Object entityTrackedBlockPosition(final Object entity) {
+        final double[] p = entity == null ? null : ENTITY_POS.get(entity);
+        if (p == null) {
+            return eventBlockPos(0, 0, 0);
+        }
+        return eventBlockPos((int) Math.floor(p[0]), (int) Math.floor(p[1]),
+                (int) Math.floor(p[2]));
+    }
+
+    /** 第 111 轮：BlockPos.offset(int,int,int)（method_10069）→ 真实坐标偏移后的 BlockPos。 */
+    public static Object blockPosOffset(final Object pos, final int dx, final int dy, final int dz) {
+        int x = 0;
+        int y = 0;
+        int z = 0;
+        if (pos != null) {
+            try {
+                x = ((Number) blockPosField(pos, "field_11175")).intValue();
+                y = ((Number) blockPosField(pos, "field_11174")).intValue();
+                z = ((Number) blockPosField(pos, "field_11173")).intValue();
+            } catch (Throwable ignored) {
+                // keep 0
+            }
+        }
+        return eventBlockPos(x + dx, y + dy, z + dz);
+    }
+
+    /** 第 111 轮：Entity.setPos / moveTo（method_5814）→ 记录真实实体坐标（供 native summon）。 */
+    public static void entitySetPos(final Object entity, final double x, final double y,
+                                    final double z) {
+        if (entity == null) {
+            return;
+        }
+        ENTITY_POS.put(entity, new double[] {x, y, z});
+    }
+
+    /**
+     * 第 111 轮：Mob.populateDefaultEquipmentSlots / populateDefaultEquipmentEnchantments
+     * （method_5964 / method_5984）：shadow 实体的 Java 装备/附魔填充未建模 → 真实 no-op；
+     * 实际生成的生物由 native worldSummon 子系统初始化（等价于 /summon 的 native 装备/属性
+     * 路径）。边界：模组覆写的 Java 装备逻辑不生效。
+     */
+    public static void mobPopulateDefaultEquipmentSlots(final Object mob, final Object random,
+                                                        final Object difficulty) {
+        // native spawn 负责实际生物初始化
+    }
+
+    public static void mobPopulateDefaultEquipmentEnchantments(final Object mob,
+                                                               final Object accessor,
+                                                               final Object random,
+                                                               final Object difficulty) {
+        // native spawn 负责实际生物初始化
+    }
+
+    /** 第 111 轮：Mob.getNavigation（method_5942）→ 真实 class_1408 壳（stop() 为 no-op）。 */
+    public static Object mobGetNavigation(final Object mob) {
+        try {
+            // 模组（CorruptedIllager 等）会把 getNavigation() 强转为 GroundPathNavigation
+            // （class_1409）；返回其真实影子壳（stop() 由 class_1408 的 pathNavStop 重写接管）。
+            final Class<?> nav = shadowClass("net/minecraft/class_1409");
+            // 必须绑定 C++ shadow 内存：模组 finalizeSpawn 会写导航字段（method_70687 等）。
+            return allocateShadowInstance(nav, 512);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: getNavigation failed: " + t, t);
+        }
+    }
+
+    /** 第 111 轮：PathNavigation.stop（method_6340）：AI 导航未建模 → 真实 no-op。 */
+    public static void pathNavStop(final Object nav) {
+        // 原生 /summon 实体由 C++ AI 驱动；Java 侧导航 stop 无操作。
+    }
+
+    /**
+     * 第 111 轮：Mob.finalizeSpawn（method_5943）：shadow 实体构造链不执行原版 AI/装备初始化；
+     * 实际生成交给 native mob 子系统（worldSummon 自带 native 最终化），此处直接返回 groupData。
+     * 边界：模组 finalizeSpawn 覆写逻辑（若在模组实体上）不会执行。
+     */
+    public static Object mobFinalizeSpawn(final Object mob, final Object levelAccessor,
+                                          final Object difficulty, final Object reason,
+                                          final Object groupData) {
+        return groupData;
+    }
+
+    /**
+     * 第 111 轮：ServerLevelAccessor.addFreshEntityWithPassengers（method_30771）：
+     * 对经 EntityType.create 创建并 setPos 的实体，调用真实 native
+     * {@link NativeBridge#worldSummon(String,double,double,double)} 在世界中生成同类型生物；
+     * 失败抛真实异常（不伪造成功）。未映射的 Java 实体如实拒绝。
+     */
+    public static void levelAddFreshEntityWithPassengers(final Object level, final Object entity) {
+        if (entity == null) {
+            return;
+        }
+        final String typeId = ENTITY_TYPE_IDS.get(entity);
+        final double[] pos = ENTITY_POS.get(entity);
+        if (typeId == null || pos == null) {
+            throw new UnsupportedOperationException(
+                    "real-shadow: addFreshEntityWithPassengers requires an entity created via "
+                            + "EntityType.create + setPos (type=" + typeId + ", pos=" + pos + ")");
+        }
+        final int netId = NativeBridge.worldSummon(typeId, pos[0], pos[1], pos[2]);
+        if (netId <= 0) {
+            throw new IllegalStateException("real-shadow: native worldSummon failed for "
+                    + typeId + " at (" + pos[0] + "," + pos[1] + "," + pos[2] + "): "
+                    + NativeBridge.worldLastError());
+        }
+    }
+
     private static final java.util.Map<Object, Object> LEVEL_RANDOM_SOURCES =
             java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, Object>());
 

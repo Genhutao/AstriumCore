@@ -131,7 +131,7 @@ TARGETS = {
             ],
         },
         'commands': ['chronicle reset', 'horde trigger'],
-        'command_expect': {'chronicle reset': 'usable', 'horde trigger': 'registered'},
+        'command_expect': {'chronicle reset': 'usable', 'horde trigger': 'usable'},
         'command_tokens': ['chronicle', 'horde'],
         'javadoc': 'blocks=167 items=40 entities=19; commands /chronicle ... /horde trigger',
     },
@@ -3506,10 +3506,13 @@ def run_slug(slug: str, args) -> dict:
         cmd_expect = tgt.get('command_expect', {})
         for cmd in tgt['commands']:
             payloads_before = len(CUSTOM_PAYLOAD_EVIDENCE)
+            packets_before = len(bot.packets)
             r = run_cmd(bot, '/' + cmd, timeout=5.0)
             # 该命令期间新到的自定义载荷（命令源玩家连接绑定后，Fabric
             # ServerPlayNetworking.send 会真实下发；/chronicle reset 正是这种静默成功命令）。
             new_payloads = CUSTOM_PAYLOAD_EVIDENCE[payloads_before:]
+            # 该命令窗口内新到的 Add Entity(0x01) 帧（/horde trigger 真实生成原生生物）。
+            new_add_entities = sum(1 for p in bot.packets[packets_before:] if p[0] == 0x01)
             exp = cmd_expect.get(cmd, 'registered')
             allow_silent = bool(exp == 'usable' and new_payloads)
             st, cls = classify_mod_command(r['reply'], exp, allow_silent)
@@ -3517,6 +3520,7 @@ def run_slug(slug: str, args) -> dict:
             r['state'] = st
             r['expect'] = exp
             r['side_effect_payloads'] = new_payloads
+            r['side_effect_add_entities'] = new_add_entities
             r['explicit_failure'] = (st == 'registered_failure')
             r['partial_success'] = bool(
                 ('spawned a graveyard horde' in r['reply'].lower()
@@ -3527,6 +3531,11 @@ def run_slug(slug: str, args) -> dict:
                                    and (bool(r['reply'].strip()) or bool(new_payloads)))
             else:
                 r['expect_met'] = st not in ('unknown', 'no_reply')
+            if cmd == 'horde trigger':
+                # 严格侧效：/horde trigger 必须真实产生 >=1 个 Add Entity（原生生物生成），
+                # 仅凭文字回执不算成功。
+                r['side_effect_spawn_ok'] = new_add_entities >= 1
+                r['expect_met'] = bool(r['expect_met']) and r['side_effect_spawn_ok']
             mod_commands.append(r)
         # 4f-bis. /forceload: real chunk loading + an honest failure for chunks that cannot load.
         # 只对命令真实存在时才检查（未实现时 probe 报 unknown_command，不伪造通过）。
@@ -4974,15 +4983,24 @@ def run_slug(slug: str, args) -> dict:
                               'closer_by': round(g['start_dist'] - dist, 2)})
             ai_log_after = read_log(host_log).count('play mob melee IGNORED')
             attack_dmgs = []
+            attack_dmgs_summoned = []
+            target_wires = {g['net_id'] for g in mobs if g['net_id'] is not None}
             melee_lines = [ln for ln in read_log(host_log).splitlines()
                            if 'play mob melee IGNORED' in ln]
             for ln in melee_lines[ai_log_before:ai_log_after]:
                 mmd = re.search(r'dmg=([0-9.]+)', ln)
                 if mmd:
-                    attack_dmgs.append(float(mmd.group(1)))
+                    dmg = float(mmd.group(1))
+                    attack_dmgs.append(dmg)
+                    mw = re.search(r'attacker wire=(\d+)', ln)
+                    # 只把本次 /summon 的目标生物造成的伤害计入该生物攻击力检查，
+                    # 避免其它模组命令（如 /horde trigger 真实生成的原生生物）的攻击日志混入。
+                    if mw and int(mw.group(1)) in target_wires:
+                        attack_dmgs_summoned.append(dmg)
             ai = {'mob_type': mob_type, 'moved': moved,
                   'attack_logs_after': ai_log_after - ai_log_before,
-                  'attack_damages': sorted(set(attack_dmgs))}
+                  'attack_damages': sorted(set(attack_dmgs)),
+                  'attack_damages_summoned': sorted(set(attack_dmgs_summoned))}
             st_kill = len(bot.packets)
             kills = []
             for g in mobs:
@@ -5067,8 +5085,8 @@ def run_slug(slug: str, args) -> dict:
                     bool(attr_hp) and attr_hp['removed'] and attr_hp['hits'] >= 7
                     if slug == 'the-graveyard-fabric' else True),
                 'entity_real_attack_damage': (
-                    bool(ai['attack_damages'])
-                    and all(abs(v - 4.0) < 0.01 for v in ai['attack_damages'])
+                    bool(ai['attack_damages_summoned'])
+                    and all(abs(v - 4.0) < 0.01 for v in ai['attack_damages_summoned'])
                     if mob_type == 'graveyard:ghoul' else True),
                 'item_entity_dropped': len(k_drops) >= 1,
                 'item_meta_decoded': len(k_meta) >= 1,
