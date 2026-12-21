@@ -96,6 +96,11 @@ public final class RealShadowSemantics {
     private static final String SERVER_COMMON_LISTENER = "net/minecraft/class_8609";
     /** 第 102 轮：CustomPacketPayload.codec(encoder, decoder)（Fabric 1.21.11 payload codec）。 */
     private static final String CUSTOM_PAYLOAD = "net/minecraft/class_8710";
+    /** 第 103 轮：Level / ServerLevel / PlayerList 世界状态真实视图。 */
+    private static final String LEVEL = "net/minecraft/class_1937";
+    private static final String SERVER_LEVEL = "net/minecraft/class_3218";
+    private static final String PLAYER_LIST = "net/minecraft/class_3324";
+    private static final String CHUNK_POS = "net/minecraft/class_1923";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -144,6 +149,10 @@ public final class RealShadowSemantics {
         TARGETS.add(CONNECTION);
         TARGETS.add(SERVER_COMMON_LISTENER);
         TARGETS.add(CUSTOM_PAYLOAD);
+        TARGETS.add(LEVEL);
+        TARGETS.add(SERVER_LEVEL);
+        TARGETS.add(PLAYER_LIST);
+        TARGETS.add(CHUNK_POS);
         TRACKED.addAll(TARGETS);
     }
 
@@ -342,6 +351,14 @@ public final class RealShadowSemantics {
             changed = rewriteConnection(cn);
         } else if (CUSTOM_PAYLOAD.equals(internalName)) {
             changed = rewriteCustomPayload(cn);
+        } else if (LEVEL.equals(internalName)) {
+            changed = rewriteLevel(cn);
+        } else if (SERVER_LEVEL.equals(internalName)) {
+            changed = rewriteLevel(cn) + rewriteLevelServer(cn);
+        } else if (PLAYER_LIST.equals(internalName)) {
+            changed = rewritePlayerList(cn);
+        } else if (CHUNK_POS.equals(internalName)) {
+            changed = rewriteChunkPos(cn);
         } else {
             changed = 0;
         }
@@ -786,6 +803,15 @@ public final class RealShadowSemantics {
         // （无 integrated server 单人主机身份），返回 false；权限仍由 OP/PermissionSet 判定。
         n += toHelper(cn, "method_19466", "(Lnet/minecraft/class_11560;)Z",
                 "serverIsSingleplayerOwner", "Z");
+        // 第 103 轮：世界/玩家列表真实视图（ServerLevel 壳、三维度、在线玩家连接壳）。
+        n += toHelper(cn, "method_3847", "(Lnet/minecraft/class_5321;)Lnet/minecraft/class_3218;",
+                "serverGetLevel", "net/minecraft/class_3218");
+        n += toHelper(cn, "method_3738", "()Ljava/lang/Iterable;",
+                "serverGetAllLevels", "java/lang/Iterable");
+        n += toHelper(cn, "method_30002", "()Lnet/minecraft/class_3218;",
+                "serverOverworld", "net/minecraft/class_3218");
+        n += toHelper(cn, "method_3760", "()Lnet/minecraft/class_3324;",
+                "serverGetPlayerList", "net/minecraft/class_3324");
         return n;
     }
 
@@ -820,6 +846,13 @@ public final class RealShadowSemantics {
         n += toHelper(cn, "method_5845", "()Ljava/lang/String;", "entityUuidString", "S");
         n += toHelper(cn, "method_5667", "()Ljava/util/UUID;", "entityUuid", "java/util/UUID");
         n += toHelper(cn, "toString", "()Ljava/lang/String;", "entityToString", "S");
+        // 第 103 轮：实体真实位置/维度（绑定 Bukkit 玩家时取真实坐标/世界）。
+        n += toHelper(cn, "method_24515", "()Lnet/minecraft/class_2338;",
+                "entityBlockPosition", "net/minecraft/class_2338");
+        n += toHelper(cn, "method_31476", "()Lnet/minecraft/class_1923;",
+                "entityChunkPosition", "net/minecraft/class_1923");
+        n += toHelper(cn, "method_73183", "()Lnet/minecraft/class_1937;",
+                "entityLevel", "net/minecraft/class_1937");
         return n;
     }
 
@@ -832,6 +865,49 @@ public final class RealShadowSemantics {
                 "playerSendSystemMessage");
         n += toHelper(cn, "method_75004", "()Lnet/minecraft/class_12096;",
                 "playerPermissions", "net/minecraft/class_12096");
+        // 第 103 轮：ServerPlayer.level()（method_51469）→ 真实维度 ServerLevel 壳。
+        n += toHelper(cn, "method_51469", "()Lnet/minecraft/class_3218;",
+                "serverPlayerLevel", "net/minecraft/class_3218");
+        return n;
+    }
+
+    /**
+     * 第 103 轮：Level / ServerLevel 世界状态语义：
+     * dimension()（method_27983）读 field_25176；getServer()（method_8503）读 field_13959。
+     */
+    private static int rewriteLevel(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_27983", "()Lnet/minecraft/class_5321;",
+                "levelDimensionKey", "net/minecraft/class_5321");
+        n += toHelper(cn, "method_8503", "()Lnet/minecraft/server/MinecraftServer;",
+                "levelServer", "net/minecraft/server/MinecraftServer");
+        n += toHelper(cn, "method_30349", "()Lnet/minecraft/class_5455;",
+                "levelRegistryAccess", "net/minecraft/class_5455");
+        return n;
+    }
+
+    private static int rewriteLevelServer(final ClassNode cn) {
+        return toHelper(cn, "method_8503", "()Lnet/minecraft/server/MinecraftServer;",
+                "levelServer", "net/minecraft/server/MinecraftServer");
+    }
+
+    /** 第 103 轮：PlayerList.getPlayers()（method_14571）→ 当前在线真实玩家连接壳列表。 */
+    private static int rewritePlayerList(final ClassNode cn) {
+        return toHelper(cn, "method_14571", "()Ljava/util/List;",
+                "playerListPlayers", "java/util/List");
+    }
+
+    /** 第 103 轮：ChunkPos 真实坐标数学（asLong/toLong/getX/getZ/min/max block）。 */
+    private static int rewriteChunkPos(final ClassNode cn) {
+        int n = 0;
+        n += toHelper(cn, "method_8331", "(II)J", "chunkPosAsLong", "J");
+        n += toHelper(cn, "method_8324", "()J", "chunkPosToLong", "J");
+        n += toHelper(cn, "method_8325", "(J)I", "chunkPosX", "I");
+        n += toHelper(cn, "method_8332", "(J)I", "chunkPosZ", "I");
+        n += toHelper(cn, "method_8326", "()I", "chunkPosMinBlockX", "I");
+        n += toHelper(cn, "method_8328", "()I", "chunkPosMinBlockZ", "I");
+        n += toHelper(cn, "method_8327", "()I", "chunkPosMaxBlockX", "I");
+        n += toHelper(cn, "method_8329", "()I", "chunkPosMaxBlockZ", "I");
         return n;
     }
 

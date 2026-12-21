@@ -71,7 +71,41 @@ public final class RealShadowRuntime {
     public static void registerClass(final String internalName, final Class<?> type) {
         if (internalName != null && type != null) {
             CLASSES.put(internalName, type);
+            if (LEVEL_INTERNAL.equals(internalName)) {
+                seedLevelDimensionKeys(type);
+            }
         }
+    }
+
+    /** 第 103 轮：Level 维度常量键（OVERWORLD/NETHER/END）；在 class_1937 定义后播种。 */
+    private static final String LEVEL_INTERNAL = "net/minecraft/class_1937";
+
+    private static void seedLevelDimensionKeys(final Class<?> levelType) {
+        try {
+            setDimensionKeyField(levelType, "field_25179", "minecraft:overworld");
+            setDimensionKeyField(levelType, "field_25180", "minecraft:the_nether");
+            setDimensionKeyField(levelType, "field_25181", "minecraft:the_end");
+        } catch (Throwable t) {
+            // 真实失败会在后续 dispatch 明确暴露；不在此静默伪造其它值。
+            System.out.println("[world] seedLevelDimensionKeys failed: " + t);
+            t.printStackTrace(System.out);
+        }
+    }
+
+    private static void setDimensionKeyField(final Class<?> levelType, final String fieldName,
+                                             final String identifier) throws Exception {
+        final java.lang.reflect.Field f = levelType.getField(fieldName);
+        if (f.get(null) != null) {
+            return;
+        }
+        f.set(null, dimensionKey(identifier));
+    }
+
+    private static Object dimensionKey(final String identifier) {
+        final String id = identifier.startsWith("minecraft:") ? identifier
+                : "minecraft:" + identifier;
+        return newResourceKey(shadowClass("net/minecraft/class_5321"),
+                "minecraft:dimension", id);
     }
 
     /** 单测/诊断：已登记的类内部名。 */
@@ -6018,5 +6052,341 @@ public final class RealShadowRuntime {
         } catch (Throwable t) {
             throw new IllegalStateException("real-shadow: new CommandSourceStack failed: " + t, t);
         }
+    }
+
+    // =====================================================================
+    // 第 103 轮：ServerLevel / MinecraftServer 世界状态真实视图
+    // =====================================================================
+
+    private static final Map<String, Object> SERVER_LEVELS =
+            new ConcurrentHashMap<String, Object>();
+    private static volatile Object SERVER_PLAYER_LIST;
+    private static volatile java.util.List<Object> SERVER_ALL_LEVELS;
+
+    /**
+     * 绕过构造器分配影子对象（保留类身份/字段布局，不执行模组构造器注入），并为 ServerLevel
+     * 绑定 680 字节真实 shadow 内存（与 class_3218.<init>() → super(680) 相同布局），使未建模
+     * 世界方法仍按真实 C++ dispatch 处理（而不是 nativePtr=0 的未绑定错误）。
+     */
+    private static Object allocateShadowInstance(final Class<?> type) throws Exception {
+        try {
+            final Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+            final java.lang.reflect.Field f = unsafeClass.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            final Object unsafe = f.get(null);
+            final Object instance = unsafeClass.getMethod("allocateInstance", Class.class)
+                    .invoke(unsafe, type);
+            try {
+                final Class<?> memory = Class.forName("gen_nms.shadow.ShadowMemory", true,
+                        type.getClassLoader());
+                final long ptr = ((Number) memory.getMethod("allocate", int.class)
+                        .invoke(null, 680)).longValue();
+                if (ptr != 0L) {
+                    type.getMethod("shadowBind", long.class).invoke(instance, ptr);
+                }
+            } catch (Throwable bindFailure) {
+                System.out.println("[world] shadowBind for ServerLevel failed: " + bindFailure);
+            }
+            return instance;
+        } catch (Throwable unsafeFailure) {
+            final Class<?> rfClass = Class.forName("sun.reflect.ReflectionFactory");
+            final Object rf = rfClass.getMethod("getReflectionFactory").invoke(null);
+            final java.lang.reflect.Constructor<?> serial = (java.lang.reflect.Constructor<?>)
+                    rfClass.getMethod("newConstructorForSerialization", Class.class,
+                            java.lang.reflect.Constructor.class)
+                            .invoke(rf, type, Object.class.getDeclaredConstructor());
+            return serial.newInstance();
+        }
+    }
+
+    /** ServerLevel 壳：真实 class_3218 实例；field_13959=服务器门面，field_25176=维度键。 */
+    private static Object serverLevelFor(final String dimension) {
+        Object existing = SERVER_LEVELS.get(dimension);
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (SERVER_LEVELS) {
+            existing = SERVER_LEVELS.get(dimension);
+            if (existing != null) {
+                return existing;
+            }
+            try {
+                final Class<?> levelType = shadowClass("net/minecraft/class_3218");
+                // 不运行 class_3218 构造器：合并模组包里模组的 @Inject 构造器 hook（如 fish
+                // 的 SavedData 枚举扩展）可能在构造期触发不相关初始化失败，导致无谓地无法创建
+                // 世界壳。壳只需要本运行时建模的字段（server/dimension/registryAccess）。
+                final Object level = allocateShadowInstance(levelType);
+                final java.lang.reflect.Field serverField = levelType.getField("field_13959");
+                serverField.set(level, serverFacade());
+                final java.lang.reflect.Field dimField = levelType.getField("field_25176");
+                dimField.set(level, dimensionKey(dimension));
+                // Level.registryAccess()（field_42475）：真实 RegistryAccess（静态 BuiltInRegistries）。
+                try {
+                    final java.lang.reflect.Field accessField = levelType.getField("field_42475");
+                    accessField.set(level, serverRegistryAccess(null));
+                } catch (Throwable ignored) {
+                    // 字段缺失不阻断：levelRegistryAccess 仍回退到真实 serverRegistryAccess。
+                }
+                SERVER_LEVELS.put(dimension, level);
+                return level;
+            } catch (Throwable t) {
+                System.out.println("[world] serverLevelFor(" + dimension + ") failed: " + t);
+                t.printStackTrace(System.out);
+                throw new IllegalStateException(
+                        "real-shadow: cannot create ServerLevel shell " + dimension + ": " + t, t);
+            }
+        }
+    }
+
+    /** Level.dimension()（method_27983）→ field_25176 维度 ResourceKey。 */
+    public static Object levelDimensionKey(final Object level) {
+        if (level == null) {
+            return null;
+        }
+        try {
+            final java.lang.reflect.Field f = level.getClass().getField("field_25176");
+            return f.get(level);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Level.registryAccess()（method_30349）→ field_42475；无字段回退真实 serverRegistryAccess。 */
+    public static Object levelRegistryAccess(final Object level) {
+        if (level != null) {
+            try {
+                final java.lang.reflect.Field f = level.getClass().getField("field_42475");
+                final Object access = f.get(level);
+                if (access != null) {
+                    return access;
+                }
+            } catch (Throwable ignored) {
+                // fall through
+            }
+        }
+        return serverRegistryAccess(null);
+    }
+
+    /** Level.getServer()（method_8503）→ field_13959 服务器门面；未绑定返回 null。 */
+    public static Object levelServer(final Object level) {
+        if (level == null) {
+            return null;
+        }
+        try {
+            final java.lang.reflect.Field f = level.getClass().getField("field_13959");
+            return f.get(level);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** MinecraftServer.getLevel(ResourceKey)（method_3847）：overworld/the_nether/the_end 真实壳。 */
+    public static Object serverGetLevel(final Object server, final Object key) {
+        if (key == null) {
+            return null;
+        }
+        final String id;
+        try {
+            id = registryIdText(key);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (id == null) {
+            return null;
+        }
+        final String path = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
+        switch (path) {
+            case "overworld":
+                return serverLevelFor("overworld");
+            case "the_nether":
+                return serverLevelFor("the_nether");
+            case "the_end":
+                return serverLevelFor("the_end");
+            default:
+                return null;
+        }
+    }
+
+    /** MinecraftServer.overworld()（method_30002）→ overworld ServerLevel 壳。 */
+    public static Object serverOverworld(final Object server) {
+        return serverLevelFor("overworld");
+    }
+
+    /** MinecraftServer.getAllLevels()（method_3738）：宿主三维度真实壳列表。 */
+    public static Object serverGetAllLevels(final Object server) {
+        java.util.List<Object> all = SERVER_ALL_LEVELS;
+        if (all != null) {
+            return all;
+        }
+        synchronized (RealShadowRuntime.class) {
+            all = SERVER_ALL_LEVELS;
+            if (all == null) {
+                final java.util.List<Object> built = new java.util.ArrayList<Object>(3);
+                built.add(serverLevelFor("overworld"));
+                built.add(serverLevelFor("the_nether"));
+                built.add(serverLevelFor("the_end"));
+                all = java.util.Collections.unmodifiableList(built);
+                SERVER_ALL_LEVELS = all;
+            }
+        }
+        return all;
+    }
+
+    /** MinecraftServer.getPlayerList()（method_3760）：真实 PlayerList 壳（方法按需建模）。 */
+    public static Object serverGetPlayerList(final Object server) {
+        Object list = SERVER_PLAYER_LIST;
+        if (list != null) {
+            return list;
+        }
+        synchronized (RealShadowRuntime.class) {
+            list = SERVER_PLAYER_LIST;
+            if (list == null) {
+                try {
+                    final Class<?> listType = shadowClass("net/minecraft/class_3324");
+                    list = listType.getDeclaredConstructor().newInstance();
+                    SERVER_PLAYER_LIST = list;
+                } catch (Throwable t) {
+                    throw new IllegalStateException("real-shadow: cannot create PlayerList shell", t);
+                }
+            }
+        }
+        return list;
+    }
+
+    /**
+     * ServerPlayer.level()（method_51469）：按该玩家真实 Bukkit 世界环境返回对应 ServerLevel 壳
+     * （overworld/the_nether/the_end）；非玩家/无世界回退 overworld。
+     */
+    public static Object serverPlayerLevel(final Object player) {
+        String dimension = "overworld";
+        final Object sender = playerSender(player);
+        if (sender instanceof org.bukkit.entity.Player) {
+            try {
+                final org.bukkit.World world = ((org.bukkit.entity.Player) sender).getWorld();
+                if (world != null) {
+                    switch (world.getEnvironment()) {
+                        case NETHER:
+                            dimension = "the_nether";
+                            break;
+                        case THE_END:
+                            dimension = "the_end";
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            } catch (Throwable ignored) {
+                // 无世界信息：回退 overworld（不猜测其它维度）
+            }
+        }
+        return serverLevelFor(dimension);
+    }
+
+    // ---- ChunkPos (class_1923) 真实数学语义 ----
+    private static int chunkPosField(final Object cp, final String field) {
+        try {
+            return cp.getClass().getField(field).getInt(cp);
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot read ChunkPos." + field, t);
+        }
+    }
+
+    public static long chunkPosAsLong(final int x, final int z) {
+        return ((long) x << 32) | (z & 0xffffffffL);
+    }
+
+    public static long chunkPosToLong(final Object chunkPos) {
+        return chunkPosAsLong(chunkPosField(chunkPos, "field_9181"), chunkPosField(chunkPos, "field_9180"));
+    }
+
+    public static int chunkPosX(final long packed) {
+        return (int) (packed >> 32);
+    }
+
+    public static int chunkPosZ(final long packed) {
+        return (int) packed;
+    }
+
+    public static int chunkPosMinBlockX(final Object chunkPos) {
+        return chunkPosField(chunkPos, "field_9181") << 4;
+    }
+
+    public static int chunkPosMinBlockZ(final Object chunkPos) {
+        return chunkPosField(chunkPos, "field_9180") << 4;
+    }
+
+    public static int chunkPosMaxBlockX(final Object chunkPos) {
+        return (chunkPosField(chunkPos, "field_9181") << 4) + 15;
+    }
+
+    public static int chunkPosMaxBlockZ(final Object chunkPos) {
+        return (chunkPosField(chunkPos, "field_9180") << 4) + 15;
+    }
+
+    /**
+     * 第 103 轮：Entity.blockPosition()（method_24515）→ 绑定 Bukkit 玩家真实坐标的
+     * BlockPos；未绑定位置的合成实体返回 null（不编造坐标）。
+     */
+    public static Object entityBlockPosition(final Object entity) {
+        final Object sender = playerSender(entity);
+        if (!(sender instanceof org.bukkit.entity.Player)) {
+            return null;
+        }
+        try {
+            final org.bukkit.Location loc = ((org.bukkit.entity.Player) sender).getLocation();
+            if (loc == null) {
+                return null;
+            }
+            final Class<?> posType = shadowClass("net/minecraft/class_2338");
+            return posType.getConstructor(int.class, int.class, int.class)
+                    .newInstance(loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 第 103 轮：Entity.chunkPosition()（method_31476）→ 真实玩家所在区块 ChunkPos。 */
+    public static Object entityChunkPosition(final Object entity) {
+        final Object sender = playerSender(entity);
+        if (!(sender instanceof org.bukkit.entity.Player)) {
+            return null;
+        }
+        try {
+            final org.bukkit.Location loc = ((org.bukkit.entity.Player) sender).getLocation();
+            if (loc == null) {
+                return null;
+            }
+            final Class<?> chunkType = shadowClass("net/minecraft/class_1923");
+            return chunkType.getConstructor(int.class, int.class)
+                    .newInstance(loc.getBlockX() >> 4, loc.getBlockZ() >> 4);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 第 103 轮：Entity.level()（method_73183）→ 绑定玩家所在维度 ServerLevel 壳。 */
+    public static Object entityLevel(final Object entity) {
+        return serverPlayerLevel(entity);
+    }
+
+    /** PlayerList.getPlayers()（method_14571）：当前在线真实玩家的连接绑定壳列表。 */
+    public static Object playerListPlayers(final Object playerList) {
+        final java.util.List<Object> out = new java.util.ArrayList<Object>();
+        try {
+            final Class<?> playerType = shadowClass("net/minecraft/class_3222");
+            for (com.mcchajian.rt.bukkit.McPlayer online
+                    : com.mcchajian.rt.player.PlayerRegistry.online()) {
+                if (online == null || !online.isOnline()) {
+                    continue;
+                }
+                final Object shell = playerShellFor(online, playerType);
+                if (shell != null) {
+                    out.add(shell);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 返回当前已构建部分；不伪造玩家
+        }
+        return out;
     }
 }
