@@ -168,14 +168,32 @@ bool river_band(std::uint64_t seed, int wx, int wz, int base_h) noexcept {
     return std::abs(rv) < 0.030;
 }
 
+bool lake_band(std::uint64_t seed, int wx, int wz, int base_h) noexcept;
+bool lake_at(std::uint64_t seed, int wx, int wz) noexcept;
+
 int height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
     const int h = base_height_from_seed(seed, wx, wz);
     if (river_band(seed, wx, wz, h)) return 61; // 河床 y=61；水 y=62..63
+    if (lake_band(seed, wx, wz, h)) return 61;  // 湖床 y=61；水 y=62..63
     return h;
 }
 
 bool river_at(std::uint64_t seed, int wx, int wz) noexcept {
     return river_band(seed, wx, wz, base_height_from_seed(seed, wx, wz));
+}
+
+// 第 130 轮：湖泊（陆地 63..80 高度带内的 2D 噪声团块；非河流带；下切至 61 →
+// 水面 y=62..63、湖床沙/砾/黏土、群系 Ocean、高度图 128）。团块边缘由次级噪声扰动。
+bool lake_band(std::uint64_t seed, int wx, int wz, int base_h) noexcept {
+    if (base_h < kSeaLevel || base_h > 76) return false; // 仅低地（63..76）
+    if (river_band(seed, wx, wz, base_h)) return false; // 河流优先，互斥
+    const double lv = fbm2(seed, as_double(wx) / 96.0, as_double(wz) / 78.0, 2, 9);
+    const double edge = fbm2(seed, as_double(wx) / 22.0, as_double(wz) / 22.0, 2, 10);
+    return lv + edge * 0.04 > 0.80;
+}
+
+bool lake_at(std::uint64_t seed, int wx, int wz) noexcept {
+    return lake_band(seed, wx, wz, base_height_from_seed(seed, wx, wz));
 }
 
 Biome biome_from_height(std::uint64_t seed, int wx, int wz, int h) noexcept {
@@ -2213,6 +2231,10 @@ int mc_worldgen_height(std::int64_t seed, int x, int z) {
 
 int mc_worldgen_river_at(std::int64_t seed, int x, int z) {
     return mc::worldgen::river_at(static_cast<std::uint64_t>(seed), x, z) ? 1 : 0;
+}
+
+int mc_worldgen_lake_at(std::int64_t seed, int x, int z) {
+    return mc::worldgen::lake_at(static_cast<std::uint64_t>(seed), x, z) ? 1 : 0;
 }
 
 int mc_worldgen_biome(std::int64_t seed, int x, int z) {

@@ -241,6 +241,7 @@ class Bridge:
             'mc_worldgen_default_seed': (I64, []),
             'mc_worldgen_height': (I, [I64, I, I]),
             'mc_worldgen_river_at': (I, [I64, I, I]),
+            'mc_worldgen_lake_at': (I, [I64, I, I]),
             'mc_worldgen_biome': (I, [I64, I, I]),
             'mc_worldgen_biome_by_key': (I, [S]),
             'mc_worldgen_chunk_biomes': (I, [I64, I, I, P]),
@@ -2046,6 +2047,41 @@ def main():
             checks.check('features.rivers', river_cols > 0 and river_bad == 0,
                          {'river_cols': river_cols, 'bad': river_bad,
                           'examples': river_examples})
+            # ---- 第 130 轮：湖泊（陆地噪声团块；h=61、水 62..63、湖床沙/砾/黏土、
+            #      Ocean 群系、高度图 128；与河流带互斥） ----
+            lake_cols = 0
+            lake_bad = 0
+            lake_chunks = set()
+            lake_examples = []
+            for (lcx, lcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, lcx, lcz) != 1:
+                    continue
+                for llz in range(16):
+                    for llx in range(16):
+                        lwx, lwz = lcx * 16 + llx, lcz * 16 + llz
+                        if b.lib.mc_worldgen_lake_at(noise_seed, lwx, lwz) != 1:
+                            continue
+                        lake_cols += 1
+                        lake_chunks.add((lcx, lcz))
+                        lh = b.lib.mc_worldgen_height(noise_seed, lwx, lwz)
+                        w62 = b.block_name(b.get(store, lwx, 62, lwz))
+                        w63 = b.block_name(b.get(store, lwx, 63, lwz))
+                        w64 = b.block_name(b.get(store, lwx, 64, lwz))
+                        bed = b.block_name(b.get(store, lwx, 61, lwz))
+                        lbi = b.lib.mc_worldgen_biome(noise_seed, lwx, lwz)
+                        ok_l = (lh == 61 and w62 == 'water' and w63 == 'water'
+                                and w64 == 'air' and bed in ('sand', 'gravel', 'clay')
+                                and lbi in WATER_BIOMES
+                                and b.lib.mc_worldgen_river_at(noise_seed, lwx, lwz) == 0)
+                        if not ok_l:
+                            lake_bad += 1
+                            if len(lake_examples) < 4:
+                                lake_examples.append((lwx, lwz, lh, bed, w62, w63, w64,
+                                                      lbi))
+            checks.check('features.lakes', lake_cols >= 20 and lake_bad == 0,
+                         {'lake_cols': lake_cols, 'bad': lake_bad,
+                          'chunks': len(lake_chunks),
+                          'examples': lake_examples[:4]})
             checks.check('features.new_biome_features',
                          counts['cactus'] + counts['dead_bush'] > 0
                          and counts['snow'] > 0 and counts['blue_orchid'] > 0,

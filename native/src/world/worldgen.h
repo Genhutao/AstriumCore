@@ -136,6 +136,7 @@ std::int64_t mc_worldgen_default_seed(void);
 int mc_worldgen_height(std::int64_t seed, int x, int z);
 
 int mc_worldgen_river_at(std::int64_t seed, int x, int z);
+int mc_worldgen_lake_at(std::int64_t seed, int x, int z);
 int mc_worldgen_biome(std::int64_t seed, int x, int z);
 int mc_worldgen_biome_by_key(const char* key);
 // /fillbiome：任意群系 key（namespace:path）→ 线缆 biome id（tag 生成注册表
