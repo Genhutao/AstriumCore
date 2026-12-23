@@ -90,7 +90,12 @@ host+bot 进服）。
   `the-graveyard-fabric`、`streams-reflowing`、`prefab`、`friends-and-foes`、`decocraft`
   均 `JOIN_OK` 且 `failed=[]`（`the-graveyard-fabric` 两命令仍 `usable`、custom 5）。
 - 剩余 4 根（`roadweaver`、`roguelikedungeons`、`big-globe`、`fish-of-thieves`）在同一
-  构建上续跑，结果见 `join-r114b-rest.log`；合并后 13/13 见 §2.6b（待补）。
+  构建上单独续跑（`join-r114b-{road,rogue,big,fish}.log`）：全部 `JOIN_OK`、`failed=[]`。
+- 合并最终：**13/13 `JOIN_OK`、13/13 `failed=[]`、13/13 `bridge_ok=true`**；
+  `the-graveyard-fabric` `met=2/2`（`/chronicle reset` + `/horde trigger` 均 `usable`）、
+  custom 5、mob loot 全 true；roadweaver 3 × `map_access_sync`；其余 `[]`。
+- **事件 WARN 1 条（未变）**：`streams-reflowing` tick-end
+  `ServerChunkCache#randomState()`；无 JOIN/SERVER/初始化/建壳 WARN；cc dump 仍 usable 文本回退。
 
 ## 3. 残余边界（世界生成）
 
