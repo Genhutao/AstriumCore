@@ -827,9 +827,13 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     }
                 } else if (y >= -56 && y <= h - 8 && is_cave(s, wx, y, wz)) {
                     // 第 112b 轮：深层洞穴（-56..-40）少量岩浆囊（真实 lava[level=0]）。
+                    // 第 121 轮：中层洞穴（-30..-10）少量水囊（真实 water[level=0]）。
                     if (y <= -40 && p.lava != 0
                             && unit01(hash3(s, wx, y, wz, 82)) < 0.040) {
                         state = p.lava;
+                    } else if (y >= -30 && y <= -10 && p.water != 0
+                               && unit01(hash3(s, wx, y, wz, 83)) < 0.050) {
+                        state = p.water;
                     } else {
                         state = 0; // 洞穴（空气，不回调）
                     }
@@ -1061,6 +1065,42 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 for (int dz = -1; dz <= 1; ++dz) {
                     if (std::abs(dx) + std::abs(dz) > 1) continue; // 十字
                     emit_leaf(t.lx + dx, top + 2, t.lz + dz, leaves);
+                }
+            }
+        }
+    }
+    // ---- 第 121 轮：沙漠水井（确定性：中心列沙漠 + h∈[66,84] + 区块哈希 1/9） ----
+    //   5x5 砂岩台（y=h+1，中心水）、四角砂岩柱（h+2..h+4）、5x5 砂岩顶（h+5）；
+    //   中心 h/h+1 为水。井体全部在区块内（本地 6..10）。仅沙漠群系，不与既有
+    //   树木/植被/水塘冲突（沙漠无树/草/塘，井后发覆盖仙人掌/枯灌木）。
+    if (p.sandstone != 0 && p.water != 0) {
+        const int cwx = base_x + 8;
+        const int cwz = base_z + 8;
+        const int h = height_from_seed(s, cwx, cwz);
+        const Biome b = biome_from_height(s, cwx, cwz, h);
+        if (b == Biome::Desert && h >= 66 && h <= 84
+                && (hash3(s, cx, 900, cz, 430) % 9u) == 0) {
+            auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                        || y < 0 || y > 319) {
+                    return;
+                }
+                sink.emit(sink.ctx, lx, y, lz, st);
+            };
+            const int clx = 8;
+            const int clz = 8;
+            // 中心柱：h 与 h+1 为水；其余台面砂岩。
+            emit_at(clx, h, clz, p.water);
+            for (int dx = -2; dx <= 2; ++dx) {
+                for (int dz = -2; dz <= 2; ++dz) {
+                    const bool center = (dx == 0 && dz == 0);
+                    emit_at(clx + dx, h + 1, clz + dz, center ? p.water : p.sandstone);
+                    emit_at(clx + dx, h + 5, clz + dz, p.sandstone); // 井顶 5x5
+                    if (std::abs(dx) == 2 && std::abs(dz) == 2) {
+                        for (int y = h + 2; y <= h + 4; ++y) {
+                            emit_at(clx + dx, y, clz + dz, p.sandstone);
+                        }
+                    }
                 }
             }
         }

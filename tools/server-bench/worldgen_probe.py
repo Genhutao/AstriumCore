@@ -559,6 +559,11 @@ def check_generated_terrain(b, store, seed, chunks, checks):
     biome_count = collections.Counter()
     ocean_cols = land_cols = 0
     for (cx, cz) in chunks:
+        # 第 121 轮：本区块是否存在沙漠水井（中心本地 8,8；井顶 h+5 砂岩 + 中心水）。
+        wcx0, wcz0 = cx * 16 + 8, cz * 16 + 8
+        w_h = b.lib.mc_worldgen_height(seed, wcx0, wcz0)
+        well_here = (b.block_name(b.get(store, wcx0, w_h + 5, wcz0)) == 'sandstone'
+                     and b.block_name(b.get(store, wcx0, w_h + 1, wcz0)) == 'water')
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -569,8 +574,11 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                     bad.append(f'bedrock({wx},{wz})')
                 top = b.get(store, wx, h, wz)
                 top_name = b.block_name(top)
+                # 第 121 轮：沙漠水井 5x5 范围（中心 ±2）内顶层可为井水/井台砂岩。
+                in_well = well_here and abs(lx - 8) <= 2 and abs(lz - 8) <= 2
                 if (top_name not in SURFACE_FOR_BIOME.get(biome, ())
-                        and not (top_name == 'water' and biome in POND_BIOMES)):
+                        and not (top_name == 'water' and biome in POND_BIOMES)
+                        and not (in_well and top_name in ('water', 'sandstone', 'sand'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -599,7 +607,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'spruce_log', 'spruce_leaves', 'short_grass',
                                 'dandelion', 'poppy', 'cornflower',
                                 'cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon',
-                                'pumpkin')
+                                'pumpkin', 'water', 'sandstone')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -665,6 +673,8 @@ def scan_features(b, store, seed, chunks):
                             cave += 1
                         elif b.block_name(st) == 'lava':
                             counts['lava'] += 1
+                        elif b.block_name(st) == 'water':
+                            counts['cave_water'] += 1
                 # Ores: scan the stone body (below top 8 layers down to -57).
                 y_lo = max(-57, -64)
                 y_hi = h - 8
@@ -1590,6 +1600,27 @@ def main():
             checks.check('features.lava_pockets_present',
                          counts['lava'] > 0,
                          {'lava': counts['lava']})
+            # ---- 第 121 轮：地下洞穴水囊 ----
+            checks.check('features.cave_water_pockets',
+                         counts['cave_water'] > 0,
+                         {'cave_water': counts['cave_water']})
+            # ---- 第 121 轮：沙漠水井（扫描全部 52 生成区块的区块中心 8,8 列） ----
+            well_sites = []
+            for (wcx, wcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, wcx, wcz) != 1:
+                    continue
+                cwx, cwz = wcx * 16 + 8, wcz * 16 + 8
+                ch = b.lib.mc_worldgen_height(noise_seed, cwx, cwz)
+                cb = b.lib.mc_worldgen_biome(noise_seed, cwx, cwz)
+                if cb not in NEW_BIOMES or 66 > ch or ch > 84:
+                    continue
+                if (b.block_name(b.get(store, cwx, ch, cwz)) == 'water'
+                        and b.block_name(b.get(store, cwx, ch + 1, cwz)) == 'water'
+                        and b.block_name(b.get(store, cwx, ch + 5, cwz)) == 'sandstone'
+                        and b.block_name(b.get(store, cwx + 2, ch + 1, cwz + 2)) == 'sandstone'):
+                    well_sites.append((wcx, wcz, ch))
+            checks.check('features.desert_wells', len(well_sites) >= 1,
+                         {'wells': well_sites[:4], 'count': len(well_sites)})
             # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
             checks.check('features.new_biome_features',
                          counts['cactus'] + counts['dead_bush'] > 0
