@@ -335,6 +335,9 @@ struct BlockPalette {
     std::uint16_t cobblestone = 0;
     std::uint16_t glass = 0;
     std::uint16_t torch = 0;
+    // 第 127 轮：地下废弃矿井（铁轨/橡木栅栏）。
+    std::uint16_t rail = 0;
+    std::uint16_t oak_fence = 0;
     bool ok = false;
 };
 
@@ -480,6 +483,8 @@ const BlockPalette& palette() {
         out.cobblestone = default_state_of("cobblestone");
         out.glass = default_state_of("glass");
         out.torch = default_state_of("torch");
+        out.rail = default_state_of("rail");
+        out.oak_fence = default_state_of("oak_fence");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -979,6 +984,60 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     state = stone_or_ore(s, wx, y, wz, p, b);
                 }
                 if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
+            }
+        }
+    }
+
+    // ---- 第 127 轮：地下废弃矿井（3x3x16 走廊；y0 33..42；区块哈希 1/8） ----
+    //   走廊沿 x 或 z 轴贯穿本区块；carve 哨兵 0xFFFF 挖空 3x3 空间；y0-1 木板地面；
+    //   中心铁轨；轴向 4/10 处两侧橡木栅栏支柱（y0+1..+2）；轴向 2/8/14 侧火把。
+    if (p.rail != 0 && p.oak_fence != 0 && p.oak_planks != 0 && p.torch != 0) {
+        const std::uint64_t mh = hash3(s, cx, 930, cz, 434);
+        if ((mh % 8u) == 0) {
+            const bool along_x = ((mh >> 3) & 1u) == 0;
+            const int y0 = 33 + static_cast<int>((mh >> 8) % 10u); // 33..42
+            const int off = 4 + static_cast<int>((mh >> 16) % 6u); // 4..9（3 宽）
+            // 仅陆地走廊（全部 3x16 列 h>=63）：避免在海洋/河流下方挖穿海床/河床。
+            bool land_ok = true;
+            for (int a = 0; a < 16 && land_ok; ++a) {
+                for (int s2 = 0; s2 < 3; ++s2) {
+                    const int lx = along_x ? a : off + s2;
+                    const int lz = along_x ? off + s2 : a;
+                    if (heights[lz][lx] < kSeaLevel) { land_ok = false; break; }
+                }
+            }
+            if (land_ok) {
+            auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 319) return;
+                sink.emit(sink.ctx, lx, y, lz, st);
+            };
+            for (int a = 0; a < 16; ++a) {
+                for (int s = 0; s < 3; ++s) {
+                    const int lx = along_x ? a : off + s;
+                    const int lz = along_x ? off + s : a;
+                    for (int dy = 0; dy <= 2; ++dy) {
+                        sink.emit(sink.ctx, lx, y0 + dy, lz, 0xFFFFu); // carve 空气
+                    }
+                    emit_at(lx, y0 - 1, lz, p.oak_planks); // 木板地面
+                }
+                const int clx = along_x ? a : off + 1;
+                const int clz = along_x ? off + 1 : a;
+                emit_at(clx, y0, clz, p.rail); // 中心铁轨
+            }
+            for (int a : {4, 10}) {
+                for (int s : {0, 2}) {
+                    const int lx = along_x ? a : off + s;
+                    const int lz = along_x ? off + s : a;
+                    for (int dy = 1; dy <= 2; ++dy) {
+                        emit_at(lx, y0 + dy, lz, p.oak_fence);
+                    }
+                }
+            }
+            for (int a : {2, 8, 14}) {
+                const int lx = along_x ? a : off;
+                const int lz = along_x ? off : a;
+                emit_at(lx, y0 + 1, lz, p.torch);
+            }
             }
         }
     }

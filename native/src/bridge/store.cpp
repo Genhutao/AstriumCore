@@ -410,6 +410,9 @@ struct worldgen_emit_ctx {
 void worldgen_emit(void* user, int lx, int y, int lz, std::uint16_t state) {
     auto* ctx = static_cast<worldgen_emit_ctx*>(user);
     if (ctx == nullptr || state == 0) return;
+    // 第 127 轮：0xFFFF = 内部 carve 哨兵（结构挖空空气，如地下矿井走廊）。
+    // 合法方块 state 均 < 0xFFFF；carve 在 terrain 发射之后把对应格清 0。
+    const bool carve = (state == 0xFFFFu);
     // 与 visit_block 相同的段内布局：yr = 世界 y + 64（世界底 y=-64 → 0）。
     // （anvil 回调的 y 已带 +64 偏移；worldgen 回调传的是真实世界 y，这里补偏移。）
     const int yr = y + 64;
@@ -424,12 +427,13 @@ void worldgen_emit(void* user, int lx, int y, int lz, std::uint16_t state) {
     }
     std::uint16_t* sec = ctx->chunk->sections[sy].load(std::memory_order_relaxed);
     if (sec == nullptr) {
+        if (carve) return; // 段不存在 = 全 air，无需挖空
         std::uint16_t* fresh = new std::uint16_t[kBlocksPerSec]();
         ctx->chunk->sections[sy].store(fresh, std::memory_order_relaxed);
         sec = fresh;
         ctx->section_mask |= std::uint32_t{1} << sy;
     }
-    sec[idx] = state;
+    sec[idx] = carve ? 0 : state;
 }
 
 // 生成 (cx,cz) 到 ctx.chunk。失败：释放半成品、写 error、返回 1。

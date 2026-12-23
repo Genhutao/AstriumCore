@@ -1814,6 +1814,82 @@ def main():
                             village_sites.append((vcx, vcz, clx, clz, by))
             checks.check('features.villages', len(village_sites) >= 1,
                          {'villages': village_sites[:4], 'count': len(village_sites)})
+            # ---- 第 127 轮：地下废弃矿井（3x3x16 走廊 + 铁轨 + 木板地面 + 栅栏支柱 + 火把） ----
+            ms_sites = []
+            for (mcx, mcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, mcx, mcz) != 1:
+                    continue
+                rails = []
+                for mlz in range(16):
+                    for mlx in range(16):
+                        mwx, mwz = mcx * 16 + mlx, mcz * 16 + mlz
+                        for my in range(32, 47):
+                            if b.block_name(b.get(store, mwx, my, mwz)) == 'rail':
+                                rails.append((mlx, my, mlz))
+                if len(rails) < 16:
+                    continue
+                by_y = collections.defaultdict(list)
+                for (rlx, ry, rlz) in rails:
+                    by_y[ry].append((rlx, rlz))
+                for y0, cells in by_y.items():
+                    if len(cells) != 16:
+                        continue
+                    xs = sorted(set(x for x, z in cells))
+                    zs = sorted(set(z for x, z in cells))
+                    if len(xs) == 16 and len(zs) == 1:
+                        along_x = True
+                        off = zs[0] - 1
+                    elif len(zs) == 16 and len(xs) == 1:
+                        along_x = False
+                        off = xs[0] - 1
+                    else:
+                        continue
+                    if off < 0 or off > 13:
+                        continue
+                    okm = True
+                    for a in range(16):
+                        for s in range(3):
+                            lx = a if along_x else off + s
+                            lz = off + s if along_x else a
+                            for dy in (0, 1, 2):
+                                nm = b.block_name(b.get(store, mcx * 16 + lx, y0 + dy,
+                                                        mcz * 16 + lz))
+                                # 栅栏支柱（a=4/10 两侧, dy=1/2）与火把（a=2/8/14 s=0 dy=1）
+                                # 占据 carve 空间；其余 3x3x16 必须为空气。
+                                is_fence = (a in (4, 10) and s in (0, 2) and dy in (1, 2))
+                                is_torch = (a in (2, 8, 14) and s == 0 and dy == 1)
+                                is_rail = (dy == 0 and s == 1)
+                                want = ('oak_fence' if is_fence
+                                        else ('torch' if is_torch
+                                              else ('rail' if is_rail else 'air')))
+                                if nm != want:
+                                    okm = False
+                            if b.block_name(b.get(store, mcx * 16 + lx, y0 - 1,
+                                                  mcz * 16 + lz)) != 'oak_planks':
+                                okm = False
+                        clx = a if along_x else off + 1
+                        clz = off + 1 if along_x else a
+                        if b.block_name(b.get(store, mcx * 16 + clx, y0,
+                                              mcz * 16 + clz)) != 'rail':
+                            okm = False
+                    for a in (4, 10):
+                        for s in (0, 2):
+                            lx = a if along_x else off + s
+                            lz = off + s if along_x else a
+                            for dy in (1, 2):
+                                if b.block_name(b.get(store, mcx * 16 + lx, y0 + dy,
+                                                      mcz * 16 + lz)) != 'oak_fence':
+                                    okm = False
+                    for a in (2, 8, 14):
+                        lx = a if along_x else off
+                        lz = off if along_x else a
+                        if b.block_name(b.get(store, mcx * 16 + lx, y0 + 1,
+                                              mcz * 16 + lz)) != 'torch':
+                            okm = False
+                    if okm:
+                        ms_sites.append((mcx, mcz, y0, 'x' if along_x else 'z', off))
+            checks.check('features.mineshafts', len(ms_sites) >= 1,
+                         {'mineshafts': ms_sites[:4], 'count': len(ms_sites)})
             # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
             # ---- 第 123 轮：河流（陆地 63..80 高度带沿噪声零带下切至 h=61；水 62..63） ----
             river_cols = 0
