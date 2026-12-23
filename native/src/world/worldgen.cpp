@@ -147,7 +147,7 @@ double value_noise3(std::uint64_t seed, double x, double y, double z,
 // ---------------------------------------------------------------- 地形/群系
 inline double as_double(int v) noexcept { return static_cast<double>(v); }
 
-int height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
+int base_height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
     const double x = as_double(wx);
     const double z = as_double(wz);
     const double cont = fbm2(seed, x / 280.0, z / 280.0, 3, 1);
@@ -159,6 +159,23 @@ int height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
     if (h < -60) h = -60;
     if (h > 150) h = 150;
     return static_cast<int>(h);
+}
+
+// 第 123 轮：河流带（陆地 63..80 高度带内，沿 2D 噪声零带下切至 61 → 水面 y=62..63）。
+bool river_band(std::uint64_t seed, int wx, int wz, int base_h) noexcept {
+    if (base_h < kSeaLevel || base_h > 80) return false;
+    const double rv = fbm2(seed, as_double(wx) / 200.0, as_double(wz) / 170.0, 2, 8);
+    return std::abs(rv) < 0.030;
+}
+
+int height_from_seed(std::uint64_t seed, int wx, int wz) noexcept {
+    const int h = base_height_from_seed(seed, wx, wz);
+    if (river_band(seed, wx, wz, h)) return 61; // 河床 y=61；水 y=62..63
+    return h;
+}
+
+bool river_at(std::uint64_t seed, int wx, int wz) noexcept {
+    return river_band(seed, wx, wz, base_height_from_seed(seed, wx, wz));
 }
 
 Biome biome_from_height(std::uint64_t seed, int wx, int wz, int h) noexcept {
@@ -1703,6 +1720,10 @@ std::int64_t mc_worldgen_default_seed(void) {
 
 int mc_worldgen_height(std::int64_t seed, int x, int z) {
     return mc::worldgen::height_at(seed, x, z);
+}
+
+int mc_worldgen_river_at(std::int64_t seed, int x, int z) {
+    return mc::worldgen::river_at(static_cast<std::uint64_t>(seed), x, z) ? 1 : 0;
 }
 
 int mc_worldgen_biome(std::int64_t seed, int x, int z) {

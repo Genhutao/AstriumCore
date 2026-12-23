@@ -240,6 +240,7 @@ class Bridge:
             'mc_worldgen_env_enabled': (I, []),
             'mc_worldgen_default_seed': (I64, []),
             'mc_worldgen_height': (I, [I64, I, I]),
+            'mc_worldgen_river_at': (I, [I64, I, I]),
             'mc_worldgen_biome': (I, [I64, I, I]),
             'mc_worldgen_biome_by_key': (I, [S]),
             'mc_worldgen_chunk_biomes': (I, [I64, I, I, P]),
@@ -910,8 +911,10 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
                     v = hm_value(hm, lz * 16 + lx)
                     h = bridge.lib.mc_worldgen_height(seed, wx, wz)
                     biome = bridge.lib.mc_worldgen_biome(seed, wx, wz)
-                    want = 128 if biome in WATER_BIOMES else (h + 65)
-                    if biome in WATER_BIOMES:
+                    river = bridge.lib.mc_worldgen_river_at(seed, wx, wz) == 1
+                    # 第 123 轮：河流列河床 h=61、水 62..63 → 最高非空气 y=63 → 128。
+                    want = 128 if (biome in WATER_BIOMES or river) else (h + 65)
+                    if biome in WATER_BIOMES or river:
                         if v != want:
                             height_ok = False
                     elif v < want or v > want + 12:
@@ -1700,6 +1703,29 @@ def main():
             checks.check('features.ruined_portals', len(portal_chunks) >= 1,
                          {'portals': portal_chunks[:4], 'count': len(portal_chunks)})
             # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
+            # ---- 第 123 轮：河流（陆地 63..80 高度带沿噪声零带下切至 h=61；水 62..63） ----
+            river_cols = 0
+            river_bad = 0
+            river_examples = []
+            for (rcx, rcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, rcx, rcz) != 1:
+                    continue
+                for rlz in range(16):
+                    for rlx in range(16):
+                        rwx, rwz = rcx * 16 + rlx, rcz * 16 + rlz
+                        if b.lib.mc_worldgen_river_at(noise_seed, rwx, rwz) != 1:
+                            continue
+                        river_cols += 1
+                        rh = b.lib.mc_worldgen_height(noise_seed, rwx, rwz)
+                        w62 = b.block_name(b.get(store, rwx, 62, rwz))
+                        w63 = b.block_name(b.get(store, rwx, 63, rwz))
+                        if not (rh == 61 and w62 == 'water' and w63 == 'water'):
+                            river_bad += 1
+                        if len(river_examples) < 4:
+                            river_examples.append((rwx, rwz, rh, w62, w63))
+            checks.check('features.rivers', river_cols > 0 and river_bad == 0,
+                         {'river_cols': river_cols, 'bad': river_bad,
+                          'examples': river_examples})
             checks.check('features.new_biome_features',
                          counts['cactus'] + counts['dead_bush'] > 0
                          and counts['snow'] > 0 and counts['blue_orchid'] > 0,
