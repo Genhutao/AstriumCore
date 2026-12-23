@@ -89,6 +89,8 @@ NEW_BIOME_KEYS = {
 NEW_BIOMES = set()
 SAND_SUBSURFACE = {3}
 RED_SAND_SUBSURFACE = set()
+# 第 116 轮：可含水塘的陆生群系（plains/forest + swamp/savanna/jungle，后三者 bridge 后回填）。
+POND_BIOMES = {40, 21}
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +533,7 @@ def packet_light_at(arrays, data_mask, empty_mask, x, y, z):
 #  Worldgen section checks
 # ---------------------------------------------------------------------------
 SURFACE_FOR_BIOME = {
-    35: ('sand', 'gravel'), 13: ('sand', 'gravel'), 3: ('sand',),
+    35: ('sand', 'gravel', 'clay'), 13: ('sand', 'gravel', 'clay'), 3: ('sand',),
     40: ('grass_block',), 21: ('grass_block',), 62: ('grass_block',),
 }
 # 第 114 轮：新群系在 main 中完成 bridge 初始化后追加到 SURFACE_FOR_BIOME/BIOME_NAMES。
@@ -563,7 +565,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                     bad.append(f'bedrock({wx},{wz})')
                 top = b.get(store, wx, h, wz)
                 top_name = b.block_name(top)
-                if top_name not in SURFACE_FOR_BIOME.get(biome, ()):
+                if (top_name not in SURFACE_FOR_BIOME.get(biome, ())
+                        and not (top_name == 'water' and biome in POND_BIOMES)):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -576,7 +579,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                             break
                     if b.block_name(b.get(store, wx, 64, wz)) != 'air':
                         bad.append(f'above-water({wx},64,{wz})')
-                    if top_name not in ('sand', 'gravel'):
+                    if top_name not in ('sand', 'gravel', 'clay'):
                         bad.append(f'ocean-floor({wx},{h},{wz})={top_name}')
                 else:
                     land_cols += 1
@@ -591,7 +594,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                     above_ok = ('air', 'oak_log', 'oak_leaves', 'birch_log', 'birch_leaves',
                                 'spruce_log', 'spruce_leaves', 'short_grass',
                                 'dandelion', 'poppy', 'cornflower',
-                                'cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon')
+                                'cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon',
+                                'pumpkin')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -624,7 +628,7 @@ DEEPSLATE_ORE_NAMES = tuple(n for n in ORE_NAMES if n.startswith('deepslate_'))
 LOG_NAMES = ('oak_log', 'birch_log', 'spruce_log')
 LEAF_NAMES = ('oak_leaves', 'birch_leaves', 'spruce_leaves')
 VEG_NAMES = ('short_grass', 'dandelion', 'poppy', 'cornflower')
-NEW_BIOME_FEATURES = ('cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon')
+NEW_BIOME_FEATURES = ('cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon', 'pumpkin')
 TERRACOTTA_NAMES = ('terracotta', 'orange_terracotta', 'yellow_terracotta',
                     'white_terracotta', 'brown_terracotta', 'light_gray_terracotta',
                     'red_terracotta')
@@ -644,6 +648,11 @@ def scan_features(b, store, seed, chunks):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
                 h = b.lib.mc_worldgen_height(seed, wx, wz)
+                top_name = b.block_name(b.get(store, wx, h, wz))
+                if top_name == 'water' and b.lib.mc_worldgen_biome(seed, wx, wz) not in WATER_BIOMES:
+                    counts['ponds'] += 1
+                elif top_name == 'clay':
+                    counts['clay'] += 1
                 # Caves: air strictly below the protected top 8 layers, y>=-56.
                 if h - 8 >= -56:
                     for y in range(-56, h - 7):
@@ -989,6 +998,8 @@ def main():
                 if _name == 'badlands':
                     SURFACE_FOR_BIOME[_id] = ('red_sand',)
                     RED_SAND_SUBSURFACE.add(_id)
+                if _name in ('swamp', 'savanna', 'jungle'):
+                    POND_BIOMES.add(_id)
         expected_keys = {
             'minecraft:ocean': 35, 'minecraft:deep_ocean': 13, 'minecraft:beach': 3,
             'minecraft:plains': 40, 'minecraft:forest': 21,
@@ -1283,6 +1294,11 @@ def main():
                          counts['terracotta'] > 100 and counts['melon'] > 0,
                          {'terracotta': counts['terracotta'], 'melon': counts['melon'],
                           'red_sand': counts.get('red_sand', 0)})
+            # ---- 第 116 轮：地表水塘 / 海洋黏土 / 南瓜 ----
+            checks.check('features.ponds_clay_pumpkins',
+                         counts['ponds'] > 0 and counts['clay'] > 0 and counts['pumpkin'] > 0,
+                         {'ponds': counts['ponds'], 'clay': counts['clay'],
+                          'pumpkin': counts['pumpkin']})
 
             # ---- B9: chunk encode / biome hook / heightmaps / light ----
             cells = b.store_biome_cells(store, 16, 0)

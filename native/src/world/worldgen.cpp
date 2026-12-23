@@ -262,6 +262,9 @@ struct BlockPalette {
     std::uint16_t light_gray_terracotta = 0;
     std::uint16_t red_terracotta = 0;
     std::uint16_t melon = 0;
+    // 第 116 轮：地表水塘（沼泽/平原/森林/热带草原/丛林）、海洋黏土、南瓜。
+    std::uint16_t clay = 0;
+    std::uint16_t pumpkin = 0;
     std::uint16_t short_grass = 0;
     std::uint16_t short_upper = 0;
     std::uint16_t dandelion = 0;
@@ -347,6 +350,8 @@ const BlockPalette& palette() {
         out.light_gray_terracotta = default_state_of("light_gray_terracotta");
         out.red_terracotta = default_state_of("red_terracotta");
         out.melon = default_state_of("melon");
+        out.clay = default_state_of("clay");
+        out.pumpkin = default_state_of("pumpkin");
         {
             const char* keys[] = {"axis"};
             const char* vals[] = {"y"};
@@ -724,6 +729,25 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             biomes[lz][lx] = biome_from_height(s, wx, wz, h);
         }
     }
+    // 第 116 轮：地表水塘（浅水 1 格，仅特定陆生群系；池底仍为泥土/沙）。
+    bool ponds[16][16];
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            const int wx = base_x + lx;
+            const int wz = base_z + lz;
+            const int h = heights[lz][lx];
+            const Biome b = biomes[lz][lx];
+            const bool ok = h >= 66 && h < 88
+                    && (b == Biome::Plains || b == Biome::Forest || b == Biome::Swamp
+                        || b == Biome::Savanna || b == Biome::Jungle);
+            double chance = 0.0;
+            if (b == Biome::Swamp) chance = 0.10;
+            else if (b == Biome::Jungle) chance = 0.05;
+            else if (b == Biome::Plains || b == Biome::Forest || b == Biome::Savanna) chance = 0.04;
+            ponds[lz][lx] = ok && chance > 0.0
+                    && unit01(hash3(s, wx, 8, wz, 61)) < chance;
+        }
+    }
 
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
@@ -737,7 +761,10 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             const bool beach = b == Biome::Beach;
             const bool desert = b == Biome::Desert;
             const bool badlands = b == Biome::Badlands;
+            const bool pond = ponds[lz][lx];
             const bool gravel_top = ocean && ocean_gravel(s, wx, wz);
+            const bool clay_top = ocean && !gravel_top
+                    && unit01(hash3(s, wx, 9, wz, 62)) < 0.10;
             for (int y = kMinY; y <= top_y; ++y) {
                 std::uint16_t state = 0;
                 if (y > h) {
@@ -749,12 +776,15 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 } else if (y >= h - 3) {
                     // 表层：h 以及其下 3 层（h-3..h）。
                     if (y == h) {
-                        if (ocean) state = gravel_top ? p.gravel : p.sand;
+                        if (pond && p.water != 0) state = p.water;
+                        else if (ocean) state = gravel_top ? p.gravel
+                                : (clay_top && p.clay != 0 ? p.clay : p.sand);
                         else if (badlands && p.red_sand != 0) state = p.red_sand;
                         else if (beach || desert) state = p.sand;
                         else state = p.grass;
                     } else {
-                        if (ocean) state = gravel_top ? p.gravel : p.sand;
+                        if (ocean) state = gravel_top ? p.gravel
+                                : (clay_top && p.clay != 0 ? p.clay : p.sand);
                         else if (badlands && p.red_sand != 0) state = p.red_sand;
                         else if (beach || desert) state = p.sand;
                         else state = p.dirt;
@@ -800,6 +830,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 const int h = heights[lz][lx];
                 if (b == Biome::Ocean || b == Biome::DeepOcean || b == Biome::Beach) continue;
                 if (h < kSeaLevel + 3) continue;
+                if (ponds[lz][lx]) continue;
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -826,6 +857,12 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (b == Biome::Jungle && p.melon != 0
                         && unit01(hash3(s, wx, 7, wz, 59)) < 0.012) {
                     sink.emit(sink.ctx, lx, y, lz, p.melon);
+                    continue;
+                }
+                if ((b == Biome::Plains || b == Biome::Forest || b == Biome::Savanna
+                     || b == Biome::Jungle) && p.pumpkin != 0
+                        && unit01(hash3(s, wx, 10, wz, 63)) < 0.003) {
+                    sink.emit(sink.ctx, lx, y, lz, p.pumpkin);
                     continue;
                 }
                 const double grass_p = (b == Biome::Plains) ? 0.14
@@ -893,6 +930,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (chance <= 0.0) continue;
                 const int h = heights[lz][lx];
                 if (h < kSeaLevel + 3) continue; // 不在水/滩上长树
+                if (ponds[lz][lx]) continue;     // 水塘不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
