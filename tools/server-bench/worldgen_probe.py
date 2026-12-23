@@ -542,6 +542,8 @@ SURFACE_FOR_BIOME = {
 }
 # 第 114 轮：新群系在 main 中完成 bridge 初始化后追加到 SURFACE_FOR_BIOME/BIOME_NAMES。
 WATER_BIOMES = {35, 13}
+# 第 122 轮：废弃传送门方块（overworld 自然群系不会出现；用于地形/特征识别）。
+PORTAL_BLOCKS = ('netherrack', 'obsidian', 'crying_obsidian', 'gold_block')
 
 
 def generated_chunk_list():
@@ -564,6 +566,21 @@ def check_generated_terrain(b, store, seed, chunks, checks):
         w_h = b.lib.mc_worldgen_height(seed, wcx0, wcz0)
         well_here = (b.block_name(b.get(store, wcx0, w_h + 5, wcz0)) == 'sandstone'
                      and b.block_name(b.get(store, wcx0, w_h + 1, wcz0)) == 'water')
+        # 第 122 轮：本区块是否含废弃传送门（任一下界岩/黑曜石/哭黑曜石/金块）。
+        portal_here = False
+        for plz in range(16):
+            if portal_here:
+                break
+            for plx in range(16):
+                pw = cx * 16 + plx
+                pz = cz * 16 + plz
+                phh = b.lib.mc_worldgen_height(seed, pw, pz)
+                for py in range(max(phh, 60), min(phh + 6, 100) + 1):
+                    if b.block_name(b.get(store, pw, py, pz)) in PORTAL_BLOCKS:
+                        portal_here = True
+                        break
+                if portal_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -578,7 +595,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                 in_well = well_here and abs(lx - 8) <= 2 and abs(lz - 8) <= 2
                 if (top_name not in SURFACE_FOR_BIOME.get(biome, ())
                         and not (top_name == 'water' and biome in POND_BIOMES)
-                        and not (in_well and top_name in ('water', 'sandstone', 'sand'))):
+                        and not (in_well and top_name in ('water', 'sandstone', 'sand'))
+                        and not (portal_here and top_name in PORTAL_BLOCKS)):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -607,7 +625,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'spruce_log', 'spruce_leaves', 'short_grass',
                                 'dandelion', 'poppy', 'cornflower',
                                 'cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon',
-                                'pumpkin', 'water', 'sandstone')
+                                'pumpkin', 'water', 'sandstone',
+                                'netherrack', 'obsidian', 'crying_obsidian', 'gold_block')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -1621,6 +1640,65 @@ def main():
                     well_sites.append((wcx, wcz, ch))
             checks.check('features.desert_wells', len(well_sites) >= 1,
                          {'wells': well_sites[:4], 'count': len(well_sites)})
+            # ---- 第 122 轮：废弃传送门（黑曜石框/中空/基座/金块/哭黑曜石/破败下界岩） ----
+            portal_chunks = []
+            for (pcx, pcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, pcx, pcz) != 1:
+                    continue
+                obs = []
+                for plz in range(16):
+                    for plx in range(16):
+                        pw, pz = pcx * 16 + plx, pcz * 16 + plz
+                        phh = b.lib.mc_worldgen_height(noise_seed, pw, pz)
+                        for py in range(max(phh, 60), min(phh + 6, 100) + 1):
+                            nm = b.block_name(b.get(store, pw, py, pz))
+                            if nm in PORTAL_BLOCKS:
+                                if nm == 'obsidian':
+                                    obs.append((plx, py, plz))
+                if len(obs) < 12:
+                    continue
+                ymin = min(o[1] for o in obs)
+                bottom = [o for o in obs if o[1] == ymin]
+                zs = sorted(set(o[2] for o in bottom))
+                xs = sorted(set(o[0] for o in bottom))
+                if len(zs) != 1 or len(xs) != 5 or xs[-1] - xs[0] != 4:
+                    continue
+                clx = xs[0] + 2
+                clz = zs[0]
+                by = ymin - 1
+                ok = True
+                # 中空 3x3 内部必须空气；框完整；基座与装饰正确。
+                for yy in range(by + 2, by + 5):
+                    for dx in (-1, 0, 1):
+                        if b.block_name(b.get(store, pcx * 16 + clx + dx, yy,
+                                             pcz * 16 + clz)) != 'air':
+                            ok = False
+                    for ex in (-2, 2):
+                        if b.block_name(b.get(store, pcx * 16 + clx + ex, yy,
+                                             pcz * 16 + clz)) != 'obsidian':
+                            ok = False
+                for dx in range(-2, 3):
+                    if b.block_name(b.get(store, pcx * 16 + clx + dx, by + 5,
+                                         pcz * 16 + clz)) != 'obsidian':
+                        ok = False
+                base = {}
+                for dz in range(-2, 3):
+                    for dx in range(-2, 3):
+                        nm = b.block_name(b.get(store, pcx * 16 + clx + dx, by,
+                                                pcz * 16 + clz + dz))
+                        base[(dx, dz)] = nm
+                corners = all(base[(dx, dz)] == 'crying_obsidian'
+                              for dx in (-2, 2) for dz in (-2, 2))
+                golds = all(base[(dx, 0)] == 'gold_block' for dx in (-2, 2))
+                deck = sum(1 for v in base.values() if v == 'netherrack')
+                extra = (b.block_name(b.get(store, pcx * 16 + clx - 2, by + 1,
+                                            pcz * 16 + clz - 2)) == 'netherrack'
+                         and b.block_name(b.get(store, pcx * 16 + clx + 2, by + 1,
+                                                pcz * 16 + clz + 2)) == 'netherrack')
+                if ok and corners and golds and deck == 19 and extra:
+                    portal_chunks.append((pcx, pcz, clx, clz, by))
+            checks.check('features.ruined_portals', len(portal_chunks) >= 1,
+                         {'portals': portal_chunks[:4], 'count': len(portal_chunks)})
             # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
             checks.check('features.new_biome_features',
                          counts['cactus'] + counts['dead_bush'] > 0

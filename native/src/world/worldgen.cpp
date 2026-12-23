@@ -301,6 +301,9 @@ struct BlockPalette {
     // 第 120 轮：下界要塞桥（下界砖 + 下界砖栅栏）。
     std::uint16_t nether_bricks = 0;
     std::uint16_t nether_brick_fence = 0;
+    // 第 122 轮：废弃传送门（黑曜石框/哭黑曜石/金块）。
+    std::uint16_t crying_obsidian = 0;
+    std::uint16_t gold_block = 0;
     bool ok = false;
 };
 
@@ -431,6 +434,8 @@ const BlockPalette& palette() {
         out.warped_roots = default_state_of("warped_roots");
         out.nether_bricks = default_state_of("nether_bricks");
         out.nether_brick_fence = default_state_of("nether_brick_fence");
+        out.crying_obsidian = default_state_of("crying_obsidian");
+        out.gold_block = default_state_of("gold_block");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -784,6 +789,42 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     && unit01(hash3(s, wx, 8, wz, 61)) < chance;
         }
     }
+    // ---- 第 122 轮：废弃传送门选址（确定性；区块哈希 1/24；避开同区块水井/水塘/海） ----
+    //   5x5 基座取足迹内最高地表 base_y（台地/浮空兼容）；portal 仅本区块（本地 2..12）。
+    struct RuinedPortal {
+        bool exists = false;
+        int clx = 0, clz = 0, base_y = 0;
+    };
+    RuinedPortal portal{};
+    if (p.netherrack != 0 && p.obsidian != 0 && p.gold_block != 0) {
+        const std::uint64_t ph = hash3(s, cx, 910, cz, 431);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        if (!well_chunk && (ph % 24u) == 0) {
+            const int clx = 4 + static_cast<int>((ph >> 8) % 5u); // 4..8
+            const int clz = 4 + static_cast<int>((ph >> 12) % 5u);
+            const int cwx = base_x + clx, cwz = base_z + clz;
+            const int ch = height_from_seed(s, cwx, cwz);
+            const Biome cb = biome_from_height(s, cwx, cwz, ch);
+            bool bad_site = (cb == Biome::Ocean || cb == Biome::DeepOcean
+                             || cb == Biome::Beach);
+            int base_y = ch;
+            for (int dz = -2; dz <= 2 && !bad_site; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int px = clx + dx, pz = clz + dz;
+                    if (px < 2 || px > 12 || pz < 2 || pz > 12) { bad_site = true; break; }
+                    if (ponds[pz][px]) { bad_site = true; break; }
+                    const int hh = heights[pz][px];
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (!bad_site && base_y >= 66 && base_y <= 92) {
+                portal.exists = true;
+                portal.clx = clx;
+                portal.clz = clz;
+                portal.base_y = base_y;
+            }
+        }
+    }
 
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
@@ -871,6 +912,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (b == Biome::Ocean || b == Biome::DeepOcean || b == Biome::Beach) continue;
                 if (h < kSeaLevel + 3) continue;
                 if (ponds[lz][lx]) continue;
+                if (portal.exists
+                        && std::abs(lx - portal.clx) <= 2
+                        && std::abs(lz - portal.clz) <= 2) continue; // 传送门足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -971,6 +1015,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 const int h = heights[lz][lx];
                 if (h < kSeaLevel + 3) continue; // 不在水/滩上长树
                 if (ponds[lz][lx]) continue;     // 水塘不长树
+                if (portal.exists
+                        && std::abs(lx - portal.clx) <= 2
+                        && std::abs(lz - portal.clz) <= 2) continue; // 传送门足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -1104,6 +1151,42 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 }
             }
         }
+    }
+    // ---- 第 122 轮：废弃传送门（5x5 下界岩基座 + 黑曜石 5x5 中空框 + 哭黑曜石角 + 金块） ----
+    if (portal.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int clx = portal.clx;
+        const int clz = portal.clz;
+        const int by = portal.base_y;
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                std::uint16_t st = p.netherrack;
+                if (std::abs(dx) == 2 && std::abs(dz) == 2) {
+                    st = p.crying_obsidian != 0 ? p.crying_obsidian : p.obsidian;
+                } else if (std::abs(dx) == 2 && dz == 0) {
+                    st = p.gold_block;
+                }
+                emit_at(clx + dx, by, clz + dz, st); // 基座 y=by
+            }
+        }
+        // 黑曜石框：z=clz 平面，y=by+1..by+5，宽 5、中空 3x3（内部不 emit）。
+        for (int dx = -2; dx <= 2; ++dx) {
+            emit_at(clx + dx, by + 1, clz, p.obsidian); // 底边
+            emit_at(clx + dx, by + 5, clz, p.obsidian); // 顶边
+        }
+        for (int y = by + 2; y <= by + 4; ++y) {
+            emit_at(clx - 2, y, clz, p.obsidian);
+            emit_at(clx + 2, y, clz, p.obsidian);
+        }
+        // 基座四角外侧再散 2 块下界岩（视觉破败感；均在 5x5 内）。
+        emit_at(clx - 2, by + 1, clz - 2, p.netherrack);
+        emit_at(clx + 2, by + 1, clz + 2, p.netherrack);
     }
     return 0;
 }
