@@ -338,6 +338,11 @@ struct BlockPalette {
     // 第 127 轮：地下废弃矿井（铁轨/橡木栅栏）。
     std::uint16_t rail = 0;
     std::uint16_t oak_fence = 0;
+    // 第 128 轮：紫水晶洞（平滑玄武岩/方解石/紫水晶块/紫水晶母岩）。
+    std::uint16_t budding_amethyst = 0;
+    std::uint16_t amethyst_block = 0;
+    std::uint16_t calcite = 0;
+    std::uint16_t smooth_basalt = 0;
     bool ok = false;
 };
 
@@ -485,6 +490,10 @@ const BlockPalette& palette() {
         out.torch = default_state_of("torch");
         out.rail = default_state_of("rail");
         out.oak_fence = default_state_of("oak_fence");
+        out.budding_amethyst = default_state_of("budding_amethyst");
+        out.amethyst_block = default_state_of("amethyst_block");
+        out.calcite = default_state_of("calcite");
+        out.smooth_basalt = default_state_of("smooth_basalt");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -984,6 +993,40 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     state = stone_or_ore(s, wx, y, wz, p, b);
                 }
                 if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
+            }
+        }
+    }
+
+    // ---- 第 128 轮：地下紫水晶洞（球壳，中心本地 5..10、y 2..18；区块哈希 1/16） ----
+    //   半径 5 球（d2<=25）：d2>16 smooth_basalt；>12 calcite；>8 amethyst_block；
+    //   >5 budding_amethyst；d2<=5 carve 空气。球体完整落在本区块内（中心 5..10）。
+    if (p.budding_amethyst != 0 && p.amethyst_block != 0 && p.calcite != 0
+            && p.smooth_basalt != 0) {
+        const std::uint64_t gh = hash3(s, cx, 940, cz, 436);
+        if ((gh % 16u) == 0) {
+            const int glx = 5 + static_cast<int>((gh >> 8) % 6u);   // 5..10
+            const int glz = 5 + static_cast<int>((gh >> 12) % 6u);  // 5..10
+            const int gy0 = 2 + static_cast<int>((gh >> 16) % 17u); // 2..18
+            for (int dy = -5; dy <= 5; ++dy) {
+                for (int dz = -5; dz <= 5; ++dz) {
+                    for (int dx = -5; dx <= 5; ++dx) {
+                        const int d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 > 25) continue;
+                        const int lx = glx + dx;
+                        const int lz = glz + dz;
+                        const int y = gy0 + dy;
+                        if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 319) {
+                            continue;
+                        }
+                        std::uint16_t st;
+                        if (d2 > 16) st = p.smooth_basalt;
+                        else if (d2 > 12) st = p.calcite;
+                        else if (d2 > 8) st = p.amethyst_block;
+                        else if (d2 > 5) st = p.budding_amethyst;
+                        else st = 0xFFFFu; // carve 空气
+                        sink.emit(sink.ctx, lx, y, lz, st);
+                    }
+                }
             }
         }
     }

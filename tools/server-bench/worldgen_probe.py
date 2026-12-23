@@ -1890,6 +1890,50 @@ def main():
                         ms_sites.append((mcx, mcz, y0, 'x' if along_x else 'z', off))
             checks.check('features.mineshafts', len(ms_sites) >= 1,
                          {'mineshafts': ms_sites[:4], 'count': len(ms_sites)})
+            # ---- 第 128 轮：地下紫水晶洞（r=5 球壳：平滑玄武岩/方解石/紫水晶块/母岩 + 空腔） ----
+            geode_sites = []
+            for (gcx, gcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, gcx, gcz) != 1:
+                    continue
+                buds = []
+                for glz in range(16):
+                    for glx in range(16):
+                        gwx, gwz = gcx * 16 + glx, gcz * 16 + glz
+                        for gy in range(-5, 26):
+                            if b.block_name(b.get(store, gwx, gy, gwz)) == 'budding_amethyst':
+                                buds.append((glx, gy, glz))
+                if not buds:
+                    continue
+                # 母岩壳层关于球心对称；均值即球心。
+                mx = sum(x for x, y, z in buds) / len(buds)
+                my = sum(y for x, y, z in buds) / len(buds)
+                mz = sum(z for x, y, z in buds) / len(buds)
+                clx, cy, clz = round(mx), round(my), round(mz)
+                if abs(mx - clx) > 1e-6 or abs(my - cy) > 1e-6 or abs(mz - clz) > 1e-6:
+                    continue
+                okg = True
+                for ddy in range(-5, 6):
+                    for ddz in range(-5, 6):
+                        for ddx in range(-5, 6):
+                            d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                            if d2 > 25:
+                                continue
+                            lx, lz = clx + ddx, clz + ddz
+                            if lx < 0 or lx > 15 or lz < 0 or lz > 15:
+                                okg = False
+                                continue
+                            want = ('smooth_basalt' if d2 > 16
+                                    else 'calcite' if d2 > 12
+                                    else 'amethyst_block' if d2 > 8
+                                    else 'budding_amethyst' if d2 > 5 else 'air')
+                            nm = b.block_name(b.get(store, gcx * 16 + lx, cy + ddy,
+                                                    gcz * 16 + lz))
+                            if nm != want:
+                                okg = False
+                if okg:
+                    geode_sites.append((gcx, gcz, clx, clz, cy))
+            checks.check('features.amethyst_geodes', len(geode_sites) >= 1,
+                         {'geodes': geode_sites[:4], 'count': len(geode_sites)})
             # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
             # ---- 第 123 轮：河流（陆地 63..80 高度带沿噪声零带下切至 h=61；水 62..63） ----
             river_cols = 0
