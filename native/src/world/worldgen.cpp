@@ -298,6 +298,9 @@ struct BlockPalette {
     std::uint16_t warped_fungus = 0;
     std::uint16_t crimson_roots = 0;
     std::uint16_t warped_roots = 0;
+    // 第 120 轮：下界要塞桥（下界砖 + 下界砖栅栏）。
+    std::uint16_t nether_bricks = 0;
+    std::uint16_t nether_brick_fence = 0;
     bool ok = false;
 };
 
@@ -426,6 +429,8 @@ const BlockPalette& palette() {
         out.warped_fungus = default_state_of("warped_fungus");
         out.crimson_roots = default_state_of("crimson_roots");
         out.warped_roots = default_state_of("warped_roots");
+        out.nether_bricks = default_state_of("nether_bricks");
+        out.nether_brick_fence = default_state_of("nether_brick_fence");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1254,6 +1259,37 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                     sink.emit(sink.ctx, lx, gy, lz, p.glowstone);
                     if (r < 0.008 && gy - 1 > h + 2) {
                         sink.emit(sink.ctx, lx, gy - 1, lz, p.glowstone);
+                    }
+                }
+            }
+        }
+    }
+    // ---- 第 120 轮：下界要塞桥（沿 x 轴，z=6..10，x∈[-96,96]） ----
+    //   y=64 桥面（5 宽下界砖）；y=65 两侧下界砖栅栏；每 24 格桥墩（x=-96..96，
+    //   3x5 下界砖柱下探 y=40）。跨区块按世界坐标确定性拼接（每区块只发本块内部分），
+    //   任意加载顺序/邻区都连续；与地形重叠处后发覆盖（桥下地形保留）。
+    if (p.nether_bricks != 0) {
+        auto emit_w = [&](int wx, int y, int wz, std::uint16_t st) {
+            if (st == 0) return;
+            const int lx = wx - base_x;
+            const int lz = wz - base_z;
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 127) return;
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        for (int wx = -96; wx <= 96; ++wx) {
+            for (int wz = 6; wz <= 10; ++wz) emit_w(wx, 64, wz, p.nether_bricks);
+            if (p.nether_brick_fence != 0) {
+                emit_w(wx, 65, 6, p.nether_brick_fence);
+                emit_w(wx, 65, 10, p.nether_brick_fence);
+            }
+        }
+        for (int wx = -96; wx <= 96; wx += 24) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int px = wx + dx;
+                if (px < -96 || px > 96) continue; // 桥体严格限定 x∈[-96,96]
+                for (int wz = 6; wz <= 10; ++wz) {
+                    for (int y = 40; y <= 63; ++y) {
+                        emit_w(px, y, wz, p.nether_bricks);
                     }
                 }
             }

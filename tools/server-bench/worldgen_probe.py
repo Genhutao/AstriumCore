@@ -996,6 +996,9 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 n_chunks.append(c)
     # 每个群系至少保留 2 个候选区块（提高非熔岩表面采样概率），总量控制 <= 14。
     n_chunks = n_chunks[:14]
+    # 第 120 轮：下界要塞桥沿 x 轴 z=6..10、x∈[-96,96] → 区块 cx -6..6, cz 0。
+    bridge_chunks = [(bx, 0) for bx in range(-6, 7)]
+    n_chunks = bridge_chunks + [c for c in n_chunks if c not in bridge_chunks]
     n_loads = {c: b.load_chunk(ns, *c)[0] for c in n_chunks}
     ncnt = collections.Counter()
     n_bed_ok = True
@@ -1003,12 +1006,14 @@ def run_dimension_checks(b, fixture, tmp, checks):
     n_biome_cols = collections.Counter()
     n_biome_top = collections.defaultdict(collections.Counter)
     # 熔岩海（y<=31）覆盖的列顶层为 lava，对所有群系合法；其余列必须与该群系表面规则一致。
+    # 下界要塞桥（nether_bricks/fence）覆盖在任意群系地表之上，顶层允许。
+    bridge_top = {'nether_bricks', 'nether_brick_fence'}
     allowed_top = {
-        n_ids['wastes']: {'netherrack', 'soul_sand', 'gravel', 'blackstone', 'lava'},
-        n_ids['soul_sand_valley']: {'soul_sand', 'soul_soil', 'lava'},
-        n_ids['crimson_forest']: {'crimson_nylium', 'lava'},
-        n_ids['warped_forest']: {'warped_nylium', 'lava'},
-        n_ids['basalt_deltas']: {'basalt', 'blackstone', 'lava'},
+        n_ids['wastes']: {'netherrack', 'soul_sand', 'gravel', 'blackstone', 'lava'} | bridge_top,
+        n_ids['soul_sand_valley']: {'soul_sand', 'soul_soil', 'lava'} | bridge_top,
+        n_ids['crimson_forest']: {'crimson_nylium', 'lava'} | bridge_top,
+        n_ids['warped_forest']: {'warped_nylium', 'lava'} | bridge_top,
+        n_ids['basalt_deltas']: {'basalt', 'blackstone', 'lava'} | bridge_top,
     }
     n_bad_top = collections.Counter()
     for (cx, cz) in n_chunks:
@@ -1045,7 +1050,8 @@ def run_dimension_checks(b, fixture, tmp, checks):
                               'lava', 'glowstone', 'soul_sand', 'soul_soil',
                               'blackstone', 'gravel', 'bedrock', 'crimson_nylium',
                               'warped_nylium', 'basalt', 'crimson_fungus',
-                              'warped_fungus', 'crimson_roots', 'warped_roots'):
+                              'warped_fungus', 'crimson_roots', 'warped_roots',
+                              'nether_bricks', 'nether_brick_fence'):
                         ncnt['quartz_ore' if nm == 'nether_quartz_ore' else nm] += 1
                     elif nm != 'air':
                         ncnt['other:' + nm] += 1
@@ -1094,6 +1100,45 @@ def run_dimension_checks(b, fixture, tmp, checks):
                   'top_by_biome': {id_to_name.get(k, k): dict(v) for k, v in n_biome_top.items()},
                   'bad_top': {f'{id_to_name.get(k[0], k[0])}:{k[1]}': v
                               for k, v in n_bad_top.items()}})
+    # ---- 第 120 轮：下界要塞桥（跨区块确定性拼接） ----
+    b_deck = 0
+    b_fence = 0
+    b_pier = 0
+    b_bad = 0
+    for (bcx, bcz) in bridge_chunks:
+        for lx in range(16):
+            wx = bcx * 16 + lx
+            if wx < -96 or wx > 96:
+                continue
+            for wz in range(6, 11):
+                if b.block_name(b.get(ns, wx, 64, wz)) == 'nether_bricks':
+                    b_deck += 1
+                else:
+                    b_bad += 1
+                for y in range(40, 64):
+                    if b.block_name(b.get(ns, wx, y, wz)) == 'nether_bricks':
+                        b_pier += 1
+            for wz in (6, 10):
+                if b.block_name(b.get(ns, wx, 65, wz)) == 'nether_brick_fence':
+                    b_fence += 1
+                else:
+                    b_bad += 1
+    # 范围外区块（(7,0)、(0,7)、(-7,0)）不应出现桥方块。
+    b_outside = 0
+    for (bcx, bcz) in [(7, 0), (-7, 0), (0, 7), (0, -7), (7, 7)]:
+        b.load_chunk(ns, bcx, bcz)
+        for lx in range(16):
+            for lz in range(16):
+                for y in range(40, 67):
+                    nm = b.block_name(b.get(ns, bcx * 16 + lx, y, bcz * 16 + lz))
+                    if nm in ('nether_bricks', 'nether_brick_fence'):
+                        b_outside += 1
+    # 桥墩：9 根（x=-96..96 步 24），两端柱因桥体限制各收 2 列 → 25 列 × 5 × 24。
+    checks.check('dimensions.nether_fortress_bridge',
+                 b_deck == 193 * 5 and b_fence == 193 * 2
+                 and b_pier == 25 * 5 * 24 and b_bad == 0 and b_outside == 0,
+                 {'deck': b_deck, 'fence': b_fence, 'pier': b_pier, 'bad': b_bad,
+                  'outside_range': b_outside, 'span_x': [-96, 96], 'z': [6, 10]})
     ns2 = b.lib.mc_store_create()
     b.lib.mc_store_set_dimension(ns2, 1)
     b._regions.append(ns2)
