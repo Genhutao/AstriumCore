@@ -628,7 +628,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         and not (in_well and top_name in ('water', 'sandstone', 'sand'))
                         and not (portal_here and top_name in PORTAL_BLOCKS)
                         and not (village_here and top_name in ('oak_planks', 'gravel',
-                                                               'cobblestone'))
+                                                               'cobblestone', 'wheat',
+                                                               'farmland', 'water'))
                         and not (pyramid_here and top_name in ('sandstone',
                                                                'orange_terracotta'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
@@ -663,7 +664,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'pumpkin', 'water', 'sandstone',
                                 'netherrack', 'obsidian', 'crying_obsidian', 'gold_block',
                                 'oak_planks', 'cobblestone', 'oak_log', 'glass', 'torch',
-                                'gravel', 'orange_terracotta')
+                                'gravel', 'orange_terracotta', 'wheat', 'farmland')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -1760,74 +1761,94 @@ def main():
                     portal_chunks.append((pcx, pcz, clx, clz, by))
             checks.check('features.ruined_portals', len(portal_chunks) >= 1,
                          {'portals': portal_chunks[:4], 'count': len(portal_chunks)})
-            # ---- 第 126 轮：村庄（5x5 木屋 + 圆石地基 + 屋顶 + 火把 + 门前砾石路） ----
+            # ---- 第 126/131 轮：村庄（9x9 足迹：5x5 木屋 + 圆石地基 + 屋顶 + 火把 +
+            #      门前砾石路 + 2x7 农田（水格/湿润耕地/成熟小麦）+ 路侧 2 盏灯） ----
             village_sites = []
             for (vcx, vcz) in gen_chunks:
                 if b.lib.mc_store_has_chunk(store, vcx, vcz) != 1:
                     continue
+                torches = []
                 for tlz in range(16):
                     for tlx in range(16):
-                        twx, twz = vcx * 16 + tlx, vcz * 16 + tlz
-                        th = b.lib.mc_worldgen_height(noise_seed, twx, twz)
-                        tor = None
+                        twx0, twz0 = vcx * 16 + tlx, vcz * 16 + tlz
+                        th = b.lib.mc_worldgen_height(noise_seed, twx0, twz0)
                         for ty in range(max(th, 60), 104):
-                            if b.block_name(b.get(store, twx, ty, twz)) == 'torch':
-                                tor = (tlx, ty, tlz)
-                                break
-                        if tor is None:
-                            continue
-                        clx, ty, clz = tor
-                        by = ty - 1
-                        # 前提：火把位于屋中心地板上方；地板 5x5 木板。
-                        okv = (b.block_name(b.get(store, twx, by, twz)) == 'oak_planks'
-                               and b.block_name(b.get(store, twx - 2, by, twz)) == 'oak_planks'
-                               and b.block_name(b.get(store, twx + 2, by, twz)) == 'oak_planks'
-                               and b.block_name(b.get(store, twx, by, twz - 2)) == 'oak_planks'
-                               and b.block_name(b.get(store, twx, by, twz + 2)) == 'oak_planks')
-                        # 四角原木（by+1..by+3）。
-                        for cdx in (-2, 2):
-                            for cdz in (-2, 2):
-                                for dy in (1, 2, 3):
-                                    if b.block_name(b.get(store, twx + cdx, by + dy,
-                                                         twz + cdz)) != 'oak_log':
-                                        okv = False
-                        # 三窗玻璃（北/东/西边中点 by+2）；南墙为门洞（by+1..+2 空气）。
-                        for (wdx, wdz) in ((0, 2), (-2, 0), (2, 0)):
-                            if b.block_name(b.get(store, twx + wdx, by + 2,
-                                                 twz + wdz)) != 'glass':
-                                okv = False
-                        if (b.block_name(b.get(store, twx, by + 1, twz - 2)) != 'air'
-                                or b.block_name(b.get(store, twx, by + 2, twz - 2)) != 'air'
-                                or b.block_name(b.get(store, twx, by + 3, twz - 2)) != 'oak_planks'):
+                            if b.block_name(b.get(store, twx0, ty, twz0)) == 'torch':
+                                torches.append((tlx, ty, tlz))
+                for (clx, ty, clz) in torches:
+                    twx, twz = vcx * 16 + clx, vcz * 16 + clz
+                    by = ty - 1
+                    okv = True
+                    # 前提：火把位于屋中心地板上方；地板 5x5 木板。
+                    if not (b.block_name(b.get(store, twx, by, twz)) == 'oak_planks'
+                            and b.block_name(b.get(store, twx - 2, by, twz)) == 'oak_planks'
+                            and b.block_name(b.get(store, twx + 2, by, twz)) == 'oak_planks'
+                            and b.block_name(b.get(store, twx, by, twz - 2)) == 'oak_planks'
+                            and b.block_name(b.get(store, twx, by, twz + 2)) == 'oak_planks'):
+                        okv = False
+                    # 四角原木（by+1..by+3）。
+                    for cdx in (-2, 2):
+                        for cdz in (-2, 2):
+                            for dy in (1, 2, 3):
+                                if b.block_name(b.get(store, twx + cdx, by + dy,
+                                                     twz + cdz)) != 'oak_log':
+                                    okv = False
+                    # 三窗玻璃（北/东/西边中点 by+2）；南墙为门洞（by+1..+2 空气）。
+                    for (wdx, wdz) in ((0, 2), (-2, 0), (2, 0)):
+                        if b.block_name(b.get(store, twx + wdx, by + 2,
+                                             twz + wdz)) != 'glass':
                             okv = False
-                        # 屋顶 5x5（by+4）+ 3x3（by+5）。
-                        for rdz in (-2, 0, 2):
-                            for rdx in (-2, 0, 2):
-                                if b.block_name(b.get(store, twx + rdx, by + 4,
-                                                     twz + rdz)) != 'oak_planks':
+                    if (b.block_name(b.get(store, twx, by + 1, twz - 2)) != 'air'
+                            or b.block_name(b.get(store, twx, by + 2, twz - 2)) != 'air'
+                            or b.block_name(b.get(store, twx, by + 3, twz - 2)) != 'oak_planks'):
+                        okv = False
+                    # 屋顶 5x5（by+4）+ 3x3（by+5）。
+                    for rdz in (-2, 0, 2):
+                        for rdx in (-2, 0, 2):
+                            if b.block_name(b.get(store, twx + rdx, by + 4,
+                                                 twz + rdz)) != 'oak_planks':
+                                okv = False
+                    for cdx in (-1, 0, 1):
+                        for cdz in (-1, 0, 1):
+                            if b.block_name(b.get(store, twx + cdx, by + 5,
+                                                 twz + cdz)) != 'oak_planks':
+                                okv = False
+                    # 室内空气（by+1..+3 的 3x3，除中心火把）。
+                    for idz in (-1, 0, 1):
+                        for idx in (-1, 0, 1):
+                            for dy in (1, 2, 3):
+                                if idx == 0 and idz == 0 and dy == 1:
+                                    continue
+                                if b.block_name(b.get(store, twx + idx, by + dy,
+                                                     twz + idz)) != 'air':
                                     okv = False
-                        for cdx in (-1, 0, 1):
-                            for cdz in (-1, 0, 1):
-                                if b.block_name(b.get(store, twx + cdx, by + 5,
-                                                     twz + cdz)) != 'oak_planks':
+                    # 门前砾石路 3x2（clx-1..+1, clz-3..-4, by）。
+                    for pdz in (-3, -4):
+                        for pdx in (-1, 0, 1):
+                            if b.block_name(b.get(store, twx + pdx, by,
+                                                 twz + pdz)) != 'gravel':
+                                okv = False
+                    # 农田 2x7：clx+3..+4 × clz-3..+3；水格 (clx+3, by, clz)；
+                    # 其余 by 层湿润耕地（farmland）+ by+1 成熟小麦（wheat）。
+                    for fdz in range(-3, 4):
+                        for fdx in range(0, 2):
+                            fx, fz = twx + 3 + fdx, twz + fdz
+                            if fdx == 0 and fdz == 0:
+                                if b.block_name(b.get(store, fx, by, fz)) != 'water':
                                     okv = False
-                        # 室内空气（by+1..+3 的 3x3，除中心火把）。
-                        for idz in (-1, 0, 1):
-                            for idx in (-1, 0, 1):
-                                for dy in (1, 2, 3):
-                                    if idx == 0 and idz == 0 and dy == 1:
-                                        continue
-                                    if b.block_name(b.get(store, twx + idx, by + dy,
-                                                         twz + idz)) != 'air':
-                                        okv = False
-                        # 门前砾石路 3x2（clx-1..+1, clz-3..-4, by）。
-                        for pdz in (-3, -4):
-                            for pdx in (-1, 0, 1):
-                                if b.block_name(b.get(store, twx + pdx, by,
-                                                     twz + pdz)) != 'gravel':
+                            else:
+                                if b.block_name(b.get(store, fx, by, fz)) != 'farmland':
                                     okv = False
-                        if okv:
-                            village_sites.append((vcx, vcz, clx, clz, by))
+                                if b.block_name(b.get(store, fx, by + 1, fz)) != 'wheat':
+                                    okv = False
+                    # 路侧 2 盏灯：(clx-2, by+1, clz-3) 与 (clx+2, by+1, clz-3)。
+                    for ldx in (-2, 2):
+                        if b.block_name(b.get(store, twx + ldx, by + 1,
+                                              twz - 3)) != 'torch':
+                            okv = False
+                    if okv:
+                        village_sites.append((vcx, vcz, clx, clz, by))
+                        break
             checks.check('features.villages', len(village_sites) >= 1,
                          {'villages': village_sites[:4], 'count': len(village_sites)})
             # ---- 第 127 轮：地下废弃矿井（3x3x16 走廊 + 铁轨 + 木板地面 + 栅栏支柱 + 火把） ----
