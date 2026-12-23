@@ -53,6 +53,10 @@ enum class Biome : std::uint8_t {
     Taiga,
     SnowyPlains,
     Swamp,
+    // 第 115 轮：jungle/savanna/badlands。
+    Jungle,
+    Savanna,
+    Badlands,
     Count,
 };
 inline constexpr int kBiomeCount = static_cast<int>(Biome::Count);

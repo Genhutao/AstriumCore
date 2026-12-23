@@ -176,8 +176,13 @@ Biome biome_from_height(std::uint64_t seed, int wx, int wz, int h) noexcept {
     if (temperature < -0.16) {
         return moisture > 0.0 ? Biome::Taiga : Biome::SnowyPlains;
     }
+    // 第 115 轮：badlands(极干热) / desert(干热) / jungle(暖湿) / swamp(温湿) /
+    // savanna(暖中湿) 依次判定；其余仍 forest/plains。
+    if (temperature > 0.20 && moisture < -0.26) return Biome::Badlands;
     if (temperature > 0.16 && moisture < -0.10) return Biome::Desert;
+    if (temperature > 0.20 && moisture > 0.20) return Biome::Jungle;
     if (temperature > -0.02 && moisture > 0.32) return Biome::Swamp;
+    if (temperature > 0.06 && moisture >= -0.10 && moisture <= 0.06) return Biome::Savanna;
     return moisture > -0.05 ? Biome::Forest : Biome::Plains;
 }
 
@@ -247,6 +252,16 @@ struct BlockPalette {
     std::uint16_t dead_bush = 0;
     std::uint16_t snow = 0;
     std::uint16_t blue_orchid = 0;
+    // 第 115 轮：恶地红沙/陶瓦带；丛林西瓜。
+    std::uint16_t red_sand = 0;
+    std::uint16_t terracotta = 0;
+    std::uint16_t orange_terracotta = 0;
+    std::uint16_t yellow_terracotta = 0;
+    std::uint16_t white_terracotta = 0;
+    std::uint16_t brown_terracotta = 0;
+    std::uint16_t light_gray_terracotta = 0;
+    std::uint16_t red_terracotta = 0;
+    std::uint16_t melon = 0;
     std::uint16_t short_grass = 0;
     std::uint16_t short_upper = 0;
     std::uint16_t dandelion = 0;
@@ -323,6 +338,15 @@ const BlockPalette& palette() {
             out.snow = state_with("snow", keys, vals, 1, default_state_of("snow"));
         }
         out.blue_orchid = default_state_of("blue_orchid");
+        out.red_sand = default_state_of("red_sand");
+        out.terracotta = default_state_of("terracotta");
+        out.orange_terracotta = default_state_of("orange_terracotta");
+        out.yellow_terracotta = default_state_of("yellow_terracotta");
+        out.white_terracotta = default_state_of("white_terracotta");
+        out.brown_terracotta = default_state_of("brown_terracotta");
+        out.light_gray_terracotta = default_state_of("light_gray_terracotta");
+        out.red_terracotta = default_state_of("red_terracotta");
+        out.melon = default_state_of("melon");
         {
             const char* keys[] = {"axis"};
             const char* vals[] = {"y"};
@@ -462,7 +486,9 @@ double tree_chance(Biome biome) noexcept {
         case Biome::Taiga: return 0.038;
         case Biome::SnowyPlains: return 0.008;
         case Biome::Swamp: return 0.045;
-        default: return 0.0; // desert 无树
+        case Biome::Jungle: return 0.060;
+        case Biome::Savanna: return 0.008;
+        default: return 0.0; // desert / badlands 无树
     }
 }
 
@@ -490,6 +516,9 @@ const char* biome_key(Biome biome) noexcept {
         case Biome::Taiga: return "minecraft:taiga";
         case Biome::SnowyPlains: return "minecraft:snowy_plains";
         case Biome::Swamp: return "minecraft:swamp";
+        case Biome::Jungle: return "minecraft:jungle";
+        case Biome::Savanna: return "minecraft:savanna";
+        case Biome::Badlands: return "minecraft:badlands";
         default: return "minecraft:plains";
     }
 }
@@ -707,6 +736,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             const bool ocean = h < kSeaLevel;
             const bool beach = b == Biome::Beach;
             const bool desert = b == Biome::Desert;
+            const bool badlands = b == Biome::Badlands;
             const bool gravel_top = ocean && ocean_gravel(s, wx, wz);
             for (int y = kMinY; y <= top_y; ++y) {
                 std::uint16_t state = 0;
@@ -720,10 +750,12 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     // 表层：h 以及其下 3 层（h-3..h）。
                     if (y == h) {
                         if (ocean) state = gravel_top ? p.gravel : p.sand;
+                        else if (badlands && p.red_sand != 0) state = p.red_sand;
                         else if (beach || desert) state = p.sand;
                         else state = p.grass;
                     } else {
                         if (ocean) state = gravel_top ? p.gravel : p.sand;
+                        else if (badlands && p.red_sand != 0) state = p.red_sand;
                         else if (beach || desert) state = p.sand;
                         else state = p.dirt;
                     }
@@ -738,6 +770,15 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 } else if (desert && p.sandstone != 0 && y >= h - 8 && y <= h - 4) {
                     // 沙漠：表层沙下 5 层砂岩（h-8..h-4），其下再入石/深板岩。
                     state = p.sandstone;
+                } else if (badlands && y >= h - 15 && y <= h - 4) {
+                    // 恶地：h-4..h-15 为 3 格一层的陶瓦色带（按列哈希偏移）；其下石/深板岩。
+                    const std::uint16_t bands[7] = {p.terracotta, p.orange_terracotta,
+                                                    p.yellow_terracotta, p.white_terracotta,
+                                                    p.brown_terracotta, p.light_gray_terracotta,
+                                                    p.red_terracotta};
+                    const int off = static_cast<int>(hash3(s, wx, 0, wz, 90) % 7u);
+                    const int idx = ((y - (h - 15)) / 3 + off) % 7;
+                    state = bands[idx] != 0 ? bands[idx] : p.red_sand;
                 } else {
                     state = stone_or_ore(s, wx, y, wz, p, b);
                 }
@@ -761,15 +802,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (h < kSeaLevel + 3) continue;
                 const int y = h + 1;
                 if (y > kMaxY) continue;
-                if (b == Biome::Desert) {
-                    // 仙人掌（1~2 高，沙上）与枯灌木；概率低，仅沙漠。
+                if (b == Biome::Desert || b == Biome::Badlands) {
+                    // 沙漠：仙人掌（1~2 高）+ 枯灌木；恶地：仅枯灌木。
                     const double croll = unit01(hash3(s, wx, 3, wz, 56));
-                    if (p.cactus != 0 && croll < 0.030) {
+                    if (b == Biome::Desert && p.cactus != 0 && croll < 0.030) {
                         sink.emit(sink.ctx, lx, y, lz, p.cactus);
                         if (y + 1 <= kMaxY && (hash3(s, wx, 6, wz, 57) & 1u) != 0) {
                             sink.emit(sink.ctx, lx, y + 1, lz, p.cactus);
                         }
-                    } else if (p.dead_bush != 0 && croll < 0.055) {
+                    } else if (p.dead_bush != 0
+                               && croll < (b == Biome::Desert ? 0.055 : 0.045)) {
                         sink.emit(sink.ctx, lx, y, lz, p.dead_bush);
                     }
                     continue;
@@ -781,9 +823,16 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     }
                     continue;
                 }
+                if (b == Biome::Jungle && p.melon != 0
+                        && unit01(hash3(s, wx, 7, wz, 59)) < 0.012) {
+                    sink.emit(sink.ctx, lx, y, lz, p.melon);
+                    continue;
+                }
                 const double grass_p = (b == Biome::Plains) ? 0.14
                                        : (b == Biome::Forest ? 0.08
-                                          : (b == Biome::Swamp ? 0.18 : 0.10));
+                                          : (b == Biome::Swamp ? 0.18
+                                             : (b == Biome::Jungle ? 0.26
+                                                : (b == Biome::Savanna ? 0.20 : 0.10))));
                 const double roll = unit01(hash3(s, wx, 3, wz, 53));
                 bool grass_here = false;
                 if (p.short_grass != 0 && roll < grass_p) {
@@ -795,13 +844,21 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 }
                 const double froll = unit01(hash3(s, wx, 4, wz, 54));
                 const double flower_p = (b == Biome::Swamp) ? 0.034
-                                        : (b == Biome::Plains ? 0.014 : 0.010);
+                                        : (b == Biome::Jungle ? 0.020
+                                           : (b == Biome::Plains ? 0.014
+                                              : (b == Biome::Savanna ? 0.012 : 0.010)));
                 if (!grass_here && froll < flower_p) {
                     std::uint16_t fl = 0;
                     if (b == Biome::Swamp && p.blue_orchid != 0) {
                         const std::uint64_t pick = hash3(s, wx, 5, wz, 55) % 3;
                         fl = pick == 2 ? (p.cornflower != 0 ? p.cornflower : p.poppy)
                                        : p.blue_orchid;
+                    } else if (b == Biome::Jungle && p.blue_orchid != 0) {
+                        const std::uint64_t pick = hash3(s, wx, 5, wz, 55) % 3;
+                        fl = pick == 0 ? p.blue_orchid
+                                       : (pick == 1 ? p.poppy : p.cornflower);
+                    } else if (b == Biome::Savanna) {
+                        fl = (hash3(s, wx, 5, wz, 55) & 1u) == 0 ? p.dandelion : p.poppy;
                     } else {
                         const std::uint64_t pick = hash3(s, wx, 5, wz, 55) % 3;
                         if (pick == 0) fl = p.dandelion;
@@ -854,6 +911,13 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 } else if (b == Biome::Swamp) {
                     if (kr < 0.70) kind = 0;       // 橡树为主
                     else if (kr < 0.90) kind = 1;
+                } else if (b == Biome::Jungle) {
+                    if (kr < 0.45) kind = 0;
+                    else if (kr < 0.75) kind = 1;
+                    else kind = 2;
+                } else if (b == Biome::Savanna) {
+                    if (kr < 0.70) kind = 0;
+                    else kind = 1;
                 } else {
                     if (kr < 0.15) kind = 1;
                     else if (kr < 0.22) kind = 2;

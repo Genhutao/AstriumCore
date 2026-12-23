@@ -73,16 +73,22 @@ BIOME_NAMES = {
     0: 'badlands', 3: 'beach', 13: 'deep_ocean', 21: 'forest', 35: 'ocean',
     40: 'plains', 62: 'windswept_hills',
 }
-MAIN_BIOMES = {3, 21, 35, 40, 62}  # beach, forest, ocean, plains, hills
+# 第 115 轮：plains 现受温度/湿度影响（部分被 savanna/jungle/desert 取代），主集合断言
+# 改为 beach/forest/ocean/windswept_hills；plains 仍由 biomes.all_six_present 全局验证。
+MAIN_BIOMES = {3, 21, 35, 62}  # beach, forest, ocean, windswept_hills
 # 第 114 轮：新群系（desert/taiga/snowy_plains/swamp）——bridge 初始化后按真实注册表回填 id。
 NEW_BIOME_KEYS = {
     'desert': 'minecraft:desert',
     'taiga': 'minecraft:taiga',
     'snowy_plains': 'minecraft:snowy_plains',
     'swamp': 'minecraft:swamp',
+    'jungle': 'minecraft:jungle',
+    'savanna': 'minecraft:savanna',
+    'badlands': 'minecraft:badlands',
 }
 NEW_BIOMES = set()
 SAND_SUBSURFACE = {3}
+RED_SAND_SUBSURFACE = set()
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +581,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                 else:
                     land_cols += 1
                     # Beach: sand; land: grass + 3 dirt below; no water above.
-                    sub = 'sand' if biome in SAND_SUBSURFACE else 'dirt'
+                    sub = ('red_sand' if biome in RED_SAND_SUBSURFACE
+                           else ('sand' if biome in SAND_SUBSURFACE else 'dirt'))
                     for y in (h - 1, h - 2, h - 3):
                         if b.block_name(b.get(store, wx, y, wz)) != sub:
                             bad.append(f'subsurface({wx},{y},{wz})={b.block_name(b.get(store, wx, y, wz))} want {sub} biome={biome}')
@@ -584,7 +591,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                     above_ok = ('air', 'oak_log', 'oak_leaves', 'birch_log', 'birch_leaves',
                                 'spruce_log', 'spruce_leaves', 'short_grass',
                                 'dandelion', 'poppy', 'cornflower',
-                                'cactus', 'dead_bush', 'snow', 'blue_orchid')
+                                'cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -617,7 +624,10 @@ DEEPSLATE_ORE_NAMES = tuple(n for n in ORE_NAMES if n.startswith('deepslate_'))
 LOG_NAMES = ('oak_log', 'birch_log', 'spruce_log')
 LEAF_NAMES = ('oak_leaves', 'birch_leaves', 'spruce_leaves')
 VEG_NAMES = ('short_grass', 'dandelion', 'poppy', 'cornflower')
-NEW_BIOME_FEATURES = ('cactus', 'dead_bush', 'snow', 'blue_orchid')
+NEW_BIOME_FEATURES = ('cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon')
+TERRACOTTA_NAMES = ('terracotta', 'orange_terracotta', 'yellow_terracotta',
+                    'white_terracotta', 'brown_terracotta', 'light_gray_terracotta',
+                    'red_terracotta')
 
 
 def scan_features(b, store, seed, chunks):
@@ -651,6 +661,8 @@ def scan_features(b, store, seed, chunks):
                         counts['deepslate'] += 1
                     elif name in ORE_NAMES:
                         counts[name] += 1
+                    elif name in TERRACOTTA_NAMES:
+                        counts['terracotta'] += 1
                 # protected top: y in [h-7, h] must be solid (no cave / no air).
                 for y in range(h - 7, h + 1):
                     if b.get(store, wx, y, wz) == 0:
@@ -974,6 +986,9 @@ def main():
                 SURFACE_FOR_BIOME[_id] = ('sand',) if _name == 'desert' else ('grass_block',)
                 if _name == 'desert':
                     SAND_SUBSURFACE.add(_id)
+                if _name == 'badlands':
+                    SURFACE_FOR_BIOME[_id] = ('red_sand',)
+                    RED_SAND_SUBSURFACE.add(_id)
         expected_keys = {
             'minecraft:ocean': 35, 'minecraft:deep_ocean': 13, 'minecraft:beach': 3,
             'minecraft:plains': 40, 'minecraft:forest': 21,
@@ -986,7 +1001,7 @@ def main():
         key_ids = {k: b.lib.mc_worldgen_biome_by_key(k.encode()) for k in expected_keys}
         checks.check('biomes.wire_ids_match_tags_table', key_ids == expected_keys,
                      key_ids)
-        checks.check('biomes.unknown_key_rejected', b.lib.mc_worldgen_biome_by_key(b'minecraft:badlands') == -1)
+        checks.check('biomes.unknown_key_rejected', b.lib.mc_worldgen_biome_by_key(b'minecraft:ice_spikes') == -1)
 
         full_region_files = {p.name for p in (fixture / 'region').glob('r.*.mca')}
         fixture_md5 = file_hashes(fixture / 'region')
@@ -1263,6 +1278,11 @@ def main():
                          counts['cactus'] + counts['dead_bush'] > 0
                          and counts['snow'] > 0 and counts['blue_orchid'] > 0,
                          {n: counts[n] for n in NEW_BIOME_FEATURES})
+            # ---- 第 115 轮：恶地陶瓦带 + 丛林西瓜 ----
+            checks.check('features.badlands_jungle_features',
+                         counts['terracotta'] > 100 and counts['melon'] > 0,
+                         {'terracotta': counts['terracotta'], 'melon': counts['melon'],
+                          'red_sand': counts.get('red_sand', 0)})
 
             # ---- B9: chunk encode / biome hook / heightmaps / light ----
             cells = b.store_biome_cells(store, 16, 0)
