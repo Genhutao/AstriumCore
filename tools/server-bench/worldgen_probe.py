@@ -243,6 +243,7 @@ class Bridge:
             'mc_worldgen_biome': (I, [I64, I, I]),
             'mc_worldgen_biome_by_key': (I, [S]),
             'mc_worldgen_chunk_biomes': (I, [I64, I, I, P]),
+            'mc_worldgen_chunk_biomes_dim': (I, [I64, I, I, I, P]),
             'mc_worldgen_store_chunk_biomes': (I, [P, I, I, P]),
             'mc_worldgen_biome_wire_id': (I, [S]),
             'mc_store_set_dimension': (None, [P, I]),
@@ -947,7 +948,8 @@ def run_dimension_checks(b, fixture, tmp, checks):
     """第 117 轮：下界/末地世界生成（真实 store 维度 1/2，空 DIM region 目录从零生成）。
 
     - 下界：y=0/127 基岩、下界岩地形、熔岩海、石英/下界金/古残骸/岩浆块/萤石/灵魂沙，
-      无末地石；0x2C 线缆 biome cells = 真实 minecraft:nether_wastes；
+      无末地石；5 群系（wastes/soul_sand_valley/crimson_forest/warped_forest/
+      basalt_deltas）表面与 0x2C 线缆 biome cells 一致；菌类/根植被；
     - 末地：末地石主岛、4 根黑曜石柱（±22,±22）、紫颂植株/花，无线缆下界岩；
       0x2C 线缆 biome cells = 真实 minecraft:the_end；确定性。
     """
@@ -957,39 +959,101 @@ def run_dimension_checks(b, fixture, tmp, checks):
     out = {}
 
     # ---------------- Nether (dimension=1) ----------------
+    n_keys = {
+        'wastes': 'minecraft:nether_wastes',
+        'soul_sand_valley': 'minecraft:soul_sand_valley',
+        'crimson_forest': 'minecraft:crimson_forest',
+        'warped_forest': 'minecraft:warped_forest',
+        'basalt_deltas': 'minecraft:basalt_deltas',
+    }
+    n_ids = {k: b.lib.mc_worldgen_biome_wire_id(v.encode()) for k, v in n_keys.items()}
+    id_to_name = {v: k for k, v in n_ids.items()}
     ns = b.lib.mc_store_create()
     b.lib.mc_store_set_dimension(ns, 1)
     b._regions.append(ns)
     rc_n = b.lib.mc_store_load_region(ns, os.fsencode(str(dim_world / 'DIM-1' / 'region')),
                                       0, 0, 1, 1, None)
+    # 第 118 轮：先在 (-10..10 步 2) 区块网格用 C++ 线缆 cells 找齐 5 群系，再选代表性
+    # 区块生成并逐列校验“群系 cells ↔ 顶层方块”。
+    grid_biomes = set()
+    cands = {}
+    seed64 = ct.c_int64(2357701890557313181)
+    for gcz in range(-10, 11, 2):
+        for gcx in range(-10, 11, 2):
+            gcells = (ct.c_uint8 * (24 * 64))()
+            if b.lib.mc_worldgen_chunk_biomes_dim(seed64, 1, gcx, gcz, gcells) != 0:
+                continue
+            vals = set(int(v) for v in gcells)
+            grid_biomes.update(vals)
+            for v in vals:
+                lst = cands.setdefault(v, [])
+                if len(lst) < 3:
+                    lst.append((gcx, gcz))
     n_chunks = [(0, 0), (1, 0), (-1, 2), (5, 5)]
+    for v in sorted(cands):
+        for c in cands[v]:
+            if c not in n_chunks:
+                n_chunks.append(c)
+    # 每个群系至少保留 2 个候选区块（提高非熔岩表面采样概率），总量控制 <= 14。
+    n_chunks = n_chunks[:14]
     n_loads = {c: b.load_chunk(ns, *c)[0] for c in n_chunks}
     ncnt = collections.Counter()
     n_bed_ok = True
     n_seen = 0
+    n_biome_cols = collections.Counter()
+    n_biome_top = collections.defaultdict(collections.Counter)
+    # 熔岩海（y<=31）覆盖的列顶层为 lava，对所有群系合法；其余列必须与该群系表面规则一致。
+    allowed_top = {
+        n_ids['wastes']: {'netherrack', 'soul_sand', 'gravel', 'blackstone', 'lava'},
+        n_ids['soul_sand_valley']: {'soul_sand', 'soul_soil', 'lava'},
+        n_ids['crimson_forest']: {'crimson_nylium', 'lava'},
+        n_ids['warped_forest']: {'warped_nylium', 'lava'},
+        n_ids['basalt_deltas']: {'basalt', 'blackstone', 'lava'},
+    }
+    n_bad_top = collections.Counter()
     for (cx, cz) in n_chunks:
         if b.lib.mc_store_has_chunk(ns, cx, cz) != 1:
             continue
         n_seen += 16 * 16
+        ccells = (ct.c_uint8 * (24 * 64))()
+        b.lib.mc_worldgen_chunk_biomes_dim(seed64, 1, cx, cz, ccells)
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
                 if b.block_name(b.get(ns, wx, 0, wz)) != 'bedrock' or \
                         b.block_name(b.get(ns, wx, 127, wz)) != 'bedrock':
                     n_bed_ok = False
+                cid = int(ccells[(lz // 4) * 4 + (lx // 4)])
+                n_biome_cols[cid] += 1
+                top = None
+                for y in range(95, 0, -1):  # 天花板最低 96；只看地面顶层
+                    nm0 = b.block_name(b.get(ns, wx, y, wz))
+                    if nm0 in ('crimson_fungus', 'warped_fungus', 'crimson_roots',
+                               'warped_roots', 'glowstone'):
+                        continue
+                    if nm0 != 'air':
+                        top = (y, nm0)
+                        break
+                if top is not None:
+                    n_biome_top[cid][top[1]] += 1
+                    if top[1] not in allowed_top.get(cid, set()):
+                        n_bad_top[(cid, top[1])] += 1
                 for y in range(128):
                     nm = b.block_name(b.get(ns, wx, y, wz))
                     if nm in ('netherrack', 'nether_quartz_ore', 'quartz_ore',
                               'nether_gold_ore', 'ancient_debris', 'magma_block',
                               'lava', 'glowstone', 'soul_sand', 'soul_soil',
-                              'blackstone', 'gravel', 'bedrock'):
+                              'blackstone', 'gravel', 'bedrock', 'crimson_nylium',
+                              'warped_nylium', 'basalt', 'crimson_fungus',
+                              'warped_fungus', 'crimson_roots', 'warped_roots'):
                         ncnt['quartz_ore' if nm == 'nether_quartz_ore' else nm] += 1
                     elif nm != 'air':
                         ncnt['other:' + nm] += 1
     n_other = sum(v for k, v in ncnt.items() if k.startswith('other:'))
     checks.check('dimensions.nether_loaded_and_generated',
-                 rc_n == 0 and all(v == 0 for v in n_loads.values()) and n_seen == 4 * 256,
-                 f'rc_load_region={rc_n} loads={n_loads} columns={n_seen}')
+                 rc_n == 0 and all(v == 0 for v in n_loads.values())
+                 and n_seen == len(n_chunks) * 256,
+                 f'rc_load_region={rc_n} loads={n_loads} columns={n_seen} chunks={len(n_chunks)}')
     n_other_names = {k[6:]: v for k, v in ncnt.items() if k.startswith('other:')}
     checks.check('dimensions.nether_terrain_and_bedrock',
                  n_bed_ok and ncnt['netherrack'] > 10000 and ncnt['lava'] > 100
@@ -999,19 +1063,37 @@ def run_dimension_checks(b, fixture, tmp, checks):
     checks.check('dimensions.nether_ores_and_features',
                  ncnt['quartz_ore'] > 0 and ncnt['nether_gold_ore'] > 0
                  and ncnt['ancient_debris'] > 0 and ncnt['magma_block'] > 0
-                 and ncnt['glowstone'] > 0 and ncnt['soul_sand'] > 0,
+                 and ncnt['glowstone'] > 0
+                 and ncnt['crimson_fungus'] + ncnt['warped_fungus'] > 0
+                 and ncnt['crimson_roots'] + ncnt['warped_roots'] > 0,
                  {k: ncnt[k] for k in ('quartz_ore', 'nether_gold_ore', 'ancient_debris',
                                        'magma_block', 'glowstone', 'soul_sand',
-                                       'soul_soil', 'blackstone')})
-    n_expected = b.lib.mc_worldgen_biome_wire_id(b'minecraft:nether_wastes')
+                                       'soul_soil', 'blackstone')} |
+                 {'fungi': ncnt['crimson_fungus'] + ncnt['warped_fungus'],
+                  'roots': ncnt['crimson_roots'] + ncnt['warped_roots']})
+    n_expected = n_ids['wastes']
     _rc_n, raw_n = b.encode(ns, 0, 0)
     pn = parse_chunk_payload(raw_n, decode_blocks=False, section_count=16)
     n_cells = set()
     for sec in pn['sections']:
         n_cells.update(sec['biomes'])
+    missing_keys = [k for k, v in n_ids.items() if v < 0 or v not in grid_biomes]
     checks.check('dimensions.nether_biome_cells',
-                 n_expected >= 0 and n_cells == {n_expected},
-                 f'want={n_expected} got={sorted(n_cells)}')
+                 not missing_keys and grid_biomes <= set(n_ids.values())
+                 and len(grid_biomes) == 5 and n_cells <= set(n_ids.values())
+                 and n_cells,
+                 {'ids': n_ids, 'grid_cells': sorted(grid_biomes),
+                  'chunk0_cells': sorted(n_cells), 'missing': missing_keys})
+    n_surf_ok = all(n_biome_cols.get(v, 0) > 0 for v in n_ids.values())
+    n_surf_ok = n_surf_ok and not n_bad_top
+    n_surf_ok = n_surf_ok and all(
+        any(n_biome_top[v].get(t, 0) > 0 for t in allowed_top[v] if t != 'lava')
+        for v in n_ids.values())
+    checks.check('dimensions.nether_biome_surfaces', n_surf_ok,
+                 {'columns_by_biome': {id_to_name.get(k, k): v for k, v in n_biome_cols.items()},
+                  'top_by_biome': {id_to_name.get(k, k): dict(v) for k, v in n_biome_top.items()},
+                  'bad_top': {f'{id_to_name.get(k[0], k[0])}:{k[1]}': v
+                              for k, v in n_bad_top.items()}})
     ns2 = b.lib.mc_store_create()
     b.lib.mc_store_set_dimension(ns2, 1)
     b._regions.append(ns2)

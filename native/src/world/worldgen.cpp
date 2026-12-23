@@ -287,6 +287,14 @@ struct BlockPalette {
     std::uint16_t nether_quartz_ore = 0;
     std::uint16_t chorus_plant = 0;
     std::uint16_t chorus_flower = 0;
+    // 第 118 轮：下界群系地表（绯红/诡异菌岩、玄武岩）。
+    std::uint16_t crimson_nylium = 0;
+    std::uint16_t warped_nylium = 0;
+    std::uint16_t basalt = 0;
+    std::uint16_t crimson_fungus = 0;
+    std::uint16_t warped_fungus = 0;
+    std::uint16_t crimson_roots = 0;
+    std::uint16_t warped_roots = 0;
     bool ok = false;
 };
 
@@ -406,6 +414,13 @@ const BlockPalette& palette() {
         out.nether_quartz_ore = default_state_of("nether_quartz_ore");
         out.chorus_plant = default_state_of("chorus_plant");
         out.chorus_flower = default_state_of("chorus_flower");
+        out.crimson_nylium = default_state_of("crimson_nylium");
+        out.warped_nylium = default_state_of("warped_nylium");
+        out.basalt = default_state_of("basalt");
+        out.crimson_fungus = default_state_of("crimson_fungus");
+        out.warped_fungus = default_state_of("warped_fungus");
+        out.crimson_roots = default_state_of("crimson_roots");
+        out.warped_roots = default_state_of("warped_roots");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1045,6 +1060,29 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
 
 namespace {
 
+// 第 118 轮：下界 5 群系（nether_wastes / soul_sand_valley / crimson_forest /
+// warped_forest / basalt_deltas）按大尺度噪声 + 中尺度噪声划分；未知 key 回退
+// nether_wastes。与地形/群系 cells 共用同一函数，保证 cells 与方块表面一致。
+enum class NetherBiome : std::uint8_t {
+    Wastes = 0,
+    SoulSandValley,
+    CrimsonForest,
+    WarpedForest,
+    BasaltDeltas,
+};
+
+NetherBiome nether_biome_at(std::uint64_t s, int wx, int wz) noexcept {
+    const double n = fbm2(s, static_cast<double>(wx) / 96.0,
+                          static_cast<double>(wz) / 96.0, 2, 320);
+    const double d = fbm2(s, static_cast<double>(wx) / 34.0,
+                          static_cast<double>(wz) / 34.0, 2, 321);
+    if (n > 0.28) return NetherBiome::SoulSandValley;
+    if (n < -0.28) return NetherBiome::BasaltDeltas;
+    if (d > 0.18) return NetherBiome::CrimsonForest;
+    if (d < -0.18) return NetherBiome::WarpedForest;
+    return NetherBiome::Wastes;
+}
+
 // 维度群系常量（线缆 id 来自真实 biome 标签表；未解析时 -1 → 回退 plains/0）。
 int dim_biome_wire(int dimension) {
     // 第 117 轮：下界/末地群系线缆 id 直接按真实 minecraft:worldgen/biome 注册表项查找
@@ -1064,6 +1102,41 @@ void fill_dim_biome_cells(int dimension, std::uint8_t* out_24x64) {
     if (out_24x64 == nullptr) return;
     const std::uint8_t id = static_cast<std::uint8_t>(dim_biome_wire(dimension));
     std::memset(out_24x64, id, static_cast<std::size_t>(kSections) * 64u);
+}
+
+// 下界 5 群系：按 4×4 cell 中心列取 nether_biome_at，填入 24 段（每段同值）。
+void fill_nether_biome_cells(std::uint64_t s, int base_x, int base_z,
+                             std::uint8_t* out_24x64) {
+    static const char* kKeys[5] = {
+        "minecraft:nether_wastes", "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest", "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    };
+    int ids[5];
+    const int fallback = dim_biome_wire(static_cast<int>(Dim::Nether));
+    for (int i = 0; i < 5; ++i) {
+        const int id = biome_wire_id_any_key(kKeys[i]);
+        ids[i] = id >= 0 ? id : fallback;
+    }
+    std::uint8_t column[4][4];
+    for (int lz = 0; lz < 4; ++lz) {
+        for (int lx = 0; lx < 4; ++lx) {
+            const int wx = base_x + lx * 4 + 2;
+            const int wz = base_z + lz * 4 + 2;
+            column[lz][lx] = static_cast<std::uint8_t>(
+                ids[static_cast<int>(nether_biome_at(s, wx, wz))]);
+        }
+    }
+    for (int si = 0; si < kSections; ++si) {
+        std::uint8_t* sec = out_24x64 + si * 64;
+        for (int ly = 0; ly < 4; ++ly) {
+            for (int lz = 0; lz < 4; ++lz) {
+                for (int lx = 0; lx < 4; ++lx) {
+                    sec[(ly * 4 + lz) * 4 + lx] = column[lz][lx];
+                }
+            }
+        }
+    }
 }
 
 int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
@@ -1096,13 +1169,34 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             if (ceiling_y < 96) ceiling_y = 96;
             if (ceiling_y > 120) ceiling_y = 120;
             const double patch_n = fbm2(s, x / 21.0, z / 21.0, 2, 304);
-            // 表层：灵魂沙/沙砾/黑石/下界岩
+            // 第 118 轮：群系地表。
+            //   wastes：灵魂沙/沙砾/黑石/下界岩斑块；
+            //   soul_sand_valley：顶层灵魂沙 + 灵魂土（全列）；
+            //   crimson/warped forest：菌岩顶层 + 下界岩；basalt_deltas：玄武岩/黑石。
+            // 按 4×4 cell 中心列取群系（与 0x2C biome cells 量化一致，边界列不撕裂）。
+            const NetherBiome nb = nether_biome_at(s, (wx & ~3) + 2, (wz & ~3) + 2);
             std::uint16_t top_state = p.netherrack;
-            if (patch_n > 0.22) top_state = p.soul_sand;
-            else if (patch_n < -0.26) top_state = p.gravel != 0 ? p.gravel : p.netherrack;
-            else if (patch_n > 0.10 && p.blackstone != 0) top_state = p.blackstone;
-            const std::uint16_t sub_state =
-                top_state == p.soul_sand && p.soul_soil != 0 ? p.soul_soil : p.netherrack;
+            std::uint16_t sub_state = p.netherrack;
+            if (nb == NetherBiome::SoulSandValley) {
+                top_state = p.soul_sand;
+                sub_state = p.soul_soil != 0 ? p.soul_soil : p.soul_sand;
+            } else if (nb == NetherBiome::CrimsonForest) {
+                top_state = p.crimson_nylium != 0 ? p.crimson_nylium : p.netherrack;
+                sub_state = p.netherrack;
+            } else if (nb == NetherBiome::WarpedForest) {
+                top_state = p.warped_nylium != 0 ? p.warped_nylium : p.netherrack;
+                sub_state = p.netherrack;
+            } else if (nb == NetherBiome::BasaltDeltas) {
+                top_state = p.basalt != 0 ? p.basalt
+                        : (p.blackstone != 0 ? p.blackstone : p.netherrack);
+                sub_state = p.blackstone != 0 ? p.blackstone : p.netherrack;
+            } else {
+                if (patch_n > 0.22) top_state = p.soul_sand;
+                else if (patch_n < -0.26) top_state = p.gravel != 0 ? p.gravel : p.netherrack;
+                else if (patch_n > 0.10 && p.blackstone != 0) top_state = p.blackstone;
+                sub_state = top_state == p.soul_sand && p.soul_soil != 0 ? p.soul_soil
+                                                                        : p.netherrack;
+            }
             for (int y = 0; y <= 127; ++y) {
                 std::uint16_t state = 0;
                 if (y == 0 || y == 127) {
@@ -1130,6 +1224,23 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                     state = p.netherrack;
                 }
                 if (state != 0) sink.emit(sink.ctx, lx, y, lz, state);
+            }
+            // 第 118 轮：绯红/诡异森林地表植被（菌/根；h+1 洞穴空间）。
+            if (h + 1 < ceiling_y && h + 1 <= 126) {
+                const double froll = unit01(hash3(s, wx, h + 1, wz, 318));
+                if (nb == NetherBiome::CrimsonForest) {
+                    if (p.crimson_fungus != 0 && froll < 0.012) {
+                        sink.emit(sink.ctx, lx, h + 1, lz, p.crimson_fungus);
+                    } else if (p.crimson_roots != 0 && froll < 0.040) {
+                        sink.emit(sink.ctx, lx, h + 1, lz, p.crimson_roots);
+                    }
+                } else if (nb == NetherBiome::WarpedForest) {
+                    if (p.warped_fungus != 0 && froll < 0.012) {
+                        sink.emit(sink.ctx, lx, h + 1, lz, p.warped_fungus);
+                    } else if (p.warped_roots != 0 && froll < 0.040) {
+                        sink.emit(sink.ctx, lx, h + 1, lz, p.warped_roots);
+                    }
+                }
             }
             // 萤石簇：垂挂在天花板下方（仅洞穴空间内，稀疏）。
             for (int gy = ceiling_y - 1; gy >= ceiling_y - 3 && gy > h + 2; --gy) {
@@ -1264,6 +1375,11 @@ void chunk_biome_cells_dim(std::int64_t seed, int dimension, int cx, int cz,
     if (out_24x64 == nullptr) return;
     if (dimension == static_cast<int>(Dim::Overworld)) {
         chunk_biome_cells(seed, cx, cz, out_24x64);
+        return;
+    }
+    if (dimension == static_cast<int>(Dim::Nether)) {
+        fill_nether_biome_cells(static_cast<std::uint64_t>(seed), cx * 16, cz * 16,
+                                out_24x64);
         return;
     }
     fill_dim_biome_cells(dimension, out_24x64);
