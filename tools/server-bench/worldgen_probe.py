@@ -623,7 +623,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                             break
                     # 第 112 轮：树冠/树干/短草/花可出现在地表上方 h+1。
                     above_ok = ('air', 'oak_log', 'oak_leaves', 'birch_log', 'birch_leaves',
-                                'spruce_log', 'spruce_leaves', 'short_grass',
+                                'spruce_log', 'spruce_leaves',
+                                'acacia_log', 'acacia_leaves', 'short_grass',
                                 'dandelion', 'poppy', 'cornflower',
                                 'cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon',
                                 'pumpkin', 'water', 'sandstone',
@@ -657,8 +658,8 @@ ORE_NAMES = ('coal_ore', 'iron_ore', 'copper_ore', 'gold_ore', 'redstone_ore',
              'deepslate_gold_ore', 'deepslate_redstone_ore', 'deepslate_diamond_ore',
              'deepslate_lapis_ore')
 DEEPSLATE_ORE_NAMES = tuple(n for n in ORE_NAMES if n.startswith('deepslate_'))
-LOG_NAMES = ('oak_log', 'birch_log', 'spruce_log')
-LEAF_NAMES = ('oak_leaves', 'birch_leaves', 'spruce_leaves')
+LOG_NAMES = ('oak_log', 'birch_log', 'spruce_log', 'acacia_log')
+LEAF_NAMES = ('oak_leaves', 'birch_leaves', 'spruce_leaves', 'acacia_leaves')
 VEG_NAMES = ('short_grass', 'dandelion', 'poppy', 'cornflower')
 NEW_BIOME_FEATURES = ('cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon', 'pumpkin')
 TERRACOTTA_NAMES = ('terracotta', 'orange_terracotta', 'yellow_terracotta',
@@ -718,8 +719,9 @@ def scan_features(b, store, seed, chunks):
                     if name in LOG_NAMES:
                         logs += 1
                         counts[name] += 1
-                        # trunk base must sit on grass surface
-                        if b.block_name(b.get(store, wx, h, wz)) != 'grass_block':
+                        # trunk base must sit on grass surface；金合欢斜枝可出现在
+                        # 邻列 h 之上（y>h+1），只校验树干底（y==h+1）。
+                        if y == h + 1 and b.block_name(b.get(store, wx, h, wz)) != 'grass_block':
                             tree_bad += 1
                     elif name in LEAF_NAMES:
                         leaves += 1
@@ -1610,6 +1612,12 @@ def main():
                          and counts['spruce_log'] > 0 and counts['spruce_leaves'] > 0,
                          {n: counts[n] for n in ('birch_log', 'birch_leaves',
                                                  'spruce_log', 'spruce_leaves')})
+            # ---- 第 124 轮：金合欢树（热带草原平顶/斜枝） ----
+            checks.check('features.acacia_trees_present',
+                         counts['acacia_log'] > 0 and counts['acacia_leaves'] > 0
+                         and counts['oak_log'] > 0,
+                         {n: counts[n] for n in ('acacia_log', 'acacia_leaves',
+                                                 'oak_log', 'oak_leaves')})
             checks.check('features.vegetation_present',
                          counts['short_grass'] > 20
                          and counts['dandelion'] + counts['poppy'] + counts['cornflower'] > 0,

@@ -254,6 +254,9 @@ struct BlockPalette {
     std::uint16_t birch_leaves = 0;
     std::uint16_t spruce_log = 0;
     std::uint16_t spruce_leaves = 0;
+    // 第 124 轮：金合欢（savanna 平顶/斜枝树）。
+    std::uint16_t acacia_log = 0;
+    std::uint16_t acacia_leaves = 0;
     // 第 112b 轮：深层深板岩（y<0）与深板岩矿；深层洞穴岩浆囊。
     std::uint16_t deepslate = 0;
     std::uint16_t deepslate_coal_ore = 0;
@@ -408,7 +411,10 @@ const BlockPalette& palette() {
                                           default_state_of("birch_leaves"));
             out.spruce_leaves = state_with("spruce_leaves", keys, vals, 3,
                                            default_state_of("spruce_leaves"));
+            out.acacia_leaves = state_with("acacia_leaves", keys, vals, 3,
+                                           default_state_of("acacia_leaves"));
         }
+        out.acacia_log = default_state_of("acacia_log");
         {
             const char* keys[] = {"half"};
             const char* vals[] = {"lower"};
@@ -550,7 +556,7 @@ double tree_chance(Biome biome) noexcept {
         case Biome::SnowyPlains: return 0.008;
         case Biome::Swamp: return 0.045;
         case Biome::Jungle: return 0.060;
-        case Biome::Savanna: return 0.008;
+        case Biome::Savanna: return 0.012;
         default: return 0.0; // desert / badlands 无树
     }
 }
@@ -1058,8 +1064,8 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     else if (kr < 0.75) kind = 1;
                     else kind = 2;
                 } else if (b == Biome::Savanna) {
-                    if (kr < 0.70) kind = 0;
-                    else kind = 1;
+                    // 第 124 轮：金合欢为主（平顶/斜枝），少量橡树。
+                    kind = (kr < 0.65) ? 3 : 0;
                 } else {
                     if (kr < 0.15) kind = 1;
                     else if (kr < 0.22) kind = 2;
@@ -1067,17 +1073,20 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 int trunk_h = 4 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 3);
                 if (kind == 1) trunk_h = 5 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 3);
                 else if (kind == 2) trunk_h = 6 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 4);
+                else if (kind == 3) trunk_h = 4 + static_cast<int>(hash3(s, wx, 1, wz, 51) % 2);
                 trees.push_back(Tree{lx, lz, h, trunk_h, kind});
             }
         }
         auto log_state = [&](int kind) -> std::uint16_t {
             if (kind == 1 && p.birch_log != 0) return p.birch_log;
             if (kind == 2 && p.spruce_log != 0) return p.spruce_log;
+            if (kind == 3 && p.acacia_log != 0) return p.acacia_log;
             return p.oak_log;
         };
         auto leaf_state = [&](int kind) -> std::uint16_t {
             if (kind == 1 && p.birch_leaves != 0) return p.birch_leaves;
             if (kind == 2 && p.spruce_leaves != 0) return p.spruce_leaves;
+            if (kind == 3 && p.acacia_leaves != 0) return p.acacia_leaves;
             return p.oak_leaves;
         };
         // 先放全部树干（记录占用，避免后放的树叶覆盖先放的树干）。
@@ -1089,6 +1098,32 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 sink.emit(sink.ctx, t.lx, y, t.lz, log);
                 trunks.push_back(TreeCell{t.lx, y, t.lz});
             }
+            if (t.kind == 3) {
+                // 第 124 轮：金合欢斜枝（2 条，沿 8 方向之一，逐级外伸 + 上抬 1）。
+                static const int kDirs[8][2] = {
+                    {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                    {1, 1}, {1, -1}, {-1, 1}, {-1, -1},
+                };
+                const int wx = base_x + t.lx;
+                const int wz = base_z + t.lz;
+                const std::uint64_t bh = hash3(s, wx, 12, wz, 65);
+                const int d1 = static_cast<int>(bh % 8u);
+                const int d2 = (d1 + 2 + static_cast<int>((bh >> 8) % 3u)) % 8;
+                const int y1 = t.base_y + t.trunk_h - 2;
+                const int y2 = t.base_y + t.trunk_h - 1;
+                for (int b = 0; b < 2; ++b) {
+                    const int d = b == 0 ? d1 : d2;
+                    const int by = b == 0 ? y1 : y2;
+                    for (int st = 1; st <= 2; ++st) {
+                        const int bx = t.lx + kDirs[d][0] * st;
+                        const int bz = t.lz + kDirs[d][1] * st;
+                        const int yy = by + st;
+                        if (bx < 0 || bx > 15 || bz < 0 || bz > 15 || yy > kMaxY) continue;
+                        sink.emit(sink.ctx, bx, yy, bz, log);
+                        trunks.push_back(TreeCell{bx, yy, bz});
+                    }
+                }
+            }
         }
         // 再放树叶：阔叶树（橡/白桦）同橡树冠；云杉为分层锥形冠。
         auto emit_leaf = [&](int lx, int y, int lz, std::uint16_t leaves) {
@@ -1099,6 +1134,30 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         for (const auto& t : trees) {
             const std::uint16_t leaves = leaf_state(t.kind);
             const int top = t.base_y + t.trunk_h;
+            if (t.kind == 3) {
+                // 金合欢平顶：top+1 半径 2（去角）+ top+2 半径 1（去角）+ 枝端叶簇。
+                for (int dy = 1; dy <= 2; ++dy) {
+                    const int rad = dy == 1 ? 2 : 1;
+                    for (int dx = -rad; dx <= rad; ++dx) {
+                        for (int dz = -rad; dz <= rad; ++dz) {
+                            if (std::abs(dx) == rad && std::abs(dz) == rad) continue;
+                            emit_leaf(t.lx + dx, top + dy, t.lz + dz, leaves);
+                        }
+                    }
+                }
+                for (const auto& c : trunks) {
+                    if (std::abs(c.x - t.lx) > 2 || std::abs(c.z - t.lz) > 2) continue;
+                    if (c.y >= top - 1 && c.y <= top) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            for (int dz = -1; dz <= 1; ++dz) {
+                                if (std::abs(dx) + std::abs(dz) > 1) continue;
+                                emit_leaf(c.x + dx, c.y + 1, c.z + dz, leaves);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if (t.kind == 2) {
                 // 云杉：从顶向下半径 1/2/2/1 的锥形层（去角），跨 4 层。
                 for (int dy = 0; dy <= 3; ++dy) {
