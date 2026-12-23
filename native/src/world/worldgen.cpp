@@ -324,6 +324,12 @@ struct BlockPalette {
     // 第 122 轮：废弃传送门（黑曜石框/哭黑曜石/金块）。
     std::uint16_t crying_obsidian = 0;
     std::uint16_t gold_block = 0;
+    // 第 125 轮：下界巨型菌（菌柄/疣块/菌光体）。
+    std::uint16_t crimson_stem = 0;
+    std::uint16_t warped_stem = 0;
+    std::uint16_t crimson_wart_block = 0;
+    std::uint16_t warped_wart_block = 0;
+    std::uint16_t shroomlight = 0;
     bool ok = false;
 };
 
@@ -459,6 +465,12 @@ const BlockPalette& palette() {
         out.nether_brick_fence = default_state_of("nether_brick_fence");
         out.crying_obsidian = default_state_of("crying_obsidian");
         out.gold_block = default_state_of("gold_block");
+        out.crimson_stem = default_state_of("crimson_stem");
+        out.warped_stem = default_state_of("warped_stem");
+        // 绯红菌盖用 nether_wart_block（原版无 crimson_wart_block 方块）。
+        out.crimson_wart_block = default_state_of("nether_wart_block");
+        out.warped_wart_block = default_state_of("warped_wart_block");
+        out.shroomlight = default_state_of("shroomlight");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1461,6 +1473,91 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                     }
                 }
             }
+        }
+    }
+    // ---- 第 125 轮：下界巨型菌（绯红/诡异森林；每区块每种至多 1 株，确定性） ----
+    //   选取该群系 4x4 cell 内的列（钳制本地 2..13；菌盖越界裁剪），菌柄 4~6 高，
+    //   菌盖 5x5(r2, 底) + 3x3(r1, 上两层)，菌盖底嵌 shroomlight；所有坐标在区块内。
+    if (p.crimson_stem != 0 && p.warped_stem != 0 && p.crimson_wart_block != 0
+            && p.warped_wart_block != 0 && p.shroomlight != 0) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 1 || y > 126) return;
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        auto ground_h = [&](int wx, int wz) -> int {
+            const double x = static_cast<double>(wx);
+            const double z = static_cast<double>(wz);
+            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
+            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
+            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
+            if (h < 22) h = 22;
+            if (h > 70) h = 70;
+            return h;
+        };
+        for (int kind = 0; kind < 2; ++kind) {
+            const NetherBiome want = kind == 0 ? NetherBiome::CrimsonForest
+                                               : NetherBiome::WarpedForest;
+            const std::uint16_t stem = kind == 0 ? p.crimson_stem : p.warped_stem;
+            const std::uint16_t wart = kind == 0 ? p.crimson_wart_block : p.warped_wart_block;
+            int best_lx = -1, best_lz = -1;
+            std::uint64_t best_h = 0;
+            for (int gz = 0; gz < 4; ++gz) {
+                for (int gx = 0; gx < 4; ++gx) {
+                    const int cwx = base_x + gx * 4 + 2;
+                    const int cwz = base_z + gz * 4 + 2;
+                    if (nether_biome_at(s, cwx, cwz) != want) continue;
+                    for (int dz = 0; dz < 4; ++dz) {
+                        for (int dx = 0; dx < 4; ++dx) {
+                            const int lx = gx * 4 + dx;
+                            const int lz = gz * 4 + dz;
+                            if (lx < 2 || lx > 13 || lz < 2 || lz > 13) continue;
+                            const std::uint64_t hh = hash3(s, cx * 16 + lx, 950 + kind,
+                                                           cz * 16 + lz, 440);
+                            if (best_lx < 0 || hh > best_h) {
+                                best_lx = lx;
+                                best_lz = lz;
+                                best_h = hh;
+                            }
+                        }
+                    }
+                }
+            }
+            if (best_lx < 0) continue;
+            const int wx0 = base_x + best_lx;
+            const int wz0 = base_z + best_lz;
+            const int h = ground_h(wx0, wz0);
+            const int th = 4 + static_cast<int>(best_h % 3u); // 4..6
+            const int base_y = h + th;
+            for (int dy = 1; dy <= th; ++dy) {
+                emit_at(best_lx, h + dy, best_lz, stem);
+            }
+            // 菌盖：底层 5x5（r2，去四角）y=base_y；上层 3x3（r1）y=base_y+1..+2。
+            for (int dx = -2; dx <= 2; ++dx) {
+                for (int dz = -2; dz <= 2; ++dz) {
+                    if (std::abs(dx) == 2 && std::abs(dz) == 2) continue;
+                    if (dx == 0 && dz == 0) {
+                        emit_at(best_lx, base_y, best_lz, stem);
+                    } else {
+                        emit_at(best_lx + dx, base_y, best_lz + dz, wart);
+                    }
+                }
+            }
+            for (int dy = 1; dy <= 2; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        if (dx == 0 && dz == 0) {
+                            emit_at(best_lx, base_y + dy, best_lz, stem);
+                        } else {
+                            emit_at(best_lx + dx, base_y + dy, best_lz + dz, wart);
+                        }
+                    }
+                }
+            }
+            // 菌盖底嵌 4 个菌光体（r2 的边中点偏内一格处：±1 层的? 用 r2 四边中点）。
+            emit_at(best_lx + 2, base_y, best_lz, p.shroomlight);
+            emit_at(best_lx - 2, base_y, best_lz, p.shroomlight);
+            emit_at(best_lx, base_y, best_lz + 2, p.shroomlight);
+            emit_at(best_lx, base_y, best_lz - 2, p.shroomlight);
         }
     }
     // ---- 第 120 轮：下界要塞桥（沿 x 轴，z=6..10，x∈[-96,96]） ----

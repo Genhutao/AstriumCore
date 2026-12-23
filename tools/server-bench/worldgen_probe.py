@@ -1042,6 +1042,9 @@ def run_dimension_checks(b, fixture, tmp, checks):
     # 熔岩海（y<=31）覆盖的列顶层为 lava，对所有群系合法；其余列必须与该群系表面规则一致。
     # 下界要塞桥（nether_bricks/fence）覆盖在任意群系地表之上，顶层允许。
     bridge_top = {'nether_bricks', 'nether_brick_fence'}
+    # 第 125 轮：巨型菌（菌柄/疣块/菌光体）位于地表上方，顶层判定跳过它们。
+    huge_fungi = {'crimson_stem', 'warped_stem', 'nether_wart_block',
+                  'warped_wart_block', 'shroomlight'}
     allowed_top = {
         n_ids['wastes']: {'netherrack', 'soul_sand', 'gravel', 'blackstone', 'lava'} | bridge_top,
         n_ids['soul_sand_valley']: {'soul_sand', 'soul_soil', 'lava'} | bridge_top,
@@ -1068,7 +1071,7 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 for y in range(95, 0, -1):  # 天花板最低 96；只看地面顶层
                     nm0 = b.block_name(b.get(ns, wx, y, wz))
                     if nm0 in ('crimson_fungus', 'warped_fungus', 'crimson_roots',
-                               'warped_roots', 'glowstone'):
+                               'warped_roots', 'glowstone') or nm0 in huge_fungi:
                         continue
                     if nm0 != 'air':
                         top = (y, nm0)
@@ -1085,7 +1088,9 @@ def run_dimension_checks(b, fixture, tmp, checks):
                               'blackstone', 'gravel', 'bedrock', 'crimson_nylium',
                               'warped_nylium', 'basalt', 'crimson_fungus',
                               'warped_fungus', 'crimson_roots', 'warped_roots',
-                              'nether_bricks', 'nether_brick_fence'):
+                              'nether_bricks', 'nether_brick_fence',
+                              'crimson_stem', 'warped_stem', 'nether_wart_block',
+                              'warped_wart_block', 'shroomlight'):
                         ncnt['quartz_ore' if nm == 'nether_quartz_ore' else nm] += 1
                     elif nm != 'air':
                         ncnt['other:' + nm] += 1
@@ -1129,6 +1134,14 @@ def run_dimension_checks(b, fixture, tmp, checks):
     n_surf_ok = n_surf_ok and all(
         any(n_biome_top[v].get(t, 0) > 0 for t in allowed_top[v] if t != 'lava')
         for v in n_ids.values())
+    # 第 125 轮：巨型菌（绯红/诡异森林各至少 1 株：菌柄/疣块/菌光体齐全）。
+    checks.check('dimensions.nether_huge_fungi',
+                 ncnt['crimson_stem'] > 0 and ncnt['nether_wart_block'] > 0
+                 and ncnt['warped_stem'] > 0 and ncnt['warped_wart_block'] > 0
+                 and ncnt['shroomlight'] > 0,
+                 {k: ncnt[k] for k in ('crimson_stem', 'nether_wart_block',
+                                       'warped_stem', 'warped_wart_block',
+                                       'shroomlight')})
     checks.check('dimensions.nether_biome_surfaces', n_surf_ok,
                  {'columns_by_biome': {id_to_name.get(k, k): v for k, v in n_biome_cols.items()},
                   'top_by_biome': {id_to_name.get(k, k): dict(v) for k, v in n_biome_top.items()},
