@@ -244,6 +244,8 @@ class Bridge:
             'mc_worldgen_biome_by_key': (I, [S]),
             'mc_worldgen_chunk_biomes': (I, [I64, I, I, P]),
             'mc_worldgen_store_chunk_biomes': (I, [P, I, I, P]),
+            'mc_worldgen_biome_wire_id': (I, [S]),
+            'mc_store_set_dimension': (None, [P, I]),
             'mc_net_encode_chunk_data': (I, [P, I, I, P, ct.c_size_t, ct.POINTER(ct.c_size_t)]),
             'mc_net_encode_chunk_data_light': (I, [P, P, I, I, P, ct.c_size_t, ct.POINTER(ct.c_size_t)]),
             'mc_light_create': (P, []),
@@ -377,9 +379,10 @@ def hm_value(longs, col):
     return (longs[col // 7] >> ((col % 7) * 9)) & 0x1FF
 
 
-def parse_chunk_payload(data, decode_blocks=True):
+def parse_chunk_payload(data, decode_blocks=True, section_count=24):
     """Decode the 0x2C payload. decode_blocks=False skips block-state expansion
-    (still decodes heightmaps / block counts / biomes / light) for fast scans."""
+    (still decodes heightmaps / block counts / biomes / light) for fast scans.
+    section_count: overworld 24 (y -64..319)；nether/end 16 (y 0..255, store 段 4..19)。"""
     off = 0
     cx, cz = struct.unpack_from('>ii', data, 0)
     off = 8
@@ -394,7 +397,7 @@ def parse_chunk_payload(data, decode_blocks=True):
     data_len, off = read_vi(data, off)
     data_end = off + data_len
     sections = []
-    for _si in range(24):
+    for _si in range(section_count):
         block_count = struct.unpack_from('>h', data, off)[0]
         off += 2
         bits = data[off]
@@ -940,6 +943,141 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
 # ---------------------------------------------------------------------------
 #  Main
 # ---------------------------------------------------------------------------
+def run_dimension_checks(b, fixture, tmp, checks):
+    """第 117 轮：下界/末地世界生成（真实 store 维度 1/2，空 DIM region 目录从零生成）。
+
+    - 下界：y=0/127 基岩、下界岩地形、熔岩海、石英/下界金/古残骸/岩浆块/萤石/灵魂沙，
+      无末地石；0x2C 线缆 biome cells = 真实 minecraft:nether_wastes；
+    - 末地：末地石主岛、4 根黑曜石柱（±22,±22）、紫颂植株/花，无线缆下界岩；
+      0x2C 线缆 biome cells = 真实 minecraft:the_end；确定性。
+    """
+    dim_world = stage_world(Path(tmp) / 'noise-dim', fixture, patch_noise=True)
+    (dim_world / 'DIM-1' / 'region').mkdir(parents=True, exist_ok=True)
+    (dim_world / 'DIM1' / 'region').mkdir(parents=True, exist_ok=True)
+    out = {}
+
+    # ---------------- Nether (dimension=1) ----------------
+    ns = b.lib.mc_store_create()
+    b.lib.mc_store_set_dimension(ns, 1)
+    b._regions.append(ns)
+    rc_n = b.lib.mc_store_load_region(ns, os.fsencode(str(dim_world / 'DIM-1' / 'region')),
+                                      0, 0, 1, 1, None)
+    n_chunks = [(0, 0), (1, 0), (-1, 2), (5, 5)]
+    n_loads = {c: b.load_chunk(ns, *c)[0] for c in n_chunks}
+    ncnt = collections.Counter()
+    n_bed_ok = True
+    n_seen = 0
+    for (cx, cz) in n_chunks:
+        if b.lib.mc_store_has_chunk(ns, cx, cz) != 1:
+            continue
+        n_seen += 16 * 16
+        for lz in range(16):
+            for lx in range(16):
+                wx, wz = cx * 16 + lx, cz * 16 + lz
+                if b.block_name(b.get(ns, wx, 0, wz)) != 'bedrock' or \
+                        b.block_name(b.get(ns, wx, 127, wz)) != 'bedrock':
+                    n_bed_ok = False
+                for y in range(128):
+                    nm = b.block_name(b.get(ns, wx, y, wz))
+                    if nm in ('netherrack', 'nether_quartz_ore', 'quartz_ore',
+                              'nether_gold_ore', 'ancient_debris', 'magma_block',
+                              'lava', 'glowstone', 'soul_sand', 'soul_soil',
+                              'blackstone', 'gravel', 'bedrock'):
+                        ncnt['quartz_ore' if nm == 'nether_quartz_ore' else nm] += 1
+                    elif nm != 'air':
+                        ncnt['other:' + nm] += 1
+    n_other = sum(v for k, v in ncnt.items() if k.startswith('other:'))
+    checks.check('dimensions.nether_loaded_and_generated',
+                 rc_n == 0 and all(v == 0 for v in n_loads.values()) and n_seen == 4 * 256,
+                 f'rc_load_region={rc_n} loads={n_loads} columns={n_seen}')
+    n_other_names = {k[6:]: v for k, v in ncnt.items() if k.startswith('other:')}
+    checks.check('dimensions.nether_terrain_and_bedrock',
+                 n_bed_ok and ncnt['netherrack'] > 10000 and ncnt['lava'] > 100
+                 and n_other == 0,
+                 {'bedrock_floor_ceiling': n_bed_ok, 'netherrack': ncnt['netherrack'],
+                  'lava': ncnt['lava'], 'other': n_other, 'other_names': n_other_names})
+    checks.check('dimensions.nether_ores_and_features',
+                 ncnt['quartz_ore'] > 0 and ncnt['nether_gold_ore'] > 0
+                 and ncnt['ancient_debris'] > 0 and ncnt['magma_block'] > 0
+                 and ncnt['glowstone'] > 0 and ncnt['soul_sand'] > 0,
+                 {k: ncnt[k] for k in ('quartz_ore', 'nether_gold_ore', 'ancient_debris',
+                                       'magma_block', 'glowstone', 'soul_sand',
+                                       'soul_soil', 'blackstone')})
+    n_expected = b.lib.mc_worldgen_biome_wire_id(b'minecraft:nether_wastes')
+    _rc_n, raw_n = b.encode(ns, 0, 0)
+    pn = parse_chunk_payload(raw_n, decode_blocks=False, section_count=16)
+    n_cells = set()
+    for sec in pn['sections']:
+        n_cells.update(sec['biomes'])
+    checks.check('dimensions.nether_biome_cells',
+                 n_expected >= 0 and n_cells == {n_expected},
+                 f'want={n_expected} got={sorted(n_cells)}')
+    ns2 = b.lib.mc_store_create()
+    b.lib.mc_store_set_dimension(ns2, 1)
+    b._regions.append(ns2)
+    b.lib.mc_store_load_region(ns2, os.fsencode(str(dim_world / 'DIM-1' / 'region')),
+                               0, 0, 1, 1, None)
+    b.load_chunk(ns2, 0, 0)
+    checks.check('dimensions.nether_deterministic',
+                 b.digest(ns2, 0, 0) == b.digest(ns, 0, 0),
+                 'fresh store chunk(0,0) digest equal')
+    # ---------------- End (dimension=2) ----------------
+    es = b.lib.mc_store_create()
+    b.lib.mc_store_set_dimension(es, 2)
+    b._regions.append(es)
+    rc_e = b.lib.mc_store_load_region(es, os.fsencode(str(dim_world / 'DIM1' / 'region')),
+                                      0, 0, 1, 1, None)
+    e_chunks = [(0, 0), (1, 1), (-2, 1), (-2, -2), (1, -2), (1, 0), (0, 1),
+                (-1, 0), (0, -1)]
+    e_loads = {c: b.load_chunk(es, *c)[0] for c in e_chunks}
+    ecnt = collections.Counter()
+    for (cx, cz) in e_chunks:
+        if b.lib.mc_store_has_chunk(es, cx, cz) != 1:
+            continue
+        for lz in range(16):
+            for lx in range(16):
+                wx, wz = cx * 16 + lx, cz * 16 + lz
+                for y in range(20, 100):
+                    nm = b.block_name(b.get(es, wx, y, wz))
+                    if nm in ('end_stone', 'obsidian', 'chorus_plant', 'chorus_flower'):
+                        ecnt[nm] += 1
+                    elif nm != 'air':
+                        ecnt['other:' + nm] += 1
+    e_other = sum(v for k, v in ecnt.items() if k.startswith('other:'))
+    pillar_ok = all(b.block_name(b.get(es, px, 70, pz)) == 'obsidian'
+                    for px in (-22, 22) for pz in (-22, 22))
+    e_expected = b.lib.mc_worldgen_biome_wire_id(b'minecraft:the_end')
+    _rc_e, raw_e = b.encode(es, 0, 0)
+    pe = parse_chunk_payload(raw_e, decode_blocks=False, section_count=16)
+    e_cells = set()
+    for sec in pe['sections']:
+        e_cells.update(sec['biomes'])
+    checks.check('dimensions.end_loaded_and_islands',
+                 rc_e == 0 and all(v == 0 for v in e_loads.values())
+                 and ecnt['end_stone'] > 5000 and e_other == 0,
+                 f'rc_load_region={rc_e} loads={e_loads} end_stone={ecnt["end_stone"]} '
+                 f'other={e_other}')
+    checks.check('dimensions.end_obsidian_pillars',
+                 ecnt['obsidian'] > 1000 and pillar_ok,
+                 {'obsidian': ecnt['obsidian'], 'pillars_at_70': pillar_ok})
+    checks.check('dimensions.end_chorus_plants',
+                 ecnt['chorus_plant'] > 0 and ecnt['chorus_flower'] > 0,
+                 {'chorus_plant': ecnt['chorus_plant'],
+                  'chorus_flower': ecnt['chorus_flower']})
+    checks.check('dimensions.end_biome_cells',
+                 e_expected >= 0 and e_cells == {e_expected},
+                 f'want={e_expected} got={sorted(e_cells)}')
+    out = {
+        'nether': dict(ncnt),
+        'end': dict(ecnt),
+        'nether_biome_wire': n_expected,
+        'end_biome_wire': e_expected,
+        'nether_chunks': len(n_chunks),
+        'end_chunks': len(e_chunks),
+    }
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dll', default=str(DEFAULT_DLL))
@@ -1502,6 +1640,12 @@ def main():
                 'biome_ids_16_0': sorted(set(got_cells)),
                 'wire_biomes_multi_chunk': sorted(wire_gen_biomes),
             }
+            # 第 117 轮：下界/末地世界生成（直接 store + 真实维度配置/群系线缆 cells）。
+            try:
+                result['sections']['dimensions'] = run_dimension_checks(
+                    b, fixture, tmp, checks)
+            except Exception as exc:  # noqa: BLE001 - reported as a failed check
+                checks.check('dimensions.run', False, f'exception: {exc!r}')
             b.close_stores()
 
             # ============================================================

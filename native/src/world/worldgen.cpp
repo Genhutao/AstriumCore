@@ -281,6 +281,12 @@ struct BlockPalette {
     std::uint16_t blackstone = 0;
     std::uint16_t end_stone = 0;
     std::uint16_t obsidian = 0;
+    // 第 117 轮：下界古残骸/下界金矿/下界石英/灵魂火；末地紫颂。
+    std::uint16_t ancient_debris = 0;
+    std::uint16_t nether_gold_ore = 0;
+    std::uint16_t nether_quartz_ore = 0;
+    std::uint16_t chorus_plant = 0;
+    std::uint16_t chorus_flower = 0;
     bool ok = false;
 };
 
@@ -395,6 +401,11 @@ const BlockPalette& palette() {
         out.blackstone = default_state_of("blackstone");
         out.end_stone = default_state_of("end_stone");
         out.obsidian = default_state_of("obsidian");
+        out.ancient_debris = default_state_of("ancient_debris");
+        out.nether_gold_ore = default_state_of("nether_gold_ore");
+        out.nether_quartz_ore = default_state_of("nether_quartz_ore");
+        out.chorus_plant = default_state_of("chorus_plant");
+        out.chorus_flower = default_state_of("chorus_flower");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1036,12 +1047,14 @@ namespace {
 
 // 维度群系常量（线缆 id 来自真实 biome 标签表；未解析时 -1 → 回退 plains/0）。
 int dim_biome_wire(int dimension) {
+    // 第 117 轮：下界/末地群系线缆 id 直接按真实 minecraft:worldgen/biome 注册表项查找
+    // （nether_wastes / the_end 不在 overworld 群系枚举里，旧 biome_wire_id_for_key 会回退 0）。
     if (dimension == static_cast<int>(Dim::Nether)) {
-        const int id = biome_wire_id_for_key("minecraft:nether_wastes");
+        const int id = biome_wire_id_any_key("minecraft:nether_wastes");
         return id >= 0 ? id : 0;
     }
     if (dimension == static_cast<int>(Dim::End)) {
-        const int id = biome_wire_id_for_key("minecraft:the_end");
+        const int id = biome_wire_id_any_key("minecraft:the_end");
         return id >= 0 ? id : 0;
     }
     return biome_wire_id(Biome::Plains);
@@ -1073,7 +1086,9 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             // 地面高度 24..66（下界岩地形）；顶部天花板 100..114；中间为洞穴空间。
             const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
             const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
-            int h = static_cast<int>(std::floor(44.0 + floor_n * 17.0 + floor_d * 5.0 + 0.5));
+            // 第 117 轮：降低地面基线与加强起伏，使部分列 h<31 形成 y<=31 的熔岩海
+            // （旧 44±17 的 h 几乎总 >=32，lava 海实际不出现；探测 lava=0）。
+            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
             if (h < 22) h = 22;
             if (h > 70) h = 70;
             const double ceil_n = fbm2(s, x / 38.0, z / 38.0, 2, 303);
@@ -1098,10 +1113,16 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                     } else if (y >= h - 2) {
                         state = sub_state;
                     } else {
+                        // 第 117 轮：石英 (1.0%)、岩浆块 (0.6%, y<=34)、下界金矿 (1.1%, y<=64)、
+                        // 古残骸 (0.35%, y<=28, 每块 1 格).
                         const double r = unit01(hash3(s, wx, y, wz, 311));
                         if (r < 0.010) state = p.quartz_ore;
                         else if (r < 0.016 && y <= 34) state = p.magma_block;
-                        else state = p.netherrack;
+                        else if (r < 0.026 && y <= 64 && p.nether_gold_ore != 0) {
+                            state = p.nether_gold_ore;
+                        } else if (r < 0.030 && y <= 28 && p.ancient_debris != 0) {
+                            state = p.ancient_debris;
+                        } else state = p.netherrack;
                     }
                 } else if (y <= 31) {
                     state = p.lava;
@@ -1178,6 +1199,31 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                         sink.emit(sink.ctx, lx, y, lz, p.obsidian);
                     }
                 }
+            }
+        }
+    }
+    // 第 117 轮：末地紫颂植株（主岛陆地，稀疏；每株 2~4 节 + 顶部花）。
+    if (p.chorus_plant != 0 && p.chorus_flower != 0) {
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const int wx = base_x + lx;
+                const int wz = base_z + lz;
+                const double r = std::sqrt(static_cast<double>(wx * wx + wz * wz));
+                if (r >= 40.0) continue; // 远离主岛边缘
+                const double roll = unit01(hash3(s, wx, 7, wz, 411));
+                if (roll >= 0.010) continue;
+                // 重建该列地表 top（与上面主岛高度公式一致）。
+                const double n = fbm2(s, wx / 34.0, wz / 34.0, 3, 401);
+                const double edge = r > 54.0 ? (r - 54.0) * 0.65 : 0.0;
+                int top = static_cast<int>(std::floor(63.0 + n * 6.0 - edge + 0.5));
+                if (top < 40) top = 40;
+                if (top > 76) top = 76;
+                const int hgt = 2 + static_cast<int>(hash3(s, wx, 8, wz, 412) % 3);
+                int y = top + 1;
+                for (int i = 0; i < hgt && y <= 126; ++i, ++y) {
+                    sink.emit(sink.ctx, lx, y, lz, p.chorus_plant);
+                }
+                if (y <= 126) sink.emit(sink.ctx, lx, y, lz, p.chorus_flower);
             }
         }
     }
