@@ -48,6 +48,11 @@ enum class Biome : std::uint8_t {
     Plains,
     Forest,
     Hills,
+    // 第 114 轮：扩群系（desert/taiga/snowy_plains/swamp）。
+    Desert,
+    Taiga,
+    SnowyPlains,
+    Swamp,
     Count,
 };
 inline constexpr int kBiomeCount = static_cast<int>(Biome::Count);

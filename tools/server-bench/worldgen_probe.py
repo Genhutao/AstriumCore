@@ -74,6 +74,15 @@ BIOME_NAMES = {
     40: 'plains', 62: 'windswept_hills',
 }
 MAIN_BIOMES = {3, 21, 35, 40, 62}  # beach, forest, ocean, plains, hills
+# 第 114 轮：新群系（desert/taiga/snowy_plains/swamp）——bridge 初始化后按真实注册表回填 id。
+NEW_BIOME_KEYS = {
+    'desert': 'minecraft:desert',
+    'taiga': 'minecraft:taiga',
+    'snowy_plains': 'minecraft:snowy_plains',
+    'swamp': 'minecraft:swamp',
+}
+NEW_BIOMES = set()
+SAND_SUBSURFACE = {3}
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +528,7 @@ SURFACE_FOR_BIOME = {
     35: ('sand', 'gravel'), 13: ('sand', 'gravel'), 3: ('sand',),
     40: ('grass_block',), 21: ('grass_block',), 62: ('grass_block',),
 }
+# 第 114 轮：新群系在 main 中完成 bridge 初始化后追加到 SURFACE_FOR_BIOME/BIOME_NAMES。
 WATER_BIOMES = {35, 13}
 
 
@@ -565,7 +575,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                 else:
                     land_cols += 1
                     # Beach: sand; land: grass + 3 dirt below; no water above.
-                    sub = 'sand' if biome == 3 else 'dirt'
+                    sub = 'sand' if biome in SAND_SUBSURFACE else 'dirt'
                     for y in (h - 1, h - 2, h - 3):
                         if b.block_name(b.get(store, wx, y, wz)) != sub:
                             bad.append(f'subsurface({wx},{y},{wz})={b.block_name(b.get(store, wx, y, wz))} want {sub} biome={biome}')
@@ -573,7 +583,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                     # 第 112 轮：树冠/树干/短草/花可出现在地表上方 h+1。
                     above_ok = ('air', 'oak_log', 'oak_leaves', 'birch_log', 'birch_leaves',
                                 'spruce_log', 'spruce_leaves', 'short_grass',
-                                'dandelion', 'poppy', 'cornflower')
+                                'dandelion', 'poppy', 'cornflower',
+                                'cactus', 'dead_bush', 'snow', 'blue_orchid')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -591,6 +602,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                  f'chunks={len(chunks)} ocean_cols={ocean_cols} land_cols={land_cols} bad={bad[:4]}')
     checks.check('biomes.all_six_present', all(biome_count[k] > 0 for k in (3, 13, 21, 35, 40, 62)),
                  {BIOME_NAMES.get(k, k): v for k, v in sorted(biome_count.items())})
+    checks.check('biomes.expanded_present',
+                 bool(NEW_BIOMES) and all(biome_count[k] > 0 for k in NEW_BIOMES),
+                 {BIOME_NAMES.get(k, k): biome_count[k] for k in sorted(NEW_BIOMES)})
     return biome_count
 
 
@@ -603,6 +617,7 @@ DEEPSLATE_ORE_NAMES = tuple(n for n in ORE_NAMES if n.startswith('deepslate_'))
 LOG_NAMES = ('oak_log', 'birch_log', 'spruce_log')
 LEAF_NAMES = ('oak_leaves', 'birch_leaves', 'spruce_leaves')
 VEG_NAMES = ('short_grass', 'dandelion', 'poppy', 'cornflower')
+NEW_BIOME_FEATURES = ('cactus', 'dead_bush', 'snow', 'blue_orchid')
 
 
 def scan_features(b, store, seed, chunks):
@@ -654,7 +669,7 @@ def scan_features(b, store, seed, chunks):
                     elif name in LEAF_NAMES:
                         leaves += 1
                         counts[name] += 1
-                    elif name in VEG_NAMES:
+                    elif name in VEG_NAMES or name in NEW_BIOME_FEATURES:
                         counts[name] += 1
         # ores must never sit in the protected surface layers
         for lz in range(0, 16, 4):
@@ -950,15 +965,28 @@ def main():
         checks.check('exports.worldgen_api', exports_ok)
         checks.check('env.default_enabled', b.lib.mc_worldgen_env_enabled() == 1,
                      f'default_seed={b.lib.mc_worldgen_default_seed()}')
+        # 第 114 轮：新群系按真实注册表解析 wire id 并回填全局映射。
+        for _name, _key in NEW_BIOME_KEYS.items():
+            _id = b.lib.mc_worldgen_biome_by_key(_key.encode())
+            if _id >= 0:
+                NEW_BIOMES.add(_id)
+                BIOME_NAMES[_id] = _name
+                SURFACE_FOR_BIOME[_id] = ('sand',) if _name == 'desert' else ('grass_block',)
+                if _name == 'desert':
+                    SAND_SUBSURFACE.add(_id)
         expected_keys = {
             'minecraft:ocean': 35, 'minecraft:deep_ocean': 13, 'minecraft:beach': 3,
             'minecraft:plains': 40, 'minecraft:forest': 21,
             'minecraft:windswept_hills': 62,
         }
+        for _name, _key in NEW_BIOME_KEYS.items():
+            _id = b.lib.mc_worldgen_biome_by_key(_key.encode())
+            if _id >= 0:
+                expected_keys[_key] = _id
         key_ids = {k: b.lib.mc_worldgen_biome_by_key(k.encode()) for k in expected_keys}
         checks.check('biomes.wire_ids_match_tags_table', key_ids == expected_keys,
                      key_ids)
-        checks.check('biomes.unknown_key_rejected', b.lib.mc_worldgen_biome_by_key(b'minecraft:desert') == -1)
+        checks.check('biomes.unknown_key_rejected', b.lib.mc_worldgen_biome_by_key(b'minecraft:badlands') == -1)
 
         full_region_files = {p.name for p in (fixture / 'region').glob('r.*.mca')}
         fixture_md5 = file_hashes(fixture / 'region')
@@ -1175,6 +1203,24 @@ def main():
                               (15, 3), (16, 3), (40, 40), (-15, 31)]
             feature_chunks = [c for c in feature_chunks
                               if b.lib.mc_store_has_chunk(store, *c) == 1]
+            # 第 114 轮：把含新群系的生成区块各取最多 2 个纳入特征扫描，确保
+            # 沙漠/寒带/沼泽的特征（仙人掌/枯灌木/雪/蓝花）被实际采样到。
+            if NEW_BIOMES:
+                for _nb in sorted(NEW_BIOMES):
+                    _picked = 0
+                    for _c in gen_chunks:
+                        if _c in feature_chunks:
+                            continue
+                        _cx, _cz = _c
+                        _has = any(
+                            b.lib.mc_worldgen_biome(noise_seed, _cx * 16 + _lx,
+                                                    _cz * 16 + _lz) == _nb
+                            for _lz in (0, 8, 15) for _lx in (0, 8, 15))
+                        if _has:
+                            feature_chunks.append(_c)
+                            _picked += 1
+                            if _picked >= 2:
+                                break
             counts, cave_chunks, tree_chunks, ore_above, tree_bad = scan_features(
                 b, store, noise_seed, feature_chunks)
             checks.check('features.caves_exist', cave_chunks >= 3 and
@@ -1212,6 +1258,11 @@ def main():
             checks.check('features.lava_pockets_present',
                          counts['lava'] > 0,
                          {'lava': counts['lava']})
+            # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
+            checks.check('features.new_biome_features',
+                         counts['cactus'] + counts['dead_bush'] > 0
+                         and counts['snow'] > 0 and counts['blue_orchid'] > 0,
+                         {n: counts[n] for n in NEW_BIOME_FEATURES})
 
             # ---- B9: chunk encode / biome hook / heightmaps / light ----
             cells = b.store_biome_cells(store, 16, 0)
