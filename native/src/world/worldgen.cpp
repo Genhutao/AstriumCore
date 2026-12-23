@@ -287,6 +287,9 @@ struct BlockPalette {
     std::uint16_t nether_quartz_ore = 0;
     std::uint16_t chorus_plant = 0;
     std::uint16_t chorus_flower = 0;
+    // 第 119 轮：末地外岛/末地城（紫珀块、末地烛）。
+    std::uint16_t purpur_block = 0;
+    std::uint16_t end_rod = 0;
     // 第 118 轮：下界群系地表（绯红/诡异菌岩、玄武岩）。
     std::uint16_t crimson_nylium = 0;
     std::uint16_t warped_nylium = 0;
@@ -414,6 +417,8 @@ const BlockPalette& palette() {
         out.nether_quartz_ore = default_state_of("nether_quartz_ore");
         out.chorus_plant = default_state_of("chorus_plant");
         out.chorus_flower = default_state_of("chorus_flower");
+        out.purpur_block = default_state_of("purpur_block");
+        out.end_rod = default_state_of("end_rod");
         out.crimson_nylium = default_state_of("crimson_nylium");
         out.warped_nylium = default_state_of("warped_nylium");
         out.basalt = default_state_of("basalt");
@@ -1257,6 +1262,36 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
     return 0;
 }
 
+// 第 119 轮：末地外岛（每个外层区块按哈希至多 1 座，岛体完全落在本区块内：
+// 中心 lx/lz∈[5,10]、半径 4~5；区块中心距原点 >=96 才生成，避免与主岛重叠）。
+// 末地城固定在区块 (6,6)（世界中心 (104,104)，r≈147）：强制岛半径 7、基面 y=62。
+struct EndOuterIsland {
+    bool exists = false;
+    int ilx = 0, ilz = 0, rad = 0, base_top = 0;
+    bool city = false;
+};
+
+EndOuterIsland end_outer_island(std::uint64_t s, int cx, int cz) noexcept {
+    EndOuterIsland out{};
+    const double ccx = static_cast<double>(cx * 16 + 8);
+    const double ccz = static_cast<double>(cz * 16 + 8);
+    if (ccx * ccx + ccz * ccz < 96.0 * 96.0) return out;
+    const bool city = (cx == 6 && cz == 6);
+    const std::uint64_t h = hash3(s, cx, 700, cz, 420);
+    const bool exists = city || unit01(h) < 0.45;
+    if (!exists) return out;
+    out.exists = true;
+    out.city = city;
+    out.ilx = city ? 8 : 5 + static_cast<int>((h >> 8) % 6u);
+    out.ilz = city ? 8 : 5 + static_cast<int>((h >> 16) % 6u);
+    out.rad = city ? 7 : 4 + static_cast<int>((h >> 24) % 2u);
+    out.base_top = city ? 62 : 56 + static_cast<int>((h >> 32) % 8u);
+    return out;
+}
+
+// 第 119 轮：纯空气末地区块（无主岛/无柱/无外岛）——发 1 个基岩不可见锚块以保留
+// “空区块已生成”的合法 store chunk（否则 bridge 报 worldgen produced empty chunk；
+// bot 7x7 视野含此类区块会缺包）。y=258 位于末地 256 高世界之外，仅下行/调试可见。
 int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                        const BlockPalette& p, char* err, std::size_t err_n) {
     if (p.end_stone == 0 || p.obsidian == 0 || p.bedrock == 0) {
@@ -1287,6 +1322,83 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                 sink.emit(sink.ctx, lx, y, lz, p.end_stone);
             }
             // 主岛中心平台下补一层基岩（y=0 附近不需要；不生成空洞）。
+        }
+    }
+    // ---- 第 119 轮：末地外岛 + 末地城 ----
+    {
+        const EndOuterIsland isl = end_outer_island(s, cx, cz);
+        if (isl.exists) {
+            const int wx0 = base_x + isl.ilx;
+            const int wz0 = base_z + isl.ilz;
+            for (int lz = 0; lz < 16; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    const int dx = lx - isl.ilx;
+                    const int dz = lz - isl.ilz;
+                    const int d2 = dx * dx + dz * dz;
+                    if (d2 > isl.rad * isl.rad) continue;
+                    // 外岛较薄：半径越大顶面越低，底 5 格。
+                    const int top = isl.base_top - d2 / 12;
+                    const int bottom = top - 5 - (isl.city ? 2 : 0);
+                    for (int y = bottom; y <= top; ++y) {
+                        sink.emit(sink.ctx, lx, y, lz, p.end_stone);
+                    }
+                    // 外岛紫颂（城内柱基范围跳过）。
+                    if (p.chorus_plant != 0 && p.chorus_flower != 0
+                            && !(isl.city && std::abs(dx) <= 3 && std::abs(dz) <= 3)) {
+                        const int wx = base_x + lx;
+                        const int wz = base_z + lz;
+                        if (unit01(hash3(s, wx, 7, wz, 421)) < 0.10) {
+                            const int hgt = 2 + static_cast<int>(hash3(s, wx, 8, wz, 422) % 3);
+                            int y = top + 1;
+                            for (int i = 0; i < hgt && y <= 120; ++i, ++y) {
+                                sink.emit(sink.ctx, lx, y, lz, p.chorus_plant);
+                            }
+                            if (y <= 120) sink.emit(sink.ctx, lx, y, lz, p.chorus_flower);
+                        }
+                    }
+                }
+            }
+            if (isl.city) {
+                // 末地城：5x5 紫珀塔（基面 y=62；地板 63；墙 64..82；内层地板 + 屋顶）。
+                const std::uint16_t wall = p.purpur_block != 0 ? p.purpur_block : p.end_stone;
+                const std::uint16_t rod = p.end_rod != 0 ? p.end_rod : wall;
+                const int y0 = isl.base_top; // 62（岛中心顶面）
+                const int clx = isl.ilx;
+                const int clz = isl.ilz;
+                auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 127) return;
+                    sink.emit(sink.ctx, lx, y, lz, st);
+                };
+                for (int dy = 0; dy <= 23; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        for (int dz = -2; dz <= 2; ++dz) {
+                            const bool edge = (dx == -2 || dx == 2 || dz == -2 || dz == 2);
+                            const bool floor = (dy == 1 || dy == 6 || dy == 12 || dy == 18);
+                            const bool roof = (dy == 21 && std::abs(dx) <= 2 && std::abs(dz) <= 2);
+                            const bool cap = (dy == 22 && std::abs(dx) <= 1 && std::abs(dz) <= 1);
+                            const int y = y0 + dy;
+                            if (floor || roof || cap) {
+                                emit_at(clx + dx, y, clz + dz, wall);
+                            } else if (dy >= 2 && dy <= 20 && edge) {
+                                // 窗：墙面中点处末地烛（每 6 层）；其余紫珀。
+                                const bool window = ((dy == 4 || dy == 10 || dy == 16)
+                                                     && ((dx == 0 && std::abs(dz) == 2)
+                                                         || (dz == 0 && std::abs(dx) == 2)));
+                                emit_at(clx + dx, y, clz + dz, window ? rod : wall);
+                            } else if (dy == 23 && dx == 0 && dz == 0) {
+                                emit_at(clx + 0, y, clz + 0, rod); // 顶灯
+                            }
+                        }
+                    }
+                }
+                // 四角末地烛塔尖。
+                for (int sx = -1; sx <= 1; sx += 2) {
+                    for (int sz = -1; sz <= 1; sz += 2) {
+                        emit_at(clx + 2 * sx, y0 + 22, clz + 2 * sz, wall);
+                        emit_at(clx + 2 * sx, y0 + 23, clz + 2 * sz, rod);
+                    }
+                }
+            }
         }
     }
     // 4 根黑曜石柱（世界坐标 ±22,±22，半径 2，顶部 y=78）。
@@ -1338,6 +1450,8 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
             }
         }
     }
+    // 生成标记（见函数头注释）：确保远末地空区块仍是合法已生成 chunk。
+    sink.emit(sink.ctx, 0, 258, 0, p.bedrock);
     return 0;
 }
 

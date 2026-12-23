@@ -1110,7 +1110,10 @@ def run_dimension_checks(b, fixture, tmp, checks):
     rc_e = b.lib.mc_store_load_region(es, os.fsencode(str(dim_world / 'DIM1' / 'region')),
                                       0, 0, 1, 1, None)
     e_chunks = [(0, 0), (1, 1), (-2, 1), (-2, -2), (1, -2), (1, 0), (0, 1),
-                (-1, 0), (0, -1)]
+                (-1, 0), (0, -1),
+                # 第 119 轮：末地外岛/末地城（区块中心距原点 >=96；城市固定在 (6,6)）。
+                (6, 6), (7, 6), (-7, 6), (6, -7), (-7, -7), (8, 8), (-8, 8),
+                (8, -8), (-8, -8), (0, 8), (8, 0), (-8, 0), (0, -8)]
     e_loads = {c: b.load_chunk(es, *c)[0] for c in e_chunks}
     ecnt = collections.Counter()
     for (cx, cz) in e_chunks:
@@ -1121,7 +1124,8 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
                 for y in range(20, 100):
                     nm = b.block_name(b.get(es, wx, y, wz))
-                    if nm in ('end_stone', 'obsidian', 'chorus_plant', 'chorus_flower'):
+                    if nm in ('end_stone', 'obsidian', 'chorus_plant', 'chorus_flower',
+                              'purpur_block', 'end_rod'):
                         ecnt[nm] += 1
                     elif nm != 'air':
                         ecnt['other:' + nm] += 1
@@ -1142,6 +1146,43 @@ def run_dimension_checks(b, fixture, tmp, checks):
     checks.check('dimensions.end_obsidian_pillars',
                  ecnt['obsidian'] > 1000 and pillar_ok,
                  {'obsidian': ecnt['obsidian'], 'pillars_at_70': pillar_ok})
+    # 第 119 轮：外岛（外层区块中至少 2 个含末地石岛）+ 末地城（(6,6) 紫珀塔 + 末地烛）。
+    outer_with_land = 0
+    for (ocx, ocz) in e_chunks[9:]:
+        ccx, ccz = ocx * 16 + 8, ocz * 16 + 8
+        if ccx * ccx + ccz * ccz < 96 * 96:
+            continue
+        land = 0
+        for lz in range(16):
+            for lx in range(16):
+                if b.block_name(b.get(es, ocx * 16 + lx, 60, ocz * 16 + lz)) == 'end_stone':
+                    land += 1
+        if land > 8:
+            outer_with_land += 1
+    city_purpur = 0
+    city_rod = 0
+    for lz in range(16):
+        for lx in range(16):
+            for y in range(20, 100):
+                nm = b.block_name(b.get(es, 6 * 16 + lx, y, 6 * 16 + lz))
+                if nm == 'purpur_block':
+                    city_purpur += 1
+                elif nm == 'end_rod':
+                    city_rod += 1
+    # 外岛：除末地城所在 (6,6) 外，至少 1 个额外外层区块有陆地（概率 45%/区块，
+    # 13 个样本）；末地城 (6,6) 自身必须含陆地。
+    city_land = sum(1 for lz in range(16) for lx in range(16)
+                    if b.block_name(b.get(es, 6 * 16 + lx, 60, 6 * 16 + lz)) == 'end_stone') > 8
+    checks.check('dimensions.end_outer_islands',
+                 outer_with_land >= 2 and city_land and ecnt['end_stone'] > 5000,
+                 {'outer_chunks_with_land': outer_with_land,
+                  'outer_chunks_scanned': len(e_chunks[9:]),
+                  'city_chunk_land': city_land, 'end_stone_total': ecnt['end_stone']})
+    checks.check('dimensions.end_city',
+                 city_purpur > 150 and city_rod >= 8 and ecnt['purpur_block'] > 150
+                 and ecnt['end_rod'] >= 8,
+                 {'city_purpur': city_purpur, 'city_end_rod': city_rod,
+                  'total_purpur': ecnt['purpur_block'], 'total_end_rod': ecnt['end_rod']})
     checks.check('dimensions.end_chorus_plants',
                  ecnt['chorus_plant'] > 0 and ecnt['chorus_flower'] > 0,
                  {'chorus_plant': ecnt['chorus_plant'],
