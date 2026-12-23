@@ -925,6 +925,41 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 129 轮：沙漠金字塔选址（确定性；区块哈希 1/4；9x9 足迹本地 4..12） ----
+    //   要求全足迹沙漠群系、h 63..86、base_y∈[66,84]；避开同区块水井/传送门/村庄。
+    struct Pyramid {
+        bool exists = false;
+        int clx = 8, clz = 8, base_y = 0;
+    };
+    Pyramid pyramid{};
+    if (p.orange_terracotta != 0 && p.sandstone != 0 && p.gold_block != 0) {
+        const std::uint64_t ph = hash3(s, cx, 950, cz, 438);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
+        const bool village_attempt = !well_chunk && !portal_chunk
+                && (hash3(s, cx, 920, cz, 432) % 4u) == 0;
+        if (!well_chunk && !portal_chunk && !village_attempt && (ph % 4u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int dz = -4; dz <= 4 && ok; ++dz) {
+                for (int dx = -4; dx <= 4; ++dx) {
+                    const int lx = 8 + dx;
+                    const int lz = 8 + dz;
+                    const int hh = heights[lz][lx];
+                    if (hh < kSeaLevel || hh > 86) { ok = false; break; }
+                    if (biomes[lz][lx] != Biome::Desert) { ok = false; break; }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 84) {
+                pyramid.exists = true;
+                pyramid.clx = 8;
+                pyramid.clz = 8;
+                pyramid.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1105,6 +1140,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (village.exists
                         && std::abs(lx - village.clx) <= 3
                         && std::abs(lz - village.clz) <= 3) continue; // 村庄足迹不长植被
+                if (pyramid.exists
+                        && std::abs(lx - pyramid.clx) <= 4
+                        && std::abs(lz - pyramid.clz) <= 4) continue; // 金字塔足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1502,6 +1540,74 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
         // 6) 室内火把（中心地板上方 1 格）。
         emit_at(clx, by + 1, clz, p.torch);
+    }
+    // ---- 第 129 轮：沙漠金字塔（9x9/7x7/5x5/3x3 阶梯 + 橙色陶瓦角饰 + 地下密室） ----
+    if (pyramid.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int clx = pyramid.clx;
+        const int clz = pyramid.clz;
+        const int by = pyramid.base_y;
+        // 1) 9x9 地基：低洼列从 h+1 填砂岩到 base_y-1（base_y 层由金字塔底层覆盖）。
+        for (int dz = -4; dz <= 4; ++dz) {
+            for (int dx = -4; dx <= 4; ++dx) {
+                const int lx = clx + dx;
+                const int lz = clz + dz;
+                const int hh = heights[lz][lx];
+                for (int y = hh + 1; y <= by - 1; ++y) {
+                    emit_at(lx, y, lz, p.sandstone);
+                }
+            }
+        }
+        // 2) 阶梯层 l=0..3：尺寸 9-2l；l=1/2 的四角为橙色陶瓦，其余砂岩。
+        for (int l = 0; l <= 3; ++l) {
+            const int rad = 4 - l;
+            const int y = by + l;
+            for (int dz = -rad; dz <= rad; ++dz) {
+                for (int dx = -rad; dx <= rad; ++dx) {
+                    std::uint16_t st = p.sandstone;
+                    if ((l == 1 || l == 2)
+                            && std::abs(dx) == rad && std::abs(dz) == rad) {
+                        st = p.orange_terracotta;
+                    }
+                    emit_at(clx + dx, y, clz + dz, st);
+                }
+            }
+        }
+        // 3) 地下密室：以密室 5x5 足迹的最低地形高度 min_h 为基准：
+        //    y=min_h-10..min_h-8 空腔；y=min_h-9 四角 4 金块；地板 y=min_h-11 砂岩。
+        //    对足迹内任一列 h>=min_h：密室最高 y=min_h-8 <= h-8，位于保护层 [h-7,h]
+        //    与表层/次表层校验之下（不产生 protected/sub-surface 误报）。
+        int min_h = by;
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                const int hh = heights[clz + dz][clx + dx];
+                if (hh < min_h) min_h = hh;
+            }
+        }
+        const int chamber_y = min_h - 9; // 金块层
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dz = -2; dz <= 2; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int y = chamber_y + dy;
+                    if (dy == 0 && std::abs(dx) == 2 && std::abs(dz) == 2) {
+                        emit_at(clx + dx, y, clz + dz, p.gold_block);
+                    } else {
+                        sink.emit(sink.ctx, clx + dx, y, clz + dz, 0xFFFFu); // carve 空气
+                    }
+                }
+            }
+        }
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                emit_at(clx + dx, chamber_y - 2, clz + dz, p.sandstone);
+            }
+        }
     }
     return 0;
 }

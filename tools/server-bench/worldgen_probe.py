@@ -597,6 +597,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if village_here:
                     break
+        # 第 129 轮：本区块是否含沙漠金字塔（橙色陶瓦角饰在 y 60..95）。
+        pyramid_here = False
+        for plz in range(16):
+            if pyramid_here:
+                break
+            for plx in range(16):
+                pw, pz = cx * 16 + plx, cz * 16 + plz
+                for py in range(60, 96):
+                    if b.block_name(b.get(store, pw, py, pz)) == 'orange_terracotta':
+                        pyramid_here = True
+                        break
+                if pyramid_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -614,7 +627,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         and not (in_well and top_name in ('water', 'sandstone', 'sand'))
                         and not (portal_here and top_name in PORTAL_BLOCKS)
                         and not (village_here and top_name in ('oak_planks', 'gravel',
-                                                               'cobblestone'))):
+                                                               'cobblestone'))
+                        and not (pyramid_here and top_name in ('sandstone',
+                                                               'orange_terracotta'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -647,7 +662,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'pumpkin', 'water', 'sandstone',
                                 'netherrack', 'obsidian', 'crying_obsidian', 'gold_block',
                                 'oak_planks', 'cobblestone', 'oak_log', 'glass', 'torch',
-                                'gravel')
+                                'gravel', 'orange_terracotta')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -1934,6 +1949,79 @@ def main():
                     geode_sites.append((gcx, gcz, clx, clz, cy))
             checks.check('features.amethyst_geodes', len(geode_sites) >= 1,
                          {'geodes': geode_sites[:4], 'count': len(geode_sites)})
+            # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
+            pyr_sites = []
+            for (pcx, pcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, pcx, pcz) != 1:
+                    continue
+                golds = set()
+                for glz in range(16):
+                    for glx in range(16):
+                        gwx, gwz = pcx * 16 + glx, pcz * 16 + glz
+                        for gy in range(55, 77):
+                            if b.block_name(b.get(store, gwx, gy, gwz)) == 'gold_block':
+                                golds.add((glx, gy, glz))
+                if len(golds) < 4:
+                    continue
+                for (gx, gy, gz) in sorted(golds):
+                    # 密室四角：间距 4 的 2x2 金块阵列（左上角 gx,gz）。
+                    if not all(((gx + dx, gy, gz + dz) in golds)
+                               for dx in (0, 4) for dz in (0, 4)):
+                        continue
+                    clx, clz = gx + 2, gz + 2
+                    if not (4 <= clx <= 11 and 4 <= clz <= 11):
+                        continue
+                    # 金块层 gy = min_h-9；密室在 gy-1..gy+1；地板 gy-2；
+                    # 金字塔底层 base_y = 足迹 9x9 最高 h。
+                    by = 0
+                    for dz in range(-4, 5):
+                        for dx in range(-4, 5):
+                            by = max(by, b.lib.mc_worldgen_height(
+                                noise_seed, pcx * 16 + clx + dx, pcz * 16 + clz + dz))
+                    okp = (66 <= by <= 84)
+                    # 阶梯层 l=0..3。
+                    for l in range(4):
+                        rad = 4 - l
+                        yy = by + l
+                        for dz in range(-rad, rad + 1):
+                            for dx in range(-rad, rad + 1):
+                                want = ('orange_terracotta'
+                                        if (l in (1, 2) and abs(dx) == rad
+                                            and abs(dz) == rad) else 'sandstone')
+                                if b.block_name(b.get(store, pcx * 16 + clx + dx, yy,
+                                                      pcz * 16 + clz + dz)) != want:
+                                    okp = False
+                    # 地下密室 y=gy-1..gy+1（5x5；gy 层四角金块），地板 gy-2 砂岩。
+                    for dy in (-1, 0, 1):
+                        for dz in range(-2, 3):
+                            for dx in range(-2, 3):
+                                want = ('gold_block'
+                                        if (dy == 0 and abs(dx) == 2 and abs(dz) == 2)
+                                        else 'air')
+                                if b.block_name(b.get(store, pcx * 16 + clx + dx,
+                                                      gy + dy, pcz * 16 + clz + dz)) != want:
+                                    okp = False
+                    for dz in range(-2, 3):
+                        for dx in range(-2, 3):
+                            if b.block_name(b.get(store, pcx * 16 + clx + dx, gy - 2,
+                                                  pcz * 16 + clz + dz)) != 'sandstone':
+                                okp = False
+                    # 低洼列地基：h+1 处为砂岩/橙色陶瓦（base 层或填基）。
+                    for dz in range(-4, 5):
+                        for dx in range(-4, 5):
+                            hh = b.lib.mc_worldgen_height(noise_seed,
+                                                          pcx * 16 + clx + dx,
+                                                          pcz * 16 + clz + dz)
+                            if hh < by:
+                                nm = b.block_name(b.get(store, pcx * 16 + clx + dx,
+                                                        hh + 1, pcz * 16 + clz + dz))
+                                if nm not in ('sandstone', 'orange_terracotta'):
+                                    okp = False
+                    if okp:
+                        pyr_sites.append((pcx, pcz, clx, clz, by))
+                        break
+            checks.check('features.desert_pyramids', len(pyr_sites) >= 1,
+                         {'pyramids': pyr_sites[:4], 'count': len(pyr_sites)})
             # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
             # ---- 第 123 轮：河流（陆地 63..80 高度带沿噪声零带下切至 h=61；水 62..63） ----
             river_cols = 0
