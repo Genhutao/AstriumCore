@@ -582,6 +582,21 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if portal_here:
                     break
+        # 第 126 轮：本区块是否含村庄（室内火把 torch 在 h+1..h+9 范围）。
+        village_here = False
+        for plz in range(16):
+            if village_here:
+                break
+            for plx in range(16):
+                pw = cx * 16 + plx
+                pz = cz * 16 + plz
+                phh = b.lib.mc_worldgen_height(seed, pw, pz)
+                for py in range(max(phh, 60), 104):
+                    if b.block_name(b.get(store, pw, py, pz)) == 'torch':
+                        village_here = True
+                        break
+                if village_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -597,7 +612,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                 if (top_name not in SURFACE_FOR_BIOME.get(biome, ())
                         and not (top_name == 'water' and biome in POND_BIOMES)
                         and not (in_well and top_name in ('water', 'sandstone', 'sand'))
-                        and not (portal_here and top_name in PORTAL_BLOCKS)):
+                        and not (portal_here and top_name in PORTAL_BLOCKS)
+                        and not (village_here and top_name in ('oak_planks', 'gravel',
+                                                               'cobblestone'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -628,7 +645,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'dandelion', 'poppy', 'cornflower',
                                 'cactus', 'dead_bush', 'snow', 'blue_orchid', 'melon',
                                 'pumpkin', 'water', 'sandstone',
-                                'netherrack', 'obsidian', 'crying_obsidian', 'gold_block')
+                                'netherrack', 'obsidian', 'crying_obsidian', 'gold_block',
+                                'oak_planks', 'cobblestone', 'oak_log', 'glass', 'torch',
+                                'gravel')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -721,7 +740,9 @@ def scan_features(b, store, seed, chunks):
                         counts[name] += 1
                         # trunk base must sit on grass surface；金合欢斜枝可出现在
                         # 邻列 h 之上（y>h+1），只校验树干底（y==h+1）。
-                        if y == h + 1 and b.block_name(b.get(store, wx, h, wz)) != 'grass_block':
+                        if (y == h + 1
+                                and b.block_name(b.get(store, wx, h, wz))
+                                not in ('grass_block', 'oak_planks', 'cobblestone')):
                             tree_bad += 1
                     elif name in LEAF_NAMES:
                         leaves += 1
@@ -1723,6 +1744,76 @@ def main():
                     portal_chunks.append((pcx, pcz, clx, clz, by))
             checks.check('features.ruined_portals', len(portal_chunks) >= 1,
                          {'portals': portal_chunks[:4], 'count': len(portal_chunks)})
+            # ---- 第 126 轮：村庄（5x5 木屋 + 圆石地基 + 屋顶 + 火把 + 门前砾石路） ----
+            village_sites = []
+            for (vcx, vcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, vcx, vcz) != 1:
+                    continue
+                for tlz in range(16):
+                    for tlx in range(16):
+                        twx, twz = vcx * 16 + tlx, vcz * 16 + tlz
+                        th = b.lib.mc_worldgen_height(noise_seed, twx, twz)
+                        tor = None
+                        for ty in range(max(th, 60), 104):
+                            if b.block_name(b.get(store, twx, ty, twz)) == 'torch':
+                                tor = (tlx, ty, tlz)
+                                break
+                        if tor is None:
+                            continue
+                        clx, ty, clz = tor
+                        by = ty - 1
+                        # 前提：火把位于屋中心地板上方；地板 5x5 木板。
+                        okv = (b.block_name(b.get(store, twx, by, twz)) == 'oak_planks'
+                               and b.block_name(b.get(store, twx - 2, by, twz)) == 'oak_planks'
+                               and b.block_name(b.get(store, twx + 2, by, twz)) == 'oak_planks'
+                               and b.block_name(b.get(store, twx, by, twz - 2)) == 'oak_planks'
+                               and b.block_name(b.get(store, twx, by, twz + 2)) == 'oak_planks')
+                        # 四角原木（by+1..by+3）。
+                        for cdx in (-2, 2):
+                            for cdz in (-2, 2):
+                                for dy in (1, 2, 3):
+                                    if b.block_name(b.get(store, twx + cdx, by + dy,
+                                                         twz + cdz)) != 'oak_log':
+                                        okv = False
+                        # 三窗玻璃（北/东/西边中点 by+2）；南墙为门洞（by+1..+2 空气）。
+                        for (wdx, wdz) in ((0, 2), (-2, 0), (2, 0)):
+                            if b.block_name(b.get(store, twx + wdx, by + 2,
+                                                 twz + wdz)) != 'glass':
+                                okv = False
+                        if (b.block_name(b.get(store, twx, by + 1, twz - 2)) != 'air'
+                                or b.block_name(b.get(store, twx, by + 2, twz - 2)) != 'air'
+                                or b.block_name(b.get(store, twx, by + 3, twz - 2)) != 'oak_planks'):
+                            okv = False
+                        # 屋顶 5x5（by+4）+ 3x3（by+5）。
+                        for rdz in (-2, 0, 2):
+                            for rdx in (-2, 0, 2):
+                                if b.block_name(b.get(store, twx + rdx, by + 4,
+                                                     twz + rdz)) != 'oak_planks':
+                                    okv = False
+                        for cdx in (-1, 0, 1):
+                            for cdz in (-1, 0, 1):
+                                if b.block_name(b.get(store, twx + cdx, by + 5,
+                                                     twz + cdz)) != 'oak_planks':
+                                    okv = False
+                        # 室内空气（by+1..+3 的 3x3，除中心火把）。
+                        for idz in (-1, 0, 1):
+                            for idx in (-1, 0, 1):
+                                for dy in (1, 2, 3):
+                                    if idx == 0 and idz == 0 and dy == 1:
+                                        continue
+                                    if b.block_name(b.get(store, twx + idx, by + dy,
+                                                         twz + idz)) != 'air':
+                                        okv = False
+                        # 门前砾石路 3x2（clx-1..+1, clz-3..-4, by）。
+                        for pdz in (-3, -4):
+                            for pdx in (-1, 0, 1):
+                                if b.block_name(b.get(store, twx + pdx, by,
+                                                     twz + pdz)) != 'gravel':
+                                    okv = False
+                        if okv:
+                            village_sites.append((vcx, vcz, clx, clz, by))
+            checks.check('features.villages', len(village_sites) >= 1,
+                         {'villages': village_sites[:4], 'count': len(village_sites)})
             # ---- 第 114 轮：新群系地表特征（沙漠仙人掌/枯灌木、寒带雪层、沼泽蓝花） ----
             # ---- 第 123 轮：河流（陆地 63..80 高度带沿噪声零带下切至 h=61；水 62..63） ----
             river_cols = 0

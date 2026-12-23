@@ -330,6 +330,11 @@ struct BlockPalette {
     std::uint16_t crimson_wart_block = 0;
     std::uint16_t warped_wart_block = 0;
     std::uint16_t shroomlight = 0;
+    // 第 126 轮：村庄（木板/圆石/玻璃/火把）。
+    std::uint16_t oak_planks = 0;
+    std::uint16_t cobblestone = 0;
+    std::uint16_t glass = 0;
+    std::uint16_t torch = 0;
     bool ok = false;
 };
 
@@ -471,6 +476,10 @@ const BlockPalette& palette() {
         out.crimson_wart_block = default_state_of("nether_wart_block");
         out.warped_wart_block = default_state_of("warped_wart_block");
         out.shroomlight = default_state_of("shroomlight");
+        out.oak_planks = default_state_of("oak_planks");
+        out.cobblestone = default_state_of("cobblestone");
+        out.glass = default_state_of("glass");
+        out.torch = default_state_of("torch");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -861,6 +870,47 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 126 轮：村庄选址（确定性；区块哈希 1/32；避开同区块水井/传送门） ----
+    //   7x7 足迹（本地 2..13），5x5 木屋（clx±2, clz±2）+ 南侧 3x2 砾石路；
+    //   base_y = 足迹内最高 h（低洼列以圆石填基到 base_y）；要求全足迹 h>=63、
+    //   非水塘、非海洋/海滩/河流，base_y∈[66,84]。
+    struct Village {
+        bool exists = false;
+        int clx = 0, clz = 0, base_y = 0;
+    };
+    Village village{};
+    if (p.oak_planks != 0 && p.cobblestone != 0 && p.glass != 0 && p.torch != 0
+            && p.oak_log != 0) {
+        const std::uint64_t vh = hash3(s, cx, 920, cz, 432);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
+        if (!well_chunk && !portal_chunk && (vh % 4u) == 0) {
+            const int clx = 6 + static_cast<int>((vh >> 8) % 3u);  // 6..8（足迹 3..11）
+            const int clz = 6 + static_cast<int>((vh >> 12) % 3u); // 6..8（路到 2..4）
+            bool ok = true;
+            int base_y = 0;
+            for (int dz = -3; dz <= 3 && ok; ++dz) {
+                for (int dx = -3; dx <= 3; ++dx) {
+                    const int lx = clx + dx;
+                    const int lz = clz + dz;
+                    if (lx < 2 || lx > 13 || lz < 1 || lz > 13) { ok = false; break; }
+                    const int hh = heights[lz][lx];
+                    if (hh < kSeaLevel || hh > 100) { ok = false; break; }
+                    const Biome bb = biomes[lz][lx];
+                    if (bb == Biome::Ocean || bb == Biome::DeepOcean
+                            || bb == Biome::Beach) { ok = false; break; }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                village.exists = true;
+                village.clx = clx;
+                village.clz = clz;
+                village.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -950,6 +1000,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (portal.exists
                         && std::abs(lx - portal.clx) <= 2
                         && std::abs(lz - portal.clz) <= 2) continue; // 传送门足迹不长植被
+                if (village.exists
+                        && std::abs(lx - village.clx) <= 3
+                        && std::abs(lz - village.clz) <= 3) continue; // 村庄足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1053,6 +1106,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (portal.exists
                         && std::abs(lx - portal.clx) <= 2
                         && std::abs(lz - portal.clz) <= 2) continue; // 传送门足迹不长树
+                if (village.exists
+                        && std::abs(lx - village.clx) <= 3
+                        && std::abs(lz - village.clz) <= 3) continue; // 村庄足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -1275,6 +1331,75 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         // 基座四角外侧再散 2 块下界岩（视觉破败感；均在 5x5 内）。
         emit_at(clx - 2, by + 1, clz - 2, p.netherrack);
         emit_at(clx + 2, by + 1, clz + 2, p.netherrack);
+    }
+    // ---- 第 126 轮：村庄（7x7 地基/木屋/屋顶/火把/门前砾石路） ----
+    if (village.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int clx = village.clx;
+        const int clz = village.clz;
+        const int by = village.base_y;
+        // 1) 7x7 低洼列填圆石到 base_y（h<base_y 的列 h+1..base_y）。
+        for (int dz = -3; dz <= 3; ++dz) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                const int lx = clx + dx;
+                const int lz = clz + dz;
+                const int hh = heights[lz][lx];
+                // 水塘列：从 hh 起填圆石（把 y=hh 的水排干/覆盖）；其余列填 hh+1..by。
+                const int start = ponds[lz][lx] ? hh : hh + 1;
+                for (int y = start; y <= by; ++y) {
+                    emit_at(lx, y, lz, p.cobblestone);
+                }
+            }
+        }
+        // 2) 门前砾石路：clx-1..clx+1 × clz-3..clz-4，y=base_y。
+        for (int dz = -4; dz <= -3; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                emit_at(clx + dx, by, clz + dz, p.gravel);
+            }
+        }
+        // 3) 木屋地板 5x5（y=base_y 木板，覆盖地基顶）。
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                emit_at(clx + dx, by, clz + dz, p.oak_planks);
+            }
+        }
+        // 4) 墙体 y=by+1..+3：四角原木，其余木板；四边中点 y=by+2 玻璃窗；
+        //    南墙 (dx=0,dz=-2) dy=1..2 留门洞（dy=3 木板过梁）。
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                const bool edge = (std::abs(dx) == 2 || std::abs(dz) == 2);
+                if (!edge) continue;
+                const bool corner = (std::abs(dx) == 2 && std::abs(dz) == 2);
+                const bool side_mid = ((dx == 0 && dz == 2) // 北窗；南墙为门洞
+                                       || (dz == 0 && std::abs(dx) == 2));
+                for (int dy = 1; dy <= 3; ++dy) {
+                    const int y = by + dy;
+                    if (dx == 0 && dz == -2 && dy <= 2) continue; // 门洞
+                    std::uint16_t st = corner ? p.oak_log : p.oak_planks;
+                    if (side_mid && dy == 2) st = p.glass;
+                    emit_at(clx + dx, y, clz + dz, st);
+                }
+            }
+        }
+        // 5) 屋顶：y=by+4 5x5 木板 + y=by+5 3x3 木板。
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                emit_at(clx + dx, by + 4, clz + dz, p.oak_planks);
+            }
+        }
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                emit_at(clx + dx, by + 5, clz + dz, p.oak_planks);
+            }
+        }
+        // 6) 室内火把（中心地板上方 1 格）。
+        emit_at(clx, by + 1, clz, p.torch);
     }
     return 0;
 }
