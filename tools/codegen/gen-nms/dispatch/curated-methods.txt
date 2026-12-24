@@ -2658,3 +2658,11 @@ net/minecraft/world/level/block/FallingBlock#isFree:(Lnet/minecraft/world/level/
 # 故返回 null（hasBlockEntity=false），不伪造容器/刷怪笼/告示牌等实体。
 net/minecraft/world/level/Level#getBlockEntity:(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;	mc_shadow_h_level_get_block_entity
 net/minecraft/world/level/BlockGetter#getBlockEntity:(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;	mc_shadow_h_level_get_block_entity
+net/minecraft/world/item/WeatheringCopperItems#unaffected:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4568
+net/minecraft/world/item/WeatheringCopperItems#exposed:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4569
+net/minecraft/world/item/WeatheringCopperItems#weathered:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4570
+net/minecraft/world/item/WeatheringCopperItems#oxidized:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4571
+net/minecraft/world/item/WeatheringCopperItems#waxed:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4572
+net/minecraft/world/item/WeatheringCopperItems#waxedExposed:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4573
+net/minecraft/world/item/WeatheringCopperItems#waxedWeathered:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4574
+net/minecraft/world/item/WeatheringCopperItems#waxedOxidized:()Lnet/minecraft/world/item/Item;	java_native	expr:this.comp_4575

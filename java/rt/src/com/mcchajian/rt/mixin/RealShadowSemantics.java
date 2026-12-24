@@ -1389,6 +1389,9 @@ public final class RealShadowSemantics {
         final String stack = "L" + ITEM_STACK + ";";
         int n = 0;
         n += toHelper(cn, "method_8389", "()" + item, "itemAsItem", ITEM);
+        // 第 140 轮：真实 Item.byBlock(Block)（静态；无 BlockItem → AIR）。
+        n += toHelper(cn, "method_7867", "(Lnet/minecraft/class_2248;)" + item,
+                "itemByBlock", ITEM);
         if (!stackComponents) {
             n += toHelper(cn, "method_7854", "()" + stack, "itemDefaultInstance", ITEM_STACK);
             n += toHelper(cn, "method_7882", "()I", "itemDefaultMaxStackSize", "I");

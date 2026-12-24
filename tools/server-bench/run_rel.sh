@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# ============================================================================
+#  tools/server-bench/run_rel.sh — 统一回归 runner（round 102 / 第 140 轮固化）
+#
+#  一条命令跑完既有回归（替代 build/tmp 下的临时脚本）：
+#    A. 探针/自测（--rel-only 可跳过）：
+#       - C ABI 探针：item_tags_probe.py（41）、block_tags_probe.py（44）、
+#         block_items_probe.py（58）
+#       - 独立真实树自测：ItemTagsSelfTest（33）、BlockTagsSelfTest（29）、
+#         BlockItemsSelfTest（116）
+#       - MixinSelfTest（157；需要命名影子树，缺失时 SKIP）
+#    B. REL 9 项（45/36/9 与容器/命令/功能/采集/生物/维度）：
+#       [1] CommandExecutionSelfTest（504）
+#       [2] crafting_probe（15）
+#       [3] container_round2_probe（66）
+#       [4] command_probe（485）
+#       [5] functional_probe --mode op（45）
+#       [6] functional_probe --mode nonop（36）
+#       [7] harvest_probe（44）
+#       [8] mob_probe（14）
+#       [9] dimension_probe（14）
+#
+#  用法：
+#    bash tools/server-bench/run_rel.sh                 # 全部（A + B）
+#    bash tools/server-bench/run_rel.sh --rel-only      # 只跑 REL 9 项
+#    bash tools/server-bench/run_rel.sh --extras-only   # 只跑探针/自测（A）
+#    bash tools/server-bench/run_rel.sh --out build/rel-r142 --log build/tmp/lead17/rel-r142
+#
+#  前置（默认值可用环境变量覆盖）：
+#    - 已构建：java/rt/build/classes、java/demo/build/classes、
+#      build/native/msvc-x64-rel/mcchajian_host.exe、mcchajian_bridge.dll
+#    - 影子树：build/fabric-r12z/classes-real-intermediary（MCCHAJIAN_SHADOW_DIR）
+#    - 外部 fixture：World 区域（MCCHAJIAN_FIXTURE_WORLD）、mcdata
+#      （MCCHAJIAN_MCDATA）、命名影子树（MCCHAJIAN_MIXIN_SHADOW_DIR）、
+#      _testserver/libs（MCCHAJIAN_LIBS，独立自测用）
+#    - command/functional 探针插件目录：build/cmd-probe/plugins、
+#      build/functional-probe-{op,nonop}/plugins（缺失时对应项 SKIP 并列出）
+#
+#  退出码：0 = 无 FAIL（SKIP 会在汇总列出）；1 = 有 FAIL；2 = 参数/环境错误。
+# ============================================================================
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT" || exit 2
+
+REL_ONLY=0
+EXTRAS_ONLY=0
+OUT="build/rel"
+LOG="build/tmp/rel"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rel-only) REL_ONLY=1; shift ;;
+    --extras-only) EXTRAS_ONLY=1; shift ;;
+    --out) OUT="$2"; shift 2 ;;
+    --log) LOG="$2"; shift 2 ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+HOST="${MCCHAJIAN_HOST:-build/native/msvc-x64-rel/mcchajian_host.exe}"
+BRIDGE="${MCCHAJIAN_BRIDGE_DLL:-build/native/msvc-x64-rel/mcchajian_bridge.dll}"
+SHADOW="${MCCHAJIAN_SHADOW_DIR:-build/fabric-r12z/classes-real-intermediary}"
+WORLD="${MCCHAJIAN_FIXTURE_WORLD:-J:/MC-chajian/fixtures/world-20261209}"
+MCDATA="${MCCHAJIAN_MCDATA:-J:/MC-chajian/reference/mcdata}"
+MIXIN_SHADOW="${MCCHAJIAN_MIXIN_SHADOW_DIR:-J:/MC-chajian/tools/codegen/gen-nms/build/tmp/compile-real}"
+LIBS="${MCCHAJIAN_LIBS:-J:/MC-chajian/_testserver/libraries}"
+TAG="${MCCHAJIAN_REL_TAG:-rel}"
+
+JAVA_BIN="${MCCHAJIAN_JAVA:-}"
+if [ -z "$JAVA_BIN" ]; then
+  if command -v java >/dev/null 2>&1; then
+    JAVA_BIN="$(command -v java)"
+  elif [ -x "F:/JDK21/jdk-21.0.3+9/bin/java.exe" ]; then
+    JAVA_BIN="F:/JDK21/jdk-21.0.3+9/bin/java.exe"
+  fi
+fi
+
+# Windows 侧工具（Java System.load / Python / host）需要 J:/... 形式；MSYS 的 /j/... 会失败。
+ROOT_WIN="$(cygpath -m "$ROOT" 2>/dev/null || printf '%s' "$ROOT")"
+abs_path() { case "$1" in [A-Za-z]:*|/*) printf '%s' "$1" ;; *) printf '%s/%s' "$ROOT_WIN" "$1" ;; esac; }
+HOST_ABS="$(abs_path "$HOST")"
+BRIDGE_ABS="$(abs_path "$BRIDGE")"
+SHADOW_ABS="$(abs_path "$SHADOW")"
+MIXIN_SHADOW_ABS="$(abs_path "$MIXIN_SHADOW")"
+
+mkdir -p "$OUT" "$LOG" || exit 2
+
+NAMES=(); RESULTS=()
+record() { NAMES+=("$1"); RESULTS+=("$2"); }
+
+# run_logged <name> <timeout-sec> <cmd...>
+run_logged() {
+  local name="$1" tmo="$2"; shift 2
+  local logf="$LOG/$TAG-$name.log"
+  echo "=== [$name] $(date +%T)"
+  timeout "$tmo" "$@" > "$logf" 2>&1
+  local rc=$?
+  if [ $rc -eq 0 ]; then
+    echo "PASS $name"
+    record "$name" PASS
+  else
+    echo "FAIL $name (exit=$rc; log=$logf)"
+    record "$name" FAIL
+  fi
+}
+
+skip() { echo "SKIP $1 ($2)"; record "$1" SKIP; }
+
+# --- A. 探针与独立自测 -------------------------------------------------------
+if [ "$REL_ONLY" -eq 0 ]; then
+  if [ -f "$BRIDGE_ABS" ]; then
+    run_logged cprobe-item-tags 120 python -B -X utf8 tools/server-bench/item_tags_probe.py --dll "$BRIDGE_ABS"
+    run_logged cprobe-block-tags 120 python -B -X utf8 tools/server-bench/block_tags_probe.py --dll "$BRIDGE_ABS"
+    run_logged cprobe-block-items 120 python -B -X utf8 tools/server-bench/block_items_probe.py --dll "$BRIDGE_ABS"
+  else
+    skip cprobe-item-tags "bridge dll not found: $BRIDGE_ABS"
+    skip cprobe-block-tags "bridge dll not found: $BRIDGE_ABS"
+    skip cprobe-block-items "bridge dll not found: $BRIDGE_ABS"
+  fi
+
+  if [ -n "$JAVA_BIN" ] && [ -d "$SHADOW_ABS" ] && [ -d "$LIBS" ] && [ -f "$BRIDGE_ABS" ]; then
+    EXTRA="$(find "$LIBS/com/mojang" "$LIBS/io/netty" "$LIBS/com/google" "$LIBS/org/slf4j" \
+      "$LIBS/it/unimi" "$LIBS/org/apache/commons" -name '*.jar' 2>/dev/null | tr '\n' ';')"
+    CP_ST="java/rt/build/classes;$(cat tools/codegen/deps-cp.txt);$EXTRA$SHADOW_ABS"
+    COMMON=(-Ditemtags.shadowDir="$SHADOW_ABS" -Dblocktags.shadowDir="$SHADOW_ABS" \
+      -Dblockitems.shadowDir="$SHADOW_ABS" -Ditemtags.bridge="$BRIDGE_ABS" \
+      -Dblocktags.bridge="$BRIDGE_ABS" -Dblockitems.bridge="$BRIDGE_ABS" \
+      -Dblockitems.blocks="$MCDATA/blocks.json")
+    run_logged selftest-item-tags 180 "$JAVA_BIN" "${COMMON[@]}" -cp "$CP_ST" \
+      com.mcchajian.rt.mixin.selftest.ItemTagsSelfTest
+    run_logged selftest-block-tags 180 "$JAVA_BIN" "${COMMON[@]}" -cp "$CP_ST" \
+      com.mcchajian.rt.mixin.selftest.BlockTagsSelfTest
+    run_logged selftest-block-items 180 "$JAVA_BIN" "${COMMON[@]}" -cp "$CP_ST" \
+      com.mcchajian.rt.mixin.selftest.BlockItemsSelfTest
+  else
+    skip selftest-item-tags "missing java/shadow/libs/bridge"
+    skip selftest-block-tags "missing java/shadow/libs/bridge"
+    skip selftest-block-items "missing java/shadow/libs/bridge"
+  fi
+
+  if [ -n "$JAVA_BIN" ] && [ -d "$MIXIN_SHADOW_ABS" ] && [ -f "$BRIDGE_ABS" ]; then
+    CP_MX="java/rt/build/classes;java/demo/build/classes;$(cat tools/codegen/deps-cp.txt)"
+    run_logged selftest-mixin 240 "$JAVA_BIN" -Dmixtest.shadowDir="$MIXIN_SHADOW_ABS" \
+      -Dmcchajian.shadow.library="$BRIDGE_ABS" -cp "$CP_MX" \
+      com.mcchajian.rt.mixin.selftest.MixinSelfTest
+  else
+    skip selftest-mixin "named shadow tree / bridge not found"
+  fi
+fi
+
+# --- B. REL 9 项 -------------------------------------------------------------
+if [ "$EXTRAS_ONLY" -eq 1 ]; then
+  : # --extras-only：跳过 REL
+else
+  if [ -n "$JAVA_BIN" ]; then
+    CP="java/rt/build/classes;java/demo/build/classes;$(cat tools/codegen/deps-cp.txt)"
+    run_logged rel-command-selftest 180 "$JAVA_BIN" -cp "$CP" \
+      com.mcchajian.rt.command.CommandExecutionSelfTest
+  else
+    skip rel-command-selftest "java not found"
+  fi
+
+  if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged rel-crafting 240 python -B -X utf8 tools/server-bench/crafting_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/crafting" --seconds 55
+    run_logged rel-container 300 python -B -X utf8 tools/server-bench/container_round2_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/container" --seconds 70
+    if [ -d build/cmd-probe/plugins ]; then
+      run_logged rel-command 300 python -B -X utf8 tools/server-bench/command_probe.py \
+        --host "$HOST_ABS" --world-dir "$WORLD" --plugins build/cmd-probe/plugins \
+        --out "$OUT/command" --seconds 60
+    else
+      skip rel-command "build/cmd-probe/plugins missing"
+    fi
+    if [ -d build/functional-probe-op/plugins ]; then
+      run_logged rel-func-op 240 python -B -X utf8 tools/server-bench/functional_probe.py \
+        --host "$HOST_ABS" --region "$WORLD/region" --plugins build/functional-probe-op/plugins \
+        --out "$OUT/func-op" --mode op --seconds 24
+    else
+      skip rel-func-op "build/functional-probe-op/plugins missing"
+    fi
+    if [ -d build/functional-probe-nonop/plugins ]; then
+      run_logged rel-func-nonop 240 python -B -X utf8 tools/server-bench/functional_probe.py \
+        --host "$HOST_ABS" --region "$WORLD/region" --plugins build/functional-probe-nonop/plugins \
+        --out "$OUT/func-nonop" --mode nonop --seconds 24
+    else
+      skip rel-func-nonop "build/functional-probe-nonop/plugins missing"
+    fi
+    run_logged rel-harvest 240 python -B -X utf8 tools/server-bench/harvest_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/harvest" --seconds 30
+    run_logged rel-mob 300 python -B -X utf8 tools/server-bench/mob_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/mob" --seconds 45
+    run_logged rel-dimension 240 python -B -X utf8 tools/server-bench/dimension_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/dimension" --seconds 24
+  else
+    skip rel-crafting "host or fixture world missing"
+    skip rel-container "host or fixture world missing"
+    skip rel-command "host or fixture world missing"
+    skip rel-func-op "host or fixture world missing"
+    skip rel-func-nonop "host or fixture world missing"
+    skip rel-harvest "host or fixture world missing"
+    skip rel-mob "host or fixture world missing"
+    skip rel-dimension "host or fixture world missing"
+  fi
+fi
+
+# --- 汇总 --------------------------------------------------------------------
+echo
+echo "================ run_rel summary (out=$OUT, log=$LOG) ================"
+PASS=0; FAIL=0; SKIP=0
+for i in "${!NAMES[@]}"; do
+  printf '%-26s %s\n' "${NAMES[$i]}" "${RESULTS[$i]}"
+  case "${RESULTS[$i]}" in
+    PASS) PASS=$((PASS + 1)) ;;
+    FAIL) FAIL=$((FAIL + 1)) ;;
+    *) SKIP=$((SKIP + 1)) ;;
+  esac
+done
+echo "TOTAL: $((PASS + FAIL + SKIP))  PASS: $PASS  FAIL: $FAIL  SKIP: $SKIP"
+if [ "$FAIL" -gt 0 ]; then
+  exit 1
+fi
+exit 0

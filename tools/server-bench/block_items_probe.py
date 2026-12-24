@@ -61,6 +61,15 @@ CASES = [
     ('air', 'minecraft:air'),
     ('cave_air', 'minecraft:air'),
     ('end_portal', 'minecraft:air'),
+    # 24 铜类（round 102：block→item 表本就有；身份/物品真实化见 BlockItemsSelfTest）
+    ('copper_bars', 'minecraft:copper_bars'),
+    ('exposed_copper_bars', 'minecraft:exposed_copper_bars'),
+    ('weathered_copper_chain', 'minecraft:weathered_copper_chain'),
+    ('oxidized_copper_lantern', 'minecraft:oxidized_copper_lantern'),
+    ('waxed_copper_bars', 'minecraft:waxed_copper_bars'),
+    ('waxed_exposed_copper_chain', 'minecraft:waxed_exposed_copper_chain'),
+    ('waxed_weathered_copper_lantern', 'minecraft:waxed_weathered_copper_lantern'),
+    ('waxed_oxidized_copper_bars', 'minecraft:waxed_oxidized_copper_bars'),
     # 完整 id 输入也可
     ('minecraft:oak_log', 'minecraft:oak_log'),
     ('minecraft:redstone_wire', 'minecraft:redstone'),

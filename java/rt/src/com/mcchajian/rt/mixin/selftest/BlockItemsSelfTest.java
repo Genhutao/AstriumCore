@@ -7,7 +7,9 @@ import java.util.Map;
 
 import com.mcchajian.rt.NativeBridge;
 import com.mcchajian.rt.mixin.MixinRegistry;
+import com.mcchajian.rt.mixin.RealShadowRuntime;
 import com.mcchajian.rt.mixin.ShadowClassLoader;
+import com.mcchajian.rt.mixin.ShadowCopperItems;
 import com.mcchajian.rt.mixin.ShadowItemNames;
 import com.mcchajian.rt.mixin.ShadowSource;
 
@@ -96,6 +98,7 @@ public final class BlockItemsSelfTest {
                 BlockItemsSelfTest.class.getClassLoader(), true);
         try {
             final Class<?> itemsCls = loader.loadShadowClass("net.minecraft.class_1802");
+            final Class<?> itemCls = loader.loadShadowClass("net.minecraft.class_1792");
             final Class<?> blockCls = loader.loadShadowClass("net.minecraft.class_2248");
             final java.lang.reflect.Constructor<?> blockCtor = blockCls.getDeclaredConstructor();
             final java.lang.reflect.Method setBlockIndex =
@@ -233,6 +236,91 @@ public final class BlockItemsSelfTest {
                     Boolean.TRUE.equals(isTag.invoke(planksStack, tag.apply("item", "planks"))), "");
             check("new ItemStack(Blocks.WALL_TORCH).is(minecraft:logs) == false",
                     Boolean.FALSE.equals(isTag.invoke(wallTorchStack, tag.apply("item", "logs"))), "");
+
+            // 6) 第 140 轮（round 102）：24 个铜类物品（3 个 WeatheringCopperItems holder × 8 组件）。
+            //    Items.COPPER_BARS/CHAIN/LANTERN 种子的无参空壳由 seedCopperItems 替换为真实 holder；
+            //    组件按 NMS 探针导出的 record 顺序（unaffected…waxedOxidized）填充并登记 identity。
+            for (int h = 0; h < ShadowCopperItems.HOLDER_FIELDS.length; h++) {
+                final Object holder = itemsCls.getField(ShadowCopperItems.HOLDER_FIELDS[h]).get(null);
+                check("Items." + ShadowCopperItems.HOLDER_NAMES[h]
+                                + " holder seeded as class_11708",
+                        holder != null && "net.minecraft.class_11708".equals(holder.getClass().getName()),
+                        holder == null ? "null" : holder.getClass().getName());
+                for (int i = 0; i < 8; i++) {
+                    final String want = ShadowCopperItems.HOLDER_ITEMS[h][i];
+                    final Object plain = holder.getClass().getField("comp_" + (4568 + i)).get(holder);
+                    final Object viaAccessor = holder.getClass().getMethod("comp_" + (4568 + i)).invoke(holder);
+                    final boolean ok = plain != null && plain == viaAccessor
+                            && want.equals(RealShadowRuntime.shadowItemId(plain));
+                    check("Items." + ShadowCopperItems.HOLDER_NAMES[h] + "[" + i + "] -> " + want
+                            + " (field+accessor identity)", ok,
+                            plain == null ? "null"
+                                    : RealShadowRuntime.shadowItemId(plain) + "/"
+                                            + (plain == viaAccessor ? "same" : "diff"));
+                }
+            }
+            final Object copperBarsItem = itemsCls.getField("field_61897").get(null)
+                    .getClass().getField("comp_4568").get(itemsCls.getField("field_61897").get(null));
+            check("COPPER_BARS.unaffected() == Items.COPPER_BARS.comp_4568 (identity)",
+                    itemsCls.getField("field_61897").get(null).getClass()
+                            .getMethod("comp_4568").invoke(itemsCls.getField("field_61897").get(null))
+                            == copperBarsItem, "");
+            // 24 个铜方块：blockAsItem → 真实铜物品（identity 表），不再回落 AIR；new ItemStack 同。
+            for (int h = 0; h < ShadowCopperItems.HOLDER_FIELDS.length; h++) {
+                for (final String copperFull : ShadowCopperItems.HOLDER_ITEMS[h]) {
+                    final String shortName = copperFull.substring("minecraft:".length());
+                    final Object b = block.apply(shortName);
+                    final Object it = asItem.invoke(b);
+                    final String gotId = RealShadowRuntime.shadowItemId(it);
+                    check("Block." + shortName.toUpperCase(java.util.Locale.ROOT)
+                                    + ".asItem() == " + copperFull + " (copper, not AIR)",
+                            b != null && it != null && it != air && copperFull.equals(gotId), gotId);
+                }
+            }
+            for (final String shortName : new String[] {"copper_bars", "waxed_oxidized_copper_chain",
+                    "exposed_copper_lantern"}) {
+                final Object b = block.apply(shortName);
+                final Object stack = newStack.apply(b, 1);
+                final Object it = asItem.invoke(b);
+                check("new ItemStack(Blocks." + shortName.toUpperCase(java.util.Locale.ROOT)
+                                + ") getItem == Block.asItem() (copper)",
+                        stack != null && getItem.invoke(stack) == it && it != air,
+                        RealShadowRuntime.shadowItemId(getItem.invoke(stack)));
+            }
+            // 铜物品 item tag（真实 item_tags_data 已含 24 铜物品）：bars/chains/lanterns。
+            final Object copperBarsStack = newStack.apply(block.apply("copper_bars"), 1);
+            final Object copperChainStack = newStack.apply(block.apply("copper_chain"), 1);
+            final Object copperLanternStack = newStack.apply(block.apply("copper_lantern"), 1);
+            check("new ItemStack(Blocks.COPPER_BARS).is(minecraft:bars)",
+                    Boolean.TRUE.equals(isTag.invoke(copperBarsStack, tag.apply("item", "bars"))), "");
+            check("new ItemStack(Blocks.COPPER_BARS).is(minecraft:chains) == false",
+                    Boolean.FALSE.equals(isTag.invoke(copperBarsStack, tag.apply("item", "chains"))), "");
+            check("new ItemStack(Blocks.COPPER_CHAIN).is(minecraft:chains)",
+                    Boolean.TRUE.equals(isTag.invoke(copperChainStack, tag.apply("item", "chains"))), "");
+            check("new ItemStack(Blocks.COPPER_LANTERN).is(minecraft:lanterns)",
+                    Boolean.TRUE.equals(isTag.invoke(copperLanternStack, tag.apply("item", "lanterns"))), "");
+            check("new ItemStack(Blocks.EXPOSED_COPPER_BARS).is(minecraft:bars)",
+                    Boolean.TRUE.equals(isTag.invoke(
+                            newStack.apply(block.apply("exposed_copper_bars"), 1),
+                            tag.apply("item", "bars"))), "");
+            check("new ItemStack(Blocks.WAXED_OXIDIZED_COPPER_LANTERN).is(minecraft:lanterns)",
+                    Boolean.TRUE.equals(isTag.invoke(
+                            newStack.apply(block.apply("waxed_oxidized_copper_lantern"), 1),
+                            tag.apply("item", "lanterns"))), "");
+
+            // 7) 第 140 轮：真实 Item.byBlock(Block)（静态 method_7867；与 Block.asItem() 同语义）。
+            final java.lang.reflect.Method byBlock = itemCls.getMethod("method_7867", blockCls);
+            check("Item.byBlock(Blocks.OAK_LOG) == Items.OAK_LOG",
+                    byBlock.invoke(null, block.apply("oak_log")) == item.apply("oak_log"), "");
+            check("Item.byBlock(Blocks.WALL_TORCH) == Items.AIR",
+                    byBlock.invoke(null, block.apply("wall_torch")) == air, "");
+            check("Item.byBlock(Blocks.REDSTONE_WIRE) == Items.REDSTONE",
+                    byBlock.invoke(null, block.apply("redstone_wire")) == item.apply("redstone"), "");
+            check("Item.byBlock(Blocks.COPPER_BARS) == Block.COPPER_BARS.asItem() (copper)",
+                    byBlock.invoke(null, block.apply("copper_bars"))
+                            == asItem.invoke(block.apply("copper_bars")), "");
+            check("Item.byBlock(null) == Items.AIR",
+                    byBlock.invoke(null, new Object[] {null}) == air, "");
         } finally {
             loader.close();
             registry.close();

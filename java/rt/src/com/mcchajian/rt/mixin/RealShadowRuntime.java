@@ -3828,6 +3828,96 @@ public final class RealShadowRuntime {
         return airItem();
     }
 
+    /**
+     * 第 140 轮（round 102）：播种 24 个铜类物品（3 个 WeatheringCopperItems holder × 8 组件）。
+     *
+     * <p>1.21.11 的 24 个铜物品不是 {@code Items} 的 Item 字段，而是 {@code WeatheringCopperItems}
+     * 记录（{@code class_11708}）的 8 个 record 组件；{@code Items.COPPER_BARS/COPPER_CHAIN/
+     * COPPER_LANTERN} 字段类型是 holder（种子阶段只得到无参空壳）。本方法在 {@code Items} 种子
+     * 结束后按 {@link ShadowCopperItems}（NMS 探针导出的 record 组件顺序）构造 24 个 Item 壳与 3 个
+     * holder：登记 identity 表（{@code blockAsItem} 经 C++ block→item 表解析到真实铜物品、item tag
+     * 可判定），写入 holder 的 {@code comp_4568..comp_4575} 字段/槽，并把 holder 覆盖到
+     * {@code Items} 字段（plain + setField_ 槽）。
+     */
+    public static void seedCopperItems(final Class<?> itemsCls) {
+        if (itemsCls == null) {
+            return;
+        }
+        try {
+            final Class<?> itemCls = shadowClass("net/minecraft/class_1792");
+            final Class<?> holderCls = shadowClass("net/minecraft/class_11708");
+            if (itemCls == null || holderCls == null) {
+                return;
+            }
+            final Constructor<?> itemCtor = itemCls.getDeclaredConstructor();
+            final Constructor<?> holderCtor = holderCls.getConstructor(
+                    itemCls, itemCls, itemCls, itemCls, itemCls, itemCls, itemCls, itemCls);
+            final Method[] compSetters = new Method[8];
+            for (int i = 0; i < 8; i++) {
+                try {
+                    compSetters[i] = holderCls.getMethod("setComp_" + (4568 + i), itemCls);
+                } catch (NoSuchMethodException ignored) {
+                    compSetters[i] = null;
+                }
+            }
+            for (int h = 0; h < ShadowCopperItems.HOLDER_FIELDS.length; h++) {
+                final String fieldName = ShadowCopperItems.HOLDER_FIELDS[h];
+                final String[] ids = ShadowCopperItems.HOLDER_ITEMS[h];
+                if (ids == null || ids.length != 8) {
+                    continue;
+                }
+                final Object[] args = new Object[8];
+                for (int i = 0; i < 8; i++) {
+                    final Object item = itemCtor.newInstance();
+                    SHADOW_ITEM_NAMES.put(item, ids[i]);
+                    SHADOW_ITEMS_BY_ID.put(ids[i], item);
+                    args[i] = item;
+                }
+                final Object holder = holderCtor.newInstance(args);
+                // 生成构造器已写 plain comp_* 字段；Slots（getComp_*/accessor 的 native 槽）也尽量同步。
+                for (int i = 0; i < 8; i++) {
+                    if (compSetters[i] == null) {
+                        continue;
+                    }
+                    try {
+                        compSetters[i].invoke(holder, args[i]);
+                    } catch (Throwable ignored) {
+                        // standalone 无 shadow 槽时仅 plain 字段生效（curated accessor 读 plain）
+                    }
+                }
+                try {
+                    final java.lang.reflect.Field plain = itemsCls.getDeclaredField(fieldName);
+                    plain.setAccessible(true);
+                    plain.set(null, holder);
+                } catch (Throwable ignored) {
+                    // fall through to setter
+                }
+                try {
+                    final String suffix = fieldName.startsWith("field_") ? fieldName.substring(6) : fieldName;
+                    final Method setter = itemsCls.getMethod("setField_" + suffix, holderCls);
+                    setter.invoke(null, holder);
+                } catch (Throwable ignored) {
+                    // plain only
+                }
+            }
+        } catch (Throwable ignored) {
+            // 铜类播种失败不阻断其他物品；未登记的铜物品在 blockAsItem 中仍回落 AIR
+        }
+    }
+
+    /**
+     * 第 140 轮（round 102）：真实 {@code Item.byBlock(Block)}（静态入口；与 {@code Block.asItem()}
+     * 同语义——有 BlockItem 的方块返回其物品，否则 {@code Items.AIR}）。真实树由
+     * {@code RealShadowSemantics.rewriteItem} 把 {@code Item#method_7867} 改写到本方法。
+     */
+    public static Object itemByBlock(final Object block) {
+        if (block == null) {
+            return airItem();
+        }
+        final Object item = blockAsItem(block);
+        return item != null ? item : airItem();
+    }
+
     /** 完整物品 id → 种子 Item 对象（identity 表反查；缺则经 Items 字段/懒加载）。 */
     private static Object shadowItemById(final String itemId) {
         if (itemId == null) {

@@ -1102,6 +1102,11 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                 // leave null: the real failure remains explicit
             }
         }
+        // 第 140 轮（round 102）：Items 种子结束后播种 24 个铜类物品/3 个 WeatheringCopperItems
+        // holder（Items 字段只建了空壳 holder；详见 RealShadowRuntime.seedCopperItems）。
+        if ("net/minecraft/class_1802".equals(internalName)) {
+            RealShadowRuntime.seedCopperItems(defined);
+        }
     }
 
     /**
