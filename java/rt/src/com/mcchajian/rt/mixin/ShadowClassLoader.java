@@ -1085,6 +1085,10 @@ public final class ShadowClassLoader extends ClassLoader implements Closeable {
                     if (setter != null) {
                         setter.invoke(null, value);
                     }
+                    // 第 138 轮：Items(class_1802) 种子对象 → 物品 id identity 表（item tags 用）。
+                    if ("net/minecraft/class_1802".equals(internalName)) {
+                        RealShadowRuntime.registerShadowItem(value, fieldName);
+                    }
                 }
             } catch (Throwable failure) {
                 if ("spawn_egg".equals(kind) || "sound".equals(kind) || "sound_ref".equals(kind) || "ranged_attribute".equals(kind)

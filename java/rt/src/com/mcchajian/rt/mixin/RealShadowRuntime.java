@@ -2583,6 +2583,73 @@ public final class RealShadowRuntime {
         }
     }
 
+    /**
+     * 第 138 轮（round 100）：Items(class_1802) 种子 Item 对象 → 完整物品 id 的 identity 表。
+     * 由 ShadowClassLoader 种子写入（registerShadowItem）；ItemStack.is(TagKey) 经
+     * shadowItemStackInTag 查询。未登记的 Item（模组物品 / 非 Items 字段对象 / 铜类
+     * WeatheringCopperItems / 新建裸 Item）返回 null → item tag 查询 false（不伪造）。
+     */
+    private static final java.util.Map<Object, String> SHADOW_ITEM_NAMES =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, String>());
+
+    /** 登记一个 Items 种子 Item 对象；fieldName 未映射（非 Item 字段/铜类）时忽略。 */
+    public static void registerShadowItem(final Object item, final String fieldName) {
+        if (item == null || fieldName == null) {
+            return;
+        }
+        final String itemId = ShadowItemNames.itemForField(fieldName);
+        if (itemId != null) {
+            SHADOW_ITEM_NAMES.put(item, itemId);
+        }
+    }
+
+    /** 种子 Item 对象 → 完整物品 id（"minecraft:oak_log"）；未登记返回 null。 */
+    public static String shadowItemId(final Object item) {
+        return item == null ? null : SHADOW_ITEM_NAMES.get(item);
+    }
+
+    /**
+     * 第 138 轮（round 100）：shadow 侧回退入口（ShadowItemTags.isStack 调用）。
+     * 真实 intermediary 树中 ItemStack.is(TagKey) 由 RealShadowSemantics.rewriteItemStack
+     * 改写到 {@link #itemStackIsTag}（同样查真实表）；本方法供非真实树/回退与直接调用。
+     * 取 stack.getItem() 的种子 Item 对象 → identity 表得物品 id → 仅接受 minecraft:item
+     * 注册表 TagKey → NativeBridge.itemTagContains → C++ item_tags_data（198 tag + 22 别名）。
+     * 方块/附魔等其它注册表 TagKey、未知 tag、未映射物品一律 false。
+     */
+    public static boolean shadowItemStackInTag(final Object stack, final Object tagObj) {
+        if (stack == null || tagObj == null) {
+            return false;
+        }
+        try {
+            final Object item;
+            try {
+                item = stack.getClass().getMethod("method_7909").invoke(stack);
+            } catch (final Throwable t) {
+                return false;
+            }
+            final String itemId = shadowItemId(item);
+            if (itemId == null) {
+                return false;
+            }
+            final Object regKey = tagKeyRegistry(tagObj);
+            final Object loc = tagKeyLocation(tagObj);
+            if (regKey == null || loc == null) {
+                return false;
+            }
+            final String reg = registryIdText(regKey);
+            if (reg == null || !"minecraft:item".equals(reg)) {
+                return false;
+            }
+            final String tagId = registryIdText(loc);
+            if (tagId == null) {
+                return false;
+            }
+            return NativeBridge.itemTagContains(itemId, tagId) > 0;
+        } catch (final Throwable t) {
+            return false;
+        }
+    }
+
     /** 第 133 轮：BlockState 的实心碰撞/支撑模型（registry 标志 SOLID 且非 TRANSPARENT）。 */
     public static boolean shadowStateSupportFull(final Object state) {
         if (state == null) {
@@ -3956,7 +4023,33 @@ public final class RealShadowRuntime {
         if (tags instanceof java.util.Set && ((java.util.Set<?>) tags).contains(tag)) {
             return true;
         }
-        return false;
+        // 第 138 轮（round 100）：真实 vanilla item tag 成员（198 core item tag + 22 个
+        // ItemTags 字段名别名，C++ item_tags_data）。空堆叠 getItem()=AIR → 非成员；
+        // Items 种子对象经 identity 表（ShadowItemNames）得完整物品 id；仅 minecraft:item
+        // 注册表查询；未知 tag / 未映射物品（模组/裸 Item/24 个铜类）→ false（不伪造）。
+        if (stackCount(stack) <= 0) {
+            return false;
+        }
+        final Object item = stackItem(stack);
+        final String itemId = shadowItemId(item);
+        if (itemId == null) {
+            return false;
+        }
+        try {
+            final Object regKey = tagKeyRegistry(tag);
+            final Object loc = tagKeyLocation(tag);
+            if (regKey == null || loc == null) {
+                return false;
+            }
+            final String reg = registryIdText(regKey);
+            if (reg == null || !"minecraft:item".equals(reg)) {
+                return false;
+            }
+            final String tagId = registryIdText(loc);
+            return tagId != null && NativeBridge.itemTagContains(itemId, tagId) > 0;
+        } catch (final Throwable t) {
+            return false;
+        }
     }
 
     public static int itemStackMaxStackSize(final Object stack) {
@@ -3988,7 +4081,8 @@ public final class RealShadowRuntime {
         return stackCount(stack) + " " + (id != null ? id : item.getClass().getSimpleName());
     }
 
-    /** ItemStack.getTags：已记录的真实 tag 集合（未记录为空 stream；tag 成员加载未实现）。 */
+    /** ItemStack.getTags：已记录/动态 tag 集合（未记录为空 stream）；vanilla item tag 成员
+     * 由 itemStackIsTag 实时查询（第 138 轮），不在此缓存。 */
     public static Object itemStackTags(final Object stack) {
         final Object tags = STACK_TAGS.get(stack);
         if (tags instanceof java.util.Set) {

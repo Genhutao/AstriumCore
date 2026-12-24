@@ -2020,8 +2020,20 @@ net/minecraft/world/item/ItemStack#split:(I)Lnet/minecraft/world/item/ItemStack;
 net/minecraft/world/item/ItemStack#transmuteCopy:(Lnet/minecraft/world/level/ItemLike;)Lnet/minecraft/world/item/ItemStack;	java_native	expr:this.method_56701(arg0, this.method_7947())
 net/minecraft/world/item/ItemStack#transmuteCopy:(Lnet/minecraft/world/level/ItemLike;I)Lnet/minecraft/world/item/ItemStack;	java_native	expr:net.minecraft.ShadowStacks.transmute(this, arg0, arg1)
 net/minecraft/world/item/ItemStack#getItemHolder:()Lnet/minecraft/core/Holder;	java_native	expr:this.method_7909().method_40131()
+# 第 138 轮（round 100）：Item.asItem() 真实语义 = return this（字节码 dlp.h() 仅 aload_0/areturn）。
+# 真实 intermediary 树加载期 RealShadowSemantics.rewriteItem 已把 method_8389 改写到
+# RealShadowRuntime.itemAsItem（返回 item 本身）；此 curated expr:this 让生成源码/非真实树
+# 回退保持同一语义。边界：Block.asItem()（真实树走 blockAsItem；vanilla Blocks→Items 映射
+# 仅覆盖 BlockItem 构造/无则 AIR，未在本轮补齐）仍为已知边界。
+net/minecraft/world/item/Item#asItem:()Lnet/minecraft/world/item/Item;	java_native	expr:this
 net/minecraft/world/item/ItemStack#is:(Lnet/minecraft/world/item/Item;)Z	java_native	expr:this.method_7909() == arg0
 net/minecraft/world/item/ItemStack#is:(Lnet/minecraft/core/Holder;)Z	java_native	expr:this.method_7909() == arg0.comp_349()
+# 第 138 轮（round 100）：ItemStack.is(TagKey<Item>) 真实 item tag 成员（此前生成表 nullptr）。
+# 真实语义 = getItem().builtInRegistryHolder().is(tag) → 物品是否属于 item tag。
+# 真实 intermediary 树加载期 RealShadowSemantics.rewriteItemStack 会把 method_31573 改写到
+# RealShadowRuntime.itemStackIsTag（本轮接入真实表）；此 curated expr 让生成源码/非真实树
+# 回退（ShadowItemTags.isStack）保持同一语义。非 item 注册表/未知/未映射物品（含 24 个铜类）→ false。
+net/minecraft/world/item/ItemStack#is:(Lnet/minecraft/tags/TagKey;)Z	java_native	expr:net.minecraft.ShadowItemTags.isStack(this, arg0)
 net/minecraft/world/item/ItemStack#getMaxStackSize:()I	java_native	expr:(Integer)this.method_58695(net.minecraft.class_9334.field_50071, 1)
 net/minecraft/world/item/ItemStack#isStackable:()Z	java_native	expr:this.method_7914() > 1 && (!this.method_7963() || !this.method_7986())
 net/minecraft/world/item/ItemStack#isDamageableItem:()Z	java_native	expr:this.method_57826(net.minecraft.class_9334.field_50072) && !this.method_57826(net.minecraft.class_9334.field_49630) && this.method_57826(net.minecraft.class_9334.field_49629)

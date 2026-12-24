@@ -22,6 +22,7 @@
 #include <thread>
 
 #include "../world/block_tags.h"
+#include "../world/item_tags.h"
 #include "../world/worldtime.h"
 #include "../world/worldplay.h"
 #include "mcchajian/registry/api.h"
@@ -1783,6 +1784,30 @@ jint JNICALL mc_jni_blockTagContains(JNIEnv* env, jclass, jint state_id, jstring
     MC_JNI_GUARD_END(env, "mc_jni_blockTagContains", -1)
 }
 
+// 第 138 轮（round 100）：ItemStack.is(TagKey) 真实 vanilla item tag 成员查询。
+// itemId 为完整物品 id（"minecraft:oak_log"，由 ShadowItemNames 映射得到）；tagId 为
+// "minecraft:logs" 或影子 ItemTags 字段名别名。非 minecraft/未知 tag/未知物品返回 0。
+jint JNICALL mc_jni_itemTagContains(JNIEnv* env, jclass, jstring item_id, jstring tag_id) {
+    MC_JNI_GUARD_BEGIN
+    if (item_id == nullptr || tag_id == nullptr) {
+        return 0;
+    }
+    const char* item = env->GetStringUTFChars(item_id, nullptr);
+    if (item == nullptr) {
+        return 0;
+    }
+    const char* tag = env->GetStringUTFChars(tag_id, nullptr);
+    if (tag == nullptr) {
+        env->ReleaseStringUTFChars(item_id, item);
+        return 0;
+    }
+    const jint hit = mc_item_tag_contains(tag, item) != 0 ? 1 : 0;
+    env->ReleaseStringUTFChars(tag_id, tag);
+    env->ReleaseStringUTFChars(item_id, item);
+    return hit;
+    MC_JNI_GUARD_END(env, "mc_jni_itemTagContains", -1)
+}
+
 jint JNICALL mc_jni_storeChunkLoaded(JNIEnv* env, jclass, jint cx, jint cz) {
     MC_JNI_GUARD_BEGIN
     const mc_chunk_store* store = mc_store_current();
@@ -3098,6 +3123,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("storeApplySilent"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeApplySilent)},
         {const_cast<char*>("storeChunkLoaded"), const_cast<char*>("(II)I"), to_jni_fn(&mc_jni_storeChunkLoaded)},
         {const_cast<char*>("blockTagContains"), const_cast<char*>("(ILjava/lang/String;)I"), to_jni_fn(&mc_jni_blockTagContains)},
+        {const_cast<char*>("itemTagContains"), const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)I"), to_jni_fn(&mc_jni_itemTagContains)},
         {const_cast<char*>("storeRollback"), const_cast<char*>("(IIIII)I"), to_jni_fn(&mc_jni_storeRollback_host)},
         {const_cast<char*>("queueBlockUpdate"), const_cast<char*>("(IIII)V"), to_jni_fn(&mc_jni_queueBlockUpdate)},
         {const_cast<char*>("queueEngineChange"), const_cast<char*>("(IIIII)V"), to_jni_fn(&mc_jni_queueEngineChange)},

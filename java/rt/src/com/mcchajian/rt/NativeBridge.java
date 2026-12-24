@@ -396,6 +396,14 @@ public final class NativeBridge {
      */
     public static native int blockTagContains(int stateId, String tagId);
 
+    /**
+     * 第 138 轮（round 100）：完整物品 id（如 "minecraft:oak_log"）是否属于真实 vanilla
+     * item tag（如 "minecraft:logs"）/ 影子 ItemTags 字段名别名（如 "minecraft:bow_enchantable"）。
+     * 覆盖 minecraft 命名空间 198 个 core item tag + 22 个别名；非 item / 未知 tag /
+     * 未知物品 / 24 个铜类未映射物品返回 0。
+     */
+    public static native int itemTagContains(String itemId, String tagId);
+
     /** Ask the host to stop at the next tick boundary and run normal cleanup. */
     public static native void requestShutdown();
 
