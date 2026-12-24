@@ -55,6 +55,7 @@ sys.path.insert(0, str(HERE))
 import functional_probe as fp  # noqa: E402
 from persistence_probe import parse_inventory as _parse_window_content  # noqa: E402
 from worldgen_probe import parse_chunk_payload, decode_indices  # noqa: E402
+from world_region_scan import verify_world_assert  # noqa: E402
 
 PROTOCOL = 774
 BOT_NAME = 'HeavyProbe'
@@ -217,7 +218,83 @@ TARGETS = {
         'command_expect': {'roguelike config reload': 'usable',
                            'roguelike dungeon here': 'registered'},
         'command_tokens': ['roguelike'],
-        'javadoc': 'blocks=0 items=0 entities=0; command /roguelike config reload|dungeon here',
+        # round 96: prepare solid stone terrain below the void fixture's bedrock so
+        # roguelike's real Fill.SUPPORTED (FallingBlock.isFree) predicate lets the
+        # entrance/underground floors generate; saved-world region diff then proves
+        # the writes (content.world_content_verified).
+        'pre_commands': [
+            'forceload add -1 -2',
+            'forceload add 0 -2',
+            'forceload add -1 -1',
+            'forceload add 0 -1',
+            'forceload add -1 0',
+            'forceload add 0 0',
+            'fill -10 -36 -24 10 -5 8 minecraft:stone',
+        ],
+        'world_assert': {
+            # Calibrated against the real run (round 97): stone fill 22,176; tower
+            # x -6..6 y -4..115 z -6..6; upper treasure rooms y~100 x 34..54 z 8..20
+            # (diamond/emerald/gold/lapis + iron bars + oak); ground farm y -60..-58
+            # at x 49..54 z 55..59 (dirt + wheat/potatoes/carrots); 22,237 stone total.
+            # Thresholds carry margin; the exact counts are saved in evidence.
+            'blocks': {
+                'minecraft:stone': 20000,
+                'minecraft:stone_bricks': 700,
+                'minecraft:stone_brick_stairs': 150,
+                'minecraft:cracked_stone_bricks': 240,
+                'minecraft:cobblestone': 180,
+                'minecraft:mossy_stone_bricks': 150,
+                'minecraft:mossy_stone_brick_stairs': 40,
+                'minecraft:cobblestone_stairs': 30,
+                'minecraft:mossy_cobblestone_stairs': 15,
+                'minecraft:gravel': 60,
+                'minecraft:torch': 10,
+                'minecraft:iron_bars': 5,
+                'minecraft:diamond_block': 3,
+                'minecraft:emerald_block': 2,
+                'minecraft:gold_block': 4,
+                'minecraft:lapis_block': 1,
+                'minecraft:wheat': 6,
+                'minecraft:potatoes': 2,
+                'minecraft:carrots': 1,
+                'minecraft:oak_log': 4,
+                'minecraft:oak_stairs': 8,
+                'minecraft:dirt': 100,
+            },
+            'deep': {
+                # fill y -36..-5 (32 layers x 693 cols = 22,176); rows <= -10 are 27
+                # layers = 18,711 blocks, so >= 18,000 with margin.
+                'minecraft:stone': {'y_max': -10, 'min': 18000},
+                'minecraft:dirt': {'y_max': -10, 'min': 100},
+                'minecraft:wheat': {'y_max': -10, 'min': 6},
+            },
+            'high': {
+                'minecraft:stone_brick_stairs': {'y_min': 100, 'min': 30},
+                'minecraft:diamond_block': {'y_min': 90, 'min': 3},
+                'minecraft:emerald_block': {'y_min': 90, 'min': 2},
+                'minecraft:gold_block': {'y_min': 90, 'min': 4},
+                'minecraft:iron_bars': {'y_min': 100, 'min': 5},
+                'minecraft:torch': {'y_min': 110, 'min': 8},
+            },
+            'y_span': {
+                'blocks': ['minecraft:stone_bricks', 'minecraft:dirt',
+                           'minecraft:torch', 'minecraft:wheat'],
+                'min_le': -58, 'max_ge': 115,
+            },
+            'bbox': {
+                'blocks': ['minecraft:stone_bricks', 'minecraft:stone_brick_stairs',
+                           'minecraft:cracked_stone_bricks', 'minecraft:cobblestone',
+                           'minecraft:mossy_stone_bricks', 'minecraft:gravel',
+                           'minecraft:torch', 'minecraft:iron_bars',
+                           'minecraft:diamond_block', 'minecraft:emerald_block',
+                           'minecraft:gold_block', 'minecraft:lapis_block',
+                           'minecraft:wheat', 'minecraft:potatoes', 'minecraft:carrots',
+                           'minecraft:oak_log', 'minecraft:oak_stairs',
+                           'minecraft:dirt', 'minecraft:stone'],
+                'x': [-12, 62], 'y': [-62, 120], 'z': [-26, 62],
+            },
+        },
+        'javadoc': 'blocks=0 items=0 entities=0; command /roguelike config reload|dungeon here + world content verified',
     },
     'big-globe': {
         'modid': 'bigglobe',
@@ -3502,6 +3579,31 @@ def run_slug(slug: str, args) -> dict:
               {k: mb.get(k) for k in ('broken', 'broken_observe', 'dropped_entities',
                                       'pickup_sync')})
 
+        # 4f-pre. target-declared vanilla setup commands (world preparation; not mod
+        # command expectations; failures are checks, never silently ignored).
+        pre_cmd_results = []
+        for pre in tgt.get('pre_commands') or []:
+            pcmd = pre if pre.startswith('/') else '/' + pre
+            rr = run_cmd(bot, pcmd, timeout=25.0)
+            rlow = (rr.get('reply') or '').lower()
+            word = pcmd.split()[0].lower() if pcmd.split() else ''
+            if word == '/fill':
+                rr['ok'] = 'successfully filled' in rlow
+            elif word == '/forceload' and ' add ' in (pcmd + ' '):
+                rr['ok'] = 'force-loaded chunk' in rlow
+            else:
+                rr['ok'] = not any(m in rlow for m in (
+                    'unknown command', 'too many blocks', 'usage:', 'invalid',
+                    'error', 'failed', 'not loaded', 'not present'))
+            pre_cmd_results.append(rr)
+            print('[heavy-join] pre_command %s -> %s'
+                  % (pcmd[:85], (rr.get('reply') or '')[:110]), flush=True)
+        result['evidence']['pre_commands'] = pre_cmd_results
+        check('content.pre_commands_ok',
+              all(r['ok'] for r in pre_cmd_results) if pre_cmd_results else True,
+              [(r['cmd'][:70], r['ok'], (r['reply'] or '')[:120])
+               for r in pre_cmd_results])
+
         # 4f. mod commands (real command bridge: tree/help + execute)
         mod_commands = []
         cmd_expect = tgt.get('command_expect', {})
@@ -5484,6 +5586,30 @@ def run_slug(slug: str, args) -> dict:
     check('server.world_save_clean', 'region 写回失败' not in read_log(host_log),
           [ln for ln in read_log(host_log).splitlines() if 'region 写回' in ln][-3:])
 
+    # ---- 6c. saved-world content verification (round 96) ----
+    # Diff the saved <out>/world/region against the staged source world region and
+    # evaluate target['world_assert']. A command reply alone never proves a block
+    # was persisted; this check does (evidence kept in result['evidence']['world_content']).
+    wa_spec = tgt.get('world_assert')
+    world_content = {'applicable': bool(wa_spec), 'verified': False,
+                     'source_region': str(world_src / 'region'),
+                     'saved_region': str(world / 'region')}
+    if wa_spec:
+        try:
+            wres = verify_world_assert(world_src / 'region', world / 'region', wa_spec)
+            world_content.update(wres)
+            world_content['applicable'] = True
+            check('content.world_content_verified', wres['verified'],
+                  {'checks': wres['checks'], 'diff': wres['diff_total'],
+                   'non_air_diff': wres['non_air_diff'],
+                   'y': [wres['y_min'], wres['y_max']],
+                   'counts': wres['plain_counts']})
+        except Exception as wexc:  # noqa: BLE001
+            world_content['error'] = repr(wexc)
+            check('content.world_content_verified', False, repr(wexc))
+    result['evidence']['world_content'] = world_content
+    world_content_verified = bool(world_content.get('verified'))
+
     # ---- 7. verdict (round2: separate join/root, bridge, tri-state content, real gaps) ----
     # Round 62: if the flow aborted before the content phase (e.g. host crash / early join
     # failure), verdict assembly must still produce an honest failed result instead of raising
@@ -5515,11 +5641,13 @@ def run_slug(slug: str, args) -> dict:
         registered_commands > 0, mod_content['has_banner'],
         tree_info['expected_mod_token_visible'],
     ])
-    content_state = ('world_command_only' if world_action else 'command_only' if usable_commands
+    content_state = ('world_content' if world_content_verified else
+                     'world_command_only' if world_action else 'command_only' if usable_commands
                      else 'wire_only' if wire_evidence else 'java_only' if recognized_any else 'none')
     # A positive reply does not prove a block state, slot or entity identity.
-    # Do not promote an unverified command reply to an in-world success.
-    content_visible = False
+    # Round 96: only an independent saved-world region diff (target['world_assert'])
+    # promotes world_effect_verified/content_visible; command replies still do not.
+    content_visible = bool(world_content_verified)
     content_java_only = (content_state == 'java_only')
 
     # bridge checks: did the Java content/command bridge take effect on this root?
@@ -5549,10 +5677,11 @@ def run_slug(slug: str, args) -> dict:
     content_reason = []
     if not root_ok:
         content_reason.append('目标根未完成 init')
-    if reg['mod_namespace_entry_count'] == 0 and not reg['raw_mod_namespace_tokens']:
-        content_reason.append('Config Registry Data(0x07) 无 mod 命名空间条目（仅 C++ 生成表；需 native 扩展）')
-    if not tags_mod_tokens:
-        content_reason.append('Update Tags(0x0D) 无 mod 命名空间（仅原版 tags）')
+    if not world_content_verified:
+        if reg['mod_namespace_entry_count'] == 0 and not reg['raw_mod_namespace_tokens']:
+            content_reason.append('Config Registry Data(0x07) 无 mod 命名空间条目（仅 C++ 生成表；需 native 扩展）')
+        if not tags_mod_tokens:
+            content_reason.append('Update Tags(0x0D) 无 mod 命名空间（仅原版 tags）')
     if expected_cmd_tokens and not tree_info['expected_mod_token_visible']:
         content_reason.append('PLAY 命令树(0x10) 无目标 mod 命令名 %s（CommandRegistrationCallback 未派发/命令桥未生效）'
                               % expected_cmd_tokens)
@@ -5586,6 +5715,8 @@ def run_slug(slug: str, args) -> dict:
 
     if not (join_ok and root_ok):
         summary = 'JOIN_OR_ROOT_FAILED'
+    elif content_state == 'world_content':
+        summary = 'JOIN_OK; root init; MOD WORLD CONTENT VERIFIED (saved-world region diff)'
     elif content_state == 'world_command_only':
         summary = 'JOIN_OK; root init; at least one world command succeeded (see content_summary)'
     elif content_state == 'command_only':
@@ -5607,6 +5738,7 @@ def run_slug(slug: str, args) -> dict:
         'bridge_status': bridge_status,
         'bridge_checks': bridge_checks,
         'content_state': content_state,
+        'world_content_verified': world_content_verified,
         'world_command_accepted': world_action,
         'world_effect_verified': content_visible,
         'mod_command_accepted': bool(usable_commands),
@@ -5615,6 +5747,7 @@ def run_slug(slug: str, args) -> dict:
         'content_java_only': content_java_only,
         'content_in_java_registry': recognized_any,
         'content_not_visible_reasons': content_reason,
+        'world_content': world_content,
         'summary': summary,
         'failed_checks': result['failed_checks'],
     }

@@ -1750,6 +1750,23 @@ jint JNICALL mc_jni_storeGet_host(JNIEnv* env, jclass, jint x, jint y, jint z) {
     MC_JNI_GUARD_END(env, "mc_jni_storeGet_host", 0)
 }
 
+// 第 134 轮（round 96）：真实 store 区块加载状态（含 forceload/懒加载）。
+// BlockStates.loadState 原先沿用启动时 StoreView 静态矩形（默认 16 chunks / 0 原点），
+// 会拒绝负坐标与动态装载区块，使 /fill|/place|/setblock 在真实世界负坐标区报
+// "That position is not loaded"。这里直接查询权威 store（lookup_chunk）。
+extern "C" int mc_store_chunk_is_loaded(const mc_chunk_store* s, int cx, int cz);
+jint JNICALL mc_jni_storeChunkLoaded(JNIEnv* env, jclass, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    const mc_chunk_store* store = mc_store_current();
+    if (store == nullptr) {
+        return 0;
+    }
+    return mc_store_chunk_is_loaded(store, static_cast<int>(cx), static_cast<int>(cz)) > 0
+               ? 1
+               : 0;
+    MC_JNI_GUARD_END(env, "mc_jni_storeChunkLoaded", -1)
+}
+
 jint JNICALL mc_jni_storeSet_host(JNIEnv* env, jclass cls, jint x, jint y, jint z,
                                   jint state) {
     MC_JNI_GUARD_BEGIN
@@ -3051,6 +3068,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("storeGet"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_storeGet_host)},
         {const_cast<char*>("storeSet"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeSet_host)},
         {const_cast<char*>("storeApplySilent"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeApplySilent)},
+        {const_cast<char*>("storeChunkLoaded"), const_cast<char*>("(II)I"), to_jni_fn(&mc_jni_storeChunkLoaded)},
         {const_cast<char*>("storeRollback"), const_cast<char*>("(IIIII)I"), to_jni_fn(&mc_jni_storeRollback_host)},
         {const_cast<char*>("queueBlockUpdate"), const_cast<char*>("(IIII)V"), to_jni_fn(&mc_jni_queueBlockUpdate)},
         {const_cast<char*>("queueEngineChange"), const_cast<char*>("(IIIII)V"), to_jni_fn(&mc_jni_queueEngineChange)},

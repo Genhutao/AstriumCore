@@ -622,13 +622,22 @@ public final class BlockStates {
             return LoadState.OUT_OF_WORLD;
         }
         if (StoreView.isAttached()) {
-            // store 视图 origin 恒为 chunk (0,0)（StoreView 启动期已用 chunk table 校验）。
-            final long maxX = StoreView.chunksX() * 16L;
-            final long maxZ = StoreView.chunksZ() * 16L;
-            if (x < 0 || z < 0 || x >= maxX || z >= maxZ) {
-                return LoadState.NOT_LOADED;
+            // 第 134 轮：以权威 store 的真实已加载区块为准（含负坐标 / 非零原点 /
+            // forceload / 懒加载区块）。旧实现用启动时 StoreView 静态矩形（默认 16 chunk、
+            // 原点 (0,0)），会误拒负坐标与动态装载区块（/fill、/place 报 not loaded）。
+            try {
+                return NativeBridge.storeChunkLoaded(x >> 4, z >> 4) > 0
+                        ? LoadState.LOADED : LoadState.NOT_LOADED;
+            } catch (final LinkageError | RuntimeException ignored) {
+                // 旧 native 未绑定新 JNI：退化为启动视图范围（仍按真实 origin/尺寸）。
+                final long cxl = (long) (x >> 4);
+                final long czl = (long) (z >> 4);
+                if (cxl < 0L || czl < 0L
+                        || cxl >= StoreView.chunksX() || czl >= StoreView.chunksZ()) {
+                    return LoadState.NOT_LOADED;
+                }
+                return LoadState.LOADED;
             }
-            return LoadState.LOADED;
         }
         // 未挂载 store：仅 64³ 覆盖层（纯 JVM / 非 store-attach 场景）。
         if (x < 0 || x >= 64 || z < 0 || z >= 64 || y < 0 || y >= 64) {

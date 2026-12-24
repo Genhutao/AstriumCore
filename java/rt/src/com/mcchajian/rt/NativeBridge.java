@@ -71,6 +71,12 @@ public final class NativeBridge {
     public static native int storeGet(int x, int y, int z);
 
     /**
+     * 第 134 轮：区块是否已在权威 store 中加载（含 forceload / 懒加载；不触发加载）。
+     * 供命令位置校验（/fill|/setblock|/place|/fillbiome）替代启动时静态 StoreView 矩形。
+     */
+    public static native int storeChunkLoaded(int cx, int cz);
+
+    /**
      * {@code ()V} —— P16（{@code docs/contracts/bridge-abi-v1.md} §4，宿主第 10 个方法）：
      * 把 Java 直写通知环里<b>本 tick 已发布</b>的记录交给 C++ 消费（发 {@code EV_BLOCK2}
      * 并标脏，1 次 JNI / tick）。

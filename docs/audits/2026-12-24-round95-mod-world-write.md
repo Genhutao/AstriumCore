@@ -1,5 +1,7 @@
 # 第 133 轮（round 95）：roguelike `dungeon here` 真实生成并写入世界——结构集/随机/方块状态/形状/支撑链补齐
 
+> **round 97 勘误（2026-12-24，B4-78）**：本文“虚空 fixture / 基岩 y=-4 / 335 diff / 228 非空气块 / y -4..7 / 地下层因 `Fill.SUPPORTED` 跳过”等数字与解释基于旧 `scan_region.py` 读取器 bug（把 Anvil section 的 `Y` 当世界 y，且每段仅读 1/16 顶层 256 格），**已作废**。fixture 实为平坦世界（原点列：草方块 y=-60、泥土 -61..-63、基岩 -64；676 chunks）；修正后的完整读取与重算见 `docs/audits/2026-12-24-round96-97-mod-world-content-verify.md` 与 `tools/server-bench/world_region_scan.py`。本文“首次真实世界写入、命令/结果捕获、结构集/随机/方块状态/形状/支撑链修复”的定性结论仍成立；旧 region diff 证据（`build/tmp/lead17/rl-dungeon-evidence/r133q-region-diff.txt` 等）保留为历史，不再引用为结论。
+
 - 日期：2026-12-24（工作时段 10:50–13:20 +08:00）
 - 目标：继续推进 goal 第 2 项“重型模组真实 onInitialize/命令进入真实运行时，可进服并在世界中实际使用”，以 roguelike-dungeons `/roguelike dungeon here` 走到**真实世界写入**为主线，补齐其真实执行链上的结构集放置、随机源、方块状态属性、形状/红石/支撑判定等缺口；全部以单根真实模组实测 + 保存世界差异为准，不以 init-safe 或命令成功冒充。
 - 分支/提交：`protocol-393-play-verifier`（只推送该分支；`java/rt/src/com/mcchajian/rt/mod/FabricApiClassLoader.java` 为既有未暂存脏文件，本轮不暂存）。
