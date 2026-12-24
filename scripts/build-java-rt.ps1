@@ -139,8 +139,9 @@ if (Test-Path $genClasses) {
 # /vanilla-data.zip 资源定位。缺失时不阻断（只是没有内置原版表）。
 $rtResources = Join-Path $Root 'java\rt\resources'
 if (Test-Path $rtResources) {
-    Get-ChildItem -Path $rtResources -File | ForEach-Object {
-        Copy-Item -Force $_.FullName (Join-Path $rtStage $_.Name)
+    # 第 132 轮：递归复制资源（含 META-INF/services 的 SLF4J provider 注册；vanilla-data.zip 仍在根）。
+    Get-ChildItem -Path $rtResources -Force | ForEach-Object {
+        Copy-Item -Force -Recurse $_.FullName (Join-Path $rtStage $_.Name)
     }
     Write-Host '[java-build] rt resources copied'
 }

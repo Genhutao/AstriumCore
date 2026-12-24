@@ -2579,3 +2579,30 @@ net/minecraft/world/item/component/CustomData#update:(Lnet/minecraft/core/compon
 net/minecraft/world/item/component/CustomData#set:(Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/nbt/CompoundTag;)V	java_native	stmts:net.minecraft.ShadowCustomData.setStatic(arg0, arg1, arg2);
 net/minecraft/world/item/component/CustomData#copyTag:()Lnet/minecraft/nbt/CompoundTag;	java_native	expr:net.minecraft.ShadowCustomData.copyTag(this)
 net/minecraft/world/item/component/CustomData#matchedBy:(Lnet/minecraft/nbt/CompoundTag;)Z	java_native	expr:net.minecraft.ShadowCustomData.matchedBy(this, arg0)
+
+# ============================================================================
+#  第 132 轮：模组世界写路径（WorldEditor.setBlock / isEmptyBlock / 高度边界）
+#  setBlock 写 C++ 权威 store（静默段写 + slot refresh，不派发 EV_BLOCK2 破块事件）并
+#  排队 Block Update 0x08；flags 位不伪造光照/邻块分支。isEmptyBlock=state==0。
+#  getMinY/getMaxY/getSeaLevel 是接口 default 方法（读 ServerLevel 壳的 shadow 槽位），
+#  由 RealShadowRuntime.serverLevelFor 写入 -64 / 320 / 63（下界 32）等世界几何事实。
+# ============================================================================
+net/minecraft/world/level/Level#setBlock:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z	mc_shadow_h_level_set_block
+net/minecraft/world/level/Level#setBlock:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z	mc_shadow_h_level_set_block
+net/minecraft/world/level/Level#setBlockAndUpdate:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z	mc_shadow_h_level_set_block_and_update
+net/minecraft/world/level/LevelWriter#setBlock:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z	mc_shadow_h_level_set_block
+net/minecraft/world/level/LevelWriter#setBlock:(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z	mc_shadow_h_level_set_block
+net/minecraft/world/level/LevelReader#isEmptyBlock:(Lnet/minecraft/core/BlockPos;)Z	mc_shadow_h_level_is_empty_block
+
+# 第 132 轮：Holder.Reference/Direct.is(ResourceKey)（WorldInfo.isOverworld 等依赖）。
+# 真实 Reference.is 比较同一 ResourceKey 实例；本运行时 ResourceKey 由 shadow 构造且未重写
+# equals，故按 registry/identifier 的 namespace+path 语义比较（ResourceKey 真实字段文本一致即同一 key）。
+# Direct 按 vanilla Holder.Direct.is(ResourceKey) 恒为 false。
+net/minecraft/core/Holder$Reference#is:(Lnet/minecraft/resources/ResourceKey;)Z	java_native	stmts:net.minecraft.class_5321 k = this.getField_36452(); if (k == null || arg0 == null) return false; return k.method_29177().method_12836().equals(arg0.method_29177().method_12836()) && k.method_29177().method_12832().equals(arg0.method_29177().method_12832()) && k.method_41185().method_12836().equals(arg0.method_41185().method_12836()) && k.method_41185().method_12832().equals(arg0.method_41185().method_12832());
+net/minecraft/core/Holder$Direct#is:(Lnet/minecraft/resources/ResourceKey;)Z	java_native	stmts:return false;
+
+# 第 132 轮：ChunkPos.hashCode/equals（ChunkSet 用 HashSet<ChunkPos>；schema 同真实
+# 1.21.11 ChunkPos.hash：i=1664525*x+1013904223, i1=1664525*(z^-559038737)+1013904223,
+# 返回 i^i1；equals 按 x/z 字段比较）。
+net/minecraft/world/level/ChunkPos#hashCode:()I	java_native	stmts:int x = this.getField_9181(); int z = this.getField_9180(); int i = 1664525 * x + 1013904223; int i1 = 1664525 * (z ^ -559038737) + 1013904223; return i ^ i1;
+net/minecraft/world/level/ChunkPos#equals:(Ljava/lang/Object;)Z	java_native	stmts:if (this == arg0) return true; if (arg0 instanceof net.minecraft.class_1923) { net.minecraft.class_1923 o = (net.minecraft.class_1923) arg0; return this.getField_9181() == o.getField_9181() && this.getField_9180() == o.getField_9180(); } return false;

@@ -1588,7 +1588,7 @@ def run_slug(slug: str, args) -> dict:
            if k.upper() in ('SYSTEMROOT', 'PATH', 'JAVA_HOME', 'WINDIR', 'COMSPEC',
                             'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
                             'MCCHAJIAN_MOBS_DIAG', 'MCCHAJIAN_BLOCK_STATES_DIAG',
-                            'MCCHAJIAN_CMD_DEBUG')}
+                            'MCCHAJIAN_CMD_DEBUG', 'MCCHAJIAN_SHADOW_TRACE')}
     env.update(ASTRIUM_LITE='1',
                MCCHAJIAN_SHADOW_CLASSES=str(shadow),
                MCCHAJIAN_SHADOW_DIR_INTERMEDIARY=str(inter),

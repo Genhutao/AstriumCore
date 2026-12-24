@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>   // 异常护栏：std::exception 捕获（JNI 热入口）
 #include <limits>
@@ -43,7 +44,19 @@
 #  define MC_SHADOW_HAVE_TABLE 0
 #endif
 
+namespace mc::net {
+void play_broadcast_block_update(int x, int y, int z, std::uint32_t state_id,
+                                 int dimension) noexcept;
+}
+
 namespace {
+
+// 第 132 轮：仅当 MCCHAJIAN_SHADOW_TRACE 设置时，把 shadow 未实现/失败原因打到 stderr
+// （模组常自行 catch 异常并交给静默 logger；该门控用于定位下一个真实缺口，不改变语义）。
+bool shadow_trace_enabled() noexcept {
+    static const bool on = std::getenv("MCCHAJIAN_SHADOW_TRACE") != nullptr;
+    return on;
+}
 
 // ------------------------------------------------------------------ failure reporting
 
@@ -85,6 +98,10 @@ void throw_java(JNIEnv* env, const char* class_name, const char* message) {
 }
 
 void throw_unsupported(JNIEnv* env, const char* message) {
+    if (shadow_trace_enabled()) {
+        std::fprintf(stderr, "[shadow-trace] %s\n", message);
+        std::fflush(stderr);
+    }
     throw_java(env, "java/lang/UnsupportedOperationException", message);
 }
 
@@ -2774,6 +2791,90 @@ int mc_shadow_h_level_get_block_state(mc_shadow_call* call) {
         return 0;
     }
     return return_object(call, result);
+}
+
+// ---- 第 132 轮：模组世界写接口（Level.setBlock / isEmptyBlock / 高度边界） ---------------
+//   setBlock：按真实 WorldEditor 调用语义把 BlockState carrier 的 stateId 写进 C++ 权威
+//   store（静默直写段 + refresh slot，不派发 EV_BLOCK2 破块事件），并向在线客户端排队
+//   Block Update(0x08)（tick 边界由既有播放态 flush 合并/发送）。flags 仅保留参数位：
+//   本运行时没有独立的光照/邻块更新调度可暴露给模组写路径，故不伪称执行了 flags 分支。
+int mc_shadow_h_level_set_block_impl(mc_shadow_call* call, const char* method,
+                                     int pos_index, int state_index) {
+    if (require_live_receiver(call, method) == 0) {
+        return 0;
+    }
+    mc_chunk_store* store = mc_store_current();
+    if (store == nullptr) {
+        return fail("shadow: %s has no chunk store; missing: the host must create the C++ "
+                    "chunk store and call mc_store_set_current() before plugin code runs",
+                    method);
+    }
+    void* position = nullptr;
+    void* state_obj = nullptr;
+    const std::uint64_t pos_bits = pos_index == 0 ? call->a0 : call->a1;
+    const std::uint64_t state_bits = state_index == 0 ? call->a0 : call->a1;
+    if (require_shadow_arg(pos_bits, method, kBlockPosCls, &position) == 0
+            || require_shadow_arg(state_bits, method, kBlockStateCls, &state_obj) == 0) {
+        return 0;
+    }
+    std::int32_t xyz[3];
+    if (read_int3(position, xyz) == 0) {
+        return 0;
+    }
+    std::int32_t state = 0;
+    if (read_i32_slot(state_obj, kBlockStateCls, "stateId", &state) == 0) {
+        return 0;
+    }
+    if (state < 0 || state > 0xFFFF) {
+        return fail("shadow: %s got BlockState.stateId=%d outside u16; missing: a real block "
+                    "state carrier", method, state);
+    }
+    const std::uint32_t old_state = mc_store_get(store, xyz[0], xyz[1], xyz[2]);
+    if (old_state == static_cast<std::uint32_t>(state)) {
+        call->r.z = 0; // vanilla setBlock 对同状态返回 false
+        return 1;
+    }
+    if (mc_store_apply_silent(store, xyz[0], xyz[1], xyz[2],
+                              static_cast<std::uint32_t>(state)) == 0) {
+        return fail("shadow: %s write failed at (%d,%d,%d) state=%d; missing: a loaded chunk at "
+                    "that position (mc_store_apply_silent refused)", method, xyz[0], xyz[1],
+                    xyz[2], state);
+    }
+    mc::net::play_broadcast_block_update(xyz[0], xyz[1], xyz[2],
+                                         static_cast<std::uint32_t>(state), -1);
+    call->r.z = 1;
+    return 1;
+}
+
+int mc_shadow_h_level_set_block(mc_shadow_call* call) {
+    return mc_shadow_h_level_set_block_impl(call, "Level.setBlock(BlockPos,BlockState,int)", 0, 1);
+}
+
+int mc_shadow_h_level_set_block_and_update(mc_shadow_call* call) {
+    return mc_shadow_h_level_set_block_impl(
+            call, "Level.setBlockAndUpdate(BlockPos,BlockState)", 0, 1);
+}
+
+int mc_shadow_h_level_is_empty_block(mc_shadow_call* call) {
+    static const char* const kMethod = "Level.isEmptyBlock(BlockPos)";
+    if (require_live_receiver(call, kMethod) == 0) {
+        return 0;
+    }
+    const mc_chunk_store* store = mc_store_current();
+    if (store == nullptr) {
+        return fail("shadow: %s has no chunk store; missing: host mc_store_set_current()",
+                    kMethod);
+    }
+    void* position = nullptr;
+    if (require_shadow_arg(call->a0, kMethod, kBlockPosCls, &position) == 0) {
+        return 0;
+    }
+    std::int32_t xyz[3];
+    if (read_int3(position, xyz) == 0) {
+        return 0;
+    }
+    call->r.z = mc_store_get(store, xyz[0], xyz[1], xyz[2]) == 0U ? 1U : 0U;
+    return 1;
 }
 
 // ---- misc pure functions ----------------------------------------------------------------

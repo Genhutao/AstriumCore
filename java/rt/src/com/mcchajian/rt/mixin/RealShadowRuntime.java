@@ -4680,6 +4680,11 @@ public final class RealShadowRuntime {
             }
         }
         final String text = component == null ? "" : componentString(component);
+        if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+            System.out.println("[sendSuccess] broadcast=" + broadcast + " supplier=" + supplier
+                    + " component=" + component + " text=" + text + " sender=" + sender
+                    + " kind=" + (sender == null ? "null" : sender.getClass().getName()));
+        }
         commandSendText(sender, text);
     }
 
@@ -6545,6 +6550,64 @@ public final class RealShadowRuntime {
                 } catch (Throwable ignored) {
                     // 字段缺失不阻断：levelRegistryAccess 仍回退到真实 serverRegistryAccess。
                 }
+                // 第 132 轮：LevelHeightAccessor/LevelReader default 方法读 ServerLevel 壳的
+                // shadow 槽位（getHeight=0, getMaxSectionY=4, getMaxY=8, getMinSectionY=12,
+                // getMinY=16, getSeaLevel=20）。写入宿主世界几何事实：-64..319 / 高 384 /
+                // 海平面 63（下界 32），供模组 WorldEditor.findSurface / WorldInfo 使用。
+                try {
+                    final Class<?> sm = Class.forName("gen_nms.shadow.ShadowMemory", true,
+                            levelType.getClassLoader());
+                    final java.lang.reflect.Method w = sm.getMethod("writeI32", Object.class,
+                            int.class, int.class);
+                    w.invoke(null, level, 0, 384);   // getHeight
+                    w.invoke(null, level, 4, 19);    // getMaxSectionY ((320-1)>>4)
+                    w.invoke(null, level, 8, 320);   // getMaxY
+                    w.invoke(null, level, 12, -4);   // getMinSectionY (-64>>4)
+                    w.invoke(null, level, 16, -64);  // getMinY
+                    w.invoke(null, level, 20, "the_nether".equals(dimension) ? 32 : 63);
+                } catch (Throwable ignored) {
+                    // 槽位写入失败不阻断 ServerLevel 壳创建；模组读到默认 0 时按未提供处理。
+                }
+                // 第 132 轮：BuiltinDimensionTypes.OVERWORLD/NETHER/END 静态 key + Level 的
+                // dimensionTypeRegistration（Holder<DimensionType>，槽位 80）。模组 WorldInfo
+                // 用 Holder.is(BuiltinDimensionTypes.OVERWORLD) 判定维度；此前静态 key 为 null、
+                // registration 为 null -> NPE（roguelike /roguelike dungeon here 的首个真实缺口）。
+                try {
+                    final Class<?> k5321 = shadowClass("net/minecraft/class_5321");
+                    final Object oKey = newResourceKey(k5321, "minecraft:dimension_type",
+                            "minecraft:overworld");
+                    final Object nKey = newResourceKey(k5321, "minecraft:dimension_type",
+                            "minecraft:the_nether");
+                    final Object eKey = newResourceKey(k5321, "minecraft:dimension_type",
+                            "minecraft:the_end");
+                    final Class<?> bdt = shadowClass("net/minecraft/class_7134");
+                    bdt.getField("field_37666").set(null, oKey); // OVERWORLD
+                    bdt.getField("field_37667").set(null, nKey); // NETHER
+                    bdt.getField("field_37668").set(null, eKey); // END
+                    final Class<?> sm2 = Class.forName("gen_nms.shadow.ShadowMemory", true,
+                            levelType.getClassLoader());
+                    final java.lang.reflect.Method wref = sm2.getMethod("writeRef", int.class,
+                            Object.class);
+                    wref.invoke(null, 136248, oKey); // S_03C5CC41 field_37666
+                    wref.invoke(null, 136240, nKey); // S_58045530 field_37667
+                    wref.invoke(null, 136232, eKey); // S_00EA15C5 field_37668
+                    final boolean nether = "the_nether".equals(dimension);
+                    final boolean end = "the_end".equals(dimension);
+                    final Object dimTypeKey = nether ? nKey : (end ? eKey : oKey);
+                    final Object holder = newHolderReference(dimTypeKey, null);
+                    final java.lang.reflect.Method wrefInst = sm2.getMethod("writeRef",
+                            Object.class, int.class, Object.class);
+                    wrefInst.invoke(null, level, 80, holder); // S_3E756321 field_36402
+                    try {
+                        final java.lang.reflect.Field dtf = levelType.getField("field_36402");
+                        dtf.set(level, holder);
+                    } catch (Throwable ignored2) {
+                        // 字段仅作直读兼容；权威槽位已写入。
+                    }
+                } catch (Throwable ignored3) {
+                    // 维度注册信息写入失败不阻断 ServerLevel 壳创建。
+                }
+                seedStructureKeyStatics();
                 SERVER_LEVELS.put(dimension, level);
                 return level;
             } catch (Throwable t) {
@@ -6552,6 +6615,113 @@ public final class RealShadowRuntime {
                 t.printStackTrace(System.out);
                 throw new IllegalStateException(
                         "real-shadow: cannot create ServerLevel shell " + dimension + ": " + t, t);
+            }
+        }
+    }
+
+
+    /** 第 132 轮：BuiltinStructureSets / BuiltinStructures 静态 ResourceKey 字段（生成自映射；id=小写名）。 */
+    private static void seedStructureKeyStatics() {
+        seedStaticResourceKeys("net/minecraft/class_7057", "minecraft:structure_set",
+                new String[][] {
+        {"field_37146", "villages"},
+        {"field_37147", "desert_pyramids"},
+        {"field_37148", "igloos"},
+        {"field_37149", "jungle_temples"},
+        {"field_37150", "swamp_huts"},
+        {"field_37151", "pillager_outposts"},
+        {"field_37152", "ocean_monuments"},
+        {"field_37153", "woodland_mansions"},
+        {"field_37154", "buried_treasures"},
+        {"field_37155", "mineshafts"},
+        {"field_37156", "ruined_portals"},
+        {"field_37157", "shipwrecks"},
+        {"field_37158", "ocean_ruins"},
+        {"field_37159", "nether_complexes"},
+        {"field_37160", "nether_fossils"},
+        {"field_37161", "end_cities"},
+        {"field_38427", "ancient_cities"},
+        {"field_37162", "strongholds"},
+        {"field_43325", "trail_ruins"},
+        {"field_47410", "trial_chambers"},
+                });
+        seedStaticResourceKeys("net/minecraft/class_7058", "minecraft:structure",
+                new String[][] {
+        {"field_37163", "ruined_portal_jungle"},
+        {"field_37164", "ruined_portal_swamp"},
+        {"field_37165", "ruined_portal_mountain"},
+        {"field_37166", "ruined_portal_ocean"},
+        {"field_37167", "ruined_portal_nether"},
+        {"field_38428", "ancient_city"},
+        {"field_43326", "trail_ruins"},
+        {"field_47411", "trial_chambers"},
+        {"field_37168", "pillager_outpost"},
+        {"field_37169", "mineshaft"},
+        {"field_37170", "mineshaft_mesa"},
+        {"field_37171", "woodland_mansion"},
+        {"field_37172", "jungle_temple"},
+        {"field_37173", "desert_pyramid"},
+        {"field_37174", "igloo"},
+        {"field_37175", "shipwreck"},
+        {"field_37176", "shipwreck_beached"},
+        {"field_37177", "swamp_hut"},
+        {"field_37178", "stronghold"},
+        {"field_37179", "ocean_monument"},
+        {"field_37180", "ocean_ruin_cold"},
+        {"field_37181", "ocean_ruin_warm"},
+        {"field_37182", "fortress"},
+        {"field_37183", "nether_fossil"},
+        {"field_37184", "end_city"},
+        {"field_37185", "buried_treasure"},
+        {"field_37186", "bastion_remnant"},
+        {"field_37187", "village_plains"},
+        {"field_37188", "village_desert"},
+        {"field_37189", "village_savanna"},
+        {"field_37190", "village_snowy"},
+        {"field_37191", "village_taiga"},
+        {"field_37192", "ruined_portal_standard"},
+        {"field_37193", "ruined_portal_desert"},
+                });
+    }
+
+    /** 把一组 <field, id> 写成该 shadow 类的静态 ResourceKey（plain static 字段 + setField 静态槽位）。 */
+    private static void seedStaticResourceKeys(final String className, final String registry,
+            final String[][] fieldIds) {
+        try {
+            final Class<?> c = shadowClass(className);
+            // 先触发 <clinit>：生成的 static final 字段带默认 null，若在类初始化前用 Unsafe 写入，
+            // 随后的首次主动使用会再次执行 <clinit> 把先前写入重置（曾使首个字段 VILLAGES 回读 null）。
+            Class.forName(c.getName(), true, c.getClassLoader());
+            final Class<?> keyCls = shadowClass("net/minecraft/class_5321");
+            for (final String[] pair : fieldIds) {
+                try {
+                    final java.lang.reflect.Field f = c.getField(pair[0]);
+                    final Object key = newResourceKey(keyCls, registry, "minecraft:" + pair[1]);
+                    // shadow 生成字段带 ACC_FINAL（真实常量）→ 反射 set 抛 IllegalAccessException；
+                    // 用运行时同一份 Unsafe 写 static final 字段（与真实静态常量语义等价）。
+                    final sun.misc.Unsafe u = unsafe();
+                    u.putObject(u.staticFieldBase(f), u.staticFieldOffset(f), key);
+                    try {
+                        final String setter = "set" + Character.toUpperCase(pair[0].charAt(0))
+                                + pair[0].substring(1);
+                        c.getMethod(setter, keyCls).invoke(null, key);
+                    } catch (final NoSuchMethodException ignored) {
+                        // 无 setter 骨架时 plain 字段已足够（模组 getstatic 直读）。
+                    }
+                    if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null
+                            && (pair[0].equals("field_47410") || pair[0].equals("field_37146"))) {
+                        System.out.println("[seed-keys] " + pair[0] + " = " + pair[1]
+                                + " readback=" + f.get(null));
+                    }
+                } catch (final Throwable t2) {
+                    if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                        System.out.println("[seed-keys] pair " + pair[0] + "=" + pair[1] + " err=" + t2);
+                    }
+                }
+            }
+        } catch (final Throwable t) {
+            if (System.getenv("MCCHAJIAN_CMD_DEBUG") != null) {
+                System.out.println("[seed-keys] " + className + " failed: " + t);
             }
         }
     }
