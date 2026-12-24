@@ -2619,10 +2619,11 @@ net/minecraft/world/level/ChunkPos#equals:(Ljava/lang/Object;)Z	java_native	stmt
 net/minecraft/world/level/levelgen/structure/StructureSet#placement:()Lnet/minecraft/world/level/levelgen/structure/placement/StructurePlacement;	mc_shadow_h_structure_set_placement
 net/minecraft/world/level/levelgen/structure/placement/StructurePlacement#isStructureChunk:(Lnet/minecraft/world/level/chunk/ChunkGeneratorStructureState;II)Z	mc_shadow_h_structure_placement_is_structure_chunk
 
-# 第 133 轮：BlockStateBase.is(TagKey)（WorldEditor.findSurface 的 LOGS/LEAVES 判定）。
-# 运行时尚未加载 block tag 数据（既有空 tag 视图边界：getTagOrEmpty 返回空）；这里对合法
-# BlockState/TagKey 参数返回 false，不伪造标签成员关系。待标签数据加载后再绑定真实成员。
-net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#is:(Lnet/minecraft/tags/TagKey;)Z	mc_shadow_h_blockstate_is_tag
+# 第 137 轮（round 99）：BlockStateBase.is(TagKey)（WorldEditor.findSurface 的 LOGS/LEAVES 等）
+# 走真实 vanilla block tag 成员表（native/src/world/block_tags_data.cpp：204 block tag /
+# 4494 成员 + 5 个 BlockTags 字段名别名）；非 block 注册表/未知 tag/运行时模组方块返回 false。
+# ShadowBlockTags.is → RealShadowRuntime.shadowBlockStateInTag → JNI blockTagContains。
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#is:(Lnet/minecraft/tags/TagKey;)Z	java_native	expr:net.minecraft.ShadowBlockTags.is(this, arg0)
 # 第 133 轮：BlockStateBase.isRedstoneConductor(BlockGetter,BlockPos)（WorldEditor.isSolid）。
 # 真实默认谓词 = state.isCollisionShapeFullBlock(level,pos)。运行时无 voxel 碰撞形状表，
 # 以 registry 实心标志建模：SOLID（boundingBox 非空）且非 TRANSPARENT。边界：非完整立方
@@ -2635,10 +2636,9 @@ net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#getBlockSupp
 net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#getCollisionShape:(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.collisionShape(this, arg0, arg1)
 net/minecraft/world/level/block/Block#isFaceFull:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/core/Direction;)Z	java_native	expr:net.minecraft.ShadowShapes.isFaceFull(arg0, arg1)
 # 第 133 轮：FallingBlock.isFree(BlockState)（WorldEditor.isSupported 判定下方是否可落）。
-# 真实：isAir || is(BlockTags.FIRE) || liquid || canBeReplaced()。运行时按真实数据：
-# air/cave_air/void_air + water/lava(+bubble_column) 名；canBeReplaced 用 C++ 生成表
-# mc_reg_gen_state_replaceable(state)；FIRE 标签成员走既有空标签视图（fire/soul_fire 暂 false，
-# 与 BlockStateBase.is(TagKey) 边界一致）。
+# 真实：isAir || is(BlockTags.FIRE) || liquid || canBeReplaced()。第 137 轮：FIRE 标签走真实
+# block tag 成员表（fire/soul_fire）；air/cave_air/void_air + water/lava(+bubble_column) 按名；
+# canBeReplaced 用 C++ 生成表 mc_reg_gen_state_replaceable(state)。
 net/minecraft/world/level/block/FallingBlock#isFree:(Lnet/minecraft/world/level/block/state/BlockState;)Z	mc_shadow_h_falling_block_is_free
 
 # 第 133 轮：Level/BlockGetter.getBlockEntity(BlockPos)（WorldEditor.set 的 Fill 谓词 hasBlockEntity）。

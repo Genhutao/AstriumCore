@@ -21,6 +21,7 @@
 #include <map>
 #include <thread>
 
+#include "../world/block_tags.h"
 #include "../world/worldtime.h"
 #include "../world/worldplay.h"
 #include "mcchajian/registry/api.h"
@@ -1755,6 +1756,33 @@ jint JNICALL mc_jni_storeGet_host(JNIEnv* env, jclass, jint x, jint y, jint z) {
 // 会拒绝负坐标与动态装载区块，使 /fill|/place|/setblock 在真实世界负坐标区报
 // "That position is not loaded"。这里直接查询权威 store（lookup_chunk）。
 extern "C" int mc_store_chunk_is_loaded(const mc_chunk_store* s, int cx, int cz);
+// 第 137 轮（round 99）：BlockStateBase#is(TagKey) 真实 vanilla block tag 成员查询。
+// stateId → 生成表方块名 → native/src/world/block_tags_data.cpp（204 block tag / 4494 成员
+// + 5 个影子 BlockTags 字段名别名）。运行时模组方块/未知 state/tag 返回 0（不伪造）。
+jint JNICALL mc_jni_blockTagContains(JNIEnv* env, jclass, jint state_id, jstring tag_id) {
+    MC_JNI_GUARD_BEGIN
+    if (tag_id == nullptr || state_id < 0) {
+        return 0;
+    }
+    const uint32_t sid = static_cast<uint32_t>(state_id);
+    if (sid >= mc_reg_state_count()) {
+        return 0; // 运行时模组方块 state 不在 vanilla 生成表/标签表内
+    }
+    const char* tag = env->GetStringUTFChars(tag_id, nullptr);
+    if (tag == nullptr) {
+        return 0;
+    }
+    jint result = 0;
+    const uint32_t block = mc_reg_block_of_state(sid);
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    if (name != nullptr && mc_block_tag_contains_name(tag, name) != 0) {
+        result = 1;
+    }
+    env->ReleaseStringUTFChars(tag_id, tag);
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_blockTagContains", -1)
+}
+
 jint JNICALL mc_jni_storeChunkLoaded(JNIEnv* env, jclass, jint cx, jint cz) {
     MC_JNI_GUARD_BEGIN
     const mc_chunk_store* store = mc_store_current();
@@ -3069,6 +3097,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("storeSet"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeSet_host)},
         {const_cast<char*>("storeApplySilent"), const_cast<char*>("(IIII)I"), to_jni_fn(&mc_jni_storeApplySilent)},
         {const_cast<char*>("storeChunkLoaded"), const_cast<char*>("(II)I"), to_jni_fn(&mc_jni_storeChunkLoaded)},
+        {const_cast<char*>("blockTagContains"), const_cast<char*>("(ILjava/lang/String;)I"), to_jni_fn(&mc_jni_blockTagContains)},
         {const_cast<char*>("storeRollback"), const_cast<char*>("(IIIII)I"), to_jni_fn(&mc_jni_storeRollback_host)},
         {const_cast<char*>("queueBlockUpdate"), const_cast<char*>("(IIII)V"), to_jni_fn(&mc_jni_queueBlockUpdate)},
         {const_cast<char*>("queueEngineChange"), const_cast<char*>("(IIIII)V"), to_jni_fn(&mc_jni_queueEngineChange)},

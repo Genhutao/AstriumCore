@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "mcchajian/bridge/abi.h"
+#include "../world/block_tags.h"
 #include "mcchajian/bridge/impl/bridge_impl.h"
 #include "mcchajian/registry/api.h"
 #include "entitypool.h"
@@ -3878,34 +3879,11 @@ int mc_shadow_h_blockstate_is(mc_shadow_call* call) {
     return 1;
 }
 
-// ---- 第 133 轮：BlockState.is(TagKey)（tag 成员未建模 → 空标签视图，恒 false） -----------
-int mc_shadow_h_blockstate_is_tag(mc_shadow_call* call) {
-    static const char* const kMethod = "BlockState.is(TagKey)";
-    if (require_live_receiver(call, kMethod) == 0) {
-        return 0;
-    }
-    std::int32_t state = 0;
-    if (read_i32_slot(call->self, kBlockStateCls, "stateId", &state) == 0) {
-        return 0;
-    }
-    std::uint32_t state_id = 0U;
-    if (require_registry_state(state, kMethod, &state_id) == 0) {
-        return 0;
-    }
-    void* tag_object = nullptr;
-    if (require_shadow_arg(call->a0, kMethod, "net/minecraft/tags/TagKey", &tag_object) == 0) {
-        return 0;
-    }
-    // 第 133 轮边界：block tag 数据未加载/成员关系未建模（空标签视图）；真实成员关系留给
-    // 后续标签数据加载，不用硬编码名表冒充。
-    call->r.z = 0;
-    return 1;
-}
-
 // ---- 第 133 轮：FallingBlock.isFree(BlockState) ----------------------------------------
 // 真实：state.isAir() || state.is(BlockTags.FIRE) || state.liquid() || state.canBeReplaced()。
-// air/liquid 按方块名（air/cave_air/void_air；water/lava/bubble_column）；canBeReplaced 用
-// 生成表 mc_reg_gen_state_replaceable（逐 state 1 bit）。FIRE 标签成员暂按空标签视图 false。
+// 第 137 轮：FIRE 标签走真实 block tag 表（fire/soul_fire）；air/liquid 按方块名
+// （air/cave_air/void_air；water/lava/bubble_column）；canBeReplaced 用生成表
+// mc_reg_gen_state_replaceable（逐 state 1 bit）。
 extern "C" int mc_reg_gen_state_replaceable(std::uint32_t state);
 
 int mc_shadow_h_falling_block_is_free(mc_shadow_call* call) {
@@ -3930,8 +3908,10 @@ int mc_shadow_h_falling_block_is_free(mc_shadow_call* call) {
     const bool is_liquid = name != nullptr
             && (std::strcmp(name, "water") == 0 || std::strcmp(name, "lava") == 0
                 || std::strcmp(name, "bubble_column") == 0);
+    const bool fire_tag = name != nullptr
+            && mc_block_tag_contains_name("minecraft:fire", name) != 0;
     const bool replaceable = mc_reg_gen_state_replaceable(state_id) != 0;
-    const bool free = is_air || is_liquid || replaceable;
+    const bool free = is_air || fire_tag || is_liquid || replaceable;
     call->r.z = free ? static_cast<std::uint8_t>(1U) : static_cast<std::uint8_t>(0U);
     return 1;
 }

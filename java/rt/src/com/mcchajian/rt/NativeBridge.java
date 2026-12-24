@@ -389,6 +389,13 @@ public final class NativeBridge {
     /** Canonical namespaced block state, including all properties, from the native registry. */
     public static native String blockStateString(int stateId);
 
+    /**
+     * 第 137 轮：stateId 的方块是否属于真实 vanilla block tag（如 "minecraft:logs"）。
+     * 覆盖 minecraft 命名空间 204 个 block tag + 5 个 BlockTags 字段名别名；
+     * 非 block 注册表 / 未知 tag / 运行时模组方块返回 0。
+     */
+    public static native int blockTagContains(int stateId, String tagId);
+
     /** Ask the host to stop at the next tick boundary and run normal cleanup. */
     public static native void requestShutdown();
 

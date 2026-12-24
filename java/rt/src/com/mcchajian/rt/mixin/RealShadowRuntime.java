@@ -2553,6 +2553,36 @@ public final class RealShadowRuntime {
         }
     }
 
+    /**
+     * 第 137 轮：BlockStateBase#is(TagKey) 的真实 block tag 成员判定。
+     * 仅接受 minecraft:block 注册表的 TagKey（TagKey.registry()/location() 取真实 record 字段），
+     * 经 NativeBridge.blockTagContains → C++ 生成表（204 tag + 5 别名 / 4494 成员）。
+     * 非 block 注册表（item/entity/fluid 等）/ 数据包自定义 tag / 运行时模组方块一律 false。
+     */
+    public static boolean shadowBlockStateInTag(final int stateId, final Object tagObj) {
+        if (stateId < 0 || tagObj == null) {
+            return false;
+        }
+        try {
+            final Object regKey = tagKeyRegistry(tagObj);
+            final Object loc = tagKeyLocation(tagObj);
+            if (regKey == null || loc == null) {
+                return false;
+            }
+            final String reg = registryIdText(regKey);
+            if (reg == null || !"minecraft:block".equals(reg)) {
+                return false;
+            }
+            final String tagId = registryIdText(loc);
+            if (tagId == null) {
+                return false;
+            }
+            return NativeBridge.blockTagContains(stateId, tagId) > 0;
+        } catch (final Throwable t) {
+            return false;
+        }
+    }
+
     /** 第 133 轮：BlockState 的实心碰撞/支撑模型（registry 标志 SOLID 且非 TRANSPARENT）。 */
     public static boolean shadowStateSupportFull(final Object state) {
         if (state == null) {
@@ -3312,7 +3342,9 @@ public final class RealShadowRuntime {
         for (java.util.List<ContentEntry> list : TAGS_BY_REGISTRY.values()) {
             tagCount += list.size();
         }
-        lines.add("  tags (TagKey.create): " + tagCount + " (tag membership/loading is not implemented)");
+        lines.add("  tags (TagKey.create): " + tagCount
+                + " (block membership now real via native block_tags table (204 block tags);"
+                + " item/entity/fluid/game_event groups not modeled)");
         return lines;
     }
 
