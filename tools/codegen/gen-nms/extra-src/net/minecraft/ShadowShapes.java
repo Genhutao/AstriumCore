@@ -43,6 +43,50 @@ public final class ShadowShapes {
     public static class_265 empty() { return EMPTY; }
     public static class_265 block() { return BLOCK; }
 
+    // ---- 第 133 轮：BlockState support/collision shape 与 face-full 模型 ----------------
+    // 运行时无逐方块 voxel 形状表；以 registry 实心标志（SOLID 且非 TRANSPARENT）产出
+    // 满方块/空形状。边界：楼梯/台阶/栅栏/墙等非完整立方与玻璃等透明完整立方的逐面形状
+    // 不精确；per-block getBlockSupportShape 覆写（灵魂沙/泥巴/树叶等）也未建模。
+    private static volatile java.lang.reflect.Method RT_STATE_SUPPORT_FULL;
+
+    private static boolean stateSupportFull(final Object state) {
+        if (state == null) return false;
+        try {
+            java.lang.reflect.Method m = RT_STATE_SUPPORT_FULL;
+            if (m == null) {
+                Class<?> rt;
+                try {
+                    rt = Class.forName("com.mcchajian.rt.mixin.RealShadowRuntime", true,
+                            Thread.currentThread().getContextClassLoader());
+                } catch (final Throwable t) {
+                    rt = Class.forName("com.mcchajian.rt.mixin.RealShadowRuntime");
+                }
+                m = rt.getMethod("shadowStateSupportFull", Object.class);
+                RT_STATE_SUPPORT_FULL = m;
+            }
+            return Boolean.TRUE.equals(m.invoke(null, state));
+        } catch (final Throwable t) {
+            return false;
+        }
+    }
+
+    /** BlockStateBase.getBlockSupportShape(BlockGetter,BlockPos)。 */
+    public static class_265 blockSupportShape(final Object state, final class_1922 level,
+                                              final class_2338 pos) {
+        return stateSupportFull(state) ? block() : empty();
+    }
+
+    /** BlockStateBase.getCollisionShape(BlockGetter,BlockPos)。 */
+    public static class_265 collisionShape(final Object state, final class_1922 level,
+                                           final class_2338 pos) {
+        return stateSupportFull(state) ? block() : empty();
+    }
+
+    /** Block.isFaceFull(VoxelShape,Direction)：当前只产生满方块/空形状。 */
+    public static boolean isFaceFull(final class_265 shape, final class_2350 direction) {
+        return shape != null && !shape.method_1110();
+    }
+
     public static class_265 blockBox(double x, double y, double z, double X, double Y, double Z) {
         return box(x / 16, y / 16, z / 16, X / 16, Y / 16, Z / 16);
     }

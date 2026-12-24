@@ -120,6 +120,9 @@ public final class RealShadowSemantics {
     /** 第 106 轮：LayeredRegistryAccess（MinecraftServer.registries）与 WorldOptions（世界种子）。 */
     private static final String LAYERED_REGISTRIES = "net/minecraft/class_7780";
     private static final String WORLD_OPTIONS = "net/minecraft/class_5285";
+    /** 第 133 轮：随机源真实 LCG/派生物（LegacyRandomSource 构造器/next + BitRandomSource 默认方法）。 */
+    private static final String LEGACY_RANDOM = "net/minecraft/class_5820";
+    private static final String BIT_RANDOM = "net/minecraft/class_6566";
 
     private static final Set<String> TARGETS = new LinkedHashSet<String>();
     /** Runtime.registerClass 需要的类（值对象/异常）。 */
@@ -187,6 +190,8 @@ public final class RealShadowSemantics {
         TARGETS.add(CREATIVE_MODE_TABS);
         TARGETS.add(LAYERED_REGISTRIES);
         TARGETS.add(WORLD_OPTIONS);
+        TARGETS.add(LEGACY_RANDOM);
+        TARGETS.add(BIT_RANDOM);
         TRACKED.addAll(TARGETS);
     }
 
@@ -280,6 +285,49 @@ public final class RealShadowSemantics {
         };
         reader.accept(visitor, 0);
         return dirty[0] ? writer.toByteArray() : bytes;
+    }
+
+    /**
+     * 第 133 轮：把影子方块类的 {@code createBlockStateDefinition(StateDefinition.Builder)}
+     * 覆写中和为 no-op。模组方块常在 {@code method_9515} 里先调 {@code super} 再添加自定义属性；
+     * 影子原版覆写是 native 占位（调用会抛错），导致整个方法失败丢失自定义属性。原版属性由
+     * {@code ShadowVanillaBlockSchemas} 按真实类 schema 补齐；{@code class_4481}（Beehive）
+     * 有 curated 真实属性实现，保留不动。
+     */
+    public static byte[] neutralizeBlockStateDefinition(final String internalName,
+                                                        final byte[] bytes) {
+        if (!internalName.startsWith("net/minecraft/")
+                || "net/minecraft/class_4481".equals(internalName)) {
+            return bytes;
+        }
+        try {
+            final ClassNode cn = new ClassNode();
+            new ClassReader(bytes).accept(cn, 0);
+            boolean hit = false;
+            for (final MethodNode m : cn.methods) {
+                if ("method_9515".equals(m.name)
+                        && "(Lnet/minecraft/class_2689$class_2690;)V".equals(m.desc)) {
+                    final InsnList list = new InsnList();
+                    list.add(new InsnNode(Opcodes.RETURN));
+                    m.instructions = list;
+                    m.tryCatchBlocks = new ArrayList<org.objectweb.asm.tree.TryCatchBlockNode>();
+                    m.localVariables = null;
+                    m.visibleLocalVariableAnnotations = null;
+                    m.invisibleLocalVariableAnnotations = null;
+                    m.maxStack = 0;
+                    m.maxLocals = 2;
+                    hit = true;
+                }
+            }
+            if (!hit) {
+                return bytes;
+            }
+            final ClassWriter out = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            cn.accept(out);
+            return out.toByteArray();
+        } catch (final Throwable t) {
+            return bytes;
+        }
     }
 
     /**
@@ -436,6 +484,10 @@ public final class RealShadowSemantics {
             changed = rewriteLayeredRegistries(cn);
         } else if (WORLD_OPTIONS.equals(internalName)) {
             changed = rewriteWorldOptions(cn);
+        } else if (LEGACY_RANDOM.equals(internalName)) {
+            changed = rewriteLegacyRandomSource(cn);
+        } else if (BIT_RANDOM.equals(internalName)) {
+            changed = rewriteBitRandomSource(cn);
         } else {
             changed = 0;
         }
@@ -1038,6 +1090,31 @@ public final class RealShadowSemantics {
     }
 
     /** 第 106 轮：WorldOptions.seed()（method_28028）→ 真实世界种子字段。 */
+    // ---- 第 133 轮：随机源真实语义（LegacyRandomSource 48-bit LCG + BitRandomSource 默认派生） ----
+    private static int rewriteLegacyRandomSource(final ClassNode cn) {
+        int n = 0;
+        // 真实 LegacyRandomSource(long)：this.seed = new AtomicLong(); setSeed(seed)；
+        // 生成构造器只 super(16) 丢 seed → 改走 runtime 状态初始化（真实 LCG 种子变换）。
+        n += replaceCtor(cn, "(J)V", "legacyRandomSourceInit", 1);
+        n += toVoidHelper(cn, "method_43052", "(J)V", "legacyRandomSourceSetSeed");
+        // next(int bits)：真实 `seed = (seed*MULT+INC)&MASK; return seed >> (48-bits)`。
+        n += toHelper(cn, "method_43156", "(I)I", "legacyRandomSourceNext", "I");
+        n += toHelper(cn, "method_43059", "()D", "legacyRandomSourceNextGaussian", "D");
+        return n;
+    }
+
+    private static int rewriteBitRandomSource(final ClassNode cn) {
+        int n = 0;
+        // BitRandomSource 默认方法：真实公式逐条委托 runtime（内部调 receiver.next(bits)）。
+        n += toHelper(cn, "method_43048", "(I)I", "bitRandomNextIntBound", "I");
+        n += toHelper(cn, "method_43054", "()I", "bitRandomNextInt", "I");
+        n += toHelper(cn, "method_43055", "()J", "bitRandomNextLong", "J");
+        n += toHelper(cn, "method_43056", "()Z", "bitRandomNextBoolean", "Z");
+        n += toHelper(cn, "method_43057", "()F", "bitRandomNextFloat", "F");
+        n += toHelper(cn, "method_43058", "()D", "bitRandomNextDouble", "D");
+        return n;
+    }
+
     private static int rewriteWorldOptions(final ClassNode cn) {
         int n = 0;
         n += toHelper(cn, "method_28028", "()J", "worldOptionsSeed", "J");

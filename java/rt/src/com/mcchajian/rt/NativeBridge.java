@@ -200,6 +200,24 @@ public final class NativeBridge {
     /** 运行时方块 state 总数（含默认 state；不含变体时 = 1）；越界返回 0。 */
     public static native int regRuntimeBlockStateCount(int blockIndex);
 
+    /** 第 133 轮：生成表方块总数（mc_reg_block_count；运行时方块索引自此之后）。 */
+    public static native int regBlockCount();
+
+    /**
+     * 第 133 轮：生成表方块 + 属性名/值名 → 精确 stateId（mc_reg_state_of）。
+     * 未知属性/值按默认位处理（与 C++ 契约一致）；未知方块返回 0（air）。
+     */
+    public static native int regStateOf(int blockIndex, String[] keys, String[] vals);
+
+    /**
+     * 第 133 轮：以 baseStateId 的真实默认位为基线合并属性（增量 setValue 精确解析）。
+     * baseStateId<=0 时以 blockIndex 的默认态为基线；未知方块/属性按原默认位。
+     */
+    public static native int regStateMerge(int baseStateId, int blockIndex, String[] keys, String[] vals);
+
+    /** 第 133 轮：state 的实心碰撞/支撑模型（SOLID 且非 TRANSPARENT；越界/未知返回 0/false）。 */
+    public static native int stateSupportFull(int stateId);
+
     // ==================================================================
     // 第9轮（A-4）：C++ 实体池写接口（契约 docs/contracts/entity-pool-v1.md §2.2）
     //

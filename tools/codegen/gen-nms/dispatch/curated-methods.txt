@@ -345,6 +345,9 @@ net/minecraft/util/Mth#chessboardDistance:(IIII)I	mc_shadow_h_mth_chessboard_dis
 # BlockState.is(Block) compares the registry block identity (the real bytecode compares
 # getBlock() by reference; registry blocks are process singletons).
 net/minecraft/world/level/block/state/BlockState#asState:()Lnet/minecraft/world/level/block/state/BlockState;	mc_shadow_h_blockstate_as_state
+# 第 133 轮：defaultBlockState 保持 C++ 真实默认态（FireBlockWeaver 写入 owner）；属性修改由
+# ShadowBlockItems.set + regStateMerge（按默认位增量合并）解析真实 stateId，避免重型模组
+# 初始化触发全量 StateDefinition 构建导致内存/兼容回归。
 net/minecraft/world/level/block/Block#defaultBlockState:()Lnet/minecraft/world/level/block/state/BlockState;	mc_shadow_h_block_default_block_state
 net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#getBlock:()Lnet/minecraft/world/level/block/Block;	mc_shadow_h_blockstate_get_block
 net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#is:(Lnet/minecraft/world/level/block/Block;)Z	mc_shadow_h_blockstate_is
@@ -2207,7 +2210,9 @@ net/minecraft/world/level/gameevent/GameEvent$Context#of:(Lnet/minecraft/world/e
 net/minecraft/world/level/gameevent/GameEvent$Context#of:(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/gameevent/GameEvent$Context;	java_native	expr:new net.minecraft.class_5712.class_7397(null, arg0)
 net/minecraft/world/level/gameevent/GameEvent$Context#sourceEntity:()Lnet/minecraft/world/entity/Entity;	java_native	expr:this.comp_713
 net/minecraft/world/level/gameevent/GameEvent$Context#affectedState:()Lnet/minecraft/world/level/block/state/BlockState;	java_native	expr:this.comp_714
-net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#isAir:()Z	java_native	stmts:Object owner = this.field_24739; return this.field_23169 || this.getField_23169() || (owner != null && (owner == net.minecraft.class_2246.field_10124 || owner == net.minecraft.class_2246.field_10543 || owner == net.minecraft.class_2246.field_10243));
+# 第 133 轮：isAir 走 stateId 真实判定（air/cave_air/void_air），修复 C++ getBlockState 返回
+# 的 state 无 owner 字段时 air 误判 false（WorldEditor.isAir/Fill.AIR 语义）；旧字段回退保留。
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#isAir:()Z	java_native	expr:net.minecraft.ShadowBlockItems.isAir(this)
 
 # Compost bootstrap and ItemCost record semantics.
 net/minecraft/world/level/block/ComposterBlock#bootStrap:()V	java_native	stmts:net.minecraft.ShadowCompost.bootstrap(net.minecraft.class_3962.field_17566);
@@ -2606,3 +2611,38 @@ net/minecraft/core/Holder$Direct#is:(Lnet/minecraft/resources/ResourceKey;)Z	jav
 # 返回 i^i1；equals 按 x/z 字段比较）。
 net/minecraft/world/level/ChunkPos#hashCode:()I	java_native	stmts:int x = this.getField_9181(); int z = this.getField_9180(); int i = 1664525 * x + 1013904223; int i1 = 1664525 * (z ^ -559038737) + 1013904223; return i ^ i1;
 net/minecraft/world/level/ChunkPos#equals:(Ljava/lang/Object;)Z	java_native	stmts:if (this == arg0) return true; if (arg0 instanceof net.minecraft.class_1923) { net.minecraft.class_1923 o = (net.minecraft.class_1923) arg0; return this.getField_9181() == o.getField_9181() && this.getField_9180() == o.getField_9180(); } return false;
+
+# 第 133 轮：结构集 placement / 结构放置判定（WorldInfo.getStructureLocation 调用链）。
+# 运行时尚未实现结构放置（StructurePlacement）引擎：StructureSet.placement() 返回一个新的
+# StructurePlacement 壳；isStructureChunk(state,x,z) 恒 false —— 模型即"无结构放置区块"，
+# 因此 getStructureLocation 返回 Optional.empty()，不伪造任何结构候选坐标。
+net/minecraft/world/level/levelgen/structure/StructureSet#placement:()Lnet/minecraft/world/level/levelgen/structure/placement/StructurePlacement;	mc_shadow_h_structure_set_placement
+net/minecraft/world/level/levelgen/structure/placement/StructurePlacement#isStructureChunk:(Lnet/minecraft/world/level/chunk/ChunkGeneratorStructureState;II)Z	mc_shadow_h_structure_placement_is_structure_chunk
+
+# 第 133 轮：BlockStateBase.is(TagKey)（WorldEditor.findSurface 的 LOGS/LEAVES 判定）。
+# 运行时尚未加载 block tag 数据（既有空 tag 视图边界：getTagOrEmpty 返回空）；这里对合法
+# BlockState/TagKey 参数返回 false，不伪造标签成员关系。待标签数据加载后再绑定真实成员。
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#is:(Lnet/minecraft/tags/TagKey;)Z	mc_shadow_h_blockstate_is_tag
+# 第 133 轮：BlockStateBase.isRedstoneConductor(BlockGetter,BlockPos)（WorldEditor.isSolid）。
+# 真实默认谓词 = state.isCollisionShapeFullBlock(level,pos)。运行时无 voxel 碰撞形状表，
+# 以 registry 实心标志建模：SOLID（boundingBox 非空）且非 TRANSPARENT。边界：非完整立方
+# 实心形状（楼梯/台阶/栅栏等）当前按 true、透明完整立方（玻璃）按 false；不冒充精确形状。
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#isRedstoneConductor:(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Z	mc_shadow_h_blockstate_is_redstone_conductor
+# 第 133 轮：WorldEditor.isFaceFullSquare（IronBar 连接判定）的 shape 链：
+# getBlockSupportShape / getCollisionShape 产出满方块/空 VoxelShape（registry 实心模型），
+# Block.isFaceFull 判形状是否满。真实 per-block 形状表未建模（边界记录在审计）。
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#getBlockSupportShape:(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.blockSupportShape(this, arg0, arg1)
+net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase#getCollisionShape:(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;	java_native	expr:net.minecraft.ShadowShapes.collisionShape(this, arg0, arg1)
+net/minecraft/world/level/block/Block#isFaceFull:(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/core/Direction;)Z	java_native	expr:net.minecraft.ShadowShapes.isFaceFull(arg0, arg1)
+# 第 133 轮：FallingBlock.isFree(BlockState)（WorldEditor.isSupported 判定下方是否可落）。
+# 真实：isAir || is(BlockTags.FIRE) || liquid || canBeReplaced()。运行时按真实数据：
+# air/cave_air/void_air + water/lava(+bubble_column) 名；canBeReplaced 用 C++ 生成表
+# mc_reg_gen_state_replaceable(state)；FIRE 标签成员走既有空标签视图（fire/soul_fire 暂 false，
+# 与 BlockStateBase.is(TagKey) 边界一致）。
+net/minecraft/world/level/block/FallingBlock#isFree:(Lnet/minecraft/world/level/block/state/BlockState;)Z	mc_shadow_h_falling_block_is_free
+
+# 第 133 轮：Level/BlockGetter.getBlockEntity(BlockPos)（WorldEditor.set 的 Fill 谓词 hasBlockEntity）。
+# 运行时权威 store 仅存 block state，无 block-entity 存储/加载；任何位置都没有 block entity，
+# 故返回 null（hasBlockEntity=false），不伪造容器/刷怪笼/告示牌等实体。
+net/minecraft/world/level/Level#getBlockEntity:(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;	mc_shadow_h_level_get_block_entity
+net/minecraft/world/level/BlockGetter#getBlockEntity:(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;	mc_shadow_h_level_get_block_entity

@@ -2518,6 +2518,128 @@ public final class RealShadowRuntime {
         return null;
     }
 
+    /** 第 133 轮：给 BlockState shadow 对象写入真实 stateId（无 stateId 方法的对象跳过）。 */
+    private static void assignShadowStateId(final Object state, final int stateId) {
+        if (state == null || stateId <= 0) {
+            return;
+        }
+        try {
+            state.getClass().getMethod("shadowStateId", int.class)
+                    .invoke(state, Integer.valueOf(stateId));
+        } catch (final Throwable ignored) {
+            // 非载波对象（或旧树无方法）：保持既有行为。
+        }
+    }
+
+    /** 第 133 轮：stateId 是否 air 语义（air / cave_air / void_air；state 0 = air）。 */
+    public static boolean shadowStateIdIsAir(final int stateId) {
+        if (stateId <= 0) {
+            return stateId == 0;
+        }
+        try {
+            final String s = NativeBridge.blockStateString(stateId);
+            if (s == null) {
+                return false;
+            }
+            final int bracket = s.indexOf('[');
+            String name = (bracket < 0 ? s : s.substring(0, bracket)).trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            if (name.startsWith("minecraft:")) {
+                name = name.substring("minecraft:".length());
+            }
+            return "air".equals(name) || "cave_air".equals(name) || "void_air".equals(name);
+        } catch (final Throwable t) {
+            return false;
+        }
+    }
+
+    /** 第 133 轮：BlockState 的实心碰撞/支撑模型（registry 标志 SOLID 且非 TRANSPARENT）。 */
+    public static boolean shadowStateSupportFull(final Object state) {
+        if (state == null) {
+            return false;
+        }
+        try {
+            final Object id = state.getClass().getMethod("shadowStateId").invoke(state);
+            if (!(id instanceof Number)) {
+                return false;
+            }
+            return NativeBridge.stateSupportFull(((Number) id).intValue()) != 0;
+        } catch (final Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 第 133 轮：shadow BlockState 的 (blockIndex, 属性值表) → C++ 真实 stateId。
+     * 生成表方块（< regBlockCount）走 C++ mc_reg_state_of（按 blocks.json 属性声明顺序精确编码）；
+     * 运行时模组方块（>= regBlockCount）走既有 token 表 runtimeBlockStateFor（mirror 阶段登记）。
+     * 解析失败返回 -1（不伪造 state）；属性名/值取自 Property.method_11899/method_11901 规范文本。
+     */
+    public static int resolveShadowBlockStateId(final int blockIndex, final Object valuesObj) {
+        return resolveShadowBlockStateId(blockIndex, valuesObj, -1);
+    }
+
+    public static int resolveShadowBlockStateId(final int blockIndex, final Object valuesObj,
+                                                final int baseStateId) {
+        final Map<String, String> props = new java.util.TreeMap<>();
+        if (valuesObj instanceof Map) {
+            for (final Object entryObj : ((Map<?, ?>) valuesObj).entrySet()) {
+                final Map.Entry<?, ?> entry = (Map.Entry<?, ?>) entryObj;
+                final Object prop = entry.getKey();
+                final Object val = entry.getValue();
+                if (prop == null) {
+                    continue;
+                }
+                String name = null;
+                try {
+                    name = String.valueOf(prop.getClass().getMethod("method_11899").invoke(prop));
+                } catch (final Throwable ignored) {
+                    // fall through
+                }
+                if (name == null || name.isEmpty() || "null".equals(name)) {
+                    continue;
+                }
+                String text = null;
+                try {
+                    text = String.valueOf(prop.getClass()
+                            .getMethod("method_11901", Comparable.class)
+                            .invoke(prop, (Comparable<?>) val));
+                } catch (final Throwable ignored) {
+                    text = String.valueOf(val);
+                }
+                props.put(name.toLowerCase(java.util.Locale.ROOT),
+                        (text == null ? "" : text).toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        try {
+            final String[] keys = props.keySet().toArray(new String[0]);
+            final String[] vals = props.values().toArray(new String[0]);
+            // 生成表方块：以 baseStateId 的真实默认位为基线增量合并（缺省属性取真实默认位）；
+            // 无 base 时从该方块真实默认态出发。运行时模组方块由 C++ 返回 0 后走 token 表。
+            final int merged = NativeBridge.regStateMerge(baseStateId, blockIndex, keys, vals);
+            if (merged > 0) {
+                return merged;
+            }
+            if (blockIndex <= 0) {
+                return -1;
+            }
+            String id = null;
+            for (final Map.Entry<String, Integer> e : RUNTIME_BLOCK_INDEX.entrySet()) {
+                if (e.getValue() != null && e.getValue().intValue() == blockIndex) {
+                    id = e.getKey();
+                    break;
+                }
+            }
+            if (id == null) {
+                return -1;
+            }
+            final int state = runtimeBlockStateFor(id, tokenOf(props));
+            return state > 0 ? state : -1;
+        } catch (final Throwable t) {
+            return -1;
+        }
+    }
+
     /** 真实 BlockState → 属性表（Property name -> value name；排序）。 */
     private static Map<String, String> statePropsOf(final Object state) {
         final Map<String, String> out = new java.util.TreeMap<>();
@@ -2678,6 +2800,7 @@ public final class RealShadowRuntime {
                 RUNTIME_BLOCK_DEFAULT_PROPS.put(id, java.util.Collections.unmodifiableMap(defProps));
                 RUNTIME_BLOCK_STATE_COUNT.put(id, Integer.valueOf(1));
                 registerRuntimeState(id, defState, defProps, def);
+                assignShadowStateId(def, defState);
                 if (!defProps.isEmpty() && propsSummary.length() < 700) {
                     if (propsSummary.length() > 0) {
                         propsSummary.append("; ");
@@ -2723,6 +2846,7 @@ public final class RealShadowRuntime {
                         continue;  // 与默认 state 属性相同（不应出现）：不重复分配
                     }
                     registerRuntimeState(id, first + assigned, props, st);
+                    assignShadowStateId(st, first + assigned);
                     assigned++;
                 }
                 RUNTIME_BLOCK_STATE_COUNT.put(id, Integer.valueOf(1 + assigned));
@@ -5579,6 +5703,12 @@ public final class RealShadowRuntime {
             // 真实存在的“空注册表视图”（query 不抛 not found；条目为空，不伪造内容）；
             // 自定义/未知注册表（如模组自建 thermoo:environment）仍返回 null → 明确 not found。
             if (isDynamicRegistryId(id) || isFabricDynamicRegistryId(id)) {
+                // 第 133 轮：structure_set 提供真实内置 key 的 StructureSet 壳（placement 无引擎模型，
+                // isStructureChunk 恒 false → getStructureLocation 恒 Optional.empty）；其余动态注册表
+                // 保持既有空视图。
+                if ("worldgen/structure_set".equals(path)) {
+                    return structureSetRegistryProxy(key, id);
+                }
                 return emptyRegistryProxy(key, id);
             }
             // 第 107 轮：模组自定义注册表（如 FabricRegistryBuilder.createSimple(...).buildAndRegister()
@@ -5856,6 +5986,177 @@ public final class RealShadowRuntime {
             throw e;
         } catch (Throwable t) {
             throw new IllegalStateException("real-shadow: cannot create empty registry proxy "
+                    + id + ": " + t, t);
+        }
+    }
+
+    // ---- 第 133 轮：structure_set 注册表（真实内置 key 的 StructureSet 壳；无结构放置引擎） ----
+    /**
+     * {@code minecraft:worldgen/structure_set} 的只读注册表代理：对 BuiltinStructureSets 的 20 个
+     * 真实 key 返回真实的 {@code StructureSet} shadow 实例（空结构列表位置由 C++ placement 模型承载）；
+     * 未知 key getValue 返回 null / getOptional 返回 empty，不伪造条目。
+     */
+    private static Object structureSetRegistryProxy(final Object key, final String id) {
+        final Object existing = DYNAMIC_REGISTRY_PROXIES.get(id);
+        if (existing != null) {
+            return existing;
+        }
+        try {
+            final Class<?> iface = shadowClass("net/minecraft/class_2378");
+            if (!iface.isInterface()) {
+                throw new IllegalStateException("class_2378 is not an interface");
+            }
+            final Class<?> setCls = shadowClass("net/minecraft/class_7059");
+            final Class<?> keyCls = shadowClass("net/minecraft/class_5321");
+            final java.util.LinkedHashMap<String, Object> values = new java.util.LinkedHashMap<>();
+            // StructureSet 壳的 hashCode/equals 尚未实现（native 未 curated）；反查表必须按身份，
+            // 不能用 HashMap（否则代理构建时 put(set, key) 会触发 StructureSet#hashCode UOE）。
+            final java.util.IdentityHashMap<Object, Object> keysByValue =
+                    new java.util.IdentityHashMap<>();
+            final java.util.IdentityHashMap<Object, Object> idsByValue =
+                    new java.util.IdentityHashMap<>();
+            for (final String[] pair : BUILTIN_STRUCTURE_SET_FIELDS) {
+                final Object set = setCls.getDeclaredConstructor().newInstance();
+                final Object rk = newResourceKey(keyCls, "minecraft:worldgen/structure_set",
+                        "minecraft:" + pair[1]);
+                final Object identifier = keyCls.getMethod("getField_25138").invoke(rk);
+                values.put("minecraft:" + pair[1], set);
+                keysByValue.put(set, rk);
+                idsByValue.put(set, identifier);
+            }
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(),
+                    new Class<?>[] {iface}, (p, method, args) -> {
+                        final String n = method.getName();
+                        final Class<?> rt = method.getReturnType();
+                        final Object arg0 = args == null || args.length == 0 ? null : args[0];
+                        switch (n) {
+                            case "toString":
+                                return "ShadowRegistry[structure_set:" + values.size() + "]";
+                            case "hashCode":
+                                return id.hashCode();
+                            case "equals":
+                                return p == arg0;
+                            case "iterator":
+                                return values.values().iterator();
+                            case "method_46765": // registryKey()
+                            case "method_40276": // freeze()
+                                return key;
+                            case "method_29107": // getValue(ResourceKey)
+                            case "method_63535": // getValue(ResourceLocation)
+                            {
+                                final String k = arg0 == null ? null : registryIdText(arg0);
+                                return k == null ? null : values.get(k);
+                            }
+                            case "method_31189": // getOptional(ResourceKey)
+                            case "method_17966": // getOptional(ResourceLocation)
+                            {
+                                final String k = arg0 == null ? null : registryIdText(arg0);
+                                return java.util.Optional.ofNullable(k == null ? null : values.get(k));
+                            }
+                            case "method_35842": // containsKey(ResourceKey)
+                            case "method_10250": // containsKey(ResourceLocation)
+                            {
+                                final String k = arg0 == null ? null : registryIdText(arg0);
+                                return k != null && values.containsKey(k);
+                            }
+                            case "method_31140": // getValueOrThrow(ResourceKey)
+                            {
+                                final String k = arg0 == null ? null : registryIdText(arg0);
+                                final Object v = k == null ? null : values.get(k);
+                                if (v == null) {
+                                    throw new IllegalStateException("Missing element in registry "
+                                            + id + ": " + k);
+                                }
+                                return v;
+                            }
+                            case "method_10221": // getKey(T) -> Identifier
+                                return idsByValue.get(arg0);
+                            case "method_29113": // getResourceKey(T) -> Optional<ResourceKey>
+                                return java.util.Optional.ofNullable(keysByValue.get(arg0));
+                            case "method_10235": // keySet()
+                            case "method_42021": // registryKeySet()
+                            {
+                                // ResourceKey 的 hashCode/equals 也未建模；用身份集合避免对其取哈希。
+                                final java.util.Set<Object> ks =
+                                        java.util.Collections.newSetFromMap(
+                                                new java.util.IdentityHashMap<>());
+                                ks.addAll(keysByValue.values());
+                                return java.util.Collections.unmodifiableSet(ks);
+                            }
+                            case "method_29722": // entrySet()
+                            {
+                                final java.util.Set<Object> es =
+                                        java.util.Collections.newSetFromMap(
+                                                new java.util.IdentityHashMap<>());
+                                for (final java.util.Map.Entry<String, Object> e
+                                        : values.entrySet()) {
+                                    final Object v = e.getValue();
+                                    es.add(new java.util.AbstractMap.SimpleImmutableEntry<>(
+                                            keysByValue.get(v), v));
+                                }
+                                return java.util.Collections.unmodifiableSet(es);
+                            }
+                            case "method_10220": // stream()
+                            case "keys":
+                                return values.values().stream();
+                            case "method_40272": // getTags() -> Stream
+                                return java.util.stream.Stream.empty();
+                            case "method_40286": // getTagOrEmpty(TagKey)
+                                return java.util.Collections.emptyList();
+                            case "method_10206": // getId(T)
+                                return -1;
+                            case "method_10230":
+                            case "method_39197":
+                            case "method_10226":
+                            case "method_47984":
+                            case "method_47985":
+                            case "method_40269":
+                            case "method_47983":
+                            case "method_40295":
+                            case "method_39673":
+                            case "method_40294":
+                                return null;
+                            default:
+                                break;
+                        }
+                        if (rt == boolean.class) {
+                            return Boolean.FALSE;
+                        }
+                        if (rt == int.class) {
+                            return 0;
+                        }
+                        if (rt == long.class) {
+                            return 0L;
+                        }
+                        if (rt == double.class) {
+                            return 0.0d;
+                        }
+                        if (rt == float.class) {
+                            return 0.0f;
+                        }
+                        if (rt == void.class) {
+                            return null;
+                        }
+                        if (java.util.Optional.class.isAssignableFrom(rt)) {
+                            return java.util.Optional.empty();
+                        }
+                        if (java.util.stream.Stream.class.isAssignableFrom(rt)) {
+                            return java.util.stream.Stream.empty();
+                        }
+                        if (java.util.Collection.class.isAssignableFrom(rt)) {
+                            return java.util.Collections.emptyList();
+                        }
+                        if (java.lang.Iterable.class.isAssignableFrom(rt)) {
+                            return java.util.Collections.emptyList();
+                        }
+                        return null;
+                    });
+            DYNAMIC_REGISTRY_PROXIES.put(id, proxy);
+            return proxy;
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("real-shadow: cannot create structure_set registry proxy "
                     + id + ": " + t, t);
         }
     }
@@ -6620,10 +6921,8 @@ public final class RealShadowRuntime {
     }
 
 
-    /** 第 132 轮：BuiltinStructureSets / BuiltinStructures 静态 ResourceKey 字段（生成自映射；id=小写名）。 */
-    private static void seedStructureKeyStatics() {
-        seedStaticResourceKeys("net/minecraft/class_7057", "minecraft:structure_set",
-                new String[][] {
+    /** 第 132/133 轮：BuiltinStructureSets（20）/ BuiltinStructures（34）字段→id（映射自动生成；小写名）。 */
+    private static final String[][] BUILTIN_STRUCTURE_SET_FIELDS = {
         {"field_37146", "villages"},
         {"field_37147", "desert_pyramids"},
         {"field_37148", "igloos"},
@@ -6644,9 +6943,9 @@ public final class RealShadowRuntime {
         {"field_37162", "strongholds"},
         {"field_43325", "trail_ruins"},
         {"field_47410", "trial_chambers"},
-                });
-        seedStaticResourceKeys("net/minecraft/class_7058", "minecraft:structure",
-                new String[][] {
+    };
+
+    private static final String[][] BUILTIN_STRUCTURE_FIELDS = {
         {"field_37163", "ruined_portal_jungle"},
         {"field_37164", "ruined_portal_swamp"},
         {"field_37165", "ruined_portal_mountain"},
@@ -6681,7 +6980,13 @@ public final class RealShadowRuntime {
         {"field_37191", "village_taiga"},
         {"field_37192", "ruined_portal_standard"},
         {"field_37193", "ruined_portal_desert"},
-                });
+    };
+
+    private static void seedStructureKeyStatics() {
+        seedStaticResourceKeys("net/minecraft/class_7057", "minecraft:worldgen/structure_set",
+                BUILTIN_STRUCTURE_SET_FIELDS);
+        seedStaticResourceKeys("net/minecraft/class_7058", "minecraft:worldgen/structure",
+                BUILTIN_STRUCTURE_FIELDS);
     }
 
     /** 把一组 <field, id> 写成该 shadow 类的静态 ResourceKey（plain static 字段 + setField 静态槽位）。 */
@@ -8213,6 +8518,161 @@ public final class RealShadowRuntime {
         return rng;
     }
 
+    // ---- 第 133 轮：LegacyRandomSource / BitRandomSource 真实随机语义 --------------------
+    // 真实 1.21.11 LegacyRandomSource：48-bit LCG `seed = (seed * 25214903917 + 11) & MASK`，
+    // next(bits) = (int)(seed >> (48 - bits))；构造器先 setSeed(seed) = (seed ^ MULT) & MASK。
+    // BitRandomSource 默认方法按真实源码逐条实现（nextInt(bound) 的幂次分支/拒绝循环、
+    // nextLong/nextBoolean/nextFloat/nextDouble 的位宽组合、MarsagliaPolarGaussian 缓存）。
+    private static final long RANDOM_MULTIPLIER = 25214903917L;
+    private static final long RANDOM_INCREMENT = 11L;
+    private static final long RANDOM_MASK = 281474976710655L;
+
+    private static final class LegacyRandomState {
+        long seed;
+        double nextNextGaussian;
+        boolean haveNextNextGaussian;
+    }
+
+    private static final java.util.Map<Object, LegacyRandomState> LEGACY_RANDOM_STATES =
+            java.util.Collections.synchronizedMap(
+                    new java.util.IdentityHashMap<Object, LegacyRandomState>());
+
+    /** LegacyRandomSource(long) 构造器真实语义（替换生成构造器的丢 seed 行为）。 */
+    public static void legacyRandomSourceInit(final Object self, final long seed) {
+        if (self == null) {
+            return;
+        }
+        final LegacyRandomState st = new LegacyRandomState();
+        st.seed = (seed ^ RANDOM_MULTIPLIER) & RANDOM_MASK;
+        LEGACY_RANDOM_STATES.put(self, st);
+    }
+
+    /** LegacyRandomSource.setSeed(long)：重置种子并清理高斯缓存。 */
+    public static void legacyRandomSourceSetSeed(final Object self, final long seed) {
+        if (self == null) {
+            return;
+        }
+        final LegacyRandomState st = new LegacyRandomState();
+        st.seed = (seed ^ RANDOM_MULTIPLIER) & RANDOM_MASK;
+        LEGACY_RANDOM_STATES.put(self, st);
+    }
+
+    private static LegacyRandomState legacyRandomState(final Object self) {
+        final LegacyRandomState st = self == null ? null : LEGACY_RANDOM_STATES.get(self);
+        if (st == null) {
+            throw new IllegalStateException("real-shadow: LegacyRandomSource used without seed "
+                    + "initialization (missing: new LegacyRandomSource(long) or setSeed)");
+        }
+        return st;
+    }
+
+    /** LegacyRandomSource.next(int bits)：真实 48-bit LCG 一步。 */
+    public static int legacyRandomSourceNext(final Object self, final int bits) {
+        if (bits < 0 || bits > 48) {
+            throw new IllegalArgumentException("real-shadow: next(bits) out of range: " + bits);
+        }
+        final LegacyRandomState st = legacyRandomState(self);
+        synchronized (st) {
+            final long l = st.seed;
+            final long l1 = (l * RANDOM_MULTIPLIER + RANDOM_INCREMENT) & RANDOM_MASK;
+            st.seed = l1;
+            return (int) (l1 >> (48 - bits));
+        }
+    }
+
+    /** BitRandomSource 的 next(bits)：LegacyRandomSource 走 LCG；其它实现反射其 next(int)。 */
+    private static int bitRandomNext(final Object self, final int bits) {
+        if (self == null) {
+            throw new NullPointerException("randomSource");
+        }
+        if (LEGACY_RANDOM_STATES.get(self) != null) {
+            return legacyRandomSourceNext(self, bits);
+        }
+        try {
+            java.lang.reflect.Method m = null;
+            try {
+                m = self.getClass().getMethod("method_43156", int.class);
+            } catch (final NoSuchMethodException ignored) {
+                m = self.getClass().getMethod("next", int.class);
+            }
+            m.setAccessible(true);
+            return ((Number) m.invoke(self, Integer.valueOf(bits))).intValue();
+        } catch (final Throwable t) {
+            throw new IllegalStateException("real-shadow: BitRandomSource.next(" + bits
+                    + ") unavailable for " + self.getClass().getName() + ": " + t, t);
+        }
+    }
+
+    /** BitRandomSource.nextInt() = next(32)。 */
+    public static int bitRandomNextInt(final Object self) {
+        return bitRandomNext(self, 32);
+    }
+
+    /** BitRandomSource.nextInt(int bound)：真实幂次分支与拒绝循环（bound<=0 抛 IAE）。 */
+    public static int bitRandomNextIntBound(final Object self, final int bound) {
+        if (bound <= 0) {
+            throw new IllegalArgumentException("Bound must be positive");
+        }
+        if ((bound & (bound - 1)) == 0) {
+            return (int) ((long) bound * (long) bitRandomNext(self, 31) >> 31);
+        }
+        int i;
+        int i1;
+        do {
+            i = bitRandomNext(self, 31);
+            i1 = i % bound;
+        } while (i - i1 + (bound - 1) < 0);
+        return i1;
+    }
+
+    /** BitRandomSource.nextLong() = (next(32) << 32) + next(32)。 */
+    public static long bitRandomNextLong(final Object self) {
+        final int i = bitRandomNext(self, 32);
+        final int i1 = bitRandomNext(self, 32);
+        return ((long) i << 32) + (long) i1;
+    }
+
+    /** BitRandomSource.nextBoolean() = next(1) != 0。 */
+    public static boolean bitRandomNextBoolean(final Object self) {
+        return bitRandomNext(self, 1) != 0;
+    }
+
+    /** BitRandomSource.nextFloat() = (float) next(24) * 5.9604645E-8F。 */
+    public static float bitRandomNextFloat(final Object self) {
+        return (float) bitRandomNext(self, 24) * 5.9604645E-8F;
+    }
+
+    /** BitRandomSource.nextDouble()：真实 26/27 位组合 * 2^-53。 */
+    public static double bitRandomNextDouble(final Object self) {
+        final int i = bitRandomNext(self, 26);
+        final int i1 = bitRandomNext(self, 27);
+        final long l = ((long) i << 27) + (long) i1;
+        return (double) ((float) l * 1.110223E-16F);
+    }
+
+    /** LegacyRandomSource.nextGaussian()：MarsagliaPolarGaussian 真实算法（缓存下一值）。 */
+    public static double legacyRandomSourceNextGaussian(final Object self) {
+        final LegacyRandomState st = legacyRandomState(self);
+        synchronized (st) {
+            if (st.haveNextNextGaussian) {
+                st.haveNextNextGaussian = false;
+                return st.nextNextGaussian;
+            }
+            double d;
+            double d1;
+            double d2;
+            do {
+                d = 2.0 * bitRandomNextDouble(self) - 1.0;
+                d1 = 2.0 * bitRandomNextDouble(self) - 1.0;
+                d2 = d * d + d1 * d1;
+            } while (d2 >= 1.0 || d2 == 0.0);
+            final double squareRoot = Math.sqrt(-2.0 * Math.log(d2) / d2);
+            st.nextNextGaussian = d1 * squareRoot;
+            st.haveNextNextGaussian = true;
+            return d * squareRoot;
+        }
+    }
+
     private static Object newRandomSource(final long seed) {
         try {
             final Class<?> iface = shadowClass("net/minecraft/class_5819");
@@ -8345,6 +8805,25 @@ public final class RealShadowRuntime {
                 try {
                     final Class<?> cacheType = shadowClass("net/minecraft/class_3215");
                     cache = allocateShadowInstance(cacheType, 204);
+                    // 第 133 轮：ServerChunkCache.getGeneratorState()（method_46642）读 ref 槽
+                    // S_2336CA44=72；写入非空 ChunkGeneratorStructureState 壳（class_7869, 64B），
+                    // 使 StructurePlacement.isStructureChunk(state,x,z) 的实参可被 shadow 引用
+                    // 校验接受（本运行时无结构放置引擎，C++ 侧恒返回 false）。
+                    try {
+                        final Class<?> stateType = shadowClass("net/minecraft/class_7869");
+                        final Object state = allocateShadowInstance(stateType, 64);
+                        final Class<?> mem = Class.forName("gen_nms.shadow.ShadowMemory", true,
+                                cacheType.getClassLoader());
+                        mem.getMethod("writeRef", Object.class, int.class, Object.class)
+                                .invoke(null, cache, 72, state);
+                        try {
+                            cacheType.getField("field_40900").set(cache, state);
+                        } catch (Throwable ignored) {
+                            // 字段名随映射变化；权威槽位已写入。
+                        }
+                    } catch (Throwable ignored) {
+                        // 结构状态壳写入失败不阻断 ServerChunkCache 壳创建。
+                    }
                     SERVER_CHUNK_CACHE = cache;
                 } catch (Throwable t) {
                     throw new IllegalStateException(

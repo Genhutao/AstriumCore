@@ -67,6 +67,22 @@ final class FireBlockWeaver implements Opcodes {
                 wrappers++;
             }
         }
+        if (wrappers == 0) {
+            // 第 133 轮：defaultBlockState 改走 java_native ShadowBlockItems.defaultState
+            // （内部 definition/initialize 已写 owner、values 与真实 stateId），不再经过
+            // C++ shadowOf(J) 包装；该形态无需 retainStateOwner 注入，直接放行。
+            boolean replaced = false;
+            for (var insn : get.instructions.toArray()) {
+                if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && "net/minecraft/ShadowBlockItems".equals(call.owner)
+                        && "defaultState".equals(call.name)) {
+                    replaced = true;
+                }
+            }
+            if (replaced) {
+                return bytes;
+            }
+        }
         if (wrappers != 1) throw new MixinException("unexpected Block.defaultBlockState shadow body");
         ClassWriter out = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         node.accept(out);

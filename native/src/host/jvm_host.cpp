@@ -1504,6 +1504,207 @@ jint JNICALL mc_jni_regRuntimeBlockCount(JNIEnv*, jclass) {
     return static_cast<jint>(mc_reg_runtime_block_count());
 }
 
+// 第 133 轮：state 的实心碰撞/支撑模型（SOLID 且非 TRANSPARENT；运行时方块用 runtime flags）。
+jint JNICALL mc_jni_stateSupportFull(JNIEnv*, jclass, jint state) {
+    if (state < 0) {
+        return 0;
+    }
+    const uint32_t s = static_cast<uint32_t>(state);
+    if (s >= mc_reg_state_count()) {
+        return 0;
+    }
+    const uint32_t b = mc_reg_block_of_state(s);
+    const uint32_t flags = (b < mc_reg_block_count())
+            ? mc_reg_flags(b) : mc_reg_runtime_flags(b);
+    return ((flags & MC_REG_FLAG_SOLID) != 0U && (flags & MC_REG_FLAG_TRANSPARENT) == 0U)
+            ? 1 : 0;
+}
+
+// 第 133 轮：生成表方块总数（mc_reg_block_count）与 block+属性 → 精确 stateId
+// （mc_reg_state_of，供模组 BlockState 属性态解析真实 stateId，不伪造占位 -1）。
+jint JNICALL mc_jni_regBlockCount(JNIEnv*, jclass) {
+    return static_cast<jint>(mc_reg_block_count());
+}
+
+jint JNICALL mc_jni_regStateOf(JNIEnv* env, jclass, jint block_index, jobjectArray keys,
+                               jobjectArray vals) {
+    MC_JNI_GUARD_BEGIN
+    if (block_index < 0 || keys == nullptr || vals == nullptr) {
+        return -1;
+    }
+    const jsize n = env->GetArrayLength(keys);
+    if (n != env->GetArrayLength(vals) || n > 64) {
+        return -1;
+    }
+    jstring ks[64] = {};
+    jstring vs[64] = {};
+    const char* kp[64] = {};
+    const char* vp[64] = {};
+    for (jsize i = 0; i < n; ++i) {
+        ks[i] = static_cast<jstring>(env->GetObjectArrayElement(keys, i));
+        vs[i] = static_cast<jstring>(env->GetObjectArrayElement(vals, i));
+        if (ks[i] != nullptr) {
+            kp[i] = env->GetStringUTFChars(ks[i], nullptr);
+        }
+        if (vs[i] != nullptr) {
+            vp[i] = env->GetStringUTFChars(vs[i], nullptr);
+        }
+    }
+    const uint32_t state = mc_reg_state_of(static_cast<uint32_t>(block_index), kp, vp,
+                                           static_cast<uint32_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        if (kp[i] != nullptr) {
+            env->ReleaseStringUTFChars(ks[i], kp[i]);
+        }
+        if (vp[i] != nullptr) {
+            env->ReleaseStringUTFChars(vs[i], vp[i]);
+        }
+        if (ks[i] != nullptr) {
+            env->DeleteLocalRef(ks[i]);
+        }
+        if (vs[i] != nullptr) {
+            env->DeleteLocalRef(vs[i]);
+        }
+    }
+    return static_cast<jint>(state);
+    MC_JNI_GUARD_END(env, "mc_jni_regStateOf", -1)
+}
+
+// 第 133 轮：以 baseStateId 真实默认位为基线合并属性（增量 setValue 精确解析）。
+extern "C" {
+uint32_t mc_reg_gen_prop_count(uint32_t block_index);
+int mc_reg_gen_prop_at(uint32_t block_index, uint32_t i, const char** name,
+                       uint32_t* num_values);
+const char* mc_reg_gen_prop_value_name(uint32_t block_index, uint32_t prop_index,
+                                       uint32_t value_index);
+}
+
+jint JNICALL mc_jni_regStateMerge(JNIEnv* env, jclass, jint base_state, jint block_index,
+                                  jobjectArray keys, jobjectArray vals) {
+    MC_JNI_GUARD_BEGIN
+    if (keys == nullptr || vals == nullptr) {
+        return 0;
+    }
+    const jsize n = env->GetArrayLength(keys);
+    if (n != env->GetArrayLength(vals) || n > 64) {
+        return 0;
+    }
+    jstring ks[64] = {};
+    jstring vs[64] = {};
+    const char* kp[64] = {};
+    const char* vp[64] = {};
+    for (jsize i = 0; i < n; ++i) {
+        ks[i] = static_cast<jstring>(env->GetObjectArrayElement(keys, i));
+        vs[i] = static_cast<jstring>(env->GetObjectArrayElement(vals, i));
+        if (ks[i] != nullptr) {
+            kp[i] = env->GetStringUTFChars(ks[i], nullptr);
+        }
+        if (vs[i] != nullptr) {
+            vp[i] = env->GetStringUTFChars(vs[i], nullptr);
+        }
+    }
+    jint result = 0;
+    const uint32_t gen_count = mc_reg_block_count();
+    const uint32_t state_count = mc_reg_state_count();
+    uint32_t block = 0;
+    uint32_t base = 0;
+    bool ok = false;
+    if (base_state > 0 && static_cast<uint32_t>(base_state) < state_count) {
+        block = mc_reg_block_of_state(static_cast<uint32_t>(base_state));
+        if (block < gen_count) {
+            if (block_index > 0 && static_cast<uint32_t>(block_index) != block) {
+                if (static_cast<uint32_t>(block_index) < gen_count) {
+                    block = static_cast<uint32_t>(block_index);
+                    base = 0;
+                    ok = true;
+                }
+            } else {
+                base = static_cast<uint32_t>(base_state);
+                ok = true;
+            }
+        }
+    } else if (block_index > 0 && static_cast<uint32_t>(block_index) < gen_count) {
+        block = static_cast<uint32_t>(block_index);
+        ok = true;
+    }
+    if (ok && block < gen_count) {
+        const uint32_t prop_count = mc_reg_gen_prop_count(block);
+        const uint32_t min_s = mc_reg_block_min_state(block);
+        const uint32_t max_s = mc_reg_block_max_state(block);
+        if (prop_count <= 32 && max_s >= min_s) {
+            if (base < min_s || base > max_s) {
+                base = mc_reg_block_default_state(block);
+            }
+            uint32_t u = base - min_s;
+            uint32_t digits[32] = {};
+            uint32_t nums[32] = {};
+            bool shape_ok = true;
+            for (int i = static_cast<int>(prop_count) - 1; i >= 0; --i) {
+                const char* pn = nullptr;
+                uint32_t nv = 0;
+                if (mc_reg_gen_prop_at(block, static_cast<uint32_t>(i), &pn, &nv) != 0
+                        || nv == 0) {
+                    shape_ok = false;
+                    break;
+                }
+                nums[i] = nv;
+                digits[i] = u % nv;
+                u /= nv;
+            }
+            if (shape_ok && u == 0) {
+                for (jsize k = 0; k < n; ++k) {
+                    if (kp[k] == nullptr || vp[k] == nullptr) {
+                        continue;
+                    }
+                    for (uint32_t pi = 0; pi < prop_count; ++pi) {
+                        const char* pn = nullptr;
+                        uint32_t nv = 0;
+                        if (mc_reg_gen_prop_at(block, pi, &pn, &nv) != 0
+                                || pn == nullptr) {
+                            continue;
+                        }
+                        if (std::strcmp(pn, kp[k]) != 0) {
+                            continue;
+                        }
+                        for (uint32_t vi = 0; vi < nv; ++vi) {
+                            const char* vn = mc_reg_gen_prop_value_name(block, pi, vi);
+                            if (vn != nullptr && std::strcmp(vn, vp[k]) == 0) {
+                                digits[pi] = vi;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                uint32_t idx = 0;
+                for (uint32_t pi = 0; pi < prop_count; ++pi) {
+                    idx = idx * nums[pi] + digits[pi];
+                }
+                const uint32_t span = max_s - min_s + 1u;
+                if (idx < span) {
+                    result = static_cast<jint>(min_s + idx);
+                }
+            }
+        }
+    }
+    for (jsize i = 0; i < n; ++i) {
+        if (kp[i] != nullptr) {
+            env->ReleaseStringUTFChars(ks[i], kp[i]);
+        }
+        if (vp[i] != nullptr) {
+            env->ReleaseStringUTFChars(vs[i], vp[i]);
+        }
+        if (ks[i] != nullptr) {
+            env->DeleteLocalRef(ks[i]);
+        }
+        if (vs[i] != nullptr) {
+            env->DeleteLocalRef(vs[i]);
+        }
+    }
+    return result;
+    MC_JNI_GUARD_END(env, "mc_jni_regStateMerge", -1)
+}
+
 // 按完整 id 查运行时方块索引；未注册返回 -1。
 jint JNICALL mc_jni_regFindRuntimeBlock(JNIEnv* env, jclass, jstring name) {
     MC_JNI_GUARD_BEGIN
@@ -2870,6 +3071,10 @@ bool JvmHost::bind_bridge(std::string& error) {
          to_jni_fn(&mc_jni_regRegisterRuntimeBlock)},
         {const_cast<char*>("regRuntimeBlockCount"), const_cast<char*>("()I"),
          to_jni_fn(&mc_jni_regRuntimeBlockCount)},
+        {const_cast<char*>("regBlockCount"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_regBlockCount)},
+        {const_cast<char*>("regStateOf"), const_cast<char*>("(I[Ljava/lang/String;[Ljava/lang/String;)I"), to_jni_fn(&mc_jni_regStateOf)},
+        {const_cast<char*>("regStateMerge"), const_cast<char*>("(II[Ljava/lang/String;[Ljava/lang/String;)I"), to_jni_fn(&mc_jni_regStateMerge)},
+        {const_cast<char*>("stateSupportFull"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_stateSupportFull)},
         {const_cast<char*>("regAddRuntimeRegistryEntry"),
          const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)I"),
          to_jni_fn(&mc_jni_regAddRuntimeRegistryEntry)},

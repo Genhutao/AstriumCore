@@ -2873,7 +2873,45 @@ int mc_shadow_h_level_is_empty_block(mc_shadow_call* call) {
     if (read_int3(position, xyz) == 0) {
         return 0;
     }
-    call->r.z = mc_store_get(store, xyz[0], xyz[1], xyz[2]) == 0U ? 1U : 0U;
+    const std::uint32_t state_id = mc_store_get(store, xyz[0], xyz[1], xyz[2]);
+    bool air = state_id == 0U;
+    if (!air) {
+        const char* name = mc_reg_block_name(mc_reg_block_of_state(state_id));
+        air = name != nullptr
+                && (std::strcmp(name, "air") == 0 || std::strcmp(name, "cave_air") == 0
+                    || std::strcmp(name, "void_air") == 0);
+    }
+    call->r.z = air ? 1U : 0U;
+    return 1;
+}
+
+// ---- 第 133 轮：结构集 placement / 放置判定（无结构放置引擎模型） ----------------------
+//   WorldInfo.getStructureLocation：StructureSet.placement() → StructurePlacement；
+//   若 placement.isStructureChunk(state, x, z) 为真才返回候选坐标。当前运行时没有结构放置
+//   引擎/数据包结构集，placement 返回新壳、isStructureChunk 恒 false（不产生任何候选结构
+//   坐标；不伪造结构位置）。state 参数不检查内容（无引擎可查），仅校验 receiver 存活。
+const char* const kStructurePlacementCls =
+        "net/minecraft/world/level/levelgen/structure/placement/StructurePlacement";
+
+int mc_shadow_h_structure_set_placement(mc_shadow_call* call) {
+    static const char* const kMethod = "StructureSet.placement()";
+    if (require_live_receiver(call, kMethod) == 0) {
+        return 0;
+    }
+    void* result = alloc_shadow_object(kStructurePlacementCls);
+    if (result == nullptr) {
+        return 0;
+    }
+    return return_object(call, result);
+}
+
+int mc_shadow_h_structure_placement_is_structure_chunk(mc_shadow_call* call) {
+    static const char* const kMethod =
+            "StructurePlacement.isStructureChunk(ChunkGeneratorStructureState,int,int)";
+    if (require_live_receiver(call, kMethod) == 0) {
+        return 0;
+    }
+    call->r.z = 0;
     return 1;
 }
 
@@ -3837,6 +3875,121 @@ int mc_shadow_h_blockstate_is(mc_shadow_call* call) {
     }
     call->r.z = mc_reg_block_of_state(state_id) == block ? static_cast<std::uint8_t>(1U)
                                                          : static_cast<std::uint8_t>(0U);
+    return 1;
+}
+
+// ---- 第 133 轮：BlockState.is(TagKey)（tag 成员未建模 → 空标签视图，恒 false） -----------
+int mc_shadow_h_blockstate_is_tag(mc_shadow_call* call) {
+    static const char* const kMethod = "BlockState.is(TagKey)";
+    if (require_live_receiver(call, kMethod) == 0) {
+        return 0;
+    }
+    std::int32_t state = 0;
+    if (read_i32_slot(call->self, kBlockStateCls, "stateId", &state) == 0) {
+        return 0;
+    }
+    std::uint32_t state_id = 0U;
+    if (require_registry_state(state, kMethod, &state_id) == 0) {
+        return 0;
+    }
+    void* tag_object = nullptr;
+    if (require_shadow_arg(call->a0, kMethod, "net/minecraft/tags/TagKey", &tag_object) == 0) {
+        return 0;
+    }
+    // 第 133 轮边界：block tag 数据未加载/成员关系未建模（空标签视图）；真实成员关系留给
+    // 后续标签数据加载，不用硬编码名表冒充。
+    call->r.z = 0;
+    return 1;
+}
+
+// ---- 第 133 轮：FallingBlock.isFree(BlockState) ----------------------------------------
+// 真实：state.isAir() || state.is(BlockTags.FIRE) || state.liquid() || state.canBeReplaced()。
+// air/liquid 按方块名（air/cave_air/void_air；water/lava/bubble_column）；canBeReplaced 用
+// 生成表 mc_reg_gen_state_replaceable（逐 state 1 bit）。FIRE 标签成员暂按空标签视图 false。
+extern "C" int mc_reg_gen_state_replaceable(std::uint32_t state);
+
+int mc_shadow_h_falling_block_is_free(mc_shadow_call* call) {
+    static const char* const kMethod = "FallingBlock.isFree(BlockState)";
+    void* state_object = nullptr;
+    if (require_shadow_arg(call->a0, kMethod, kBlockStateCls, &state_object) == 0) {
+        return 0;
+    }
+    std::int32_t state = 0;
+    if (read_i32_slot(state_object, kBlockStateCls, "stateId", &state) == 0) {
+        return 0;
+    }
+    std::uint32_t state_id = 0U;
+    if (require_registry_state(state, kMethod, &state_id) == 0) {
+        return 0;
+    }
+    const std::uint32_t block = mc_reg_block_of_state(state_id);
+    const char* name = mc_reg_block_name(block);
+    const bool is_air = name != nullptr
+            && (std::strcmp(name, "air") == 0 || std::strcmp(name, "cave_air") == 0
+                || std::strcmp(name, "void_air") == 0);
+    const bool is_liquid = name != nullptr
+            && (std::strcmp(name, "water") == 0 || std::strcmp(name, "lava") == 0
+                || std::strcmp(name, "bubble_column") == 0);
+    const bool replaceable = mc_reg_gen_state_replaceable(state_id) != 0;
+    const bool free = is_air || is_liquid || replaceable;
+    call->r.z = free ? static_cast<std::uint8_t>(1U) : static_cast<std::uint8_t>(0U);
+    return 1;
+}
+
+// ---- 第 133 轮：BlockStateBase.isRedstoneConductor(BlockGetter,BlockPos) ---------------
+// 真实默认谓词 = state.isCollisionShapeFullBlock(level,pos)。运行时无 voxel 碰撞形状表，
+// 以 registry 实心标志建模：SOLID（boundingBox 非空）且非 TRANSPARENT。边界：非完整立方
+// 的实心形状（楼梯/台阶/栅栏等）当前按 true，透明完整立方（玻璃）按 false。
+int mc_shadow_h_blockstate_is_redstone_conductor(mc_shadow_call* call) {
+    static const char* const kMethod = "BlockState.isRedstoneConductor(BlockGetter,BlockPos)";
+    if (require_live_receiver(call, kMethod) == 0) {
+        return 0;
+    }
+    std::int32_t state = 0;
+    if (read_i32_slot(call->self, kBlockStateCls, "stateId", &state) == 0) {
+        return 0;
+    }
+    std::uint32_t state_id = 0U;
+    if (require_registry_state(state, kMethod, &state_id) == 0) {
+        return 0;
+    }
+    void* level = nullptr;
+    if (require_shadow_arg(call->a0, kMethod, "net/minecraft/world/level/BlockGetter", &level) == 0) {
+        return 0;
+    }
+    void* position = nullptr;
+    if (require_shadow_arg(call->a1, kMethod, kBlockPosCls, &position) == 0) {
+        return 0;
+    }
+    std::int32_t xyz[3];
+    if (read_int3(position, xyz) == 0) {
+        return 0;
+    }
+    const std::uint32_t block = mc_reg_block_of_state(state_id);
+    const std::uint32_t flags = mc_reg_flags(block);
+    const bool full = (flags & MC_REG_FLAG_SOLID) != 0U
+            && (flags & MC_REG_FLAG_TRANSPARENT) == 0U;
+    call->r.z = full ? static_cast<std::uint8_t>(1U) : static_cast<std::uint8_t>(0U);
+    return 1;
+}
+
+// ---- 第 133 轮：getBlockEntity(BlockPos)（无 block-entity 存储 → null） ------------------
+int mc_shadow_h_level_get_block_entity(mc_shadow_call* call) {
+    static const char* const kMethod = "Level.getBlockEntity(BlockPos)";
+    if (require_live_receiver(call, kMethod) == 0) {
+        return 0;
+    }
+    void* position = nullptr;
+    if (require_shadow_arg(call->a0, kMethod, kBlockPosCls, &position) == 0) {
+        return 0;
+    }
+    std::int32_t xyz[3];
+    if (read_int3(position, xyz) == 0) {
+        return 0;
+    }
+    // 运行时权威 store 仅存 block state（无 block-entity 存储/加载）：任意位置不存在
+    // block entity；返回 null（hasBlockEntity=false），不伪造容器/刷怪笼/告示牌实体。
+    call->r.i64 = 0;
     return 1;
 }
 
