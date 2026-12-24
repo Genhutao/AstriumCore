@@ -368,6 +368,14 @@ struct BlockPalette {
     std::uint16_t amethyst_block = 0;
     std::uint16_t calcite = 0;
     std::uint16_t smooth_basalt = 0;
+    // 第 135 轮（round 103）：地下要塞（石砖走廊 + 末地传送门房间）。
+    std::uint16_t stone_bricks = 0;
+    std::uint16_t mossy_stone_bricks = 0;
+    std::uint16_t cracked_stone_bricks = 0;
+    std::uint16_t chiseled_stone_bricks = 0;
+    std::uint16_t end_portal_frame = 0;
+    std::uint16_t end_portal = 0;
+    std::uint16_t iron_bars = 0;
     bool ok = false;
 };
 
@@ -538,6 +546,15 @@ const BlockPalette& palette() {
         out.amethyst_block = default_state_of("amethyst_block");
         out.calcite = default_state_of("calcite");
         out.smooth_basalt = default_state_of("smooth_basalt");
+        // 第 135 轮（round 103）：地下要塞方块（缺任一则跳过要塞选址，不伪造）。
+        out.stone_bricks = default_state_of("stone_bricks");
+        out.mossy_stone_bricks = default_state_of("mossy_stone_bricks");
+        out.cracked_stone_bricks = default_state_of("cracked_stone_bricks");
+        out.chiseled_stone_bricks = default_state_of("chiseled_stone_bricks");
+        // 末地传送门框架默认态 eye=false, facing=north；具体朝向/眼睛在结构里用 state_with。
+        out.end_portal_frame = default_state_of("end_portal_frame");
+        out.end_portal = default_state_of("end_portal");
+        out.iron_bars = default_state_of("iron_bars");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1161,6 +1178,119 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 const int lz = along_x ? off : a;
                 emit_at(lx, y0 + 1, lz, p.torch);
             }
+            }
+        }
+    }
+
+    // ---- 第 135 轮（round 103）：地下要塞（末地传送门房间 + 石砖走廊） ----
+    //   区块哈希 1/8（salt 438）；y0∈[-40,-32]，结构 y∈[-40,-28]：远低于地表（生成集
+    //   最小 h=34）、高于基岩(-64..-57)，与矿井(y33..42)/紫水晶洞(y2..18)互不重叠。
+    //   足迹 x∈[0,12] × z∈[4,12]（13×9，整块在区块内）；要求足迹列 h>=0（海/陆下方均
+    //   不接触地表/水位/高度图/树/植被）。布局：9×9 房间（外墙环 x/z∈[4,12]；走道环
+    //   x/z=5..11；5×5 框架环 12 个 end_portal_frame：eye=true 2 个（北中/东中），
+    //   facing 朝外；中央 3×3 end_portal；西侧 3 宽走廊 x∈[0,3], z∈[6,10]：地板/侧墙/
+    //   端墙/顶棚、z=6/10 各 1 铁栏杆窗、房间两角火把；墙/地/顶按坐标哈希混入
+    //   mossy/cracked/chiseled 石砖）。无实体/战利品/刷怪笼/光照传播（既有边界）。
+    if (p.stone_bricks != 0 && p.end_portal_frame != 0 && p.end_portal != 0) {
+        const std::uint64_t sh = hash3(s, cx, 950, cz, 438);
+        if ((sh % 8u) == 0) {
+            const int y0 = -40 + static_cast<int>((sh >> 8) % 9u); // -40..-32
+            bool under_ok = true;
+            for (int lz = 4; lz <= 12 && under_ok; ++lz) {
+                for (int lx = 0; lx <= 12; ++lx) {
+                    if (heights[lz][lx] < 0) {
+                        under_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (under_ok) {
+                auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > 319) return;
+                    sink.emit(sink.ctx, lx, y, lz, st);
+                };
+                auto brick = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
+                    const std::uint32_t m = static_cast<std::uint32_t>(
+                        hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
+                    if (p.mossy_stone_bricks != 0 && m < 16u) return p.mossy_stone_bricks;
+                    if (p.cracked_stone_bricks != 0 && m < 27u) return p.cracked_stone_bricks;
+                    if (p.chiseled_stone_bricks != 0 && m < 31u) return p.chiseled_stone_bricks;
+                    return p.stone_bricks;
+                };
+                auto frame_state = [&](bool eye, const char* facing) -> std::uint16_t {
+                    const char* keys[] = {"eye", "facing"};
+                    const char* vals[] = {eye ? "true" : "false", facing};
+                    return state_with("end_portal_frame", keys, vals, 2, p.end_portal_frame);
+                };
+                // 1) 挖空：房间内部 x5..11,z5..11；走廊内部 x1..3,z7..9；门洞 x=4,z7..9（高 3）。
+                for (int y = y0 + 1; y <= y0 + 3; ++y) {
+                    for (int lz = 5; lz <= 11; ++lz) {
+                        for (int lx = 5; lx <= 11; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+                    }
+                    for (int lx = 1; lx <= 3; ++lx) {
+                        for (int lz = 7; lz <= 9; ++lz) emit_at(lx, y, lz, 0xFFFFu);
+                    }
+                    for (int lz = 7; lz <= 9; ++lz) emit_at(4, y, lz, 0xFFFFu);
+                }
+                // 2) 地板：房间 9x9 + 走廊 x0..3,z6..10（y0）。
+                for (int lz = 4; lz <= 12; ++lz) {
+                    for (int lx = 4; lx <= 12; ++lx) emit_at(lx, y0, lz, brick(lx, lz, y0, 501));
+                }
+                for (int lz = 6; lz <= 10; ++lz) {
+                    for (int lx = 0; lx <= 3; ++lx) emit_at(lx, y0, lz, brick(lx, lz, y0, 502));
+                }
+                // 3) 房间外墙环（y0+1..y0+3；西墙 x=4,z=7..9 留门洞）。
+                for (int y = y0 + 1; y <= y0 + 3; ++y) {
+                    for (int lz = 4; lz <= 12; ++lz) {
+                        for (int lx = 4; lx <= 12; ++lx) {
+                            if (!(lx == 4 || lx == 12 || lz == 4 || lz == 12)) continue;
+                            if (lx == 4 && lz >= 7 && lz <= 9) continue;
+                            emit_at(lx, y, lz, brick(lx, lz, y, 503));
+                        }
+                    }
+                }
+                // 4) 顶棚：房间 y0+4（x4..12,z4..12）+ 走廊 y0+4（x0..3,z6..10）。
+                for (int lz = 4; lz <= 12; ++lz) {
+                    for (int lx = 4; lx <= 12; ++lx) emit_at(lx, y0 + 4, lz, brick(lx, lz, y0 + 4, 504));
+                }
+                for (int lz = 6; lz <= 10; ++lz) {
+                    for (int lx = 0; lx <= 3; ++lx) emit_at(lx, y0 + 4, lz, brick(lx, lz, y0 + 4, 505));
+                }
+                // 5) 末地传送门：3x3 end_portal + 5x5 框架环（12 框架，去四角；facing 朝外；
+                //    eye=true 2 个：北中 (dx=0,dz=-2) 与东中 (dx=2,dz=0)）。
+                for (int dz = -1; dz <= 1; ++dz) {
+                    for (int dx = -1; dx <= 1; ++dx) emit_at(8 + dx, y0 + 1, 8 + dz, p.end_portal);
+                }
+                for (int dz = -2; dz <= 2; ++dz) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const int ax = dx < 0 ? -dx : dx;
+                        const int az = dz < 0 ? -dz : dz;
+                        if (ax != 2 && az != 2) continue;
+                        if (ax == 2 && az == 2) continue;
+                        const char* facing = (dz == -2) ? "north" : (dz == 2) ? "south"
+                                : (dx == -2) ? "west" : "east";
+                        const bool eye = (dx == 0 && dz == -2) || (dx == 2 && dz == 0);
+                        emit_at(8 + dx, y0 + 1, 8 + dz, frame_state(eye, facing));
+                    }
+                }
+                // 6) 走廊侧墙 z=6/10（x0..3，y0+1..y0+3；x=2,y0+2 为铁栏杆窗）+ 端墙 x=0（z6..10）。
+                for (int y = y0 + 1; y <= y0 + 3; ++y) {
+                    for (int lx = 0; lx <= 3; ++lx) {
+                        for (int lz : {6, 10}) {
+                            if (p.iron_bars != 0 && lx == 2 && y == y0 + 2) {
+                                emit_at(lx, y, lz, p.iron_bars);
+                            } else {
+                                emit_at(lx, y, lz, brick(lx, lz, y, 506));
+                            }
+                        }
+                    }
+                    for (int lz = 6; lz <= 10; ++lz) emit_at(0, y, lz, brick(0, lz, y, 507));
+                }
+                // 7) 房间两角火把（(5,5)/(11,11) 地面 y0+1）。
+                if (p.torch != 0) {
+                    emit_at(5, y0 + 1, 5, p.torch);
+                    emit_at(11, y0 + 1, 11, p.torch);
+                }
             }
         }
     }

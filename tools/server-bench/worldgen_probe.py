@@ -237,6 +237,7 @@ class Bridge:
             'mc_reg_block_default_state': (U, [U]),
             'mc_reg_block_of_state': (U, [U]),
             'mc_reg_block_name': (S, [U]),
+            'mc_reg_state_string': (I, [U, S, ct.c_size_t]),
             'mc_worldgen_env_enabled': (I, []),
             'mc_worldgen_default_seed': (I64, []),
             'mc_worldgen_height': (I, [I64, I, I]),
@@ -293,6 +294,12 @@ class Bridge:
 
     def is_block(self, state, name):
         return self.block_name(state) == name
+
+    def state_string(self, state):
+        """完整状态串（如 `minecraft:end_portal_frame[eye=true,facing=north]`）。"""
+        buf = ct.create_string_buffer(256)
+        self.lib.mc_reg_state_string(state, buf, 256)
+        return buf.value.decode('utf-8', errors='replace')
 
     # -- store helpers ------------------------------------------------------
     def new_store(self, region, cx0=0, cz0=0, cx1=2, cz1=2):
@@ -1996,6 +2003,134 @@ def main():
                     geode_sites.append((gcx, gcz, clx, clz, cy))
             checks.check('features.amethyst_geodes', len(geode_sites) >= 1,
                          {'geodes': geode_sites[:4], 'count': len(geode_sites)})
+            # ---- 第 135 轮（round 103）：地下要塞（石砖房间 + 末地传送门 + 走廊） ----
+            #   站点：chunk 哈希 1/8（salt 438）；y0∈[-40,-32]（结构 y∈[-40,-28]）；12 框架
+            #   （2 眼：北中 (8,6)/东中 (10,8)；facing 朝外）+ 3x3 end_portal + 9x9 房间 +
+            #   西侧 3 宽走廊（x0..3,z6..10）+ 铁栏窗 + 房间两角火把；全在 y<=-28，不改地表。
+            STRONGHOLD_BRICKS = ('stone_bricks', 'mossy_stone_bricks',
+                                 'cracked_stone_bricks', 'chiseled_stone_bricks')
+            stronghold_sites = []
+            stronghold_bad = []
+            for (scx, scz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, scx, scz) != 1:
+                    continue
+                sh_frames = []
+                for slz in range(16):
+                    for slx in range(16):
+                        swx, swz = scx * 16 + slx, scz * 16 + slz
+                        for sy in range(-45, -24):
+                            sst = b.get(store, swx, sy, swz)
+                            if b.block_name(sst) == 'end_portal_frame':
+                                sh_frames.append((slx, sy, slz, b.state_string(sst)))
+                if len(sh_frames) < 12:
+                    continue
+                sys_ = sorted(set(f[1] for f in sh_frames))
+                if len(sys_) != 1 or len(sh_frames) != 12:
+                    stronghold_bad.append(('frames', scx, scz, len(sh_frames), sys_))
+                    continue
+                fy = sys_[0]
+                y0 = fy - 1
+                # 12 框架 5x5 环去四角对称中心 = 坐标均值；本实现固定中心 (8,8)。
+                ccx = round(sum(f[0] for f in sh_frames) / 12.0)
+                ccz = round(sum(f[2] for f in sh_frames) / 12.0)
+                okh = (ccx == 8 and ccz == 8 and -40 <= y0 <= -32)
+                errs = []
+
+                def hnm(lx, y, lz):
+                    return b.block_name(b.get(store, scx * 16 + lx, y, scz * 16 + lz))
+
+                want_face = {}
+                want_eye = {(8, 6), (10, 8)}
+                for dz in range(-2, 3):
+                    for dx in range(-2, 3):
+                        if abs(dx) != 2 and abs(dz) != 2:
+                            continue
+                        if abs(dx) == 2 and abs(dz) == 2:
+                            if hnm(8 + dx, fy, 8 + dz) != 'air':
+                                errs.append(('ring_corner', dx, dz, hnm(8 + dx, fy, 8 + dz)))
+                            continue
+                        face = ('north' if dz == -2 else 'south' if dz == 2
+                                else 'west' if dx == -2 else 'east')
+                        want_face[(8 + dx, 8 + dz)] = face
+                for (flx, fyy, flz, fss) in sh_frames:
+                    if (flx, flz) not in want_face:
+                        errs.append(('frame_pos', flx, flz))
+                        continue
+                    props = fss.split('[', 1)[1].rstrip(']') if '[' in fss else ''
+                    kv = dict(pp.split('=') for pp in props.split(',') if '=' in pp)
+                    if kv.get('facing') != want_face[(flx, flz)]:
+                        errs.append(('frame_face', flx, flz, kv.get('facing')))
+                    if (kv.get('eye') == 'true') != ((flx, flz) in want_eye):
+                        errs.append(('frame_eye', flx, flz, kv.get('eye')))
+                for dz in range(-1, 2):
+                    for dx in range(-1, 2):
+                        if hnm(8 + dx, fy, 8 + dz) != 'end_portal':
+                            errs.append(('portal', dx, dz, hnm(8 + dx, fy, 8 + dz)))
+                # 房间内部：走道环 + 角火把；框架/传送门区在 y0+1 已检查。
+                for lz in range(5, 12):
+                    for lx in range(5, 12):
+                        for y in range(y0 + 1, y0 + 4):
+                            if y == y0 + 1 and (6 <= lx <= 10 and 6 <= lz <= 10):
+                                continue
+                            if y == y0 + 1 and (lx, lz) in ((5, 5), (11, 11)):
+                                if hnm(lx, y, lz) != 'torch':
+                                    errs.append(('room_torch', lx, lz, hnm(lx, y, lz)))
+                                continue
+                            if hnm(lx, y, lz) != 'air':
+                                errs.append(('room_air', lx, y, lz, hnm(lx, y, lz)))
+                for lz in range(4, 13):
+                    for lx in range(4, 13):
+                        if hnm(lx, y0, lz) not in STRONGHOLD_BRICKS:
+                            errs.append(('floor', lx, lz, hnm(lx, y0, lz)))
+                        if hnm(lx, y0 + 4, lz) not in STRONGHOLD_BRICKS:
+                            errs.append(('ceil', lx, lz, hnm(lx, y0 + 4, lz)))
+                        ring = lx in (4, 12) or lz in (4, 12)
+                        if ring and not (lx == 4 and 7 <= lz <= 9):
+                            for y in range(y0 + 1, y0 + 4):
+                                if hnm(lx, y, lz) not in STRONGHOLD_BRICKS:
+                                    errs.append(('wall', lx, y, lz, hnm(lx, y, lz)))
+                # 走廊 x0..3,z6..10：地板/顶棚/侧墙(z=6/10；x=2,y0+2 铁栏窗)/端墙(x=0)/内部空气。
+                for lx in range(0, 4):
+                    for lz in range(6, 11):
+                        if hnm(lx, y0, lz) not in STRONGHOLD_BRICKS:
+                            errs.append(('cfloor', lx, lz, hnm(lx, y0, lz)))
+                        if hnm(lx, y0 + 4, lz) not in STRONGHOLD_BRICKS:
+                            errs.append(('cceil', lx, lz, hnm(lx, y0 + 4, lz)))
+                        for y in range(y0 + 1, y0 + 4):
+                            if lz in (6, 10):
+                                if lx == 2 and y == y0 + 2:
+                                    if hnm(lx, y, lz) != 'iron_bars':
+                                        errs.append(('cwin', lx, y, lz, hnm(lx, y, lz)))
+                                elif hnm(lx, y, lz) not in STRONGHOLD_BRICKS:
+                                    errs.append(('cwall', lx, y, lz, hnm(lx, y, lz)))
+                            elif lx == 0:
+                                if hnm(lx, y, lz) not in STRONGHOLD_BRICKS:
+                                    errs.append(('cend', lx, y, lz, hnm(lx, y, lz)))
+                            elif hnm(lx, y, lz) != 'air':
+                                errs.append(('cair', lx, y, lz, hnm(lx, y, lz)))
+                for lz in range(7, 10):
+                    for y in range(y0 + 1, y0 + 4):
+                        if hnm(4, y, lz) != 'air':
+                            errs.append(('door', 4, y, lz, hnm(4, y, lz)))
+                # 足迹列地表未被要塞改动（结构全在 y<=-28；足迹列 h>=34）。
+                for lz in range(4, 13):
+                    for lx in range(0, 13):
+                        swx, swz = scx * 16 + lx, scz * 16 + lz
+                        sh_h = b.lib.mc_worldgen_height(noise_seed, swx, swz)
+                        if hnm(lx, sh_h, lz) in (STRONGHOLD_BRICKS + ('air', 'end_portal',
+                                                                     'end_portal_frame', 'iron_bars')):
+                            errs.append(('surface', lx, lz, sh_h, hnm(lx, sh_h, lz)))
+                if not okh or errs:
+                    stronghold_bad.append((scx, scz, ccx, ccz, y0, errs[:6]))
+                else:
+                    stronghold_sites.append((scx, scz, y0))
+            checks.check('features.strongholds', len(stronghold_sites) >= 1 and not stronghold_bad,
+                         {'strongholds': stronghold_sites[:5], 'count': len(stronghold_sites),
+                          'bad': stronghold_bad[:4]})
+            checks.check('features.stronghold_layout',
+                         len(stronghold_sites) >= 1 and not stronghold_bad,
+                         {'sites': len(stronghold_sites), 'frames_per_site': 12,
+                          'portal_blocks': 9, 'eyes': 2, 'bad': stronghold_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:
