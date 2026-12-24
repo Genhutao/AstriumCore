@@ -629,6 +629,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         and not (portal_here and top_name in PORTAL_BLOCKS)
                         and not (village_here and top_name in ('oak_planks', 'gravel',
                                                                'cobblestone', 'wheat',
+                                                               'carrots', 'potatoes',
+                                                               'beetroots',
                                                                'farmland', 'water'))
                         and not (pyramid_here and top_name in ('sandstone',
                                                                'orange_terracotta'))):
@@ -664,7 +666,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'pumpkin', 'water', 'sandstone',
                                 'netherrack', 'obsidian', 'crying_obsidian', 'gold_block',
                                 'oak_planks', 'cobblestone', 'oak_log', 'glass', 'torch',
-                                'gravel', 'orange_terracotta', 'wheat', 'farmland')
+                                'gravel', 'orange_terracotta', 'wheat', 'carrots',
+                                'potatoes', 'beetroots', 'farmland')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -1762,7 +1765,7 @@ def main():
             checks.check('features.ruined_portals', len(portal_chunks) >= 1,
                          {'portals': portal_chunks[:4], 'count': len(portal_chunks)})
             # ---- 第 126/131 轮：村庄（9x9 足迹：5x5 木屋 + 圆石地基 + 屋顶 + 火把 +
-            #      门前砾石路 + 2x7 农田（水格/湿润耕地/成熟小麦）+ 路侧 2 盏灯） ----
+            #      门前砾石路 + 2x7 农田（水格/湿润耕地/小麦+胡萝卜+马铃薯+甜菜根）+ 路侧 2 盏灯） ----
             village_sites = []
             for (vcx, vcz) in gen_chunks:
                 if b.lib.mc_store_has_chunk(store, vcx, vcz) != 1:
@@ -1828,8 +1831,9 @@ def main():
                             if b.block_name(b.get(store, twx + pdx, by,
                                                  twz + pdz)) != 'gravel':
                                 okv = False
-                    # 农田 2x7：clx+3..+4 × clz-3..+3；水格 (clx+3, by, clz)；
-                    # 其余 by 层湿润耕地（farmland）+ by+1 成熟小麦（wheat）。
+                    # 第 134 轮：农田 2x7：clx+3..+4 × clz-3..+3；水格 (clx+3, by, clz)；
+                    # 其余 by 层湿润耕地；dx=0 列成熟小麦；dx=1 列按 dz 分带：
+                    # 胡萝卜（-3..-1）、马铃薯（0..1）、甜菜根（2..3）。
                     for fdz in range(-3, 4):
                         for fdx in range(0, 2):
                             fx, fz = twx + 3 + fdx, twz + fdz
@@ -1839,7 +1843,10 @@ def main():
                             else:
                                 if b.block_name(b.get(store, fx, by, fz)) != 'farmland':
                                     okv = False
-                                if b.block_name(b.get(store, fx, by + 1, fz)) != 'wheat':
+                                want_crop = ('wheat' if fdx == 0 else
+                                             'carrots' if fdz <= -1 else
+                                             'potatoes' if fdz <= 1 else 'beetroots')
+                                if b.block_name(b.get(store, fx, by + 1, fz)) != want_crop:
                                     okv = False
                     # 路侧 2 盏灯：(clx-2, by+1, clz-3) 与 (clx+2, by+1, clz-3)。
                     for ldx in (-2, 2):
@@ -1851,6 +1858,24 @@ def main():
                         break
             checks.check('features.villages', len(village_sites) >= 1,
                          {'villages': village_sites[:4], 'count': len(village_sites)})
+            # 第 134 轮：逐村统计农田四种作物（每村 6 小麦 + 3 胡萝卜 + 2 马铃薯 + 2 甜菜根）。
+            farm_crops = collections.Counter()
+            for (vcx, vcz, clx, clz, by) in village_sites:
+                for fdz in range(-3, 4):
+                    for fdx in range(0, 2):
+                        if fdx == 0 and fdz == 0:
+                            continue
+                        farm_crops[b.block_name(
+                            b.get(store, vcx * 16 + clx + 3 + fdx, by + 1,
+                                  vcz * 16 + clz + fdz))] += 1
+            nv = len(village_sites)
+            checks.check('features.village_farm_crops',
+                         nv >= 1
+                         and farm_crops.get('wheat', 0) >= 6 * nv
+                         and farm_crops.get('carrots', 0) >= 3 * nv
+                         and farm_crops.get('potatoes', 0) >= 2 * nv
+                         and farm_crops.get('beetroots', 0) >= 2 * nv,
+                         {'villages': nv, 'crops': dict(farm_crops)})
             # ---- 第 127 轮：地下废弃矿井（3x3x16 走廊 + 铁轨 + 木板地面 + 栅栏支柱 + 火把） ----
             ms_sites = []
             for (mcx, mcz) in gen_chunks:

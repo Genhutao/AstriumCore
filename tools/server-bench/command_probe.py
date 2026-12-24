@@ -733,6 +733,44 @@ def main() -> int:
                  '/fill 12 100 10 14 100 12 stone replace oak_stairs[facing=up]',
                  "Block oak_stairs does not accept 'up' for facing property")
 
+        # ================= 4b. 第 134 轮：负坐标 / 动态装载区块回归 =================
+        # 初始 store-area 4 仅 16 chunk（x/z 0..63），但玩家视距会加载近处负 chunk；
+        # 远处 chunk (-7,-7)（fixture r.-1.-1 内）未加载：必须 forceload 才能装载。
+        # round 97 修复 BlockStates.loadState 误用 StoreView 静态矩形拒绝负坐标；
+        # 这里锁死：未装载负坐标仍拒绝、forceload 后可写/可读/移除、跨零 4 chunk 可写。
+        p.expect('fill.negative unloaded before forceload', a,
+                 '/fill -100 100 -100 -98 100 -98 stone',
+                 'That position is not loaded')
+        p.expect('forceload.negative add', a, '/forceload add -7 -7',
+                 'Force-loaded chunk (-7, -7)')
+        joined, _ = p.run(a, '/fill -100 100 -100 -98 100 -98 stone',
+                          'Successfully filled 9 block(s)')
+        p.check('fill.negative coords 3x1x3', 'Successfully filled 9 block(s)' in joined,
+                joined[:200])
+        val = p.state('fill.negative corner state', a,
+                      '/cmdstate block -100 100 -100', 'STATE -100 100 -100')
+        p.check('fill.negative corner = stone', val.strip() == 'minecraft:stone', val)
+        val = p.state('fill.negative center state', a,
+                      '/cmdstate block -99 100 -99', 'STATE -99 100 -99')
+        p.check('fill.negative center = stone', val.strip() == 'minecraft:stone', val)
+        p.expect('fill.negative outside loaded still rejected', a,
+                 '/fill -120 100 -120 -118 100 -118 stone',
+                 'That position is not loaded')
+        p.expect('forceload.negative remove', a, '/forceload remove -7 -7',
+                 'Removed force-load for chunk (-7, -7)')
+        # 跨零写：(-1,100,-1)..(0,100,0) 覆盖 chunk (-1,-1),(0,-1),(-1,0),(0,0)。
+        p.expect('forceload.negative add again', a, '/forceload add -1 -1',
+                 'Force-loaded chunk (-1, -1)')
+        joined, _ = p.run(a, '/fill -1 100 -1 0 100 0 glass',
+                          'Successfully filled 4 block(s)')
+        p.check('fill.cross-zero 2x1x2', 'Successfully filled 4 block(s)' in joined,
+                joined[:200])
+        for coord in ((0, 100, 0), (-1, 100, 0), (0, 100, -1), (-1, 100, -1)):
+            val = p.state('fill.cross-zero %s' % (coord,), a,
+                          '/cmdstate block %d %d %d' % coord, 'STATE %d %d %d' % coord)
+            p.check('fill.cross-zero block %s = glass' % (coord,),
+                    val.strip() == 'minecraft:glass', val)
+
         # ================= 5. effect / experience / enchant（真实状态 + 包） =================
         st_b = len(b.packets)
         p.expect('effect.give speed', a, '/effect give ProbeB speed 10 1 false',

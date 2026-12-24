@@ -354,8 +354,12 @@ struct BlockPalette {
     std::uint16_t glass = 0;
     std::uint16_t torch = 0;
     // 第 131 轮：村庄农田（湿润耕地 + 成熟小麦）。
+    // 第 134 轮（round 98）：农田多样化——成熟胡萝卜/马铃薯/甜菜根。
     std::uint16_t farmland = 0;
     std::uint16_t wheat = 0;
+    std::uint16_t carrots = 0;
+    std::uint16_t potatoes = 0;
+    std::uint16_t beetroots = 0;
     // 第 127 轮：地下废弃矿井（铁轨/橡木栅栏）。
     std::uint16_t rail = 0;
     std::uint16_t oak_fence = 0;
@@ -519,6 +523,14 @@ const BlockPalette& palette() {
             const char* keys[] = {"age"};
             const char* vals[] = {"7"};
             out.wheat = state_with("wheat", keys, vals, 1, default_state_of("wheat"));
+            out.carrots = state_with("carrots", keys, vals, 1, default_state_of("carrots"));
+            out.potatoes = state_with("potatoes", keys, vals, 1, default_state_of("potatoes"));
+        }
+        {
+            const char* keys[] = {"age"};
+            const char* vals[] = {"3"};
+            out.beetroots = state_with("beetroots", keys, vals, 1,
+                                       default_state_of("beetroots"));
         }
         out.rail = default_state_of("rail");
         out.oak_fence = default_state_of("oak_fence");
@@ -1574,7 +1586,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         // 6) 室内火把（中心地板上方 1 格）。
         emit_at(clx, by + 1, clz, p.torch);
         // 7) 农田：clx+3..clx+4 × clz-3..clz+3（2x7）；水格 (clx+3, by, clz)；
-        //    其余为湿润耕地（moisture=7）+ 上方成熟小麦（age=7）。
+        //    其余为湿润耕地（moisture=7）；dx=0 列 6 格成熟小麦（age=7）；
+        //    dx=1 列按 dz 分带：胡萝卜（dz -3..-1，age=7）、马铃薯（dz 0..1，age=7）、
+        //    甜菜根（dz 2..3，age=3）——原版四种主粮作物齐全。
         for (int dz = -3; dz <= 3; ++dz) {
             for (int dx = 0; dx <= 1; ++dx) {
                 const int lx = clx + 3 + dx;
@@ -1583,7 +1597,13 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     emit_at(lx, by, lz, p.water); // 水格（水源）
                 } else {
                     emit_at(lx, by, lz, p.farmland);
-                    emit_at(lx, by + 1, lz, p.wheat);
+                    std::uint16_t crop = p.wheat;
+                    if (dx == 1) {
+                        if (dz <= -1) crop = p.carrots;
+                        else if (dz <= 1) crop = p.potatoes;
+                        else crop = p.beetroots;
+                    }
+                    emit_at(lx, by + 1, lz, crop);
                 }
             }
         }
