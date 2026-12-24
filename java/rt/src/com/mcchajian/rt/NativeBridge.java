@@ -404,6 +404,15 @@ public final class NativeBridge {
      */
     public static native int itemTagContains(String itemId, String tagId);
 
+    /**
+     * 第 139 轮（round 101）：Block.asItem() / Item.byBlock 的真实 block→item 映射。
+     * blockIndex 为生成表方块索引（Block.shadowBlockIndex()）；返回完整物品 id
+     * （"minecraft:oak_log"；无 BlockItem 的方块如 wall_torch/potted_* /water 返回
+     * "minecraft:air"）；运行时模组方块/越界返回 null（调用方按真实语义回落 AIR 或
+     * BlockItem 关联）。覆盖 1166 vanilla 方块（1025 BlockItem + 141 air）。
+     */
+    public static native String blockItemId(int blockIndex);
+
     /** Ask the host to stop at the next tick boundary and run normal cleanup. */
     public static native void requestShutdown();
 

@@ -2592,6 +2592,10 @@ public final class RealShadowRuntime {
     private static final java.util.Map<Object, String> SHADOW_ITEM_NAMES =
             java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<Object, String>());
 
+    /** 第 139 轮：完整物品 id → 种子 Item 对象（blockAsItem 反查；与上面 identity 表互为反向）。 */
+    private static final java.util.Map<String, Object> SHADOW_ITEMS_BY_ID =
+            java.util.Collections.synchronizedMap(new java.util.HashMap<String, Object>());
+
     /** 登记一个 Items 种子 Item 对象；fieldName 未映射（非 Item 字段/铜类）时忽略。 */
     public static void registerShadowItem(final Object item, final String fieldName) {
         if (item == null || fieldName == null) {
@@ -2600,6 +2604,7 @@ public final class RealShadowRuntime {
         final String itemId = ShadowItemNames.itemForField(fieldName);
         if (itemId != null) {
             SHADOW_ITEM_NAMES.put(item, itemId);
+            SHADOW_ITEMS_BY_ID.put(itemId, item);
         }
     }
 
@@ -3785,7 +3790,16 @@ public final class RealShadowRuntime {
         return 64;
     }
 
-    /** Block.asItem：查通过 BlockItem(Block, Properties) 绑定的物品；无则 null（不伪造）。 */
+    /**
+     * Block.asItem() 真实语义 = Item.byBlock(block) = BY_BLOCK.getOrDefault(block, Items.AIR)。
+     *
+     * <p>第 139 轮（round 101）：模组 BlockItem 构造经 {@code blockItemInit} 写入 {@code BLOCK_ITEM}；
+     * vanilla {@code Blocks} 种子对象不是 BlockItem，按 {@code shadowBlockIndex()} → JNI
+     * {@code blockItemId} → 真实 NMS block→item 表（1166 方块：1025 BlockItem + 141 air；
+     * 14 个不同名别名 redstone_wire→redstone、wheat→wheat_seeds 等）解析对应 {@code Items}
+     * 种子对象；无 BlockItem 的方块（wall_torch/potted_* /water/技术方块…）与表外模组方块回落
+     * {@code Items.AIR}（不伪造；biomeswevegone 的 compostables 依赖 item-less 方块返回 AIR）。</p>
+     */
     public static Object blockAsItem(final Object block) {
         if (block == null) {
             return null;
@@ -3794,10 +3808,55 @@ public final class RealShadowRuntime {
         if (item != null) {
             return item;
         }
-        // Real Block.asItem() = Item.byBlock(this) = BY_BLOCK.getOrDefault(block, Items.AIR):
-        // a block without a BlockItem must yield Items.AIR, not null (biomeswevegone's
-        // BlockFeatures.registerCompostables does block.asItem().getDefaultInstance().is(Items.AIR)
-        // over every block, including item-less ones).
+        try {
+            final Object idxObj = block.getClass().getMethod("shadowBlockIndex").invoke(block);
+            if (idxObj instanceof Number) {
+                final int idx = ((Number) idxObj).intValue();
+                if (idx >= 0) {
+                    final String itemId = NativeBridge.blockItemId(idx);
+                    if (itemId != null) {
+                        final Object resolved = shadowItemById(itemId);
+                        if (resolved != null) {
+                            return resolved;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through to AIR
+        }
+        return airItem();
+    }
+
+    /** 完整物品 id → 种子 Item 对象（identity 表反查；缺则经 Items 字段/懒加载）。 */
+    private static Object shadowItemById(final String itemId) {
+        if (itemId == null) {
+            return null;
+        }
+        Object item = SHADOW_ITEMS_BY_ID.get(itemId);
+        if (item != null) {
+            return item;
+        }
+        try {
+            final Class<?> itemsCls = shadowClass("net/minecraft/class_1802");
+            if (itemsCls != null) {
+                final String field = ShadowItemNames.fieldForItem(itemId);
+                if (field != null) {
+                    item = itemsCls.getField(field).get(null);
+                    if (item != null) {
+                        SHADOW_ITEMS_BY_ID.put(itemId, item);
+                        return item;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through to null
+        }
+        return null;
+    }
+
+    /** Items.AIR 种子对象（Items(class_1802).field_8162）。 */
+    private static Object airItem() {
         try {
             final Object air = shadowClass("net/minecraft/class_1802").getField("field_8162").get(null);
             if (air != null) {

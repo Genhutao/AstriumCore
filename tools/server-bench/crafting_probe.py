@@ -34,6 +34,24 @@ def latest_content(bot, start):
     return None, {}
 
 
+def wait_content(bot, start, predicate, timeout=3.0, interval=0.08):
+    """Poll Window Items content until predicate(ci, slots) holds (or timeout).
+
+    第 139 轮（round 101）消抖：服务端点击/creative slot 的 Window Items 内容包在负载下
+    可能晚于固定 sleep 到达（r140/r141 批次首跑出现“读回滞后一次点击”导致误报）；这里
+    只用于首阶段（初始内容 / 原木入格+结果 / 取结果），等待**期望状态**出现（断言不变：
+    超时后仍按实际末态断言失败）。后续 shaped 阶段保持原 sleep+读回逻辑。
+    """
+    deadline = time.time() + timeout
+    ci, slots = latest_content(bot, start)
+    while time.time() < deadline:
+        if ci is not None and predicate(ci, slots):
+            return ci, slots
+        time.sleep(interval)
+        ci, slots = latest_content(bot, start)
+    return ci, slots
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', type=Path, required=True)
@@ -120,16 +138,16 @@ def main() -> int:
             wtype, off = read_vi(openp, off)
             result['window'] = {'id': wid, 'type': wtype}
             result['checks']['crafting_window_type'] = wtype == 12
-            ci, slots = latest_content(bot, st)
+            ci, slots = wait_content(bot, st, lambda c, sl: c['count'] == 46)
             result['initial_content'] = ci
             result['checks']['crafting_content_slots'] = ci is not None and ci['count'] == 46
             bot.creative_slot(36, 1, log_item)
-            time.sleep(0.4)
+            ci, slots = wait_content(bot, st, lambda c, sl: sl.get(37) == (log_item, 1))
             state = ci['state'] if ci else 1
             # Shift-click hotbar 0 (window slot 10+27=37) -> crafting grid slot 1.
             click(bot, wid, state, 37, 0, 1)
-            time.sleep(0.7)
-            ci, slots = latest_content(bot, st)
+            ci, slots = wait_content(
+                bot, st, lambda c, sl: sl.get(1) == (log_item, 1) and sl.get(0) == (planks, 4))
             result['after_place'] = ci
             result['after_place_nonempty'] = {k: v for k, v in slots.items() if v[1]}
             result['checks']['log_moved_to_grid'] = slots.get(1) == (log_item, 1)
@@ -137,8 +155,9 @@ def main() -> int:
             if ci is not None:
                 # Shift-click result slot 0 -> player; consumes grid input.
                 click(bot, wid, ci['state'], 0, 0, 1)
-                time.sleep(0.8)
-                ci2, slots2 = latest_content(bot, st)
+                ci2, slots2 = wait_content(
+                    bot, st, lambda c, sl: sl.get(0, (0, 0))[0] != planks
+                    and any(sl.get(s, (0, 0))[0] == planks for s in range(10, 46)))
                 result['after_take'] = ci2
                 result['after_take_nonempty'] = {k: v for k, v in slots2.items() if v[1]}
                 result['checks']['grid_consumed'] = slots2.get(1, (0, 0))[0] != log_item

@@ -21,6 +21,7 @@
 #include <map>
 #include <thread>
 
+#include "../world/block_items.h"
 #include "../world/block_tags.h"
 #include "../world/item_tags.h"
 #include "../world/worldtime.h"
@@ -1808,6 +1809,32 @@ jint JNICALL mc_jni_itemTagContains(JNIEnv* env, jclass, jstring item_id, jstrin
     MC_JNI_GUARD_END(env, "mc_jni_itemTagContains", -1)
 }
 
+// 第 139 轮（round 101）：Block.asItem() / Item.byBlock 真实 block→item 映射。
+// blockIndex → 生成表方块短名 → C++ block_items_data（1166 方块：1025 BlockItem + 141 air；
+// 14 个不同名别名如 redstone_wire→redstone、wheat→wheat_seeds）。
+// 返回完整物品 id（"minecraft:oak_log" / 无 BlockItem 时 "minecraft:air"）；运行时模组
+// 方块/越界返回 NULL（调用方回落 AIR / 模组 BlockItem 关联）。
+jstring JNICALL mc_jni_blockItemId(JNIEnv* env, jclass, jint block_index) {
+    MC_JNI_GUARD_BEGIN
+    if (block_index < 0) {
+        return nullptr;
+    }
+    const uint32_t idx = static_cast<uint32_t>(block_index);
+    if (idx >= mc_reg_block_count()) {
+        return nullptr;
+    }
+    const char* short_name = mc_reg_block_name(idx);
+    if (short_name == nullptr) {
+        return nullptr;
+    }
+    const char* item = mc_block_item_id(short_name);
+    if (item == nullptr) {
+        return nullptr;
+    }
+    return env->NewStringUTF(item);
+    MC_JNI_GUARD_END(env, "mc_jni_blockItemId", nullptr)
+}
+
 jint JNICALL mc_jni_storeChunkLoaded(JNIEnv* env, jclass, jint cx, jint cz) {
     MC_JNI_GUARD_BEGIN
     const mc_chunk_store* store = mc_store_current();
@@ -3124,6 +3151,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("storeChunkLoaded"), const_cast<char*>("(II)I"), to_jni_fn(&mc_jni_storeChunkLoaded)},
         {const_cast<char*>("blockTagContains"), const_cast<char*>("(ILjava/lang/String;)I"), to_jni_fn(&mc_jni_blockTagContains)},
         {const_cast<char*>("itemTagContains"), const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)I"), to_jni_fn(&mc_jni_itemTagContains)},
+        {const_cast<char*>("blockItemId"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_blockItemId)},
         {const_cast<char*>("storeRollback"), const_cast<char*>("(IIIII)I"), to_jni_fn(&mc_jni_storeRollback_host)},
         {const_cast<char*>("queueBlockUpdate"), const_cast<char*>("(IIII)V"), to_jni_fn(&mc_jni_queueBlockUpdate)},
         {const_cast<char*>("queueEngineChange"), const_cast<char*>("(IIIII)V"), to_jni_fn(&mc_jni_queueEngineChange)},
