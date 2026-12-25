@@ -1221,6 +1221,46 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 153 轮（round 112）：船难选址（仅 beach 群系；足迹本地 x∈[7,15], z∈[7,15]
+    //   （9×9）；区块哈希 1/2（salt 458，y 序 1020）；要求全足迹沙滩、h∈[63,100]、
+    //   base_y=max h∈[63,100]；避开同区块水井/传送门/村庄/金字塔/女巫小屋/丛林神庙/
+    //   掠夺者前哨。本种子沙滩区块 (17,2)：x7..15,z7..15 全 beach（h 63..65），废弃
+    //   传送门哈希虽命中但中心为沙滩 → portal.exists=false；salt 458 命中 → 1 站点
+    //   (17,2)，base_y=65。（该区块深部另有试炼密室？无；仅地表船难。）
+    struct Ship {
+        bool exists = false;
+        int base_y = 0;
+    };
+    Ship ship{};
+    if (p.oak_planks != 0 && p.spruce_planks != 0 && p.spruce_log != 0
+            && p.oak_fence != 0 && p.white_wool != 0 && p.sandstone != 0) {
+        const std::uint64_t sh = hash3(s, cx, 1020, cz, 458);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
+                && !hut.exists && !temple.exists && !outpost.exists && (sh % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 7; lz <= 15 && ok; ++lz) {
+                for (int lx = 7; lx <= 15; ++lx) {
+                    const int hh = heights[lz][lx];
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (biomes[lz][lx] != Biome::Beach) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 63 && base_y <= 100) {
+                ship.exists = true;
+                ship.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1683,6 +1723,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长植被
                 if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长植被
                 if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长植被
+                if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1792,6 +1833,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长树
                 if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长树
                 if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长树
+                if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2430,6 +2472,100 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         for (int lz = 8; lz <= 11; ++lz) {
             for (int lx = 1; lx <= 4; ++lx) emit_at(lx, by + 3, lz, p.white_wool);
         }
+    }
+    // ---- 第 153 轮（round 112）：船难（9×9 搁浅木船：船首北 z=7、船尾南 z=15） ----
+    //   足迹 x∈[7,15], z∈[7,15]（9×9），低洼列 h+1..by-1 砂岩填基；船体 H = 船首尖
+    //   (11,7) + x10..12@z8 + x9..13@z9..15（39 格）；by 橡木木板底板；by+1 船体边缘
+    //   云杉木板/内部橡木甲板 + 桅杆 (11,11)；by+2 边缘云杉木板（船首原木）+ 内部空气 +
+    //   船尾 3×3 船舱 x10..12,z12..14（北门 (11,by+2,12) 空气、中心 (11,by+2..3,13) 空气、
+    //   墙云杉木板）；by+3 船体边缘橡木栅栏护栏 + 船舱墙；by+4 船舱顶 3×3 橡木木板 + 帆
+    //   z=11 x=9,10,12,13 白羊毛 + 桅杆；by+5 帆 + 桅杆；by+6..by+7 桅杆；桅杆全程
+    //   (11,by+1..by+7,11) 云杉原木（高 7）。静态，无箱子/战利品/沉船宝藏/水。
+    if (ship.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int by = ship.base_y;
+        // 1) 地基：足迹低洼列 h+1..by-1 砂岩。
+        for (int lz = 7; lz <= 15; ++lz) {
+            for (int lx = 7; lx <= 15; ++lx) {
+                const int hh = heights[lz][lx];
+                for (int y = hh + 1; y <= by - 1; ++y) emit_at(lx, y, lz, p.sandstone);
+            }
+        }
+        auto in_hull = [](int lx, int lz) {
+            if (lx == 11 && lz == 7) return true;
+            if (lz == 8 && lx >= 10 && lx <= 12) return true;
+            return lz >= 9 && lz <= 15 && lx >= 9 && lx <= 13;
+        };
+        auto is_ring = [&](int lx, int lz) {
+            if (!in_hull(lx, lz)) return false;
+            return !in_hull(lx - 1, lz) || !in_hull(lx + 1, lz)
+                || !in_hull(lx, lz - 1) || !in_hull(lx, lz + 1);
+        };
+        // 2) by：船体底板橡木木板。
+        for (int lz = 7; lz <= 15; ++lz) {
+            for (int lx = 7; lx <= 15; ++lx) {
+                if (in_hull(lx, lz)) emit_at(lx, by, lz, p.oak_planks);
+            }
+        }
+        // 3) by+1：边缘云杉木板 / 内部橡木甲板 / 桅杆云杉原木。
+        for (int lz = 7; lz <= 15; ++lz) {
+            for (int lx = 7; lx <= 15; ++lx) {
+                if (!in_hull(lx, lz)) continue;
+                emit_at(lx, by + 1, lz, is_ring(lx, lz) ? p.spruce_planks : p.oak_planks);
+            }
+        }
+        emit_at(11, by + 1, 11, p.spruce_log);
+        // 4) by+2：边缘云杉木板（船首原木）/ 内部空气 / 桅杆 / 船舱墙+门。
+        for (int lz = 7; lz <= 15; ++lz) {
+            for (int lx = 7; lx <= 15; ++lx) {
+                if (!in_hull(lx, lz)) continue;
+                if (is_ring(lx, lz)) {
+                    emit_at(lx, by + 2, lz, (lx == 11 && lz == 7)
+                                                 ? p.spruce_log : p.spruce_planks);
+                } else {
+                    emit_at(lx, by + 2, lz, 0xFFFFu);
+                }
+            }
+        }
+        emit_at(11, by + 2, 11, p.spruce_log);
+        for (int lz = 12; lz <= 14; ++lz) {
+            for (int lx = 10; lx <= 12; ++lx) {
+                const bool open = (lx == 11 && (lz == 12 || lz == 13)); // 北门/舱内
+                emit_at(lx, by + 2, lz, open ? 0xFFFFu : p.spruce_planks);
+            }
+        }
+        // 5) by+3：船体边缘橡木栅栏护栏 / 内部空气 / 桅杆 / 船舱墙。
+        for (int lz = 7; lz <= 15; ++lz) {
+            for (int lx = 7; lx <= 15; ++lx) {
+                if (!in_hull(lx, lz)) continue;
+                emit_at(lx, by + 3, lz, is_ring(lx, lz) ? p.oak_fence : 0xFFFFu);
+            }
+        }
+        emit_at(11, by + 3, 11, p.spruce_log);
+        for (int lz = 12; lz <= 14; ++lz) {
+            for (int lx = 10; lx <= 12; ++lx) {
+                const bool inside = (lx == 11 && lz == 13);
+                emit_at(lx, by + 3, lz, inside ? 0xFFFFu : p.spruce_planks);
+            }
+        }
+        // 6) by+4：船舱顶 / 帆 / 桅杆。
+        for (int lz = 12; lz <= 14; ++lz) {
+            for (int lx = 10; lx <= 12; ++lx) emit_at(lx, by + 4, lz, p.oak_planks);
+        }
+        for (int lx : {9, 10, 12, 13}) emit_at(lx, by + 4, 11, p.white_wool);
+        emit_at(11, by + 4, 11, p.spruce_log);
+        // 7) by+5：帆 / 桅杆。
+        for (int lx : {9, 10, 12, 13}) emit_at(lx, by + 5, 11, p.white_wool);
+        emit_at(11, by + 5, 11, p.spruce_log);
+        // 8) by+6..by+7：桅杆。
+        emit_at(11, by + 6, 11, p.spruce_log);
+        emit_at(11, by + 7, 11, p.spruce_log);
     }
     return 0;
 }

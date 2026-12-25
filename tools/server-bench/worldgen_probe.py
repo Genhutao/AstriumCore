@@ -644,19 +644,36 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if temple_here:
                     break
-        # 第 151 轮：本区块是否含掠夺者前哨（白羊毛帐篷顶在 y 60..110）。
+        # 第 151 轮：本区块是否含掠夺者前哨（中心 savanna；白羊毛帐篷顶在 y 60..110）。
         outpost_here = False
-        for plz in range(1, 12):
-            if outpost_here:
-                break
-            for plx in range(1, 11):
-                pw, pz = cx * 16 + plx, cz * 16 + plz
-                for py in range(60, 111):
-                    if b.block_name(b.get(store, pw, py, pz)) == 'white_wool':
-                        outpost_here = True
-                        break
+        if b.lib.mc_worldgen_biome_wire_id(b'minecraft:savanna') == b.lib.mc_worldgen_biome(
+                seed, cx * 16 + 8, cz * 16 + 8):
+            for plz in range(1, 12):
                 if outpost_here:
                     break
+                for plx in range(1, 11):
+                    pw, pz = cx * 16 + plx, cz * 16 + plz
+                    for py in range(60, 111):
+                        if b.block_name(b.get(store, pw, py, pz)) == 'white_wool':
+                            outpost_here = True
+                            break
+                    if outpost_here:
+                        break
+        # 第 153 轮：本区块是否含船难（中心 beach；白羊毛帆在 x7..15,z7..15 的 y 60..110）。
+        ship_here = False
+        if b.lib.mc_worldgen_biome_wire_id(b'minecraft:beach') == b.lib.mc_worldgen_biome(
+                seed, cx * 16 + 8, cz * 16 + 8):
+            for slz in range(7, 16):
+                if ship_here:
+                    break
+                for slx in range(7, 16):
+                    swx, swz = cx * 16 + slx, cz * 16 + slz
+                    for sy in range(60, 111):
+                        if b.block_name(b.get(store, swx, sy, swz)) == 'white_wool':
+                            ship_here = True
+                            break
+                    if ship_here:
+                        break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -687,7 +704,10 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                                   'stone_bricks', 'chiseled_stone_bricks'))
                         and not (outpost_here and 1 <= lx <= 10 and 1 <= lz <= 11
                                  and top_name in ('cobblestone', 'dark_oak_planks',
-                                                  'dark_oak_log', 'white_wool'))):
+                                                  'dark_oak_log', 'white_wool'))
+                        and not (ship_here and 7 <= lx <= 15 and 7 <= lz <= 15
+                                 and top_name in ('oak_planks', 'spruce_planks',
+                                                  'spruce_log', 'white_wool'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -2696,6 +2716,8 @@ def main():
             outpost_sites = []
             outpost_bad = []
             for (ocx, ocz) in gen_chunks:
+                if b.lib.mc_worldgen_biome(noise_seed, ocx * 16 + 8, ocz * 16 + 8) != SAVANNA_ID:
+                    continue
                 if b.lib.mc_store_has_chunk(store, ocx, ocz) != 1:
                     continue
                 wools = set()
@@ -2832,6 +2854,167 @@ def main():
                          {'sites': len(outpost_sites), 'footprint': [10, 11],
                           'tower': [7, 7], 'tent': [4, 4], 'windows': 4, 'wool': 16,
                           'bad': outpost_bad[:4]})
+            # ---- 第 153 轮（round 112）：船难（9×9 搁浅木船：船首北 z=7、船尾南 z=15） ----
+            #   站点：仅 beach；足迹 x∈[7,15], z∈[7,15]；区块哈希 1/2（salt 458，y 序 1020）；
+            #   base_y=max h∈[63,100]（本种子 (17,2)：h 63..65 → base_y=65）；低洼列砂岩填基；
+            #   船体 H：船首尖 (11,7) + x10..12@z8 + x9..13@z9..15（39 格）；by 橡木底板；
+            #   by+1 边缘云杉木板/内部橡木甲板/桅杆；by+2 边缘云杉木板（船首原木）/
+            #   内部空气/桅杆/船尾 3×3 船舱（北门 & 舱内空气、墙云杉木板）；by+3 边缘
+            #   橡木栅栏护栏 + 船舱墙；by+4 船舱顶 + 白羊毛帆 z=11 x=9,10,12,13 + 桅杆；
+            #   by+5 帆 + 桅杆；by+6..by+7 桅杆；帆精确 8 格；上方仅 air/树叶。
+            BEACH_ID = b.lib.mc_worldgen_biome_wire_id(b'minecraft:beach')
+            ship_sites = []
+            ship_bad = []
+            for (scx, scz) in gen_chunks:
+                if b.lib.mc_worldgen_biome(noise_seed, scx * 16 + 8, scz * 16 + 8) != BEACH_ID:
+                    continue
+                if b.lib.mc_store_has_chunk(store, scx, scz) != 1:
+                    continue
+                wools = set()
+                for slz in range(7, 16):
+                    for slx in range(7, 16):
+                        swx, swz = scx * 16 + slx, scz * 16 + slz
+                        for sy in range(60, 111):
+                            if b.block_name(b.get(store, swx, sy, swz)) == 'white_wool':
+                                wools.add((slx, sy, slz))
+                if not wools:
+                    continue
+                by = min(y for (_x, y, _z) in wools) - 4
+                errs = []
+
+                def snm(lx, y, lz):
+                    return b.block_name(b.get(store, scx * 16 + lx, y, scz * 16 + lz))
+
+                def in_hull(lx, lz):
+                    if lx == 11 and lz == 7:
+                        return True
+                    if lz == 8 and 10 <= lx <= 12:
+                        return True
+                    return 9 <= lz <= 15 and 9 <= lx <= 13
+
+                def is_ring(lx, lz):
+                    if not in_hull(lx, lz):
+                        return False
+                    return (not in_hull(lx - 1, lz) or not in_hull(lx + 1, lz)
+                            or not in_hull(lx, lz - 1) or not in_hull(lx, lz + 1))
+
+                def in_cabin(lx, lz):
+                    return 10 <= lx <= 12 and 12 <= lz <= 14
+
+                exp_wool = {(lx, by + 4, 11) for lx in (9, 10, 12, 13)} | \
+                           {(lx, by + 5, 11) for lx in (9, 10, 12, 13)}
+                if wools != exp_wool:
+                    errs.append(('wool_set', sorted(wools - exp_wool)[:4],
+                                 sorted(exp_wool - wools)[:4]))
+                if not (63 <= by <= 100):
+                    errs.append(('base_y', by))
+                max_hh = 0
+                for lz in range(7, 16):
+                    for lx in range(7, 16):
+                        wx, wz = scx * 16 + lx, scz * 16 + lz
+                        if b.lib.mc_worldgen_biome(noise_seed, wx, wz) != BEACH_ID:
+                            errs.append(('biome', lx, lz,
+                                         b.lib.mc_worldgen_biome(noise_seed, wx, wz)))
+                        hh = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                        max_hh = max(max_hh, hh)
+                        if hh > by:
+                            errs.append(('hh>by', lx, lz, hh, by))
+                        if hh < by:
+                            if snm(lx, hh, lz) != 'sand':
+                                errs.append(('top', lx, lz, hh, snm(lx, hh, lz)))
+                            for y in range(hh + 1, by):
+                                if snm(lx, y, lz) != 'sandstone':
+                                    errs.append(('foundation', lx, y, lz, snm(lx, y, lz)))
+                                    break
+                if max_hh != by:
+                    errs.append(('by!=max_h', by, max_hh))
+                # by 层：船体橡木底板；非船体（hh==by→沙，hh<by→空气）。
+                for lz in range(7, 16):
+                    for lx in range(7, 16):
+                        hh = b.lib.mc_worldgen_height(noise_seed, scx * 16 + lx, scz * 16 + lz)
+                        nm = snm(lx, by, lz)
+                        if in_hull(lx, lz):
+                            want = 'oak_planks'
+                        else:
+                            want = 'sand' if hh == by else 'air'
+                        if nm != want:
+                            errs.append(('floor', lx, lz, nm, want))
+                # 通用上方检查：非指定格应为 air/树叶。
+                sail = {(lx, 11) for lx in (9, 10, 12, 13)}
+                for lz in range(7, 16):
+                    for lx in range(7, 16):
+                        ys = {}
+                        if in_hull(lx, lz):
+                            if lz == 7 and lx == 11:
+                                ys[by + 1] = 'spruce_planks'
+                                ys[by + 2] = 'spruce_log'
+                                ys[by + 3] = 'oak_fence'
+                            elif is_ring(lx, lz):
+                                ys[by + 1] = 'spruce_planks'
+                                ys[by + 2] = 'spruce_planks'
+                                ys[by + 3] = 'oak_fence'
+                            else:
+                                ys[by + 1] = 'oak_planks'
+                                ys[by + 2] = 'air'
+                                ys[by + 3] = 'air'
+                        else:
+                            ys[by + 1] = 'air'
+                            ys[by + 2] = 'air'
+                            ys[by + 3] = 'air'
+                        # 桅杆 (11,11)：by+1..by+7 原木（覆盖甲板/空气/帆列）。
+                        if (lx, lz) == (11, 11):
+                            for y in range(by + 1, by + 8):
+                                ys[y] = 'spruce_log'
+                        # 船舱 C x10..12,z12..14：by+2/3 墙+门；by+4 顶。
+                        if in_cabin(lx, lz):
+                            if lx == 11 and lz in (12, 13):
+                                ys[by + 2] = 'air'
+                            else:
+                                ys[by + 2] = 'spruce_planks'
+                            ys[by + 3] = 'air' if (lx == 11 and lz == 13) else 'spruce_planks'
+                            ys[by + 4] = 'oak_planks'
+                        # 帆：by+4..by+5 z=11 x=9,10,12,13 白羊毛。
+                        if lz == 11 and lx in (9, 10, 12, 13):
+                            ys[by + 4] = 'white_wool'
+                            ys[by + 5] = 'white_wool'
+                        elif (lx, lz) == (11, 11):
+                            ys[by + 4] = 'spruce_log'
+                            ys[by + 5] = 'spruce_log'
+                        else:
+                            ys[by + 4] = 'oak_planks' if in_cabin(lx, lz) else 'air'
+                            ys[by + 5] = 'air'
+                        if (lx, lz) == (11, 11):
+                            ys[by + 6] = 'spruce_log'
+                            ys[by + 7] = 'spruce_log'
+                        else:
+                            ys[by + 6] = 'air'
+                            ys[by + 7] = 'air'
+                        for y in (by + 1, by + 2, by + 3, by + 4, by + 5, by + 6, by + 7):
+                            want = ys[y]
+                            nm = snm(lx, y, lz)
+                            if want == 'air':
+                                if nm not in ('air',) and nm not in LEAF_NAMES:
+                                    errs.append(('cell', lx, y, lz, nm, 'air'))
+                            elif nm != want:
+                                errs.append(('cell', lx, y, lz, nm, want))
+                        for y in range(by + 8, by + 12):
+                            nm = snm(lx, y, lz)
+                            if nm != 'air' and nm not in LEAF_NAMES:
+                                errs.append(('above', lx, y, lz, nm))
+                                break
+                if errs:
+                    ship_bad.append((scx, scz, by, errs[:6]))
+                else:
+                    ship_sites.append((scx, scz, by))
+            checks.check('features.shipwrecks',
+                         len(ship_sites) >= 1 and not ship_bad,
+                         {'shipwrecks': ship_sites[:4], 'count': len(ship_sites),
+                          'bad': ship_bad[:4]})
+            checks.check('features.shipwreck_layout',
+                         len(ship_sites) >= 1 and not ship_bad,
+                         {'sites': len(ship_sites), 'footprint': [9, 9], 'hull': 39,
+                          'sail': 8, 'mast_h': 7, 'cabin': [3, 3], 'door': [11, 12],
+                          'bad': ship_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

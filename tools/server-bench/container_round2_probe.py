@@ -514,14 +514,19 @@ def start_host(host, out, world, port, seconds, ops, classes, log_name='host.log
 
 
 def connect(port, result, attempts=200):
-    """第 145 轮（round 108）：启动/重启等待放宽（并发高负载下 host 启动可能 >12s）。"""
+    """第 145/155 轮：启动/重启等待放宽（并发高负载下 host 启动可能 >12s）。
+    第 155 轮（round 112）：3s 就绪等待超时且 bot.error 仍为 None（join 未完成/无错误）也
+    按瞬态重试（并发 heavy 负载下曾报 join failed: None）；总时限 90s。"""
+    end = time.time() + 90.0
     for _ in range(attempts):
+        if time.time() >= end:
+            break
         try:
             bot = Bot(port, 1, 'ProbeA', result)
             bot.start()
             if bot.ready.wait(3):
                 return bot
-            if bot.error and '正在启动' in bot.error:
+            if (bot.error and '正在启动' in bot.error) or bot.error is None:
                 bot.close()
                 time.sleep(0.3)
                 continue

@@ -101,7 +101,9 @@ def prepare():
             env['MCCHAJIAN_COMPAT_INITSTUBS']='1'
         cmd=[str(Path(_host_arg).resolve(strict=True)),'40','--fast','--no-probe','--classes',str(classes)+';'+str(ROOT/'java/demo/build/classes'),'--mods',str(mods),'--mc-version','1.21.11']
         with (wd/'screen.log').open('wb') as log, LimitedHost(cmd,cwd=wd,env=env,stdout=log,stderr=subprocess.STDOUT,memory=1024,cores=4) as p:
-            p.wait(timeout=120)
+            # 第 155 轮（round 112）：4 核/1GiB 限速 + 并发 heavy 时 host 启动可 >120s；
+            # 准备超时放宽到 300s（属探针抗负载瞬态，不改变判定标准）。
+            p.wait(timeout=300)
         text=(wd/'screen.log').read_text(encoding='utf8',errors='replace'); summary=re.findall(r'\[mod\] summary[^\r\n]+',text)
         print(slug,len(keys),len(closure(keys)),p.returncode,p.peak//1048576,summary, 'G1-OK' in text,flush=True)
         if p.returncode != 0 or not summary or 'G1-OK' not in text: raise RuntimeError(text[-550:])
