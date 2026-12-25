@@ -2134,6 +2134,104 @@ def main():
                          {'sites': len(stronghold_sites), 'frames_per_site': 12,
                           'dormant_center_air': 9, 'eyes_prefilled': 2,
                           'bad': stronghold_bad[:4]})
+            # ---- 第 139 轮（round 106）：地下试炼密室（凝灰岩厅 + trial_spawner/vault/亮铜灯/铜格栅） ----
+            #   站点：chunk 哈希 1/10（salt 439）；y0∈[-24,-14]（结构 y∈[-24,-9]）；足迹
+            #   x,z∈[1,13]（13×13）；中央 (7,7,y0+1) trial_spawner；四角 vault ×4；四向
+            #   亮铜灯（lit=true）×4；南/东墙 y0+2 铜格栅窗 ×2；全封闭；不改地表。
+            TUFF_FAMILY = ('tuff_bricks', 'polished_tuff', 'chiseled_tuff')
+            trial_sites = []
+            trial_bad = []
+            for (tcx, tcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, tcx, tcz) != 1:
+                    continue
+                spawners = []
+                for tlz in range(16):
+                    for tlx in range(16):
+                        twx, twz = tcx * 16 + tlx, tcz * 16 + tlz
+                        for ty in range(-26, -7):
+                            tst = b.get(store, twx, ty, twz)
+                            if b.block_name(tst) == 'trial_spawner':
+                                spawners.append((tlx, ty, tlz))
+                if not spawners:
+                    continue
+                if len(spawners) != 1:
+                    trial_bad.append(('spawners', tcx, tcz, len(spawners)))
+                    continue
+                sx0, sy, sz0 = spawners[0]
+                y0 = sy - 1
+                okh = (sx0 == 7 and sz0 == 7 and -24 <= y0 <= -14)
+                errs = []
+
+                def tnm(lx, y, lz):
+                    return b.block_name(b.get(store, tcx * 16 + lx, y, tcz * 16 + lz))
+
+                # 地板 y0 / 顶棚 y0+5：x,z∈[1,13] 凝灰岩族。
+                for lz in range(1, 14):
+                    for lx in range(1, 14):
+                        if tnm(lx, y0, lz) not in TUFF_FAMILY:
+                            errs.append(('floor', lx, lz, tnm(lx, y0, lz)))
+                        if tnm(lx, y0 + 5, lz) not in TUFF_FAMILY:
+                            errs.append(('ceil', lx, lz, tnm(lx, y0 + 5, lz)))
+                # 外墙环 x/z∈{1,13}，y0+1..y0+4：凝灰岩族；两处铜格栅窗 (7,13)/(13,7) y0+2。
+                grates = {(7, 13, y0 + 2), (13, 7, y0 + 2)}
+                for y in range(y0 + 1, y0 + 5):
+                    for lz in range(1, 14):
+                        for lx in range(1, 14):
+                            if not (lx in (1, 13) or lz in (1, 13)):
+                                continue
+                            nm = tnm(lx, y, lz)
+                            if (lx, lz, y) in grates:
+                                if nm != 'copper_grate':
+                                    errs.append(('grate', lx, y, lz, nm))
+                            elif nm not in TUFF_FAMILY:
+                                errs.append(('wall', lx, y, lz, nm))
+                # 厅内（x,z∈[2,12]；y0+1..y0+4）：默认空气；仅功能方块（中心 spawner、
+                # 四角 vault、四向亮铜灯 lit=true）。
+                special = {(7, 7, y0 + 1): 'trial_spawner'}
+                for (vx, vz) in ((3, 3), (3, 11), (11, 3), (11, 11)):
+                    special[(vx, vz, y0 + 1)] = 'vault'
+                bulbs = {(7, 3, y0 + 1), (7, 11, y0 + 1), (3, 7, y0 + 1), (11, 7, y0 + 1)}
+                for lz in range(2, 13):
+                    for lx in range(2, 13):
+                        for y in range(y0 + 1, y0 + 5):
+                            nm = tnm(lx, y, lz)
+                            want = special.get((lx, lz, y))
+                            if want is not None:
+                                if nm != want:
+                                    errs.append(('feature', lx, y, lz, nm, want))
+                            elif (lx, lz, y) in bulbs:
+                                if nm != 'copper_bulb':
+                                    errs.append(('bulb', lx, y, lz, nm))
+                                else:
+                                    ss = b.state_string(b.get(store, tcx * 16 + lx, y,
+                                                             tcz * 16 + lz))
+                                    if 'lit=true' not in ss or 'powered=false' not in ss:
+                                        errs.append(('bulb_state', lx, y, lz, ss))
+                            elif nm != 'air':
+                                errs.append(('interior', lx, y, lz, nm))
+                # 足迹列（x,z∈[1,13]）地表 y=h 未被试炼密室改动（结构 y<=-9；足迹列 h>=0；
+                # 但若 h<9 结构可能穿出地表——本轮 52 chunks 最小 h=34；仍逐列核对）。
+                for lz in range(1, 14):
+                    for lx in range(1, 14):
+                        twx, twz = tcx * 16 + lx, tcz * 16 + lz
+                        th_h = b.lib.mc_worldgen_height(noise_seed, twx, twz)
+                        if tnm(lx, th_h, lz) in (TUFF_FAMILY + ('air', 'trial_spawner',
+                                                                 'vault', 'copper_bulb',
+                                                                 'copper_grate')):
+                            errs.append(('surface', lx, lz, th_h, tnm(lx, th_h, lz)))
+                if not okh or errs:
+                    trial_bad.append((tcx, tcz, y0, errs[:6]))
+                else:
+                    trial_sites.append((tcx, tcz, y0))
+            checks.check('features.trial_chambers',
+                         len(trial_sites) >= 1 and not trial_bad,
+                         {'trial_chambers': trial_sites[:6], 'count': len(trial_sites),
+                          'bad': trial_bad[:4]})
+            checks.check('features.trial_chamber_layout',
+                         len(trial_sites) >= 1 and not trial_bad,
+                         {'sites': len(trial_sites), 'size': [13, 13], 'spawners': 1,
+                          'vaults': 4, 'lit_bulbs': 4, 'grates': 2,
+                          'bad': trial_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

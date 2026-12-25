@@ -376,6 +376,14 @@ struct BlockPalette {
     std::uint16_t end_portal_frame = 0;
     std::uint16_t end_portal = 0;
     std::uint16_t iron_bars = 0;
+    // 第 139 轮（round 106）：地下试炼密室（凝灰岩厅 + trial_spawner/vault/亮铜灯/铜格栅）。
+    std::uint16_t tuff_bricks = 0;
+    std::uint16_t polished_tuff = 0;
+    std::uint16_t chiseled_tuff = 0;
+    std::uint16_t trial_spawner = 0;
+    std::uint16_t vault = 0;
+    std::uint16_t copper_bulb_lit = 0;
+    std::uint16_t copper_grate = 0;
     bool ok = false;
 };
 
@@ -555,6 +563,19 @@ const BlockPalette& palette() {
         out.end_portal_frame = default_state_of("end_portal_frame");
         out.end_portal = default_state_of("end_portal");
         out.iron_bars = default_state_of("iron_bars");
+        // 第 139 轮（round 106）：试炼密室方块（缺 tuff 族/spawner/vault 则跳过选址）。
+        out.tuff_bricks = default_state_of("tuff_bricks");
+        out.polished_tuff = default_state_of("polished_tuff");
+        out.chiseled_tuff = default_state_of("chiseled_tuff");
+        out.trial_spawner = default_state_of("trial_spawner");
+        out.vault = default_state_of("vault");
+        {
+            const char* keys[] = {"lit", "powered"};
+            const char* vals[] = {"true", "false"};
+            out.copper_bulb_lit = state_with("copper_bulb", keys, vals, 2,
+                                             default_state_of("copper_bulb"));
+        }
+        out.copper_grate = default_state_of("copper_grate");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1289,6 +1310,84 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (p.torch != 0) {
                     emit_at(5, y0 + 1, 5, p.torch);
                     emit_at(11, y0 + 1, 11, p.torch);
+                }
+            }
+        }
+    }
+
+    // ---- 第 139 轮（round 106）：地下试炼密室（凝灰岩厅 + trial_spawner/vault/亮铜灯/铜格栅） ----
+    //   区块哈希 1/10（salt 439）；y0∈[-24,-14]，结构 y∈[-24,-9]（地板 y0、内空 y0+1..y0+4、
+    //   顶棚 y0+5）——与要塞(-40..-28)/紫水晶洞(2..18)/矿井(33..42)互不重叠；足迹
+    //   x,z∈[1,13]（13×13，整块在区块内）；要求足迹列 h>=0（生成集全部满足；结构始终低
+    //   于地表/海床 ≥9 格，不改地表/水位/高度图/树/植被）。布局：全封闭凝灰岩厅（地板/
+    //   顶棚/外墙环；凝灰岩砖/磨制凝灰岩/雕纹凝灰岩按坐标哈希混砌）；南墙 (7,13) 与东墙
+    //   (13,7) 的 y0+2 为 2 个铜格栅窗；中央 (7,7,y0+1) trial_spawner；四角 (3,3)/(3,11)/
+    //   (11,3)/(11,11) vault ×4；四向 (7,3)/(7,11)/(3,7)/(11,7) 地面亮铜灯（lit=true,
+    //   powered=false）×4。无 BE/实体/战利品/刷怪 AI/试炼流程（既有边界）。
+    if (p.tuff_bricks != 0 && p.polished_tuff != 0 && p.chiseled_tuff != 0
+            && p.trial_spawner != 0 && p.vault != 0) {
+        const std::uint64_t th = hash3(s, cx, 960, cz, 439);
+        if ((th % 10u) == 0) {
+            const int y0 = -24 + static_cast<int>((th >> 8) % 11u); // -24..-14
+            bool under_ok = true;
+            for (int lz = 1; lz <= 13 && under_ok; ++lz) {
+                for (int lx = 1; lx <= 13; ++lx) {
+                    if (heights[lz][lx] < 0) {
+                        under_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (under_ok) {
+                auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < kMinY || y > 319) return;
+                    sink.emit(sink.ctx, lx, y, lz, st);
+                };
+                auto tuff = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
+                    const std::uint32_t m = static_cast<std::uint32_t>(
+                        hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
+                    if (p.chiseled_tuff != 0 && m < 8u) return p.chiseled_tuff;
+                    if (p.polished_tuff != 0 && m < 34u) return p.polished_tuff;
+                    return p.tuff_bricks;
+                };
+                // 1) 挖空厅内部 x,z∈[2,12]（y0+1..y0+4）。
+                for (int y = y0 + 1; y <= y0 + 4; ++y) {
+                    for (int lz = 2; lz <= 12; ++lz) {
+                        for (int lx = 2; lx <= 12; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+                    }
+                }
+                // 2) 地板（y0）与顶棚（y0+5）：x,z∈[1,13]。
+                for (int lz = 1; lz <= 13; ++lz) {
+                    for (int lx = 1; lx <= 13; ++lx) {
+                        emit_at(lx, y0, lz, tuff(lx, lz, y0, 511));
+                        emit_at(lx, y0 + 5, lz, tuff(lx, lz, y0 + 5, 512));
+                    }
+                }
+                // 3) 外墙环（x/z=1/13；y0+1..y0+4；全封闭，无门洞）。
+                for (int y = y0 + 1; y <= y0 + 4; ++y) {
+                    for (int lz = 1; lz <= 13; ++lz) {
+                        for (int lx = 1; lx <= 13; ++lx) {
+                            if (!(lx == 1 || lx == 13 || lz == 1 || lz == 13)) continue;
+                            emit_at(lx, y, lz, tuff(lx, lz, y, 513));
+                        }
+                    }
+                }
+                // 4) 铜格栅窗：南墙 (7,13)、东墙 (13,7) 的 y0+2。
+                if (p.copper_grate != 0) {
+                    emit_at(7, y0 + 2, 13, p.copper_grate);
+                    emit_at(13, y0 + 2, 7, p.copper_grate);
+                }
+                // 5) 功能方块：中央刷新器；四角宝库；四向地面亮铜灯。
+                emit_at(7, y0 + 1, 7, p.trial_spawner);
+                emit_at(3, y0 + 1, 3, p.vault);
+                emit_at(3, y0 + 1, 11, p.vault);
+                emit_at(11, y0 + 1, 3, p.vault);
+                emit_at(11, y0 + 1, 11, p.vault);
+                if (p.copper_bulb_lit != 0) {
+                    emit_at(7, y0 + 1, 3, p.copper_bulb_lit);
+                    emit_at(7, y0 + 1, 11, p.copper_bulb_lit);
+                    emit_at(3, y0 + 1, 7, p.copper_bulb_lit);
+                    emit_at(11, y0 + 1, 7, p.copper_bulb_lit);
                 }
             }
         }
