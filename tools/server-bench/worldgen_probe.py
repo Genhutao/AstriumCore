@@ -2003,10 +2003,11 @@ def main():
                     geode_sites.append((gcx, gcz, clx, clz, cy))
             checks.check('features.amethyst_geodes', len(geode_sites) >= 1,
                          {'geodes': geode_sites[:4], 'count': len(geode_sites)})
-            # ---- 第 135 轮（round 103）：地下要塞（石砖房间 + 末地传送门 + 走廊） ----
+            # ---- 第 135/136 轮（round 103/104）：地下要塞（石砖房间 + 末地传送门框架 + 走廊） ----
             #   站点：chunk 哈希 1/8（salt 438）；y0∈[-40,-32]（结构 y∈[-40,-28]）；12 框架
-            #   （2 眼：北中 (8,6)/东中 (10,8)；facing 朝外）+ 3x3 end_portal + 9x9 房间 +
-            #   西侧 3 宽走廊（x0..3,z6..10）+ 铁栏窗 + 房间两角火把；全在 y<=-28，不改地表。
+            #   （2 眼：北中 (8,6)/东中 (10,8)；facing 朝外）；**中央 3x3 初始为空气（未激活，
+            #   round 104 起由运行时在 12 眼后写 end_portal）**；9x9 房间 + 西侧 3 宽走廊
+            #   （x0..3,z6..10）+ 铁栏窗 + 房间两角火把；全在 y<=-28，不改地表。
             STRONGHOLD_BRICKS = ('stone_bricks', 'mossy_stone_bricks',
                                  'cracked_stone_bricks', 'chiseled_stone_bricks')
             stronghold_sites = []
@@ -2062,11 +2063,12 @@ def main():
                         errs.append(('frame_face', flx, flz, kv.get('facing')))
                     if (kv.get('eye') == 'true') != ((flx, flz) in want_eye):
                         errs.append(('frame_eye', flx, flz, kv.get('eye')))
+                # 第 136 轮（round 104）：中央 3x3 初始为未激活空气（12 眼后运行时写 end_portal）。
                 for dz in range(-1, 2):
                     for dx in range(-1, 2):
-                        if hnm(8 + dx, fy, 8 + dz) != 'end_portal':
-                            errs.append(('portal', dx, dz, hnm(8 + dx, fy, 8 + dz)))
-                # 房间内部：走道环 + 角火把；框架/传送门区在 y0+1 已检查。
+                        if hnm(8 + dx, fy, 8 + dz) != 'air':
+                            errs.append(('dormant_center', dx, dz, hnm(8 + dx, fy, 8 + dz)))
+                # 房间内部：走道环 + 角火把；框架区在 y0+1 已检查。
                 for lz in range(5, 12):
                     for lx in range(5, 12):
                         for y in range(y0 + 1, y0 + 4):
@@ -2130,7 +2132,8 @@ def main():
             checks.check('features.stronghold_layout',
                          len(stronghold_sites) >= 1 and not stronghold_bad,
                          {'sites': len(stronghold_sites), 'frames_per_site': 12,
-                          'portal_blocks': 9, 'eyes': 2, 'bad': stronghold_bad[:4]})
+                          'dormant_center_air': 9, 'eyes_prefilled': 2,
+                          'bad': stronghold_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

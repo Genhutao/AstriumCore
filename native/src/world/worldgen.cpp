@@ -1188,10 +1188,11 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
     //   足迹 x∈[0,12] × z∈[4,12]（13×9，整块在区块内）；要求足迹列 h>=0（海/陆下方均
     //   不接触地表/水位/高度图/树/植被）。布局：9×9 房间（外墙环 x/z∈[4,12]；走道环
     //   x/z=5..11；5×5 框架环 12 个 end_portal_frame：eye=true 2 个（北中/东中），
-    //   facing 朝外；中央 3×3 end_portal；西侧 3 宽走廊 x∈[0,3], z∈[6,10]：地板/侧墙/
+    //   facing 朝外；**中央 3×3 初始为空气（未激活；round 104 由 acceptor 在 12 眼
+    //   激活后写入 end_portal）**；西侧 3 宽走廊 x∈[0,3], z∈[6,10]：地板/侧墙/
     //   端墙/顶棚、z=6/10 各 1 铁栏杆窗、房间两角火把；墙/地/顶按坐标哈希混入
     //   mossy/cracked/chiseled 石砖）。无实体/战利品/刷怪笼/光照传播（既有边界）。
-    if (p.stone_bricks != 0 && p.end_portal_frame != 0 && p.end_portal != 0) {
+    if (p.stone_bricks != 0 && p.end_portal_frame != 0) {
         const std::uint64_t sh = hash3(s, cx, 950, cz, 438);
         if ((sh % 8u) == 0) {
             const int y0 = -40 + static_cast<int>((sh >> 8) % 9u); // -40..-32
@@ -1256,11 +1257,9 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 for (int lz = 6; lz <= 10; ++lz) {
                     for (int lx = 0; lx <= 3; ++lx) emit_at(lx, y0 + 4, lz, brick(lx, lz, y0 + 4, 505));
                 }
-                // 5) 末地传送门：3x3 end_portal + 5x5 框架环（12 框架，去四角；facing 朝外；
-                //    eye=true 2 个：北中 (dx=0,dz=-2) 与东中 (dx=2,dz=0)）。
-                for (int dz = -1; dz <= 1; ++dz) {
-                    for (int dx = -1; dx <= 1; ++dx) emit_at(8 + dx, y0 + 1, 8 + dz, p.end_portal);
-                }
+                // 5) 末地传送门框架环（5x5 去四角 = 12 框架；facing 朝外；eye=true 2 个：
+                //    北中 (dx=0,dz=-2) 与东中 (dx=2,dz=0)）。中央 3x3 保持空气（未激活）；
+                //    round 104 起由 acceptor 在 12 眼齐后写入 3x3 end_portal。
                 for (int dz = -2; dz <= 2; ++dz) {
                     for (int dx = -2; dx <= 2; ++dx) {
                         const int ax = dx < 0 ? -dx : dx;

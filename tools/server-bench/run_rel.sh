@@ -9,6 +9,8 @@
 #       - 独立真实树自测：ItemTagsSelfTest（33）、BlockTagsSelfTest（29）、
 #         BlockItemsSelfTest（116）
 #       - MixinSelfTest（157；需要命名影子树，缺失时 SKIP）
+#       - end_portal_probe.py（17，round 105；真实 host + 协议 bot：要塞末地传送门
+#         休眠/末影之眼填框激活/传送至末地与返回，需要 host/bridge/fixture）
 #    B. REL 9 项（45/36/9 与容器/命令/功能/采集/生物/维度）：
 #       [1] CommandExecutionSelfTest（504）
 #       [2] crafting_probe（15）
@@ -146,6 +148,14 @@ if [ "$REL_ONLY" -eq 0 ]; then
       com.mcchajian.rt.mixin.selftest.MixinSelfTest
   else
     skip selftest-mixin "named shadow tree / bridge not found"
+  fi
+
+  if [ -f "$HOST_ABS" ] && [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged end-portal 120 python -B -X utf8 tools/server-bench/end_portal_probe.py \
+      --host "$HOST_ABS" --bridge "$BRIDGE_ABS" --region "$WORLD" \
+      --out "$OUT/end-portal" --seconds 38
+  else
+    skip end-portal "host/bridge/fixture world missing"
   fi
 fi
 

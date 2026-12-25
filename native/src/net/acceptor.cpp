@@ -801,6 +801,11 @@ struct PlaySlot {
     double portal_target_x = 0.0;
     double portal_target_y = 0.0;
     double portal_target_z = 0.0;
+    // 第 137 轮（round 104）：末地传送门往返——离开主世界时记录端门位置，从末地返回时回到该点。
+    double end_return_x = 0.0;
+    double end_return_y = 0.0;
+    double end_return_z = 0.0;
+    std::atomic<bool> end_return_valid{false};
     std::atomic<std::int32_t> portal_cooldown_until{0};  // 宿主 tick 序号（0=无冷却）
     // 维度切换代次：连接线程每次切换 +1；tick 线程据此重置摔落/传送门/环境状态。
     std::atomic<std::uint32_t> dimension_epoch{0};
@@ -15346,6 +15351,120 @@ bool ensure_portal_in_store(mc_chunk_store* s, int dim, int tx, int y_hint, int 
     return true;
 }
 
+// ============================================================================
+//  第 137 轮（round 104）：末地传送门（ender_eye 填框 → 12 眼激活 3x3 end_portal →
+//  站入传送至末地；末地平台含返回 end_portal → 站入回到进入前的要塞端门位置）。
+//  边界：末地平台为固定 (0, 99, 0) 5×5 黑曜石 + (0,100,0) 返回门；到达 (0.5,100,2.5)；
+//  返回目标 = 离开主世界时的位置（end_return_*；通常即要塞端门中心），200 tick 冷却；
+//  未通过端门进入末地（如 /execute in the_end）者无返回点 → 返回门不传送（明确日志）。
+// ============================================================================
+bool read_end_frame_props(std::uint32_t st, bool* eye, std::string* facing) {
+    if (eye != nullptr) *eye = false;
+    if (facing != nullptr) *facing = "north";
+    const char* keys[8] = {};
+    const char* vals[8] = {};
+    const std::uint32_t n = mc_reg_state_props(st, keys, vals, 8);
+    bool ok = false;
+    for (std::uint32_t i = 0; i < n && i < 8; ++i) {
+        if (keys[i] == nullptr || vals[i] == nullptr) continue;
+        if (std::strcmp(keys[i], "eye") == 0) {
+            if (eye != nullptr) *eye = std::strcmp(vals[i], "true") == 0;
+            ok = true;
+        } else if (std::strcmp(keys[i], "facing") == 0) {
+            if (facing != nullptr) *facing = vals[i];
+        }
+    }
+    return ok;
+}
+
+// 12 眼齐 → 在 5×5 框架环中心写 3×3 end_portal（只替换空气；广播 Block Update）。
+// 成功返回 true 并写中心坐标；未激活/已开返回 false。
+bool try_open_end_portal(mc_chunk_store* s, int fx, int fy, int fz, int dim,
+                         int* out_cx, int* out_cz) {
+    if (s == nullptr) return false;
+    const std::uint32_t end_portal = dim_block_state("end_portal");
+    if (end_portal == 0) return false;
+    for (int ccx = fx - 2; ccx <= fx + 2; ++ccx) {
+        for (int ccz = fz - 2; ccz <= fz + 2; ++ccz) {
+            bool ring_ok = true;
+            bool all_eyes = true;
+            int frames = 0;
+            for (int dz = -2; dz <= 2 && ring_ok; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int ax = dx < 0 ? -dx : dx;
+                    const int az = dz < 0 ? -dz : dz;
+                    if (ax != 2 && az != 2) continue;
+                    if (ax == 2 && az == 2) continue;
+                    const std::uint32_t st = play_store_read_block(s, ccx + dx, fy, ccz + dz);
+                    if (st == 0) {
+                        ring_ok = false;
+                        break;
+                    }
+                    const auto blk = mc_reg_block_of_state_exact(st);
+                    const char* nm = blk < mc_reg_block_count() ? mc_reg_block_name(blk) : nullptr;
+                    if (nm == nullptr || std::strcmp(nm, "end_portal_frame") != 0) {
+                        ring_ok = false;
+                        break;
+                    }
+                    bool eye = false;
+                    std::string face;
+                    (void)read_end_frame_props(st, &eye, &face);
+                    if (!eye) all_eyes = false;
+                    ++frames;
+                }
+            }
+            if (!ring_ok || frames != 12 || !all_eyes) continue;
+            int placed = 0;
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int x = ccx + dx;
+                    const int z = ccz + dz;
+                    const std::uint32_t old = mc_store_get(s, x, fy, z);
+                    if (old == end_portal) continue;
+                    if (!dim_is_air_name(dim_block_name(s, x, fy, z))) continue;
+                    if (play_store_write_block(s, x, fy, z, old, end_portal).ok) {
+                        ++placed;
+                        (void)broadcast_play_block_update(x, fy, z, end_portal, dim);
+                    }
+                }
+            }
+            if (placed > 0) {
+                if (out_cx != nullptr) *out_cx = ccx;
+                if (out_cz != nullptr) *out_cz = ccz;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// 末地落点平台：y=99 的 5×5 黑曜石 + (0,100,0) 返回 end_portal；到达 (0.5,100,2.5)。
+// 调用方须先把 TLS 切到末地 store。
+bool ensure_end_arrival_platform(mc_chunk_store* s, double* ox, double* oy, double* oz) {
+    if (s == nullptr || ox == nullptr || oy == nullptr || oz == nullptr) return false;
+    for (int dx = -1; dx <= 1; ++dx) {
+        for (int dz = -1; dz <= 1; ++dz) (void)dim_load_chunk(s, dx, dz);
+    }
+    const std::uint32_t obsidian = dim_block_state("obsidian");
+    const std::uint32_t end_portal = dim_block_state("end_portal");
+    if (obsidian == 0 || end_portal == 0) return false;
+    auto put = [&](int x, int y, int z, std::uint32_t st) -> bool {
+        const std::uint32_t old = mc_store_get(s, x, y, z);
+        if (old == st) return true;
+        return play_store_write_block(s, x, y, z, old, st).ok;
+    };
+    for (int x = -2; x <= 2; ++x) {
+        for (int z = -2; z <= 2; ++z) {
+            if (!put(x, 99, z, obsidian)) return false;
+        }
+    }
+    if (!put(0, 100, 0, end_portal)) return false;
+    *ox = 0.5;
+    *oy = 100.0;
+    *oz = 2.5;
+    return true;
+}
+
 // 检查 (x0..x0+1, y0..y0+2, z0) 或 (x0, y0..y0+2, z0..z0+1) 是否为合法空框，
 // 若合法则写入 portal 方块并广播。返回写入的 portal 数（0 = 不合法）。
 int build_portal_at_frame(mc_chunk_store* s, int axis, int x0, int y0, int z0) {
@@ -15484,6 +15603,107 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                     static_cast<unsigned long long>(runtime.place_rejected));
         }
         return true;
+    }
+
+    // ---- 第 137 轮（round 104）：ender_eye 右键 end_portal_frame 填眼；12 眼开 3x3 end_portal ----
+    //   顺序：先做方块交互（填眼消费本次右键，不放置方块、不再走物品使用）。
+    if (store != nullptr) {
+        const std::uint32_t frame_state =
+            mc::net::play_store_read_block(store, use.x, use.y, use.z);
+        if (frame_state != 0) {
+            const auto frame_block = mc_reg_block_of_state_exact(frame_state);
+            const char* frame_name = frame_block < mc_reg_block_count()
+                                         ? mc_reg_block_name(frame_block) : nullptr;
+            if (frame_name != nullptr && std::strcmp(frame_name, "end_portal_frame") == 0) {
+                const std::string held = inventory_held_item_debug();
+                if (held.find("ENDER_EYE") != std::string::npos) {
+                    bool eye_already = false;
+                    std::string facing = "north";
+                    (void)read_end_frame_props(frame_state, &eye_already, &facing);
+                    auto ack_sequence = [&]() {
+                        if (runtime.slot) {
+                            mc::net::WriteBuffer ack;
+                            mc::net::append_play_block_changed_ack(ack, use.sequence);
+                            (void)play_slot_send_frame(runtime.slot, ack);
+                        }
+                    };
+                    if (eye_already) {
+                        ack_sequence();
+                        log_net_hot("play conn=%llu Use Item On(0x%X) hit=(%d,%d,%d) "
+                                    "end portal frame already has eye (no item consumed, "
+                                    "no block change)", static_cast<unsigned long long>(conn_index),
+                                    static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn),
+                                    use.x, use.y, use.z);
+                        return true;
+                    }
+                    const char* keys[] = {"eye", "facing"};
+                    const char* vals[] = {"true", facing.c_str()};
+                    const std::uint32_t new_state =
+                        dim_block_state("end_portal_frame", keys, vals, 2);
+                    if (new_state == 0) {
+                        log_net("play conn=%llu Use Item On(0x%X) end portal frame: cannot "
+                                "resolve eye=true state (registry); rejected",
+                                static_cast<unsigned long long>(conn_index),
+                                static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn));
+                        return true;
+                    }
+                    int remaining = -1;
+                    bool consumed = true;
+                    if (!instabuild) {
+                        const std::int32_t eid = runtime.slot ? runtime.slot->entity_id : 0;
+                        if (eid > 0) {
+                            InventoryEntityScope scope(eid);
+                            remaining = static_cast<int>(inventory_call2(
+                                inventory_jni().consume, eid, 1,
+                                "consumeHeldItem(end portal eye)", -1));
+                            consumed = remaining >= 0;
+                        } else {
+                            consumed = false;
+                        }
+                    } else {
+                        remaining = inventory_item_count(inventory_held_slot());
+                    }
+                    if (!consumed) {
+                        ack_sequence();
+                        log_net("play conn=%llu Use Item On(0x%X) end portal frame: "
+                                "consumeHeldItem failed (bridge/empty) -> REJECTED, nothing "
+                                "changed", static_cast<unsigned long long>(conn_index),
+                                static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn));
+                        return true;
+                    }
+                    if (!play_store_write_block(store, use.x, use.y, use.z, frame_state,
+                                                new_state).ok) {
+                        ack_sequence();
+                        log_net("play conn=%llu Use Item On(0x%X) end portal frame: block "
+                                "write failed at (%d,%d,%d) -> rejected",
+                                static_cast<unsigned long long>(conn_index),
+                                static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn),
+                                use.x, use.y, use.z);
+                        return true;
+                    }
+                    (void)broadcast_play_block_update(use.x, use.y, use.z, new_state,
+                                                      runtime.dimension);
+                    ack_sequence();
+                    if (!instabuild && runtime.slot) {
+                        (void)inventory_send_held_slot_sync(runtime.slot, conn_index,
+                                                            "end portal eye");
+                    }
+                    int ocx = 0;
+                    int ocz = 0;
+                    const bool opened = try_open_end_portal(store, use.x, use.y, use.z,
+                                                            runtime.dimension, &ocx, &ocz);
+                    log_net("play conn=%llu Use Item On(0x%X) -> END PORTAL FRAME eye set: "
+                            "(%d,%d,%d) eye=true facing=%s %s remaining=%d%s",
+                            static_cast<unsigned long long>(conn_index),
+                            static_cast<unsigned>(mc::net::kPlayServerboundUseItemOn),
+                            use.x, use.y, use.z, facing.c_str(),
+                            instabuild ? "creative(no consume)" : "survival(consumed 1)",
+                            remaining,
+                            opened ? " | PORTAL OPENED: 12 eyes -> 3x3 end_portal" : "");
+                    return true;
+                }
+            }
+        }
     }
 
     // ---- B2：flint_and_steel + obsidian → 点燃下界传送门（2×3 空框 + portal）----
@@ -18290,11 +18510,18 @@ void survival_tick() {
         const std::string head = survival_block_name(pstore, bx, by + 1, bz);
         const std::string below = survival_block_name(pstore, bx, by - 1, bz);
         // ---- B2：下界传送门旅行（站在 nether_portal 中 4 s = 80 tick）----
+        // ---- 第 137 轮（round 104）：末地传送门旅行（站在 end_portal 中 2 s = 40 tick）----
+        //   主世界端门 → 末地固定平台 (0.5,100,2.5)（含返回门 (0,100,0)）；末地返回门 →
+        //   离开主世界时记录的端门位置（end_return_*，通常是要塞端门中心），40 tick 冷却。
         {
-            const bool in_portal = (feet == "nether_portal" || head == "nether_portal");
+            const bool in_nether_portal = (feet == "nether_portal" || head == "nether_portal");
+            const bool in_end_portal = (feet == "end_portal" || head == "end_portal");
             const std::int32_t cooldown = slot->portal_cooldown_until.load(std::memory_order_acquire);
-            if (in_portal && (pdim == 0 || pdim == 1) && cooldown <= static_cast<std::int32_t>(now) &&
-                !slot->portal_travel_pending.load(std::memory_order_acquire)) {
+            const bool ready = cooldown <= static_cast<std::int32_t>(now) &&
+                !slot->portal_travel_pending.load(std::memory_order_acquire);
+            bool handled = false;
+            if (in_nether_portal && !in_end_portal && (pdim == 0 || pdim == 1) && ready) {
+                handled = true;
                 t.portal_ticks += 1;
                 if (t.portal_ticks >= 80) {
                     const int dest_dim = pdim == 0 ? 1 : 0;
@@ -18331,7 +18558,60 @@ void survival_tick() {
                         t.portal_ticks = 0;
                     }
                 }
-            } else {
+            } else if (in_end_portal && !in_nether_portal && (pdim == 0 || pdim == 2) && ready) {
+                handled = true;
+                t.portal_ticks += 1;
+                if (t.portal_ticks >= 40) {
+                    const int dest_dim = pdim == 0 ? 2 : 0;
+                    mc_chunk_store* dstore = mc_store_dimension_store(dest_dim);
+                    if (dstore != nullptr) {
+                        double ox = 0.0, oy = 0.0, oz = 0.0;
+                        bool ok = false;
+                        mc_store_set_thread_current(dstore);
+                        if (dest_dim == 2) {
+                            // 记录主世界端门位置，供末地返回门回到原地。
+                            slot->end_return_x = pos.x;
+                            slot->end_return_y = pos.y;
+                            slot->end_return_z = pos.z;
+                            slot->end_return_valid.store(true, std::memory_order_release);
+                            ok = ensure_end_arrival_platform(dstore, &ox, &oy, &oz);
+                            if (!ok) slot->end_return_valid.store(false, std::memory_order_release);
+                        } else if (slot->end_return_valid.load(std::memory_order_acquire)) {
+                            ox = slot->end_return_x;
+                            oy = slot->end_return_y;
+                            oz = slot->end_return_z;
+                            ok = true;
+                        }
+                        mc_store_set_thread_current(nullptr);
+                        if (ok) {
+                            slot->portal_target_dim.store(dest_dim, std::memory_order_relaxed);
+                            slot->portal_target_x = ox;
+                            slot->portal_target_y = oy;
+                            slot->portal_target_z = oz;
+                            // 端门冷却 40 tick（2 s）：到达末地平台/回到要塞端门后 2 s 内不重复
+                            // 触发；玩家可走出端门；避免 200 tick 长冷却挡住末地返回门即时使用。
+                            slot->portal_cooldown_until.store(
+                                static_cast<std::int32_t>(now + 40), std::memory_order_release);
+                            slot->portal_travel_pending.store(true, std::memory_order_release);
+                            if (dest_dim == 0) {
+                                slot->end_return_valid.store(false, std::memory_order_release);
+                            }
+                            log_net("play end portal travel requested: player=%d %s -> %s "
+                                    "pos=(%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f) [40 ticks]",
+                                    entity_id, pdim == 0 ? "overworld" : "the_end",
+                                    dest_dim == 2 ? "the_end" : "overworld", pos.x, pos.y,
+                                    pos.z, ox, oy, oz);
+                        } else {
+                            log_net("play end portal travel failed: player=%d %s -> %s "
+                                    "(no arrival platform / no recorded return portal)",
+                                    entity_id, pdim == 0 ? "overworld" : "the_end",
+                                    dest_dim == 2 ? "the_end" : "overworld");
+                        }
+                        t.portal_ticks = 0;
+                    }
+                }
+            }
+            if (!handled) {
                 t.portal_ticks = 0;
             }
         }
