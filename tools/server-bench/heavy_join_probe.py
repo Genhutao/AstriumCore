@@ -1858,6 +1858,13 @@ def run_slug(slug: str, args) -> dict:
         check('client.teleport_confirmed', bot.pos is not None and bot.sync_positions,
               bot.sync_positions[:1])
         time.sleep(0.6)  # let the initial packet burst settle
+        # 第 145 轮（round 108）：命令树包（Declare Commands 0x10）在重负载/大量模组命令
+        # 注册时可能晚于 0.6s 到达；旧实现立即断言 present -> 偶发 client.command_tree_received
+        # 误报（round 101 magic-vibe / 106 big-globe / 107 farmers-delight 同型）。改为轮询
+        # 等待最多 6s（正常即到即过；真缺失仍会失败）。
+        tree_deadline = time.time() + 6.0
+        while time.time() < tree_deadline and bot.command_tree_body is None:
+            time.sleep(0.05)
 
         # ---- 3. content visibility: wire-level (config registries / command tree) ----
         all_mod_ns = {TARGETS[s]['modid'] for s in ALL_SLUGS}

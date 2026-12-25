@@ -343,12 +343,18 @@ class Probe:
         self.check(label, out is not None, 'cmd=' + cmdline + ' got=' + joined[:240])
         return out or ''
 
-    def _start_bot(self, name: str, index: int, timeout: float = 5.0):
-        """Start a bot, retrying while the host reports 'server starting'."""
+    def _start_bot(self, name: str, index: int, timeout: float = 5.0,
+                   deadline_s: float = 45.0):
+        """Start a bot, retrying while the host reports 'server starting'.
+
+        第 145 轮（round 108）：并发高负载下 host 启动可能 >15s；旧实现 60 次×~0.25s
+        会耗尽并误报。改为 45s 截止（每轮失败后 0.3s 再试；正常路径 1 次成功即返回）。
+        """
         bot = None
         ok = False
         last_err = None
-        for _attempt in range(60):
+        deadline = time.monotonic() + deadline_s
+        while time.monotonic() < deadline:
             bot = fp.Bot(self.port, index, name, self.result)
             bot.start()
             end = time.monotonic() + timeout
@@ -363,7 +369,7 @@ class Probe:
                     bot.close()
                 except Exception:
                     pass
-                time.sleep(0.15)
+                time.sleep(0.3)
                 continue
             break
         return bot, ok, last_err

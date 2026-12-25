@@ -517,12 +517,22 @@ def main() -> int:
         ]:
             st = len(a.packets)
             a.command(cmdline)
-            time.sleep(0.35)
-            texts = []
-            for p in a.packets[st:]:
-                if p[0] in (0x77, 0x3F, 0x21):
-                    texts.extend(nbt_texts(p[1]))
-            joined = ' | '.join(texts)
+            # 第 145 轮（round 108）：命令回执改轮询（并发/高负载下固定 0.35s 可能不够；
+            # 正常路径首个回执即返回，最多等 2.5s）。
+            joined = ''
+            cmd_deadline = time.time() + 2.5
+            while time.time() < cmd_deadline:
+                texts = []
+                for p in a.packets[st:]:
+                    if p[0] in (0x77, 0x3F, 0x21):
+                        texts.extend(nbt_texts(p[1]))
+                joined = ' | '.join(texts)
+                if expect is None:
+                    if joined:
+                        break
+                elif expect in joined:
+                    break
+                time.sleep(0.05)
             ok = (expect in joined) if expect else bool(joined)
             cmd_results[label] = {'ok': ok, 'text': joined[:400]}
             result['checks']['cmd_' + label] = ok
@@ -656,7 +666,12 @@ def main() -> int:
                     st_click = len(a.packets)
                     a.send(0x11, vi(wid) + vi(cstate) + struct.pack('>h', 54) + b'\x00'
                            + vi(0) + vi(0) + b'\x00')
-                    time.sleep(0.45)
+                    # 第 145 轮（round 108）：点击回执轮询（正常 <0.1s；最多 2.5s）。
+                    click_deadline = time.time() + 2.5
+                    while time.time() < click_deadline:
+                        if any(p[0] in (0x14, 0x12) for p in a.packets[st_click:]):
+                            break
+                        time.sleep(0.05)
                     info['click_pids'] = [p[0] for p in a.packets[st_click:]]
                     result['checks']['chest_click_responded'] = any(
                         pid in (0x14, 0x12) for pid in info['click_pids'])

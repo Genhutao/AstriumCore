@@ -396,6 +396,10 @@ struct BlockPalette {
     std::uint16_t soul_fire = 0;
     std::uint16_t sculk_catalyst = 0;
     std::uint16_t candle_lit = 0;
+    // 第 143 轮（round 108）：沼泽女巫小屋（云杉木板/原木 + 圆石基 + 炼药锅/工作台）。
+    std::uint16_t spruce_planks = 0;
+    std::uint16_t cauldron = 0;
+    std::uint16_t crafting_table = 0;
     bool ok = false;
 };
 
@@ -604,6 +608,10 @@ const BlockPalette& palette() {
             out.candle_lit = state_with("candle", keys, vals, 2,
                                         default_state_of("candle"));
         }
+        // 第 143 轮（round 108）：女巫小屋方块（spruce_log/cobblestone 复用既有字段）。
+        out.spruce_planks = default_state_of("spruce_planks");
+        out.cauldron = default_state_of("cauldron");
+        out.crafting_table = default_state_of("crafting_table");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1071,6 +1079,46 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 143 轮（round 108）：沼泽女巫小屋选址（仅 swamp 群系；7×7 足迹本地
+    //   x∈[1,7], z∈[5,11]，中心 (4,8)；区块哈希 1/2（salt 449，y 序 980）；要求全足迹
+    //   沼泽、h∈[63,100]、base_y=max h∈[66,100]；避开同区块水井/传送门/村庄/金字塔。
+    //   本种子生成集唯一 swamp 区块 (0,-12)：well/portal/village/pyramid 均未命中；
+    //   该区块深部有要塞(y0=-32)与女巫小屋(y 87..94)按 y 段互不相交。
+    struct Hut {
+        bool exists = false;
+        int base_y = 0;
+    };
+    Hut hut{};
+    if (p.spruce_planks != 0 && p.spruce_log != 0 && p.cobblestone != 0
+            && p.cauldron != 0 && p.crafting_table != 0) {
+        const std::uint64_t hh_hash = hash3(s, cx, 980, cz, 449);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
+        if (!well_chunk && !portal_chunk && !village.exists && !pyramid.exists
+                && (hh_hash % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 5; lz <= 11 && ok; ++lz) {
+                for (int lx = 1; lx <= 7; ++lx) {
+                    const int hh = heights[lz][lx];
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (biomes[lz][lx] != Biome::Swamp) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                hut.exists = true;
+                hut.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1530,6 +1578,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (pyramid.exists
                         && std::abs(lx - pyramid.clx) <= 4
                         && std::abs(lz - pyramid.clz) <= 4) continue; // 金字塔足迹不长植被
+                if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1636,6 +1685,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (village.exists
                         && std::abs(lx - village.clx) <= 3
                         && std::abs(lz - village.clz) <= 3) continue; // 村庄足迹不长树
+                if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2020,6 +2070,72 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 emit_at(clx + dx, chamber_y - 2, clz + dz, p.sandstone);
             }
         }
+    }
+    // ---- 第 143 轮（round 108）：沼泽女巫小屋（7×7 高脚屋：圆石基/云杉墙/原木角柱/
+    //   阶梯屋顶；北墙 z=5 的 x=3..4 为 2×2 门洞；室内炼药锅 (2,6) + 工作台 (6,10)） ----
+    if (hut.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int by = hut.base_y;
+        // 1) 地基：低洼列从 h+1 填圆石到 by-1。
+        for (int lz = 5; lz <= 11; ++lz) {
+            for (int lx = 1; lx <= 7; ++lx) {
+                const int hh = heights[lz][lx];
+                for (int y = hh + 1; y <= by - 1; ++y) {
+                    emit_at(lx, y, lz, p.cobblestone);
+                }
+            }
+        }
+        // 2) 地板 by：角柱位圆石，其余云杉木板。
+        for (int lz = 5; lz <= 11; ++lz) {
+            for (int lx = 1; lx <= 7; ++lx) {
+                const bool corner = (lx == 1 || lx == 7) && (lz == 5 || lz == 11);
+                emit_at(lx, by, lz, corner ? p.cobblestone : p.spruce_planks);
+            }
+        }
+        // 3) 墙体 by+1..by+3：角柱云杉原木；北墙 z=5 x=3..4 门洞（by+1..by+2 空气，
+        //    by+3 门楣木板）；y=by+1 非角/非门=圆石；y=by+2/3 非角/非门=云杉木板。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 5; lz <= 11; ++lz) {
+                for (int lx = 1; lx <= 7; ++lx) {
+                    if (!(lx == 1 || lx == 7 || lz == 5 || lz == 11)) continue;
+                    const bool corner = (lx == 1 || lx == 7) && (lz == 5 || lz == 11);
+                    if (corner) {
+                        emit_at(lx, y, lz, p.spruce_log);
+                        continue;
+                    }
+                    if (lz == 5 && (lx == 3 || lx == 4) && y <= by + 2) {
+                        emit_at(lx, y, lz, 0xFFFFu); // 门洞 2×2
+                        continue;
+                    }
+                    emit_at(lx, y, lz, y == by + 1 ? p.cobblestone : p.spruce_planks);
+                }
+            }
+        }
+        // 4) 室内 x∈[2,6], z∈[6,10], y by+1..by+3：空气 + 炼药锅/工作台。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 6; lz <= 10; ++lz) {
+                for (int lx = 2; lx <= 6; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        emit_at(2, by + 1, 6, p.cauldron);
+        emit_at(6, by + 1, 10, p.crafting_table);
+        // 5) 阶梯屋顶：by+4 7×7、by+5 5×5、by+6 3×3 云杉木板；by+7 (4,8) 云杉原木顶饰。
+        for (int lz = 5; lz <= 11; ++lz) {
+            for (int lx = 1; lx <= 7; ++lx) emit_at(lx, by + 4, lz, p.spruce_planks);
+        }
+        for (int lz = 6; lz <= 10; ++lz) {
+            for (int lx = 2; lx <= 6; ++lx) emit_at(lx, by + 5, lz, p.spruce_planks);
+        }
+        for (int lz = 7; lz <= 9; ++lz) {
+            for (int lx = 3; lx <= 5; ++lx) emit_at(lx, by + 6, lz, p.spruce_planks);
+        }
+        emit_at(4, by + 7, 8, p.spruce_log);
     }
     return 0;
 }

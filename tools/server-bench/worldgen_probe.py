@@ -618,6 +618,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if pyramid_here:
                     break
+        # 第 143 轮：本区块是否含沼泽女巫小屋（炼药锅在 y 70..100；7×7 足迹 x1..7,z5..11）。
+        hut_here = False
+        for plz in range(5, 12):
+            if hut_here:
+                break
+            for plx in range(1, 8):
+                pw, pz = cx * 16 + plx, cz * 16 + plz
+                for py in range(70, 101):
+                    if b.block_name(b.get(store, pw, py, pz)) == 'cauldron':
+                        hut_here = True
+                        break
+                if hut_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -640,7 +653,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                                                'beetroots',
                                                                'farmland', 'water'))
                         and not (pyramid_here and top_name in ('sandstone',
-                                                               'orange_terracotta'))):
+                                                               'orange_terracotta'))
+                        and not (hut_here and 1 <= lx <= 7 and 5 <= lz <= 11
+                                 and top_name in ('spruce_planks', 'cobblestone'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -674,7 +689,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'netherrack', 'obsidian', 'crying_obsidian', 'gold_block',
                                 'oak_planks', 'cobblestone', 'oak_log', 'glass', 'torch',
                                 'gravel', 'orange_terracotta', 'wheat', 'carrots',
-                                'potatoes', 'beetroots', 'farmland')
+                                'potatoes', 'beetroots', 'farmland',
+                                'spruce_planks', 'spruce_log', 'cauldron',
+                                'crafting_table')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -798,7 +815,9 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
     sys.path.insert(0, str(ROOT / 'tools' / 'server-bench'))
     import functional_probe as fp  # noqa: E402
 
-    out = Path(out_dir) / 'bot'
+    # 第 146 轮（round 108）：out 必须绝对化——host 以 cwd=out 启动，相对 --store-attach
+    # 会解析到 out/ 下导致 attach 失败并回落默认世界（runner 传相对 --out 时实测）。
+    out = (Path(out_dir) / 'bot').resolve()
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -2346,6 +2365,125 @@ def main():
                          {'sites': len(ancient_sites), 'size': [13, 13],
                           'reinforced_frame': 16, 'soul_fire': 2, 'lit_candles': 2,
                           'sculk_catalysts': 2, 'bad': ancient_bad[:4]})
+            # ---- 第 143 轮（round 108）：沼泽女巫小屋（7×7 高脚屋：圆石基/云杉墙/原木
+            #      角柱/阶梯屋顶/门洞；炼药锅 + 工作台） ----
+            #   站点：仅 swamp 群系；区块哈希 1/2（salt 449，y 980）；足迹 x∈[1,7],
+            #   z∈[5,11]（7×7）；base_y = 足迹最大 h；低洼列 h+1..by-1 圆石填基；by 层
+            #   地板（角柱位圆石，余云杉木板）；by+1..by+3 墙（角柱云杉原木；北墙 z=5
+            #   x=3..4 为 2×2 门洞；by+1 非角/非门圆石，by+2/3 云杉木板）；室内 x2..6,
+            #   z6..10 空气 + 炼药锅 (2,6,by+1) + 工作台 (6,10,by+1)；屋顶 by+4 7×7、
+            #   by+5 5×5、by+6 3×3 云杉木板 + (4,by+7,8) 云杉原木顶饰；全足迹沼泽；
+            #   屋顶上方 by+8..by+12 为空气（不长树）。
+            SWAMP_ID = b.lib.mc_worldgen_biome_wire_id(b'minecraft:swamp')
+            hut_sites = []
+            hut_bad = []
+            for (hcx, hcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, hcx, hcz) != 1:
+                    continue
+                cauldrons = []
+                for hlz in range(5, 12):
+                    for hlx in range(1, 8):
+                        hwx, hwz = hcx * 16 + hlx, hcz * 16 + hlz
+                        for hy in range(70, 101):
+                            if b.block_name(b.get(store, hwx, hy, hwz)) == 'cauldron':
+                                cauldrons.append((hlx, hy, hlz))
+                if not cauldrons:
+                    continue
+                if len(cauldrons) != 1 or cauldrons[0][0] != 2 or cauldrons[0][2] != 6:
+                    hut_bad.append((hcx, hcz, 'cauldron', cauldrons[:3]))
+                    continue
+                by = cauldrons[0][1] - 1
+                errs = []
+
+                def hnm(lx, y, lz):
+                    return b.block_name(b.get(store, hcx * 16 + lx, y, hcz * 16 + lz))
+
+                if not (66 <= by <= 100):
+                    errs.append(('base_y', by))
+                # 全足迹沼泽 + 地基/地板/原地表。
+                for lz in range(5, 12):
+                    for lx in range(1, 8):
+                        hwx, hwz = hcx * 16 + lx, hcz * 16 + lz
+                        if b.lib.mc_worldgen_biome(noise_seed, hwx, hwz) != SWAMP_ID:
+                            errs.append(('biome', lx, lz,
+                                         b.lib.mc_worldgen_biome(noise_seed, hwx, hwz)))
+                        hh = b.lib.mc_worldgen_height(noise_seed, hwx, hwz)
+                        corner = (lx in (1, 7)) and (lz in (5, 11))
+                        floor_want = 'cobblestone' if corner else 'spruce_planks'
+                        if hh < by:
+                            if hnm(lx, hh, lz) not in ('grass_block', 'water'):
+                                errs.append(('top', lx, lz, hh, hnm(lx, hh, lz)))
+                            for y in range(hh + 1, by):
+                                if hnm(lx, y, lz) != 'cobblestone':
+                                    errs.append(('foundation', lx, y, lz, hnm(lx, y, lz)))
+                                    break
+                        elif hh > by:
+                            errs.append(('hh>by', lx, lz, hh, by))
+                        if hnm(lx, by, lz) != floor_want:
+                            errs.append(('floor', lx, lz, hnm(lx, by, lz), floor_want))
+                # 墙环 by+1..by+3。
+                for y in range(by + 1, by + 4):
+                    for lz in range(5, 12):
+                        for lx in range(1, 8):
+                            if lx not in (1, 7) and lz not in (5, 11):
+                                continue
+                            nm = hnm(lx, y, lz)
+                            corner = (lx in (1, 7)) and (lz in (5, 11))
+                            if corner:
+                                if nm != 'spruce_log':
+                                    errs.append(('corner', lx, y, lz, nm))
+                                continue
+                            if lz == 5 and lx in (3, 4) and y <= by + 2:
+                                if nm != 'air':
+                                    errs.append(('door', lx, y, lz, nm))
+                                continue
+                            want = 'cobblestone' if y == by + 1 else 'spruce_planks'
+                            if nm != want:
+                                errs.append(('wall', lx, y, lz, nm, want))
+                # 室内：空气 + 炼药锅 + 工作台。
+                for y in range(by + 1, by + 4):
+                    for lz in range(6, 11):
+                        for lx in range(2, 7):
+                            nm = hnm(lx, y, lz)
+                            if (lx, lz, y) == (2, 6, by + 1):
+                                if nm != 'cauldron':
+                                    errs.append(('cauldron', lx, y, lz, nm))
+                            elif (lx, lz, y) == (6, 10, by + 1):
+                                if nm != 'crafting_table':
+                                    errs.append(('crafting_table', lx, y, lz, nm))
+                            elif nm != 'air':
+                                errs.append(('interior', lx, y, lz, nm))
+                # 屋顶：by+4 7×7、by+5 5×5、by+6 3×3 云杉木板；顶饰 (4,by+7,8) 云杉原木。
+                for (ry, x0, x1, z0, z1) in ((by + 4, 1, 7, 5, 11),
+                                             (by + 5, 2, 6, 6, 10),
+                                             (by + 6, 3, 5, 7, 9)):
+                    for lz in range(z0, z1 + 1):
+                        for lx in range(x0, x1 + 1):
+                            if hnm(lx, ry, lz) != 'spruce_planks':
+                                errs.append(('roof', lx, ry, lz, hnm(lx, ry, lz)))
+                if hnm(4, by + 7, 8) != 'spruce_log':
+                    errs.append(('finial', 4, by + 7, 8, hnm(4, by + 7, 8)))
+                # 屋顶上方无树干（by+8..by+12 仅允许空气/邻树树冠叶；不允许原木）。
+                for lz in range(5, 12):
+                    for lx in range(1, 8):
+                        for y in range(by + 8, by + 13):
+                            nm = hnm(lx, y, lz)
+                            if nm != 'air' and nm not in LEAF_NAMES:
+                                errs.append(('above_roof', lx, y, lz, nm))
+                                break
+                if errs:
+                    hut_bad.append((hcx, hcz, by, errs[:6]))
+                else:
+                    hut_sites.append((hcx, hcz, by))
+            checks.check('features.witch_huts',
+                         len(hut_sites) >= 1 and not hut_bad,
+                         {'witch_huts': hut_sites[:4], 'count': len(hut_sites),
+                          'bad': hut_bad[:4]})
+            checks.check('features.witch_hut_layout',
+                         len(hut_sites) >= 1 and not hut_bad,
+                         {'sites': len(hut_sites), 'size': [7, 7],
+                          'cauldrons': 1, 'crafting_tables': 1, 'door': [3, 4],
+                          'bad': hut_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

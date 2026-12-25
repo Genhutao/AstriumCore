@@ -513,7 +513,8 @@ def start_host(host, out, world, port, seconds, ops, classes, log_name='host.log
     return proc
 
 
-def connect(port, result, attempts=80):
+def connect(port, result, attempts=200):
+    """第 145 轮（round 108）：启动/重启等待放宽（并发高负载下 host 启动可能 >12s）。"""
     for _ in range(attempts):
         try:
             bot = Bot(port, 1, 'ProbeA', result)
@@ -522,12 +523,26 @@ def connect(port, result, attempts=80):
                 return bot
             if bot.error and '正在启动' in bot.error:
                 bot.close()
-                time.sleep(0.15)
+                time.sleep(0.3)
                 continue
             raise RuntimeError('join failed: ' + str(bot.error))
         except OSError:
-            time.sleep(0.15)
+            time.sleep(0.2)
     raise RuntimeError('host not ready')
+
+
+def wait_join_settled(bot, timeout=5.0):
+    """第 146 轮（round 108）：等 host 发完进服同步（Container Set Content 0x12 + Set
+    Equipment 0x64 initial_sync）。managed placement 依赖 Java 玩家/背包已注册；r148 实测
+    bot 在 equipment 同步前发 HOPPER 放置会被 tick 排到后静默回滚（只回 correction）。
+    真实客户端也会等进服同步完再交互；探针这里先等同步（正常 <0.3s 即返回）。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        pids = {p[0] for p in bot.packets}
+        if 0x12 in pids and 0x64 in pids:
+            break
+        time.sleep(0.05)
+    time.sleep(0.35)
 
 
 def latest_content(bot, start=0):
@@ -589,22 +604,59 @@ def nonempty(slots):
     return {k: v for k, v in slots.items() if v[0] and v[1]}
 
 
+def iter_block_updates(packets, start=0):
+    """第 146 轮（round 108）：解码 Block Update(0x08) 与 Section Blocks Update(0x52)。
+
+    托管放置（hopper 等容器方块）走 tick 线程 managed placement，其广播与同 tick 其它
+    变更聚合时可能以 0x52 下发：i64 SectionPos + VarInt count + VarLong(state<<12|localPos)；
+    localPos=((x&15)<<8)|((z&15)<<4)|(y&15)；SectionPos=(x<<42)|(y&0xFFFFF)|(z<<20)
+    （见 native/src/net/play_state.h 0x52 注释）。旧实现只收 0x08，会误判托管放置失败。
+    """
+    for p in packets[start:]:
+        pid, body = p[0], p[1]
+        if pid == 0x08:
+            try:
+                bx, by, bz = unpack_block_pos(struct.unpack('>q', body[:8])[0])
+                st, _ = read_vi(body, 8)
+                yield (bx, by, bz, st)
+            except Exception:
+                pass
+        elif pid == 0x52 and len(body) >= 12:
+            try:
+                sec = struct.unpack('>q', body[:8])[0] & 0xFFFFFFFFFFFFFFFF
+                sx = (sec >> 42) & 0x3FFFFF
+                sy = sec & 0xFFFFF
+                sz = (sec >> 20) & 0x3FFFFF
+                if sx >= (1 << 21):
+                    sx -= (1 << 22)
+                if sy >= (1 << 19):
+                    sy -= (1 << 20)
+                if sz >= (1 << 21):
+                    sz -= (1 << 22)
+                off = 8
+                count, off = read_vi(body, off)
+                for _ in range(count):
+                    v, off = read_vi(body, off)
+                    lp = v & 0xFFF
+                    yield (sx * 16 + ((lp >> 8) & 15), sy * 16 + (lp & 15),
+                           sz * 16 + ((lp >> 4) & 15), v >> 12)
+            except Exception:
+                pass
+
+
 def place_block(bot, x, y, z, item_name, seq, expect):
-    """Set hotbar 0 to item_name and right-click (x,y,z) face UP; wait for 0x08."""
+    """Set hotbar 0 to item_name and right-click (x,y,z) face UP; wait for 0x08/0x52."""
     bot.creative_slot(36, 1, item_id(item_name))
     time.sleep(0.35)
     st = len(bot.packets)
     bot.use_item_on(x, y, z, 1, seq)
-    end = time.time() + 2.0
+    end = time.time() + 2.5
     state = None
     while time.time() < end and state is None:
-        for p in bot.packets[st:]:
-            if p[0] == 0x08:
-                bx, by, bz = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])
-                st_v, _ = read_vi(p[1], 8)
-                if (bx, by, bz) == expect and st_v != 0:
-                    state = st_v
-                    break
+        for (bx, by, bz, st_v) in iter_block_updates(bot.packets, st):
+            if (bx, by, bz) == expect and st_v != 0:
+                state = st_v
+                break
         time.sleep(0.05)
     return state
 
@@ -665,8 +717,15 @@ def run_gui_protocol(host, region, out, args, ck):
     bot = None
     try:
         bot = connect(port, result)
-        time.sleep(1.0)
-        placed = place_block(bot, x, y - 1, z, 'HOPPER', 1, (x, y, z))
+        wait_join_settled(bot)
+        placed = None
+        # 第 146 轮：managed placement 若因竞态被回滚（0x08/0x52 均无），重试一次（seq 3）。
+        for attempt in range(2):
+            placed = place_block(bot, x, y - 1, z, 'HOPPER', 1 if attempt == 0 else 3,
+                                 (x, y, z))
+            if placed is not None:
+                break
+            time.sleep(0.6)
         ck.check('hopper.placed', placed is not None, f'state={placed}')
         bot.creative_slot(36, 64, STONE)
         time.sleep(0.4)
@@ -842,8 +901,17 @@ def run_gui_protocol(host, region, out, args, ck):
     bot = None
     try:
         bot = connect(port, result)
-        time.sleep(1.0)
-        wh = open_window(bot, x, y, z, 10)
+        wait_join_settled(bot)
+        time.sleep(0.6)
+        # 第 145 轮（round 108）：重启后首次开窗可能落在 host/chunk 就绪前（高负载下
+        # 旧实现固定等待→type=None 误报）；轮询重试直到拿到 hopper 窗口（16），最多 12s。
+        wh = {}
+        wh_deadline = time.time() + 12.0
+        while time.time() < wh_deadline:
+            wh = open_window(bot, x, y, z, 10)
+            if wh.get('type') == 16:
+                break
+            time.sleep(0.5)
         rs0 = wh.get('slots', {}).get(0, (0, 0))
         rs2 = wh.get('slots', {}).get(2, (0, 0))
         ck.check('hopper.restart_persists',
@@ -863,13 +931,10 @@ def run_gui_protocol(host, region, out, args, ck):
         end = time.time() + 3.0
         broke = False
         while time.time() < end and not broke:
-            for p in bot.packets[st_brk:]:
-                if p[0] == 0x08:
-                    bx, by, bz = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])
-                    st_v, _ = read_vi(p[1], 8)
-                    if (bx, by, bz) == (x, y, z) and st_v == 0:
-                        broke = True
-                        break
+            for (bx, by, bz, st_v) in iter_block_updates(bot.packets, st_brk):
+                if (bx, by, bz) == (x, y, z) and st_v == 0:
+                    broke = True
+                    break
             time.sleep(0.06)
         time.sleep(1.6)
         types = add_entity_types(bot, st_brk)
@@ -985,13 +1050,10 @@ def run_gui_protocol(host, region, out, args, ck):
             end = time.time() + 3.0
             broke = False
             while time.time() < end and not broke:
-                for p in bot.packets[st:]:
-                    if p[0] == 0x08:
-                        px, py, pz = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])
-                        st_v, _ = read_vi(p[1], 8)
-                        if (px, py, pz) == (bx, by, bz) and st_v == 0:
-                            broke = True
-                            break
+                for (px, py, pz, st_v) in iter_block_updates(bot.packets, st):
+                    if (px, py, pz) == (bx, by, bz) and st_v == 0:
+                        broke = True
+                        break
                 time.sleep(0.06)
             time.sleep(1.6)
             return broke, len([t for t in add_entity_types(bot, st) if t == 71])
@@ -1020,13 +1082,10 @@ def run_gui_protocol(host, region, out, args, ck):
         end = time.time() + 3.0
         bw_broke = False
         while time.time() < end and not bw_broke:
-            for p in bot.packets[st_bw:]:
-                if p[0] == 0x08:
-                    bx, by, bz = unpack_block_pos(struct.unpack('>q', p[1][:8])[0])
-                    st_v, _ = read_vi(p[1], 8)
-                    if (bx, by, bz) == (3, -59, 0) and st_v == 0:
-                        bw_broke = True
-                        break
+            for (bx, by, bz, st_v) in iter_block_updates(bot.packets, st_bw):
+                if (bx, by, bz) == (3, -59, 0) and st_v == 0:
+                    bw_broke = True
+                    break
             time.sleep(0.06)
         time.sleep(1.2)
         bw_items = [t for t in add_entity_types(bot, st_bw) if t == 71]

@@ -26,6 +26,8 @@
 #    bash tools/server-bench/run_rel.sh                 # 全部（A + B）
 #    bash tools/server-bench/run_rel.sh --rel-only      # 只跑 REL 9 项
 #    bash tools/server-bench/run_rel.sh --extras-only   # 只跑探针/自测（A）
+#    bash tools/server-bench/run_rel.sh --with-worldgen --with-screen
+#                                                       # A + B + worldgen 101 项 + screen 19 项
 #    bash tools/server-bench/run_rel.sh --out build/rel-r142 --log build/tmp/lead17/rel-r142
 #
 #  前置（默认值可用环境变量覆盖）：
@@ -47,15 +49,19 @@ cd "$ROOT" || exit 2
 
 REL_ONLY=0
 EXTRAS_ONLY=0
+WITH_WORLDGEN=0
+WITH_SCREEN=0
 OUT="build/rel"
 LOG="build/tmp/rel"
 while [ $# -gt 0 ]; do
   case "$1" in
     --rel-only) REL_ONLY=1; shift ;;
     --extras-only) EXTRAS_ONLY=1; shift ;;
+    --with-worldgen) WITH_WORLDGEN=1; shift ;;
+    --with-screen) WITH_SCREEN=1; shift ;;
     --out) OUT="$2"; shift 2 ;;
     --log) LOG="$2"; shift 2 ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -66,6 +72,7 @@ SHADOW="${MCCHAJIAN_SHADOW_DIR:-build/fabric-r12z/classes-real-intermediary}"
 WORLD="${MCCHAJIAN_FIXTURE_WORLD:-J:/MC-chajian/fixtures/world-20261209}"
 MCDATA="${MCCHAJIAN_MCDATA:-J:/MC-chajian/reference/mcdata}"
 MIXIN_SHADOW="${MCCHAJIAN_MIXIN_SHADOW_DIR:-J:/MC-chajian/tools/codegen/gen-nms/build/tmp/compile-real}"
+SCREEN_SHADOW="${MCCHAJIAN_SCREEN_SHADOW:-J:/MC-chajian/tools/codegen/gen-nms/classes-real-named}"
 LIBS="${MCCHAJIAN_LIBS:-J:/MC-chajian/_testserver/libraries}"
 TAG="${MCCHAJIAN_REL_TAG:-rel}"
 
@@ -212,6 +219,26 @@ else
     skip rel-harvest "host or fixture world missing"
     skip rel-mob "host or fixture world missing"
     skip rel-dimension "host or fixture world missing"
+  fi
+fi
+
+# --- C. 可选：worldgen 全量（101 项含协议 bot）与 screen heavy（19/19） ------
+if [ "$WITH_WORLDGEN" -eq 1 ]; then
+  if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged worldgen 600 python -B -X utf8 tools/server-bench/worldgen_probe.py \
+      --out "$OUT/worldgen"
+  else
+    skip worldgen "bridge/fixture world missing"
+  fi
+fi
+
+if [ "$WITH_SCREEN" -eq 1 ]; then
+  if [ -f "$HOST_ABS" ] && [ -d "$SHADOW_ABS" ] && [ -d "$SCREEN_SHADOW" ]; then
+    run_logged screen-heavy 600 python -B -X utf8 tools/server-bench/screen_heavy.py \
+      "$SHADOW_ABS" "$HOST_ABS" --pinned --named-shadow "$SCREEN_SHADOW" \
+      --only large --require-roots
+  else
+    skip screen-heavy "host/shadow/named-shadow missing"
   fi
 fi
 
