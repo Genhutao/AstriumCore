@@ -206,10 +206,13 @@ std::size_t play_slots_count() noexcept;
 using ManagedPlacementDecision = bool (*)(void*, int, int, int, int, int, int, int, int, int);
 using ManagedBreakDecision = int (*)(void*, int, int, int, int, int, bool);
 using ManagedBreakNotification = void (*)(void*);
+// 第 147 轮（round 109）：托管放置就绪判定（玩家注册 + 背包桥已建该实体）；未就绪延迟重试。
+using ManagedReadyDecision = bool (*)(void*, int);
 void managed_placement_enable(bool enabled, bool break_enabled = false) noexcept;
 bool managed_placement_pending() noexcept;
 void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecision decide_break,
-                             ManagedBreakNotification after_break, void* context);
+                             ManagedBreakNotification after_break, ManagedReadyDecision ready,
+                             void* context);
 
 // Bukkit PLAY payload inbox. The host calls drain only on its tick thread.
 using PlayPluginMessageHandler = void (*)(void*, std::int32_t, const std::string&,

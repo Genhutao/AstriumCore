@@ -2243,16 +2243,29 @@ public final class Bootstrap {
         com.mcchajian.rt.mod.FabricEventHooks.fireBlockBreakAfter(null, null, null, null, null);
     }
 
+    // 第 147 轮（round 109）：managed placement 就绪判定——玩家已注册且背包桥已为该实体
+    // 建立（InventoryBridge.inventoryOf != null）。native tick 排到托管放置时若尚未就绪
+    // 会延迟重试（不派发事件、不静默回滚），避免进服边界/重负载下的竞态丢失。
+    private static boolean managedPlacementReady(final int entityId) {
+        return com.mcchajian.rt.player.PlayerRegistry.get(entityId) != null
+                && com.mcchajian.rt.inventory.InventoryBridge.inventoryOf(entityId) != null;
+    }
+
     // Called on the host tick thread while the proposed block is still uncommitted.
     private static boolean allowManagedPlacement(final int x, final int y, final int z,
             final int oldState, final int newState, final int entityId,
             final int itemId, final int face, final int amount) {
         final Player player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
         if (player == null || player.getGameMode() == org.bukkit.GameMode.SPECTATOR) {
+            System.out.printf("[managed] allow rejected: player=%s mode=%s entity=%d%n",
+                    player == null ? "null" : "present",
+                    player == null ? "-" : String.valueOf(player.getGameMode()), entityId);
             return false;
         }
         if (dispatchInteractPlace(entityId, x, y, z, newState, itemId, face)) {
             interactCancelledPlaces++;
+            System.out.printf("[managed] allow rejected: interact-event-cancelled entity=%d "
+                    + "pos=(%d,%d,%d) newState=%d item=%d%n", entityId, x, y, z, newState, itemId);
             return false;
         }
         final SimplePluginManager pm = bukkitPluginManager;
@@ -2269,6 +2282,9 @@ public final class Bootstrap {
             if (event.isCancelled() || !event.canBuild() || forgeCancelled) {
                 placeCancelled++;
                 if (event.isCancelled()) bukkitCancelled++;
+                System.out.printf("[managed] allow rejected: bukkit/forge cancelled "
+                        + "(cancelled=%s canBuild=%s forge=%s) entity=%d pos=(%d,%d,%d)%n",
+                        event.isCancelled(), event.canBuild(), forgeCancelled, entityId, x, y, z);
                 return false;
             }
             return true;

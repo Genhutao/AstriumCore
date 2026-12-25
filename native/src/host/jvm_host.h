@@ -174,6 +174,7 @@ private:
     jmethodID start_method_ = nullptr;
     jmethodID on_tick_method_ = nullptr;
     jmethodID managed_placement_method_ = nullptr;
+    jmethodID managed_ready_method_ = nullptr;
     jmethodID managed_break_method_ = nullptr;
     jmethodID after_managed_break_method_ = nullptr;
     jmethodID shutdown_method_ = nullptr;

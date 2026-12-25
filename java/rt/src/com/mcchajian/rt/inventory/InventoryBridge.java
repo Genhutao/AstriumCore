@@ -1308,6 +1308,10 @@ public final class InventoryBridge {
         return placeHeldBlock(entityId, face, yaw, true);
     }
 
+    // 第 147 轮（round 109）：仅测试注入——首次 commit 强制失败一次（验证 native 侧
+    // "事件已通过但 commit 失败 → 延迟重试一次" 路径；正常 host 不设该 env 时无影响）。
+    private static boolean testManagedCommitFailUsed = false;
+
     private static boolean commitManagedPlacement(final int entityId, final long preview,
                                                   final boolean creative, final long token) {
         final PlayerInventoryImpl inventory = inventoryOf(entityId);
@@ -1315,20 +1319,44 @@ public final class InventoryBridge {
         if (inventory == null || player == null || token == 0L
                 || player.getGameMode() != (creative ? org.bukkit.GameMode.CREATIVE
                                                      : org.bukkit.GameMode.SURVIVAL)) {
+            System.out.printf("[managed] commit rejected: inventory=%s player=%s token=%d "
+                    + "mode=%s creative=%s entity=%d%n",
+                    inventory == null ? "null" : "present", player == null ? "null" : "present",
+                    token, player == null ? "-" : String.valueOf(player.getGameMode()),
+                    creative, entityId);
             return false;
         }
         synchronized (inventory) {
             final int slot = placeSlot(preview);
             if (inventoryOf(entityId) != inventory || inventory.getHeldItemSlot() != slot) {
+                System.out.printf("[managed] commit rejected: slot/held changed want=%d "
+                        + "held=%d entity=%d%n", slot, inventory.getHeldItemSlot(), entityId);
                 return false;
             }
             final ItemStack stack = inventory.internalItem(slot);
             if (stack == null || stack.getClass() != ItemStack.class || stack.isEmpty()
                     || stack.getAmount() != placeRemaining(preview)
                     || ItemRegistryIds.idOf(stack.getType()) != placeItemId(preview)) {
+                System.out.printf("[managed] commit rejected: stack mismatch amount=%s/%d "
+                        + "id=%s/%d entity=%d%n",
+                        stack == null ? "null" : String.valueOf(stack.getAmount()),
+                        placeRemaining(preview),
+                        stack == null ? "null" : String.valueOf(ItemRegistryIds.idOf(stack.getType())),
+                        placeItemId(preview), entityId);
                 return false;
             }
-            if (!applyManagedPlacement(token)) return false;
+            if (!testManagedCommitFailUsed
+                    && "1".equals(System.getenv("MCCHAJIAN_TEST_MANAGED_COMMIT_FALSE_ONCE"))) {
+                testManagedCommitFailUsed = true;
+                System.out.printf("[managed] test hook: simulated commit failure once entity=%d%n",
+                        entityId);
+                return false;
+            }
+            if (!applyManagedPlacement(token)) {
+                System.out.printf("[managed] commit rejected: applyManagedPlacement false "
+                        + "entity=%d pos=%d%n", entityId, token);
+                return false;
+            }
             if (!creative) inventory.consumeMainHand(1);
             return true;
         }

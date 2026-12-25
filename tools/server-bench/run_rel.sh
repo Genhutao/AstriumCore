@@ -11,6 +11,8 @@
 #       - MixinSelfTest（157；需要命名影子树，缺失时 SKIP）
 #       - end_portal_probe.py（17，round 105；真实 host + 协议 bot：要塞末地传送门
 #         休眠/末影之眼填框激活/传送至末地与返回，需要 host/bridge/fixture）
+#       - managed_early_probe.py（9，round 109；托管容器放置：进服早期/就绪延迟/commit
+#         重试一次，真实 host + 协议 bot，需要 host/fixture）
 #    B. REL 9 项（45/36/9 与容器/命令/功能/采集/生物/维度）：
 #       [1] CommandExecutionSelfTest（504）
 #       [2] crafting_probe（15）
@@ -163,6 +165,13 @@ if [ "$REL_ONLY" -eq 0 ]; then
       --out "$OUT/end-portal" --seconds 38
   else
     skip end-portal "host/bridge/fixture world missing"
+  fi
+
+  if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged managed-early 120 python -B -X utf8 tools/server-bench/managed_early_probe.py \
+      --host "$HOST_ABS" --fixture "$WORLD" --out "$OUT/managed-early"
+  else
+    skip managed-early "host/fixture world missing"
   fi
 fi
 

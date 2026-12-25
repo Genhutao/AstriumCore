@@ -1332,6 +1332,9 @@ struct ManagedPlacement {
     bool creative;
     std::optional<mc::containers::ChestAction> chest{};
     bool compost = false;
+    // 第 147 轮（round 109）：就绪等待计数（最多 40 次）与 commit 重试一次标记。
+    int ready_waits = 0;
+    bool commit_retried = false;
 };
 
 std::mutex managed_placement_mutex;
@@ -1354,10 +1357,19 @@ jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
             return mc::compost::insert(request->store, request->position, request->before,
                 request->after, request->generation) ? JNI_TRUE : JNI_FALSE;
         }
-        return mc::containers::apply_block(request->store, request->position, request->before,
-                   request->after, request->generation, nullptr,
-                   request->chest ? &*request->chest : nullptr) == mc::containers::Status::ok
-            ? JNI_TRUE : JNI_FALSE;
+        const auto status = mc::containers::apply_block(request->store, request->position,
+            request->before, request->after, request->generation, nullptr,
+            request->chest ? &*request->chest : nullptr);
+        if (status != mc::containers::Status::ok) {
+            // 第 147 轮（round 109）：apply_block 失败不再无迹可查。
+            const auto [px, py, pz] = request->position;
+            log_net_hot("managed apply_block rejected: pos=(%d,%d,%d) before=%u after=%u "
+                        "status=%d", px, py, pz,
+                        static_cast<unsigned>(request->before),
+                        static_cast<unsigned>(request->after), static_cast<int>(status));
+            return JNI_FALSE;
+        }
+        return JNI_TRUE;
     } catch (const std::exception& e) {
         log_net_hot("managed placement commit failed: %s", e.what());
         return JNI_FALSE;
@@ -15143,6 +15155,16 @@ bool commit_managed_item(const ManagedPlacement& request) {
         inventory_jni_note_exception(env, "commitManagedPlacement");
     }
     inventory_detach(jni, attached);
+    if (!committed) {
+        // 第 147 轮（round 109）：静默回滚不可诊断——commit 失败明确记日志（含实体/预览）。
+        log_net_hot("managed placement Java commit returned false: entity=%d item=%d "
+                    "slot=%d remaining=%d creative=%d",
+                    static_cast<int>(request.entity_id),
+                    inventory_place_item_id(request.held_preview),
+                    inventory_place_slot(request.held_preview),
+                    inventory_place_remaining(request.held_preview),
+                    request.creative ? 1 : 0);
+    }
     return committed;
 }
 
@@ -17574,7 +17596,8 @@ static void publish_managed_block(const ManagedPlacement& request) {
 }
 
 void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecision decide_break,
-                             ManagedBreakNotification after_break, void* context) {
+                             ManagedBreakNotification after_break, ManagedReadyDecision ready,
+                             void* context) {
     std::vector<ManagedPlacement> batch;
     {
         std::lock_guard<std::mutex> guard(managed_placement_mutex);
@@ -17621,17 +17644,83 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
             }
             continue;
         }
+        // 第 147 轮（round 109）：Java 玩家/背包未就绪时延迟重试（最多 40 tick；不派发
+        // 事件、不静默回滚、不先发 correction）；只有仍失败才回滚 + 记录阶段。
+        if (ready != nullptr && !ready(context, request.entity_id)) {
+            if (request.ready_waits < 40) {
+                ++request.ready_waits;
+                const int waits = request.ready_waits;
+                const int eid = request.entity_id;
+                bool requeued = false;
+                {
+                    std::lock_guard<std::mutex> guard(managed_placement_mutex);
+                    if (managed_placement_enabled.load(std::memory_order_relaxed) &&
+                        managed_placements.size() < 64) {
+                        managed_placements.push_back(std::move(request));
+                        managed_placement_queued.store(true, std::memory_order_release);
+                        requeued = true;
+                    }
+                }
+                if (requeued) {
+                    if (waits == 1 || waits % 10 == 0) {
+                        log_net_hot("managed placement deferred: player/inventory not ready "
+                                    "(wait=%d/40) pos=(%d,%d,%d) entity=%d",
+                                    waits, x, y, z, eid);
+                    }
+                    continue;
+                }
+                log_net_hot("managed placement FAILED: not ready and queue full/disabled "
+                            "pos=(%d,%d,%d) entity=%d", x, y, z, eid);
+                correct_managed_placement(slot, request.position,
+                                          play_store_read_block(store, x, y, z),
+                                          request.sequence);
+                continue;
+            }
+            log_net_hot("managed placement FAILED: player/inventory not ready after %d waits "
+                        "pos=(%d,%d,%d) entity=%d", request.ready_waits, x, y, z,
+                        static_cast<int>(request.entity_id));
+            correct_managed_placement(slot, request.position,
+                                      play_store_read_block(store, x, y, z), request.sequence);
+            continue;
+        }
         bool committed = false;
-        if (decide && store == request.store && play_store_read_block(store, x, y, z) == request.before &&
+        const bool state_ok = decide && store == request.store &&
+            play_store_read_block(store, x, y, z) == request.before &&
             mc::containers::block_generation(store, request.position) == request.generation &&
             // 在 tick 排到本事件时才看邻格，同批连续放置的第二个箱子才能看见第一个。
             (!request.chest || mc::containers::preview_chest_action(store, request.position,
-                request.before, request.after, *request.chest)) &&
-            decide(context, x, y, z, static_cast<int>(request.before), static_cast<int>(request.after),
-                   request.entity_id, inventory_place_item_id(request.held_preview), request.face,
-                   inventory_place_remaining(request.held_preview)) &&
+                request.before, request.after, *request.chest));
+        bool event_ok = false;
+        if (state_ok) {
+            event_ok = decide(context, x, y, z, static_cast<int>(request.before),
+                static_cast<int>(request.after), request.entity_id,
+                inventory_place_item_id(request.held_preview), request.face,
+                inventory_place_remaining(request.held_preview));
+            if (event_ok && !slot->plugin_closed.load(std::memory_order_acquire)) {
+                committed = commit_managed_item(request);
+            }
+        }
+        // 第 147 轮（round 109）：事件已通过但 commit 失败（进服/物品同步边界等瞬态）→
+        // 延迟重试一次（不重复派发事件）；仍失败则回滚 + 诊断日志。
+        bool commit_requeued = false;
+        if (!committed && event_ok && !request.commit_retried && slot &&
             !slot->plugin_closed.load(std::memory_order_acquire)) {
-            committed = commit_managed_item(request);
+            request.commit_retried = true;
+            const int eid = request.entity_id;
+            {
+                std::lock_guard<std::mutex> guard(managed_placement_mutex);
+                if (managed_placement_enabled.load(std::memory_order_relaxed) &&
+                    managed_placements.size() < 64) {
+                    managed_placements.push_back(std::move(request));
+                    managed_placement_queued.store(true, std::memory_order_release);
+                    commit_requeued = true;
+                }
+            }
+            if (commit_requeued) {
+                log_net_hot("managed placement commit deferred (retry once): "
+                            "pos=(%d,%d,%d) entity=%d", x, y, z, eid);
+                continue;
+            }
         }
         if (committed) {
             publish_managed_block(request);
@@ -17643,6 +17732,20 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
                     inventory_place_slot(request.held_preview), "managed placement");
             }
         } else {
+            // 第 147 轮（round 109）：托管放置失败不再静默——记录阶段（stale / 事件取消 /
+            // Java commit 拒绝）与重试计数，便于区分真实取消与进服竞态。
+            log_net_hot("managed placement FAILED: pos=(%d,%d,%d) before=%u after=%u "
+                        "entity=%d item=%d face=%d count=%d seq=%d stage=%s "
+                        "(state_ok=%d event_ok=%d closed=%d ready_waits=%d commit_retried=%d)",
+                        x, y, z, static_cast<unsigned>(request.before),
+                        static_cast<unsigned>(request.after), static_cast<int>(request.entity_id),
+                        inventory_place_item_id(request.held_preview), static_cast<int>(request.face),
+                        inventory_place_remaining(request.held_preview),
+                        static_cast<int>(request.sequence),
+                        !state_ok ? "stale" : (!event_ok ? "cancelled-or-not-ready" : "commit"),
+                        state_ok ? 1 : 0, event_ok ? 1 : 0,
+                        slot->plugin_closed.load(std::memory_order_acquire) ? 1 : 0,
+                        request.ready_waits, request.commit_retried ? 1 : 0);
             correct_managed_placement(slot, request.position, play_store_read_block(store, x, y, z),
                                       request.sequence);
         }

@@ -3375,6 +3375,9 @@ bool JvmHost::start(std::uint64_t base_address, bool prepare_network_dispatch, s
     managed_placement_method_ = env_->GetStaticMethodID(bootstrap_class_,
         "allowManagedPlacement", "(IIIIIIIII)Z");
     if (env_->ExceptionCheck()) env_->ExceptionClear();
+    managed_ready_method_ = env_->GetStaticMethodID(bootstrap_class_,
+        "managedPlacementReady", "(I)Z");
+    if (env_->ExceptionCheck()) env_->ExceptionClear();
     managed_break_method_ = env_->GetStaticMethodID(bootstrap_class_, "decideManagedBreak", "(IIIIIZ)I");
     if (env_->ExceptionCheck()) env_->ExceptionClear();
     after_managed_break_method_ = env_->GetStaticMethodID(bootstrap_class_, "afterManagedBreak", "()V");
@@ -3428,6 +3431,33 @@ bool JvmHost::tick(std::uint64_t tick_index, std::string& error) {
                 if (!host.after_managed_break_method_) return;
                 host.env_->CallStaticVoidMethod(host.bootstrap_class_, host.after_managed_break_method_);
                 host.describe_and_clear_exception();
+            }, [](void* context, int entity) -> bool {
+                auto& host = *static_cast<JvmHost*>(context);
+                // 第 147 轮（round 109）：仅测试注入——前 N 次就绪检查强制 false，验证
+                // 延迟重试路径（正常 host 不设 MCCHAJIAN_TEST_MANAGED_READY_FALSE 时无影响）。
+                static std::atomic<int> test_ready_remaining{-1};
+                int remaining = test_ready_remaining.load(std::memory_order_relaxed);
+                if (remaining == -1) {
+                    const char* value = std::getenv("MCCHAJIAN_TEST_MANAGED_READY_FALSE");
+                    remaining = (value != nullptr && value[0] != '\0')
+                                    ? std::atoi(value) : 0;
+                    test_ready_remaining.store(remaining, std::memory_order_relaxed);
+                }
+                if (remaining > 0) {
+                    test_ready_remaining.store(remaining - 1, std::memory_order_relaxed);
+                    return false;
+                }
+                if (!host.managed_ready_method_) return true;
+                JNIEnv* env = host.env_;
+                const jvalue arg = {.i = entity};
+                const auto ready_value = env->CallStaticBooleanMethodA(host.bootstrap_class_,
+                    host.managed_ready_method_, &arg);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionDescribe();
+                    env->ExceptionClear();
+                    return true;  // 判定本身异常时按就绪处理，走原有 decide/commit 诊断
+                }
+                return ready_value == JNI_TRUE;
             }, this);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[managed-block] tick dispatch failed: %s\n", e.what());
