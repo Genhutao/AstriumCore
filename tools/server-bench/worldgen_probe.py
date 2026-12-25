@@ -631,6 +631,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if hut_here:
                     break
+        # 第 149 轮：本区块是否含丛林神庙（雕纹石砖在 y 60..105；要塞雕纹在 y<0 不计）。
+        temple_here = False
+        for plz in range(4, 13):
+            if temple_here:
+                break
+            for plx in range(4, 13):
+                pw, pz = cx * 16 + plx, cz * 16 + plz
+                for py in range(60, 106):
+                    if b.block_name(b.get(store, pw, py, pz)) == 'chiseled_stone_bricks':
+                        temple_here = True
+                        break
+                if temple_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -655,7 +668,10 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         and not (pyramid_here and top_name in ('sandstone',
                                                                'orange_terracotta'))
                         and not (hut_here and 1 <= lx <= 7 and 5 <= lz <= 11
-                                 and top_name in ('spruce_planks', 'cobblestone'))):
+                                 and top_name in ('spruce_planks', 'cobblestone'))
+                        and not (temple_here and 4 <= lx <= 12 and 4 <= lz <= 12
+                                 and top_name in ('mossy_cobblestone', 'cobblestone',
+                                                  'stone_bricks', 'chiseled_stone_bricks'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -691,7 +707,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'gravel', 'orange_terracotta', 'wheat', 'carrots',
                                 'potatoes', 'beetroots', 'farmland',
                                 'spruce_planks', 'spruce_log', 'cauldron',
-                                'crafting_table')
+                                'crafting_table', 'mossy_cobblestone',
+                                'stone_bricks', 'chiseled_stone_bricks')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -2484,6 +2501,172 @@ def main():
                          {'sites': len(hut_sites), 'size': [7, 7],
                           'cauldrons': 1, 'crafting_tables': 1, 'door': [3, 4],
                           'bad': hut_bad[:4]})
+            # ---- 第 149 轮（round 110）：丛林神庙（9×9 阶梯石庙：基座 + 7×7 下殿 + 5×5
+            #      上殿 + 顶饰；苔石/圆石/石砖/雕纹石砖；门洞/双祭台） ----
+            #   站点：仅 jungle 群系；9×9 足迹 x,z∈[4,12]（中心 (8,8)）；区块哈希 1/2
+            #   （salt 453，y 序 1000）；base_y=max h∈[66,100]（本种子 (-12,0)：h 77..81 →
+            #   base_y=81）；低洼列圆石填基；基座 by（角雕纹/边苔石/内石砖-圆石棋格）；
+            #   下殿墙 x/z∈[5,11]、by+1..by+3（角雕纹；北 z=5 x=7..8 2×2 门洞；苔石/石砖/
+            #   圆石混砌）；室内 x,z∈[6,10] 空气 + (8,by+1,8) 雕纹祭台；露台 by+4 7×7
+            #   （角雕纹/边苔石/内石砖）；上殿墙 x/z∈[6,10]、by+5..by+6（角雕纹；苔石/圆石）
+            #   + 室内 (8,by+5,8) 雕纹祭台；顶 by+7 5×5（边苔石/内石砖）+ 顶饰 (8,by+8,8)
+            #   雕纹；屋顶上方 by+9..by+12 仅 air/树叶（无原木）。
+            JUNGLE_ID = b.lib.mc_worldgen_biome_wire_id(b'minecraft:jungle')
+            temple_sites = []
+            temple_bad = []
+            for (jcx, jcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, jcx, jcz) != 1:
+                    continue
+                chis = set()
+                for jlz in range(4, 13):
+                    for jlx in range(4, 13):
+                        jwx, jwz = jcx * 16 + jlx, jcz * 16 + jlz
+                        for jy in range(60, 106):
+                            if b.block_name(b.get(store, jwx, jy, jwz)) == 'chiseled_stone_bricks':
+                                chis.add((jlx, jy, jlz))
+                if not chis:
+                    continue
+                by = min(y for (_x, y, _z) in chis)
+                errs = []
+
+                def jnm(lx, y, lz):
+                    return b.block_name(b.get(store, jcx * 16 + lx, y, jcz * 16 + lz))
+
+                # 期望雕纹集合（精确匹配：基座角/下殿角/下殿祭台/露台角/上殿角/上殿祭台/顶饰）。
+                exp = set()
+                for (ex, ez) in ((4, 4), (4, 12), (12, 4), (12, 12)):
+                    exp.add((ex, by, ez))
+                for y in range(by + 1, by + 4):
+                    for (ex, ez) in ((5, 5), (5, 11), (11, 5), (11, 11)):
+                        exp.add((ex, y, ez))
+                exp.add((8, by + 1, 8))
+                for (ex, ez) in ((5, 5), (5, 11), (11, 5), (11, 11)):
+                    exp.add((ex, by + 4, ez))
+                for y in range(by + 5, by + 7):
+                    for (ex, ez) in ((6, 6), (6, 10), (10, 6), (10, 10)):
+                        exp.add((ex, y, ez))
+                exp.add((8, by + 5, 8))
+                exp.add((8, by + 8, 8))
+                if chis != exp:
+                    errs.append(('chiseled_set', sorted(chis - exp)[:4], sorted(exp - chis)[:4]))
+                if not (66 <= by <= 100):
+                    errs.append(('base_y', by))
+                # 全足迹 jungle + h<=by（base_y=max h）。
+                for lz in range(4, 13):
+                    for lx in range(4, 13):
+                        hwx, hwz = jcx * 16 + lx, jcz * 16 + lz
+                        if b.lib.mc_worldgen_biome(noise_seed, hwx, hwz) != JUNGLE_ID:
+                            errs.append(('biome', lx, lz,
+                                         b.lib.mc_worldgen_biome(noise_seed, hwx, hwz)))
+                        hh = b.lib.mc_worldgen_height(noise_seed, hwx, hwz)
+                        if hh > by:
+                            errs.append(('hh>by', lx, lz, hh, by))
+                        if hh < by:
+                            if jnm(lx, hh, lz) not in ('grass_block', 'water'):
+                                errs.append(('top', lx, lz, hh, jnm(lx, hh, lz)))
+                            for y in range(hh + 1, by):
+                                if jnm(lx, y, lz) != 'cobblestone':
+                                    errs.append(('foundation', lx, y, lz, jnm(lx, y, lz)))
+                                    break
+                # 基座 by 9×9。
+                for lz in range(4, 13):
+                    for lx in range(4, 13):
+                        corner = (lx in (4, 12)) and (lz in (4, 12))
+                        border = lx in (4, 12) or lz in (4, 12)
+                        want = ('chiseled_stone_bricks' if corner else
+                                ('mossy_cobblestone' if border else
+                                 ('stone_bricks' if ((lx + lz) & 1) == 0 else 'cobblestone')))
+                        if jnm(lx, by, lz) != want:
+                            errs.append(('base', lx, lz, jnm(lx, by, lz), want))
+                # 下殿墙/门洞/室内。
+                for y in range(by + 1, by + 4):
+                    for lz in range(5, 12):
+                        for lx in range(5, 12):
+                            if lx not in (5, 11) and lz not in (5, 11):
+                                continue
+                            nm = jnm(lx, y, lz)
+                            corner = (lx in (5, 11)) and (lz in (5, 11))
+                            if corner:
+                                if nm != 'chiseled_stone_bricks':
+                                    errs.append(('low_corner', lx, y, lz, nm))
+                                continue
+                            if lz == 5 and lx in (7, 8) and y <= by + 2:
+                                if nm != 'air':
+                                    errs.append(('door', lx, y, lz, nm))
+                                continue
+                            if nm not in ('mossy_cobblestone', 'stone_bricks', 'cobblestone'):
+                                errs.append(('low_wall', lx, y, lz, nm))
+                for y in range(by + 1, by + 4):
+                    for lz in range(6, 11):
+                        for lx in range(6, 11):
+                            nm = jnm(lx, y, lz)
+                            if (lx, lz, y) == (8, 8, by + 1):
+                                if nm != 'chiseled_stone_bricks':
+                                    errs.append(('pedestal', lx, y, lz, nm))
+                            elif nm != 'air':
+                                errs.append(('low_interior', lx, y, lz, nm))
+                # 露台 by+4（x,z∈[5,11]）。
+                for lz in range(5, 12):
+                    for lx in range(5, 12):
+                        corner = (lx in (5, 11)) and (lz in (5, 11))
+                        border = lx in (5, 11) or lz in (5, 11)
+                        want = ('chiseled_stone_bricks' if corner else
+                                ('mossy_cobblestone' if border else 'stone_bricks'))
+                        if jnm(lx, by + 4, lz) != want:
+                            errs.append(('terrace', lx, lz, jnm(lx, by + 4, lz), want))
+                # 上殿墙/室内 by+5..by+6。
+                for y in range(by + 5, by + 7):
+                    for lz in range(6, 11):
+                        for lx in range(6, 11):
+                            if lx not in (6, 10) and lz not in (6, 10):
+                                continue
+                            nm = jnm(lx, y, lz)
+                            corner = (lx in (6, 10)) and (lz in (6, 10))
+                            if corner:
+                                if nm != 'chiseled_stone_bricks':
+                                    errs.append(('up_corner', lx, y, lz, nm))
+                                continue
+                            if nm not in ('mossy_cobblestone', 'cobblestone'):
+                                errs.append(('up_wall', lx, y, lz, nm))
+                for y in range(by + 5, by + 7):
+                    for lz in range(7, 10):
+                        for lx in range(7, 10):
+                            nm = jnm(lx, y, lz)
+                            if (lx, lz, y) == (8, 8, by + 5):
+                                if nm != 'chiseled_stone_bricks':
+                                    errs.append(('up_altar', lx, y, lz, nm))
+                            elif nm != 'air':
+                                errs.append(('up_interior', lx, y, lz, nm))
+                # 顶 by+7（x,z∈[6,10]）：边苔石/内石砖。
+                for lz in range(6, 11):
+                    for lx in range(6, 11):
+                        border = lx in (6, 10) or lz in (6, 10)
+                        want = 'mossy_cobblestone' if border else 'stone_bricks'
+                        if jnm(lx, by + 7, lz) != want:
+                            errs.append(('cap', lx, lz, jnm(lx, by + 7, lz), want))
+                if jnm(8, by + 8, 8) != 'chiseled_stone_bricks':
+                    errs.append(('knob', jnm(8, by + 8, 8)))
+                # 屋顶上方 by+9..by+12：仅 air 或树叶（无原木/其它）。
+                for lz in range(4, 13):
+                    for lx in range(4, 13):
+                        for y in range(by + 9, by + 13):
+                            nm = jnm(lx, y, lz)
+                            if nm != 'air' and nm not in LEAF_NAMES:
+                                errs.append(('above_roof', lx, y, lz, nm))
+                                break
+                if errs:
+                    temple_bad.append((jcx, jcz, by, errs[:6]))
+                else:
+                    temple_sites.append((jcx, jcz, by))
+            checks.check('features.jungle_temples',
+                         len(temple_sites) >= 1 and not temple_bad,
+                         {'jungle_temples': temple_sites[:4], 'count': len(temple_sites),
+                          'bad': temple_bad[:4]})
+            checks.check('features.jungle_temple_layout',
+                         len(temple_sites) >= 1 and not temple_bad,
+                         {'sites': len(temple_sites), 'size': [9, 9], 'tiers': 3,
+                          'chiseled_cells': 31, 'altars': 2, 'door': [7, 8],
+                          'bad': temple_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

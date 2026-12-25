@@ -400,6 +400,9 @@ struct BlockPalette {
     std::uint16_t spruce_planks = 0;
     std::uint16_t cauldron = 0;
     std::uint16_t crafting_table = 0;
+    // 第 149 轮（round 110）：丛林神庙（苔石新增；stone_bricks/chiseled_stone_bricks 复用
+    // 第 135 轮要塞 palette 字段）。
+    std::uint16_t mossy_cobblestone = 0;
     bool ok = false;
 };
 
@@ -612,6 +615,9 @@ const BlockPalette& palette() {
         out.spruce_planks = default_state_of("spruce_planks");
         out.cauldron = default_state_of("cauldron");
         out.crafting_table = default_state_of("crafting_table");
+        // 第 149 轮（round 110）：丛林神庙方块（cobblestone/stone_bricks/chiseled_stone_bricks
+        // 复用既有字段；仅 mossy_cobblestone 新增）。
+        out.mossy_cobblestone = default_state_of("mossy_cobblestone");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1119,6 +1125,46 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 149 轮（round 110）：丛林神庙选址（仅 jungle 群系；9×9 足迹本地
+    //   x,z∈[4,12]，中心 (8,8)；区块哈希 1/2（salt 453，y 序 1000）；要求全足迹丛林、
+    //   h∈[63,100]、base_y=max h∈[66,100]；避开同区块水井/传送门/村庄/金字塔/女巫小屋。
+    //   本种子生成集唯一 jungle 区块 (-12,0)：footprint 全 jungle(28)，h 77..81 →
+    //   base_y=81；深部结构（要塞/试炼/远古）按 y 段互不相交。
+    struct Temple {
+        bool exists = false;
+        int base_y = 0;
+    };
+    Temple temple{};
+    if (p.mossy_cobblestone != 0 && p.cobblestone != 0 && p.stone_bricks != 0
+            && p.chiseled_stone_bricks != 0) {
+        const std::uint64_t th = hash3(s, cx, 1000, cz, 453);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
+        if (!well_chunk && !portal_chunk && !village.exists && !pyramid.exists
+                && !hut.exists && (th % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 4; lz <= 12 && ok; ++lz) {
+                for (int lx = 4; lx <= 12; ++lx) {
+                    const int hh = heights[lz][lx];
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (biomes[lz][lx] != Biome::Jungle) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                temple.exists = true;
+                temple.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1579,6 +1625,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                         && std::abs(lx - pyramid.clx) <= 4
                         && std::abs(lz - pyramid.clz) <= 4) continue; // 金字塔足迹不长植被
                 if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长植被
+                if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1686,6 +1733,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                         && std::abs(lx - village.clx) <= 3
                         && std::abs(lz - village.clz) <= 3) continue; // 村庄足迹不长树
                 if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长树
+                if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2136,6 +2184,110 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             for (int lx = 3; lx <= 5; ++lx) emit_at(lx, by + 6, lz, p.spruce_planks);
         }
         emit_at(4, by + 7, 8, p.spruce_log);
+    }
+    // ---- 第 149 轮（round 110）：丛林神庙（9×9 阶梯石庙：基座 + 7×7 下殿 + 5×5 上殿） ----
+    //   基座 by 9×9（角雕纹/边苔石/内石砖-圆石棋格）；下殿墙 x/z∈[5,11]、by+1..by+3
+    //   （角雕纹；北墙 z=5 x=7..8 为 2×2 门洞；苔石/石砖/圆石混砌）；室内 x,z∈[6,10]
+    //   空气 + (8,by+1,8) 雕纹祭台；露台 by+4 7×7（角雕纹/边苔石/内石砖）；上殿墙
+    //   x/z∈[6,10]、by+5..by+6（角雕纹；苔石/圆石）+ 室内 (8,by+5,8) 雕纹祭台；顶 by+7
+    //   5×5（边苔石/内石砖）+ 顶饰 (8,by+8,8) 雕纹。静态，无陷阱/藤蔓/箱子/战利品/解密。
+    if (temple.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int by = temple.base_y;
+        // 1) 地基：低洼列 h+1..by-1 圆石。
+        for (int lz = 4; lz <= 12; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) {
+                const int hh = heights[lz][lx];
+                for (int y = hh + 1; y <= by - 1; ++y) emit_at(lx, y, lz, p.cobblestone);
+            }
+        }
+        // 2) 基座 by 9×9：角雕纹；边苔石；内层石砖/圆石棋格。
+        for (int lz = 4; lz <= 12; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) {
+                const bool corner = (lx == 4 || lx == 12) && (lz == 4 || lz == 12);
+                const bool border = lx == 4 || lx == 12 || lz == 4 || lz == 12;
+                std::uint16_t st;
+                if (corner) st = p.chiseled_stone_bricks;
+                else if (border) st = p.mossy_cobblestone;
+                else st = ((lx + lz) & 1) == 0 ? p.stone_bricks : p.cobblestone;
+                emit_at(lx, by, lz, st);
+            }
+        }
+        // 3) 下殿墙 x/z∈[5,11]、by+1..by+3：角雕纹；北墙 z=5 x=7..8 门洞（by+1..by+2 空气，
+        //    by+3 门楣）；其余按坐标哈希混砌（苔石 <35 / 石砖 <55 / 圆石）。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 5; lz <= 11; ++lz) {
+                for (int lx = 5; lx <= 11; ++lx) {
+                    if (!(lx == 5 || lx == 11 || lz == 5 || lz == 11)) continue;
+                    const bool corner = (lx == 5 || lx == 11) && (lz == 5 || lz == 11);
+                    if (corner) {
+                        emit_at(lx, y, lz, p.chiseled_stone_bricks);
+                        continue;
+                    }
+                    if (lz == 5 && (lx == 7 || lx == 8) && y <= by + 2) {
+                        emit_at(lx, y, lz, 0xFFFFu);
+                        continue;
+                    }
+                    const std::uint32_t m = static_cast<std::uint32_t>(
+                        hash3(s, base_x + lx, y, base_z + lz, 531) % 100u);
+                    emit_at(lx, y, lz, m < 35u ? p.mossy_cobblestone
+                                           : (m < 55u ? p.stone_bricks : p.cobblestone));
+                }
+            }
+        }
+        // 4) 下殿室内 x,z∈[6,10]、by+1..by+3：空气 + (8,by+1,8) 雕纹祭台。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 6; lz <= 10; ++lz) {
+                for (int lx = 6; lx <= 10; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        emit_at(8, by + 1, 8, p.chiseled_stone_bricks);
+        // 5) 露台/中层面 by+4 7×7（x,z∈[5,11]）：角雕纹/边苔石/内石砖。
+        for (int lz = 5; lz <= 11; ++lz) {
+            for (int lx = 5; lx <= 11; ++lx) {
+                const bool corner = (lx == 5 || lx == 11) && (lz == 5 || lz == 11);
+                const bool border = lx == 5 || lx == 11 || lz == 5 || lz == 11;
+                emit_at(lx, by + 4, lz, corner ? p.chiseled_stone_bricks
+                                             : (border ? p.mossy_cobblestone : p.stone_bricks));
+            }
+        }
+        // 6) 上殿墙 x/z∈[6,10]、by+5..by+6：角雕纹；其余苔石/圆石（哈希 <40 苔石）。
+        for (int y = by + 5; y <= by + 6; ++y) {
+            for (int lz = 6; lz <= 10; ++lz) {
+                for (int lx = 6; lx <= 10; ++lx) {
+                    if (!(lx == 6 || lx == 10 || lz == 6 || lz == 10)) continue;
+                    const bool corner = (lx == 6 || lx == 10) && (lz == 6 || lz == 10);
+                    if (corner) {
+                        emit_at(lx, y, lz, p.chiseled_stone_bricks);
+                        continue;
+                    }
+                    const std::uint32_t m = static_cast<std::uint32_t>(
+                        hash3(s, base_x + lx, y, base_z + lz, 532) % 100u);
+                    emit_at(lx, y, lz, m < 40u ? p.mossy_cobblestone : p.cobblestone);
+                }
+            }
+        }
+        // 7) 上殿室内 x,z∈[7,9]、by+5..by+6：空气 + (8,by+5,8) 雕纹祭台。
+        for (int y = by + 5; y <= by + 6; ++y) {
+            for (int lz = 7; lz <= 9; ++lz) {
+                for (int lx = 7; lx <= 9; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        emit_at(8, by + 5, 8, p.chiseled_stone_bricks);
+        // 8) 顶 by+7 5×5（x,z∈[6,10]）：边苔石、内石砖；顶饰 (8,by+8,8) 雕纹。
+        for (int lz = 6; lz <= 10; ++lz) {
+            for (int lx = 6; lx <= 10; ++lx) {
+                const bool border = lx == 6 || lx == 10 || lz == 6 || lz == 10;
+                emit_at(lx, by + 7, lz, border ? p.mossy_cobblestone : p.stone_bricks);
+            }
+        }
+        emit_at(8, by + 8, 8, p.chiseled_stone_bricks);
     }
     return 0;
 }
