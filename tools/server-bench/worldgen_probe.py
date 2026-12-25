@@ -644,6 +644,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if temple_here:
                     break
+        # 第 151 轮：本区块是否含掠夺者前哨（白羊毛帐篷顶在 y 60..110）。
+        outpost_here = False
+        for plz in range(1, 12):
+            if outpost_here:
+                break
+            for plx in range(1, 11):
+                pw, pz = cx * 16 + plx, cz * 16 + plz
+                for py in range(60, 111):
+                    if b.block_name(b.get(store, pw, py, pz)) == 'white_wool':
+                        outpost_here = True
+                        break
+                if outpost_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -671,7 +684,10 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                  and top_name in ('spruce_planks', 'cobblestone'))
                         and not (temple_here and 4 <= lx <= 12 and 4 <= lz <= 12
                                  and top_name in ('mossy_cobblestone', 'cobblestone',
-                                                  'stone_bricks', 'chiseled_stone_bricks'))):
+                                                  'stone_bricks', 'chiseled_stone_bricks'))
+                        and not (outpost_here and 1 <= lx <= 10 and 1 <= lz <= 11
+                                 and top_name in ('cobblestone', 'dark_oak_planks',
+                                                  'dark_oak_log', 'white_wool'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -708,7 +724,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'potatoes', 'beetroots', 'farmland',
                                 'spruce_planks', 'spruce_log', 'cauldron',
                                 'crafting_table', 'mossy_cobblestone',
-                                'stone_bricks', 'chiseled_stone_bricks')
+                                'stone_bricks', 'chiseled_stone_bricks',
+                                'dark_oak_log', 'dark_oak_planks', 'white_wool',
+                                'oak_fence', 'iron_bars')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -2667,6 +2685,153 @@ def main():
                          {'sites': len(temple_sites), 'size': [9, 9], 'tiers': 3,
                           'chiseled_cells': 31, 'altars': 2, 'door': [7, 8],
                           'bad': temple_bad[:4]})
+            # ---- 第 151 轮（round 111）：掠夺者前哨（7×7 瞭望塔 + 4×4 白羊毛帐篷） ----
+            #   站点：仅 savanna；足迹 x∈[1,10], z∈[1,11]；区块哈希 1/2（salt 457，y 序 1010）；
+            #   base_y=max h∈[66,100]（本种子 (19,2)：h 70..80 → base_y=80）；塔 x4..10,z1..7
+            #   （by 圆石台；by+1..by+6 墙：角原木/底圆石/木板/四向铁栏窗 (7,1)(7,7)(4,4)(10,4)/
+            #   南门 z=7 x=6..7 的 by+1..by+2；室内 x5..9,z2..6：by+3 木板楼板；by+7 7×7 木板顶；
+            #   by+8 四角原木）；帐篷 x1..4,z8..11（by 木板地板；四角橡木栅栏 by+1..by+2；
+            #   (2,by+1,9) 工作台；by+3 4×4 白羊毛顶；其余空气）；上方仅 air/树叶（无原木）。
+            SAVANNA_ID = b.lib.mc_worldgen_biome_wire_id(b'minecraft:savanna')
+            outpost_sites = []
+            outpost_bad = []
+            for (ocx, ocz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, ocx, ocz) != 1:
+                    continue
+                wools = set()
+                for olz in range(1, 12):
+                    for olx in range(1, 11):
+                        owx, owz = ocx * 16 + olx, ocz * 16 + olz
+                        for oy in range(60, 111):
+                            if b.block_name(b.get(store, owx, oy, owz)) == 'white_wool':
+                                wools.add((olx, oy, olz))
+                if not wools:
+                    continue
+                by = min(y for (_x, y, _z) in wools) - 3
+                errs = []
+
+                def onm(lx, y, lz):
+                    return b.block_name(b.get(store, ocx * 16 + lx, y, ocz * 16 + lz))
+
+                exp_wool = {(lx, by + 3, lz) for lz in range(8, 12) for lx in range(1, 5)}
+                if wools != exp_wool:
+                    errs.append(('wool_set', sorted(wools - exp_wool)[:4],
+                                 sorted(exp_wool - wools)[:4]))
+                if not (66 <= by <= 100):
+                    errs.append(('base_y', by))
+                max_hh = 0
+                for lz in range(1, 12):
+                    for lx in range(1, 11):
+                        wx, wz = ocx * 16 + lx, ocz * 16 + lz
+                        if b.lib.mc_worldgen_biome(noise_seed, wx, wz) != SAVANNA_ID:
+                            errs.append(('biome', lx, lz,
+                                         b.lib.mc_worldgen_biome(noise_seed, wx, wz)))
+                        hh = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                        max_hh = max(max_hh, hh)
+                        if hh > by:
+                            errs.append(('hh>by', lx, lz, hh, by))
+                        if hh < by:
+                            if onm(lx, hh, lz) not in ('grass_block', 'water'):
+                                errs.append(('top', lx, lz, hh, onm(lx, hh, lz)))
+                            for y in range(hh + 1, by):
+                                if onm(lx, y, lz) != 'cobblestone':
+                                    errs.append(('foundation', lx, y, lz, onm(lx, y, lz)))
+                                    break
+                if max_hh != by:
+                    errs.append(('by!=max_h', by, max_hh))
+                # by 层：塔台圆石 / 帐篷地板木板 / 其余（hh==by→草，hh<by→空气）。
+                for lz in range(1, 12):
+                    for lx in range(1, 11):
+                        hh = b.lib.mc_worldgen_height(noise_seed, ocx * 16 + lx, ocz * 16 + lz)
+                        nm = onm(lx, by, lz)
+                        if 4 <= lx <= 10 and 1 <= lz <= 7:
+                            want = 'cobblestone'
+                        elif 1 <= lx <= 4 and 8 <= lz <= 11:
+                            want = 'dark_oak_planks'
+                        else:
+                            want = 'grass_block' if hh == by else 'air'
+                        if nm != want:
+                            errs.append(('floor', lx, lz, nm, want))
+                # 塔墙 by+1..by+6。
+                win = {(7, 1), (7, 7), (4, 4), (10, 4)}
+                for y in range(by + 1, by + 7):
+                    for lz in range(1, 8):
+                        for lx in range(4, 11):
+                            if not (lx in (4, 10) or lz in (1, 7)):
+                                continue
+                            nm = onm(lx, y, lz)
+                            corner = (lx in (4, 10)) and (lz in (1, 7))
+                            if corner:
+                                if nm != 'dark_oak_log':
+                                    errs.append(('tower_corner', lx, y, lz, nm))
+                                continue
+                            if lz == 7 and lx in (6, 7) and y <= by + 2:
+                                if nm != 'air':
+                                    errs.append(('door', lx, y, lz, nm))
+                                continue
+                            if y == by + 4 and (lx, lz) in win:
+                                if nm != 'iron_bars':
+                                    errs.append(('window', lx, y, lz, nm))
+                                continue
+                            want = 'cobblestone' if y == by + 1 else 'dark_oak_planks'
+                            if nm != want:
+                                errs.append(('tower_wall', lx, y, lz, nm, want))
+                # 塔内 x5..9,z2..6：by+3 木板楼板，其余空气。
+                for y in range(by + 1, by + 7):
+                    for lz in range(2, 7):
+                        for lx in range(5, 10):
+                            want = 'dark_oak_planks' if y == by + 3 else 'air'
+                            if onm(lx, y, lz) != want:
+                                errs.append(('tower_interior', lx, y, lz,
+                                             onm(lx, y, lz), want))
+                # 屋顶 by+7 / 角饰 by+8。
+                for lz in range(1, 8):
+                    for lx in range(4, 11):
+                        if onm(lx, by + 7, lz) != 'dark_oak_planks':
+                            errs.append(('roof', lx, lz, onm(lx, by + 7, lz)))
+                for (fx, fz) in ((4, 1), (4, 7), (10, 1), (10, 7)):
+                    if onm(fx, by + 8, fz) != 'dark_oak_log':
+                        errs.append(('finial', fx, fz, onm(fx, by + 8, fz)))
+                # 帐篷 by+1..by+2：柱/工作台/空气（by+3 白羊毛已校验）。
+                for y in range(by + 1, by + 3):
+                    for lz in range(8, 12):
+                        for lx in range(1, 5):
+                            nm = onm(lx, y, lz)
+                            if (lx in (1, 4)) and (lz in (8, 11)):
+                                if nm != 'oak_fence':
+                                    errs.append(('tent_post', lx, y, lz, nm))
+                            elif (lx, lz, y) == (2, 9, by + 1):
+                                if nm != 'crafting_table':
+                                    errs.append(('tent_table', lx, y, lz, nm))
+                            elif nm != 'air':
+                                errs.append(('tent_interior', lx, y, lz, nm))
+                # 上方：by+8 除塔四角/帐篷顶/屋顶外仅 air/树叶；by+9..by+12 仅 air/树叶。
+                finials = {(4, 1), (4, 7), (10, 1), (10, 7)}
+                for lz in range(1, 12):
+                    for lx in range(1, 11):
+                        for y in range(by + 9, by + 13):
+                            nm = onm(lx, y, lz)
+                            if nm != 'air' and nm not in LEAF_NAMES:
+                                errs.append(('above_roof', lx, y, lz, nm))
+                                break
+                        nm8 = onm(lx, by + 8, lz)
+                        skip8 = ((4 <= lx <= 10 and 1 <= lz <= 7) or
+                                 (1 <= lx <= 4 and 8 <= lz <= 11) or (lx, lz) in finials)
+                        if not skip8 and nm8 != 'air' and nm8 not in LEAF_NAMES:
+                            errs.append(('above_by8', lx, lz, nm8))
+                if errs:
+                    outpost_bad.append((ocx, ocz, by, errs[:6]))
+                else:
+                    outpost_sites.append((ocx, ocz, by))
+            checks.check('features.outposts',
+                         len(outpost_sites) >= 1 and not outpost_bad,
+                         {'outposts': outpost_sites[:4], 'count': len(outpost_sites),
+                          'bad': outpost_bad[:4]})
+            checks.check('features.outpost_layout',
+                         len(outpost_sites) >= 1 and not outpost_bad,
+                         {'sites': len(outpost_sites), 'footprint': [10, 11],
+                          'tower': [7, 7], 'tent': [4, 4], 'windows': 4, 'wool': 16,
+                          'bad': outpost_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

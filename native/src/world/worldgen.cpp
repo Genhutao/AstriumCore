@@ -403,6 +403,10 @@ struct BlockPalette {
     // 第 149 轮（round 110）：丛林神庙（苔石新增；stone_bricks/chiseled_stone_bricks 复用
     // 第 135 轮要塞 palette 字段）。
     std::uint16_t mossy_cobblestone = 0;
+    // 第 151 轮（round 111）：掠夺者前哨（深色橡木原木/木板/白羊毛；圆石/橡木栅栏/铁栏/工作台复用）。
+    std::uint16_t dark_oak_log = 0;
+    std::uint16_t dark_oak_planks = 0;
+    std::uint16_t white_wool = 0;
     bool ok = false;
 };
 
@@ -618,6 +622,15 @@ const BlockPalette& palette() {
         // 第 149 轮（round 110）：丛林神庙方块（cobblestone/stone_bricks/chiseled_stone_bricks
         // 复用既有字段；仅 mossy_cobblestone 新增）。
         out.mossy_cobblestone = default_state_of("mossy_cobblestone");
+        // 第 151 轮（round 111）：掠夺者前哨方块（圆石/橡木栅栏/铁栏/工作台复用既有字段）。
+        {
+            const char* keys[] = {"axis"};
+            const char* vals[] = {"y"};
+            out.dark_oak_log = state_with("dark_oak_log", keys, vals, 1,
+                                          default_state_of("dark_oak_log"));
+        }
+        out.dark_oak_planks = default_state_of("dark_oak_planks");
+        out.white_wool = default_state_of("white_wool");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1165,6 +1178,49 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 151 轮（round 111）：掠夺者前哨选址（仅 savanna 群系；足迹本地 x∈[1,10],
+    //   z∈[1,11]（10×11），塔 x4..10,z1..7 + 帐篷 x1..4,z8..11；区块哈希 1/2（salt 457，
+    //   y 序 1010）；要求全足迹热带草原、h∈[63,100]、base_y=max h∈[66,100]；避开同区块
+    //   水井/传送门/村庄/金字塔/女巫小屋/丛林神庙。本种子 savanna 区块中仅 (19,2) 全足迹
+    //   savanna 且无上述命中（(18,-3) 村庄+神庙、(19,3) 神庙、(15,-3)/(19,1)/(15,15) 混合
+    //   群系）；salt 457 下 (19,2) 命中 → 1 站点 (19,2)，h 70..80 → base_y=80。
+    //   （该区块深部另有试炼密室 y-24..-9 与远古城市 y-52..-41，按 y 段互不相交。）
+    struct Outpost {
+        bool exists = false;
+        int base_y = 0;
+    };
+    Outpost outpost{};
+    if (p.dark_oak_log != 0 && p.dark_oak_planks != 0 && p.white_wool != 0
+            && p.oak_fence != 0 && p.iron_bars != 0 && p.cobblestone != 0
+            && p.crafting_table != 0) {
+        const std::uint64_t oh = hash3(s, cx, 1010, cz, 457);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
+        if (!well_chunk && !portal_chunk && !village.exists && !pyramid.exists
+                && !hut.exists && !temple.exists && (oh % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 1; lz <= 11 && ok; ++lz) {
+                for (int lx = 1; lx <= 10; ++lx) {
+                    const int hh = heights[lz][lx];
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (biomes[lz][lx] != Biome::Savanna) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                outpost.exists = true;
+                outpost.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1626,6 +1682,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                         && std::abs(lz - pyramid.clz) <= 4) continue; // 金字塔足迹不长植被
                 if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长植被
                 if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长植被
+                if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1734,6 +1791,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                         && std::abs(lz - village.clz) <= 3) continue; // 村庄足迹不长树
                 if (hut.exists && lx >= 1 && lx <= 7 && lz >= 5 && lz <= 11) continue; // 女巫小屋足迹不长树
                 if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长树
+                if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2288,6 +2346,90 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             }
         }
         emit_at(8, by + 8, 8, p.chiseled_stone_bricks);
+    }
+    // ---- 第 151 轮（round 111）：掠夺者前哨（7×7 瞭望塔 + 4×4 白羊毛帐篷） ----
+    //   足迹 x∈[1,10], z∈[1,11]：低洼列 h+1..by-1 圆石填基；塔 x4..10,z1..7（by 圆石
+    //   平台；墙 by+1..by+6：角深色橡木原木；by+1 非角圆石；门 z=7 x=6..7 的 by+1..by+2
+    //   空气；by+4 四向铁栏窗 (7,1)/(7,7)/(4,4)/(10,4)；其余深色橡木木板；室内 x5..9,
+    //   z2..6：by+3 深色橡木木板楼板、其余空气；by+7 7×7 木板顶；by+8 四角原木）；帐篷
+    //   x1..4,z8..11（by 深色橡木木板地板；四角橡木栅栏柱 by+1..by+2；(2,by+1,9) 工作台；
+    //   by+3 4×4 白羊毛顶；其余空气）。静态，无掠夺者/灾厄村民/旗帜/箱子/袭击玩法。
+    if (outpost.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int by = outpost.base_y;
+        // 1) 地基：足迹低洼列 h+1..by-1 圆石。
+        for (int lz = 1; lz <= 11; ++lz) {
+            for (int lx = 1; lx <= 10; ++lx) {
+                const int hh = heights[lz][lx];
+                for (int y = hh + 1; y <= by - 1; ++y) emit_at(lx, y, lz, p.cobblestone);
+            }
+        }
+        // 2) 塔基 by（x4..10,z1..7 圆石）；帐篷地板 by（x1..4,z8..11 深色橡木木板）。
+        for (int lz = 1; lz <= 7; ++lz) {
+            for (int lx = 4; lx <= 10; ++lx) emit_at(lx, by, lz, p.cobblestone);
+        }
+        for (int lz = 8; lz <= 11; ++lz) {
+            for (int lx = 1; lx <= 4; ++lx) emit_at(lx, by, lz, p.dark_oak_planks);
+        }
+        // 3) 塔墙 by+1..by+6。
+        for (int y = by + 1; y <= by + 6; ++y) {
+            for (int lz = 1; lz <= 7; ++lz) {
+                for (int lx = 4; lx <= 10; ++lx) {
+                    if (!(lx == 4 || lx == 10 || lz == 1 || lz == 7)) continue;
+                    const bool corner = (lx == 4 || lx == 10) && (lz == 1 || lz == 7);
+                    if (corner) {
+                        emit_at(lx, y, lz, p.dark_oak_log);
+                        continue;
+                    }
+                    if (lz == 7 && (lx == 6 || lx == 7) && y <= by + 2) {
+                        emit_at(lx, y, lz, 0xFFFFu); // 门洞 2×2
+                        continue;
+                    }
+                    if (y == by + 4 && ((lx == 7 && (lz == 1 || lz == 7))
+                                         || (lz == 4 && (lx == 4 || lx == 10)))) {
+                        emit_at(lx, y, lz, p.iron_bars);
+                        continue;
+                    }
+                    emit_at(lx, y, lz, y == by + 1 ? p.cobblestone : p.dark_oak_planks);
+                }
+            }
+        }
+        // 4) 塔内 x5..9, z2..6, by+1..by+6：by+3 木板楼板，其余空气。
+        for (int y = by + 1; y <= by + 6; ++y) {
+            for (int lz = 2; lz <= 6; ++lz) {
+                for (int lx = 5; lx <= 9; ++lx) {
+                    emit_at(lx, y, lz, y == by + 3 ? p.dark_oak_planks : 0xFFFFu);
+                }
+            }
+        }
+        // 5) 塔顶 by+7 7×7 木板；by+8 四角原木。
+        for (int lz = 1; lz <= 7; ++lz) {
+            for (int lx = 4; lx <= 10; ++lx) emit_at(lx, by + 7, lz, p.dark_oak_planks);
+        }
+        for (int lz = 1; lz <= 7; lz += 6) {
+            for (int lx = 4; lx <= 10; lx += 6) emit_at(lx, by + 8, lz, p.dark_oak_log);
+        }
+        // 6) 帐篷：四角橡木栅栏柱 by+1..by+2；内部工作台 (2,by+1,9)；by+3 白羊毛顶。
+        for (int y = by + 1; y <= by + 2; ++y) {
+            for (int lz = 8; lz <= 11; ++lz) {
+                for (int lx = 1; lx <= 4; ++lx) {
+                    const bool corner = (lx == 1 || lx == 4) && (lz == 8 || lz == 11);
+                    if (corner) emit_at(lx, y, lz, p.oak_fence);
+                    else if (lx == 2 && lz == 9 && y == by + 1) {
+                        emit_at(lx, y, lz, p.crafting_table);
+                    } else emit_at(lx, y, lz, 0xFFFFu);
+                }
+            }
+        }
+        for (int lz = 8; lz <= 11; ++lz) {
+            for (int lx = 1; lx <= 4; ++lx) emit_at(lx, by + 3, lz, p.white_wool);
+        }
     }
     return 0;
 }
