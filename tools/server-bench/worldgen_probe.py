@@ -2232,6 +2232,120 @@ def main():
                          {'sites': len(trial_sites), 'size': [13, 13], 'spawners': 1,
                           'vaults': 4, 'lit_bulbs': 4, 'grates': 2,
                           'bad': trial_bad[:4]})
+            # ---- 第 141 轮（round 107）：地下远古城市（深板岩砖厅 + 强化深板岩传送门框 +
+            #      幽匿/灵魂火/点亮蜡烛/幽匿催化体） ----
+            #   站点：chunk 哈希 1/10（salt 447）；y0∈[-52,-47]（结构 y∈[y0,y0+6]⊆[-52,-41]；
+            #   位于要塞(-40..-28)之下、基岩(-57 顶)之上）；足迹 x,z∈[1,13]（13×13）；中央
+            #   z=7 平面 5×5 框环（x 5..9；y0+1..y0+5；16 强化深板岩；3×3 开口）；地板
+            #   (4,4)/(10,10) 灵魂沙 + 上方灵魂火；地板 (7,3)/(7,11) 点亮蜡烛 lit=true；
+            #   (2,12)/(12,2) 幽匿催化体；幽匿斑块/深板岩族混砌；不改地表。
+            ANCIENT_FAMILY = ('deepslate_tiles', 'deepslate_bricks', 'cracked_deepslate_bricks',
+                              'cracked_deepslate_tiles', 'polished_deepslate', 'sculk')
+            ancient_sites = []
+            ancient_bad = []
+            for (acx, acz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, acx, acz) != 1:
+                    continue
+                anchors = []
+                for alz in range(16):
+                    for alx in range(16):
+                        awx, awz = acx * 16 + alx, acz * 16 + alz
+                        for ay in range(-56, -39):
+                            ast = b.get(store, awx, ay, awz)
+                            if b.block_name(ast) == 'reinforced_deepslate':
+                                anchors.append((alx, ay, alz))
+                if not anchors:
+                    continue
+                ys = [a[1] for a in anchors]
+                y0 = min(ys) - 1
+                okh = (-52 <= y0 <= -47)
+                errs = []
+
+                def anm(lx, y, lz):
+                    return b.block_name(b.get(store, acx * 16 + lx, y, acx * 16 + lz - acx * 16 + acz * 16))
+
+                def anm(lx, y, lz):  # noqa: F811
+                    return b.block_name(b.get(store, acx * 16 + lx, y, acz * 16 + lz))
+
+                # 传送门框：z=7，x 5..9，y y0+1..y0+5 的 5×5 环（16 格）；3×3 开口为空气。
+                want_frame = set()
+                for y in range(y0 + 1, y0 + 6):
+                    for lx in range(5, 10):
+                        if lx in (5, 9) or y in (y0 + 1, y0 + 5):
+                            want_frame.add((lx, y, 7))
+                got_frame = set(a for a in anchors if a[2] == 7)
+                if len(anchors) != 16 or got_frame != want_frame:
+                    errs.append(('frame', sorted(anchors)[:6], len(anchors)))
+                for y in range(y0 + 2, y0 + 5):
+                    for lx in range(6, 9):
+                        if anm(lx, y, 7) != 'air':
+                            errs.append(('opening', lx, y, anm(lx, y, 7)))
+                # 地板 y0 / 顶棚 y0+6：x,z∈[1,13] 深板岩族/幽匿；地板 (4,4)/(10,10) 灵魂沙。
+                for lz in range(1, 14):
+                    for lx in range(1, 14):
+                        fl = anm(lx, y0, lz)
+                        if (lx, lz) in ((4, 4), (10, 10)):
+                            if fl != 'soul_sand':
+                                errs.append(('soul_sand', lx, lz, fl))
+                        elif fl not in ANCIENT_FAMILY:
+                            errs.append(('floor', lx, lz, fl))
+                        if anm(lx, y0 + 6, lz) not in ANCIENT_FAMILY:
+                            errs.append(('ceil', lx, lz, anm(lx, y0 + 6, lz)))
+                # 外墙环（x/z∈{1,13}，y0+1..y0+5）：深板岩族/幽匿。
+                for y in range(y0 + 1, y0 + 6):
+                    for lz in range(1, 14):
+                        for lx in range(1, 14):
+                            if lx not in (1, 13) and lz not in (1, 13):
+                                continue
+                            if anm(lx, y, lz) not in ANCIENT_FAMILY:
+                                errs.append(('wall', lx, y, lz, anm(lx, y, lz)))
+                # 厅内：框环 + 灵魂火/蜡烛/催化体之外为空气。
+                special = {(lx, 7, y): 'reinforced_deepslate' for (lx, y, _z) in want_frame}
+                special[(4, 4, y0 + 1)] = 'soul_fire'
+                special[(10, 10, y0 + 1)] = 'soul_fire'
+                special[(2, 12, y0 + 1)] = 'sculk_catalyst'
+                special[(12, 2, y0 + 1)] = 'sculk_catalyst'
+                candle_cells = {(7, 3, y0 + 1), (7, 11, y0 + 1)}
+                for lz in range(2, 13):
+                    for lx in range(2, 13):
+                        for y in range(y0 + 1, y0 + 6):
+                            nm = anm(lx, y, lz)
+                            want = special.get((lx, lz, y))
+                            if want is not None:
+                                if nm != want:
+                                    errs.append(('feature', lx, y, lz, nm, want))
+                            elif (lx, lz, y) in candle_cells:
+                                if nm != 'candle':
+                                    errs.append(('candle', lx, y, lz, nm))
+                                else:
+                                    ss = b.state_string(b.get(store, acx * 16 + lx, y,
+                                                             acz * 16 + lz))
+                                    if 'lit=true' not in ss:
+                                        errs.append(('candle_state', lx, y, lz, ss))
+                            elif nm != 'air':
+                                errs.append(('interior', lx, y, lz, nm))
+                # 地表列未改。
+                for lz in range(1, 14):
+                    for lx in range(1, 14):
+                        twx, twz = acx * 16 + lx, acz * 16 + lz
+                        th_h = b.lib.mc_worldgen_height(noise_seed, twx, twz)
+                        if anm(lx, th_h, lz) in (ANCIENT_FAMILY + (
+                                'air', 'reinforced_deepslate', 'soul_sand', 'soul_fire',
+                                'candle', 'sculk_catalyst')):
+                            errs.append(('surface', lx, lz, th_h, anm(lx, th_h, lz)))
+                if not okh or errs:
+                    ancient_bad.append((acx, acz, y0, errs[:6]))
+                else:
+                    ancient_sites.append((acx, acz, y0))
+            checks.check('features.ancient_city',
+                         len(ancient_sites) >= 1 and not ancient_bad,
+                         {'ancient_cities': ancient_sites[:6], 'count': len(ancient_sites),
+                          'bad': ancient_bad[:4]})
+            checks.check('features.ancient_city_layout',
+                         len(ancient_sites) >= 1 and not ancient_bad,
+                         {'sites': len(ancient_sites), 'size': [13, 13],
+                          'reinforced_frame': 16, 'soul_fire': 2, 'lit_candles': 2,
+                          'sculk_catalysts': 2, 'bad': ancient_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

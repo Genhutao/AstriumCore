@@ -384,6 +384,18 @@ struct BlockPalette {
     std::uint16_t vault = 0;
     std::uint16_t copper_bulb_lit = 0;
     std::uint16_t copper_grate = 0;
+    // 第 141 轮（round 107）：地下远古城市（深板岩砖厅 + 强化深板岩传送门框 + 幽匿/灵魂火/蜡烛）。
+    std::uint16_t sculk = 0;
+    std::uint16_t reinforced_deepslate = 0;
+    std::uint16_t deepslate_bricks = 0;
+    std::uint16_t deepslate_tiles = 0;
+    std::uint16_t cracked_deepslate_bricks = 0;
+    std::uint16_t cracked_deepslate_tiles = 0;
+    std::uint16_t polished_deepslate = 0;
+    // soul_sand 复用既有 palette 字段（下界灵魂沙谷已初始化）。
+    std::uint16_t soul_fire = 0;
+    std::uint16_t sculk_catalyst = 0;
+    std::uint16_t candle_lit = 0;
     bool ok = false;
 };
 
@@ -576,6 +588,22 @@ const BlockPalette& palette() {
                                              default_state_of("copper_bulb"));
         }
         out.copper_grate = default_state_of("copper_grate");
+        // 第 141 轮（round 107）：远古城市方块（缺关键方块则跳过选址，不伪造）。
+        out.sculk = default_state_of("sculk");
+        out.reinforced_deepslate = default_state_of("reinforced_deepslate");
+        out.deepslate_bricks = default_state_of("deepslate_bricks");
+        out.deepslate_tiles = default_state_of("deepslate_tiles");
+        out.cracked_deepslate_bricks = default_state_of("cracked_deepslate_bricks");
+        out.cracked_deepslate_tiles = default_state_of("cracked_deepslate_tiles");
+        out.polished_deepslate = default_state_of("polished_deepslate");
+        out.soul_fire = default_state_of("soul_fire");
+        out.sculk_catalyst = default_state_of("sculk_catalyst");
+        {
+            const char* keys[] = {"lit", "waterlogged"};
+            const char* vals[] = {"true", "false"};
+            out.candle_lit = state_with("candle", keys, vals, 2,
+                                        default_state_of("candle"));
+        }
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1388,6 +1416,92 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                     emit_at(7, y0 + 1, 11, p.copper_bulb_lit);
                     emit_at(3, y0 + 1, 7, p.copper_bulb_lit);
                     emit_at(11, y0 + 1, 7, p.copper_bulb_lit);
+                }
+            }
+        }
+    }
+
+    // ---- 第 141 轮（round 107）：地下远古城市（深板岩砖厅 + 强化深板岩传送门框 + 幽匿） ----
+    //   区块哈希 1/10（salt 447）；y0∈[-52,-47]，结构 y∈[y0, y0+6]（地板 y0、内空
+    //   y0+1..y0+5、顶棚 y0+6；顶层 y0+6∈[-46,-41]）——位于要塞(-40..-28)之下（间隙≥1）、
+    //   基岩(-64..-57)之上，与紫水晶洞(-3..23)/试炼密室(-24..-9)/矿井(33..45)互不重叠；
+    //   足迹 x,z∈[1,13]（13×13，整块在区块内）；要求足迹列 h>=0（结构几乎总在地表下；
+    //   生成集最小 h=34）。布局：13×13 深板岩砖厅（deepslate_tiles/bricks/cracked/
+    //   polished 混砌 + 幽匿斑块）；中央 z=7 平面 5×5 强化深板岩传送门框（16 格环，3×3
+    //   开口）；地板 (4,4)/(10,10) 灵魂沙 + (4,y0+1,4)/(10,y0+1,10) 灵魂火；地板
+    //   (7,y0+1,3)/(7,y0+1,11) 点亮蜡烛（lit=true）；(2,12)/(12,2) 幽匿催化体；无 BE/
+    //   实体/战利品/幽匿扩散/远古城市玩法（既有边界）。
+    if (p.sculk != 0 && p.reinforced_deepslate != 0 && p.deepslate_bricks != 0
+            && p.deepslate_tiles != 0 && p.soul_sand != 0 && p.soul_fire != 0) {
+        const std::uint64_t ah = hash3(s, cx, 970, cz, 447);
+        if ((ah % 10u) == 0) {
+            const int y0 = -52 + static_cast<int>((ah >> 8) % 6u); // -52..-47
+            bool under_ok = true;
+            for (int lz = 1; lz <= 13 && under_ok; ++lz) {
+                for (int lx = 1; lx <= 13; ++lx) {
+                    if (heights[lz][lx] < 0) {
+                        under_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (under_ok) {
+                auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                    if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < -64 || y > 319) return;
+                    sink.emit(sink.ctx, lx, y, lz, st);
+                };
+                auto dark = [&](int lx, int lz, int y, std::uint64_t salt) -> std::uint16_t {
+                    const std::uint32_t m = static_cast<std::uint32_t>(
+                        hash3(s, base_x + lx, y, base_z + lz, salt) % 100u);
+                    if (p.sculk != 0 && m < 14u) return p.sculk;
+                    if (p.cracked_deepslate_bricks != 0 && m < 22u) return p.cracked_deepslate_bricks;
+                    if (p.cracked_deepslate_tiles != 0 && m < 29u) return p.cracked_deepslate_tiles;
+                    if (p.polished_deepslate != 0 && m < 37u) return p.polished_deepslate;
+                    if (p.deepslate_bricks != 0 && (m & 1u) == 0u) return p.deepslate_bricks;
+                    return p.deepslate_tiles;
+                };
+                // 1) 挖空厅内部 x,z∈[2,12]（y0+1..y0+5）。
+                for (int y = y0 + 1; y <= y0 + 5; ++y) {
+                    for (int lz = 2; lz <= 12; ++lz) {
+                        for (int lx = 2; lx <= 12; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+                    }
+                }
+                // 2) 地板（y0）与顶棚（y0+6）：x,z∈[1,13]；地板 (4,4)/(10,10) 为灵魂沙。
+                for (int lz = 1; lz <= 13; ++lz) {
+                    for (int lx = 1; lx <= 13; ++lx) {
+                        std::uint16_t fl = dark(lx, lz, y0, 521);
+                        if ((lx == 4 && lz == 4) || (lx == 10 && lz == 10)) fl = p.soul_sand;
+                        emit_at(lx, y0, lz, fl);
+                        emit_at(lx, y0 + 6, lz, dark(lx, lz, y0 + 6, 522));
+                    }
+                }
+                // 3) 外墙环（x/z=1/13；y0+1..y0+5）。
+                for (int y = y0 + 1; y <= y0 + 5; ++y) {
+                    for (int lz = 1; lz <= 13; ++lz) {
+                        for (int lx = 1; lx <= 13; ++lx) {
+                            if (!(lx == 1 || lx == 13 || lz == 1 || lz == 13)) continue;
+                            emit_at(lx, y, lz, dark(lx, lz, y, 523));
+                        }
+                    }
+                }
+                // 4) 强化深板岩传送门框：z=7 平面 5×5 环（x 5..9，y y0+1..y0+5；3×3 开口）。
+                for (int y = y0 + 1; y <= y0 + 5; ++y) {
+                    for (int lx = 5; lx <= 9; ++lx) {
+                        const bool ring = (lx == 5 || lx == 9 || y == y0 + 1 || y == y0 + 5);
+                        if (!ring) continue;
+                        emit_at(lx, y, 7, p.reinforced_deepslate);
+                    }
+                }
+                // 5) 地物：灵魂火 ×2（灵魂沙上）、点亮蜡烛 ×2、幽匿催化体 ×2。
+                emit_at(4, y0 + 1, 4, p.soul_fire);
+                emit_at(10, y0 + 1, 10, p.soul_fire);
+                if (p.candle_lit != 0) {
+                    emit_at(7, y0 + 1, 3, p.candle_lit);
+                    emit_at(7, y0 + 1, 11, p.candle_lit);
+                }
+                if (p.sculk_catalyst != 0) {
+                    emit_at(2, y0 + 1, 12, p.sculk_catalyst);
+                    emit_at(12, y0 + 1, 2, p.sculk_catalyst);
                 }
             }
         }
