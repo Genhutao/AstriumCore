@@ -258,10 +258,13 @@ def main() -> int:
             bot.start()
             if bot.ready.wait(3):
                 break
-            if bot.error and '正在启动' in bot.error:
+            # 第 158 轮（round 114）：3s 就绪等待超时且 bot.error is None 也按瞬态
+            # 重试（同 round 112 connect / round 114 worldgen join 加固）；明确错误仍抛。
+            if (bot.error and '正在启动' in bot.error) or bot.error is None:
+                booting = bool(bot.error and '正在启动' in bot.error)
                 bot.close()
                 bot = None
-                time.sleep(0.15)
+                time.sleep(0.15 if booting else 0.3)
                 continue
             raise RuntimeError('bot failed to reach PLAY: ' + str(bot.error))
         if bot is None:

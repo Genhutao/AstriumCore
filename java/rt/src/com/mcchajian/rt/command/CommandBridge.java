@@ -202,8 +202,12 @@ public final class CommandBridge {
 
     /** 连接线程等待 tick 线程执行命令的上限（毫秒）。 */
     static final long COMMAND_TIMEOUT_MS = 1000L;
-    /** 超时后"已被消费者取走"时再等一点拿回结果的上限（毫秒）。 */
-    static final long COMMAND_LATE_GRACE_MS = 1000L;
+    /** 超时后"已被消费者取走"时再等一点拿回结果的上限（毫秒）。
+     *  第 158 轮（round 114）：1000→6000。长命令（如 /roguelike dungeon here 实测
+     *  在负载下 ~1.2–2.5s，会跨越 1s 首等+1s 宽限）此前会在已被 tick 线程执行后仍
+     *  返回 null（native 报"未执行"），客户端/探针重试导致同一命令执行两遍；放宽
+     *  宽限，等正在执行的命令完成并返回真实回执。 */
+    static final long COMMAND_LATE_GRACE_MS = 6000L;
     /** 未处理命令上限（防止 tick 长时间未运行导致无界堆积）。 */
     static final int COMMAND_MAX_PENDING = 128;
     /** 每个 tick 最多执行的命令数（限流；命令频率远低于聊天，32 足够）。 */

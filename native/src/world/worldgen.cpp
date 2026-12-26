@@ -328,6 +328,8 @@ struct BlockPalette {
     // 第 119 轮：末地外岛/末地城（紫珀块、末地烛）。
     std::uint16_t purpur_block = 0;
     std::uint16_t end_rod = 0;
+    // 第 157 轮（round 114）：末地船（端石砖饰带/舱顶；purpur/end_stone/end_rod/white_wool 复用）。
+    std::uint16_t end_stone_bricks = 0;
     // 第 118 轮：下界群系地表（绯红/诡异菌岩、玄武岩）。
     std::uint16_t crimson_nylium = 0;
     std::uint16_t warped_nylium = 0;
@@ -537,6 +539,7 @@ const BlockPalette& palette() {
         out.chorus_flower = default_state_of("chorus_flower");
         out.purpur_block = default_state_of("purpur_block");
         out.end_rod = default_state_of("end_rod");
+        out.end_stone_bricks = default_state_of("end_stone_bricks");
         out.crimson_nylium = default_state_of("crimson_nylium");
         out.warped_nylium = default_state_of("warped_nylium");
         out.basalt = default_state_of("basalt");
@@ -3149,6 +3152,97 @@ int generate_end_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink,
                 }
             }
         }
+    }
+    // ---- 第 157 轮（round 114）：末地船（外岛区块 (7,6)；固定 y=63 船底） ----
+    //   端石平台 by-5..by-1（by=63 → 58..62）覆盖 x4..12,z1..15；清空 by..by+9 后再铺：
+    //   紫珀船体 H 115 格 = 船首 z1 尖 (8,1) + z2 x7..9 + z3 x6..10 + z4..14 x4..12 +
+    //   z15 x5..11；by 底板 / by+1 全 H 甲板紫珀；by+2 边缘紫珀/内部空气/桅杆/船尾舱
+    //   x6..10,z12..14（北门 (8,12) 空气、舱内 x7..9,z13 空气、其余紫珀墙）；by+3 边缘
+    //   末地石砖带/内部空气/桅杆/舱墙（门楣 (8,12) 紫珀）；by+4 舱顶 5×3 末地石砖 +
+    //   桅杆 + 船首 (8,1)/船尾 (8,15) 末地烛；by+5..by+8 桅杆（紫珀，by+1..by+8 共 8 高）；
+    //   by+6..by+7 白羊毛帆 z=8 x=5,6,7,9,10,11（6+6=12 格）；by+9 桅杆顶末地烛 (8,8)；
+    //   by+10..by+12 空气。静态，无龙头/潜影贝/箱子/战利品/酿造台/末地烛灯阵/功能方块。
+    if (cx == 7 && cz == 6 && p.purpur_block != 0 && p.end_rod != 0
+            && p.end_stone != 0 && p.end_stone_bricks != 0 && p.white_wool != 0) {
+        auto ship_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (lx < 0 || lx > 15 || lz < 0 || lz > 15 || y < 0 || y > 127) return;
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        auto in_hull = [](int lx, int lz) {
+            if (lz == 1) return lx == 8;
+            if (lz == 2) return lx >= 7 && lx <= 9;
+            if (lz == 3) return lx >= 6 && lx <= 10;
+            if (lz >= 4 && lz <= 14) return lx >= 4 && lx <= 12;
+            if (lz == 15) return lx >= 5 && lx <= 11;
+            return false;
+        };
+        auto is_ring = [&](int lx, int lz) {
+            if (!in_hull(lx, lz)) return false;
+            return !in_hull(lx - 1, lz) || !in_hull(lx + 1, lz)
+                || !in_hull(lx, lz - 1) || !in_hull(lx, lz + 1);
+        };
+        const int by = 63;
+        // 1) 端石平台 + 清空 by..by+9（覆盖可能的外岛紫颂）。
+        for (int lz = 1; lz <= 15; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) {
+                for (int y = by - 5; y <= by - 1; ++y) ship_at(lx, y, lz, p.end_stone);
+                for (int y = by; y <= by + 9; ++y) ship_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        // 2) by 底板/甲板 + by+1 全 H 甲板（紫珀）。
+        for (int lz = 1; lz <= 15; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) {
+                if (!in_hull(lx, lz)) continue;
+                ship_at(lx, by, lz, p.purpur_block);
+                ship_at(lx, by + 1, lz, p.purpur_block);
+            }
+        }
+        // 3) by+2：边缘紫珀/内部空气/桅杆/船舱墙（北门 & 舱内空气）。
+        for (int lz = 1; lz <= 15; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) {
+                if (!in_hull(lx, lz)) continue;
+                ship_at(lx, by + 2, lz, is_ring(lx, lz) ? p.purpur_block : 0xFFFFu);
+            }
+        }
+        for (int lz = 12; lz <= 14; ++lz) {
+            for (int lx = 6; lx <= 10; ++lx) {
+                const bool inside = lx >= 7 && lx <= 9 && lz == 13;
+                const bool door = lx == 8 && lz == 12;
+                ship_at(lx, by + 2, lz, (inside || door) ? 0xFFFFu : p.purpur_block);
+            }
+        }
+        ship_at(8, by + 2, 8, p.purpur_block);
+        // 4) by+3：边缘末地石砖带/内部空气/桅杆/舱墙（门楣紫珀）。
+        for (int lz = 1; lz <= 15; ++lz) {
+            for (int lx = 4; lx <= 12; ++lx) {
+                if (!in_hull(lx, lz)) continue;
+                ship_at(lx, by + 3, lz, is_ring(lx, lz) ? p.end_stone_bricks : 0xFFFFu);
+            }
+        }
+        for (int lz = 12; lz <= 14; ++lz) {
+            for (int lx = 6; lx <= 10; ++lx) {
+                const bool inside = lx >= 7 && lx <= 9 && lz == 13;
+                ship_at(lx, by + 3, lz, inside ? 0xFFFFu : p.purpur_block);
+            }
+        }
+        ship_at(8, by + 3, 8, p.purpur_block);
+        // 5) by+4：舱顶末地石砖 + 桅杆 + 船首/船尾末地烛。
+        for (int lz = 12; lz <= 14; ++lz) {
+            for (int lx = 6; lx <= 10; ++lx) ship_at(lx, by + 4, lz, p.end_stone_bricks);
+        }
+        ship_at(8, by + 4, 8, p.purpur_block);
+        ship_at(8, by + 4, 1, p.end_rod);
+        ship_at(8, by + 4, 15, p.end_rod);
+        // 6) by+5：桅杆。
+        ship_at(8, by + 5, 8, p.purpur_block);
+        // 7) by+6..by+7：白羊毛帆（z=8 x=5,6,7,9,10,11 共 12 格）+ 桅杆。
+        for (int y = by + 6; y <= by + 7; ++y) {
+            for (int lx : {5, 6, 7, 9, 10, 11}) ship_at(lx, y, 8, p.white_wool);
+            ship_at(8, y, 8, p.purpur_block);
+        }
+        // 8) by+8 桅杆；by+9 桅杆顶末地烛。
+        ship_at(8, by + 8, 8, p.purpur_block);
+        ship_at(8, by + 9, 8, p.end_rod);
     }
     // 4 根黑曜石柱（世界坐标 ±22,±22，半径 2，顶部 y=78）。
     for (int px = -1; px <= 1; px += 2) {

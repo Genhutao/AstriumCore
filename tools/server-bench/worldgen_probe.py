@@ -964,9 +964,12 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
             bot.start()
             if bot.ready.wait(4):
                 break
-            if bot.error and '正在启动' in bot.error:
+            # 第 157 轮（round 114）：就绪等待超时且 bot.error is None（config/登录阶段
+            # 未见错误、仅 4s 内未到 PLAY）也按瞬态重试（同 round 112 connect 加固）；
+            # 其它明确错误仍立即抛。
+            if (bot.error and '正在启动' in bot.error) or bot.error is None:
                 bot.close()
-                time.sleep(0.15)
+                time.sleep(0.15 if (bot.error and '正在启动' in bot.error) else 0.3)
                 continue
             raise RuntimeError('bot failed to reach PLAY: ' + str(bot.error) +
                                ' trace=' + str(bot.trace[-8:]))
@@ -1357,7 +1360,9 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 for y in range(20, 100):
                     nm = b.block_name(b.get(es, wx, y, wz))
                     if nm in ('end_stone', 'obsidian', 'chorus_plant', 'chorus_flower',
-                              'purpur_block', 'end_rod'):
+                              'purpur_block', 'end_rod',
+                              # 第 157 轮：末地船方块（端石砖饰带/舱顶 + 白羊毛帆）
+                              'end_stone_bricks', 'white_wool'):
                         ecnt[nm] += 1
                     elif nm != 'air':
                         ecnt['other:' + nm] += 1
@@ -1415,6 +1420,117 @@ def run_dimension_checks(b, fixture, tmp, checks):
                  and ecnt['end_rod'] >= 8,
                  {'city_purpur': city_purpur, 'city_end_rod': city_rod,
                   'total_purpur': ecnt['purpur_block'], 'total_end_rod': ecnt['end_rod']})
+    # ---- 第 157 轮（round 114）：末地船（外岛区块 (7,6)；y=63 船底；端石平台 58..62） ----
+    #   紫珀船体 H 115 格：船首 z1 尖 (8)+z2 x7..9+z3 x6..10+z4..14 x4..12+z15 x5..11；
+    #   by/by+1 全 H 紫珀；by+2 边缘紫珀/内部空气/桅杆/船尾舱 x6..10,z12..14（门 (8,12)
+    #   & 舱内 x7..9,z13 空气）；by+3 边缘末地石砖带/内部空气/桅杆/舱墙；by+4 舱顶 5×3
+    #   末地石砖 + 桅杆 + 船首/船尾末地烛；by+5..by+8 桅杆（by+1..by+8 共 8 高）；by+6..7
+    #   白羊毛帆 z=8 x=5,6,7,9,10,11（12 格）；by+9 桅杆顶末地烛；by+10..12 空气。
+    ship_bad = []
+
+    def esnm(lx, y, lz):
+        return b.block_name(b.get(es, 7 * 16 + lx, y, 6 * 16 + lz))
+
+    def e_in_hull(lx, lz):
+        if lz == 1:
+            return lx == 8
+        if lz == 2:
+            return 7 <= lx <= 9
+        if lz == 3:
+            return 6 <= lx <= 10
+        if 4 <= lz <= 14:
+            return 4 <= lx <= 12
+        if lz == 15:
+            return 5 <= lx <= 11
+        return False
+
+    def e_ring(lx, lz):
+        if not e_in_hull(lx, lz):
+            return False
+        return (not e_in_hull(lx - 1, lz) or not e_in_hull(lx + 1, lz)
+                or not e_in_hull(lx, lz - 1) or not e_in_hull(lx, lz + 1))
+
+    ship_counts = collections.Counter()
+    purp_ys = []
+    for slz in range(0, 16):
+        for slx in range(0, 16):
+            for sy in range(50, 90):
+                nm = esnm(slx, sy, slz)
+                if nm in ('purpur_block', 'end_rod', 'white_wool', 'end_stone_bricks'):
+                    if not (4 <= slx <= 12 and 1 <= slz <= 15):
+                        ship_bad.append(('outside_rect', slx, sy, slz, nm))
+                    ship_counts[nm] += 1
+                    if nm == 'purpur_block':
+                        purp_ys.append(sy)
+    ship_by = min(purp_ys) if purp_ys else -1
+    if ship_by != 63:
+        ship_bad.append(('base_y', ship_by))
+    # 端石平台 by-5..by-1。
+    for py in range(ship_by - 5, ship_by):
+        for slz in range(1, 16):
+            for slx in range(4, 13):
+                if esnm(slx, py, slz) != 'end_stone':
+                    ship_bad.append(('pad', slx, py, slz, esnm(slx, py, slz)))
+                    break
+    # 逐格 by..by+9。
+    for sy in range(ship_by, ship_by + 10):
+        for slz in range(1, 16):
+            for slx in range(4, 13):
+                want = 'air'
+                if sy in (ship_by, ship_by + 1):
+                    want = 'purpur_block' if e_in_hull(slx, slz) else 'air'
+                elif sy == ship_by + 2:
+                    if e_in_hull(slx, slz):
+                        want = 'purpur_block' if e_ring(slx, slz) else 'air'
+                    if (slx, slz) == (8, 8):
+                        want = 'purpur_block'
+                    if 6 <= slx <= 10 and 12 <= slz <= 14:
+                        inside = 7 <= slx <= 9 and slz == 13
+                        door = slx == 8 and slz == 12
+                        want = 'air' if (inside or door) else 'purpur_block'
+                elif sy == ship_by + 3:
+                    if e_in_hull(slx, slz):
+                        want = 'end_stone_bricks' if e_ring(slx, slz) else 'air'
+                    if (slx, slz) == (8, 8):
+                        want = 'purpur_block'
+                    if 6 <= slx <= 10 and 12 <= slz <= 14:
+                        inside = 7 <= slx <= 9 and slz == 13
+                        want = 'air' if inside else 'purpur_block'
+                elif sy == ship_by + 4:
+                    if 6 <= slx <= 10 and 12 <= slz <= 14:
+                        want = 'end_stone_bricks'
+                    if (slx, slz) == (8, 8):
+                        want = 'purpur_block'
+                    if (slx, slz) in ((8, 1), (8, 15)):
+                        want = 'end_rod'
+                elif sy == ship_by + 5:
+                    want = 'purpur_block' if (slx, slz) == (8, 8) else 'air'
+                elif sy in (ship_by + 6, ship_by + 7):
+                    if slz == 8 and slx in (5, 6, 7, 9, 10, 11):
+                        want = 'white_wool'
+                    if (slx, slz) == (8, 8):
+                        want = 'purpur_block'
+                elif sy == ship_by + 8:
+                    want = 'purpur_block' if (slx, slz) == (8, 8) else 'air'
+                elif sy == ship_by + 9:
+                    want = 'end_rod' if (slx, slz) == (8, 8) else 'air'
+                nm = esnm(slx, sy, slz)
+                if nm != want:
+                    ship_bad.append(('cell', slx, sy, slz, nm, want))
+    # 上方 by+10..by+12 全空气。
+    for sy in range(ship_by + 10, ship_by + 13):
+        for slz in range(1, 16):
+            for slx in range(4, 13):
+                if esnm(slx, sy, slz) != 'air':
+                    ship_bad.append(('above', slx, sy, slz, esnm(slx, sy, slz)))
+                    break
+    checks.check('features.end_ship', not ship_bad,
+                 {'chunk': [7, 6], 'base_y': ship_by, 'hull_cells': 115,
+                  'pad_y': [ship_by - 5, ship_by - 1], 'sail': ship_counts['white_wool'],
+                  'end_rods': ship_counts['end_rod'],
+                  'end_stone_bricks': ship_counts['end_stone_bricks'],
+                  'purpur_blocks': ship_counts['purpur_block'],
+                  'bad': ship_bad[:6]})
     checks.check('dimensions.end_chorus_plants',
                  ecnt['chorus_plant'] > 0 and ecnt['chorus_flower'] > 0,
                  {'chorus_plant': ecnt['chorus_plant'],

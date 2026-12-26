@@ -1480,6 +1480,24 @@ def decode_inventory_sync(packets, max_slots: int = 64):
     return out
 
 
+def wait_play_settled(bot, timeout: float = 8.0) -> bool:
+    """第 158 轮（round 114）：等待新进服 bot 收到服务端 PLAY 收尾标记（Declare Commands
+    0x10 + Chunk Batch Finished 0x0B），确保宿主 N4 init / play_slots_add 已完成——否则
+    /transfer、/spectate 等按目标玩家 entity_id 发包的命令可能命中"槽尚未建立"窗口，
+    报 "Player is not connected"。"""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        pids = {p[0] for p in bot.packets}
+        if 0x10 in pids and 0x0B in pids:
+            time.sleep(0.25)
+            return True
+        if bot.error is not None or not bot.is_alive():
+            break
+        time.sleep(0.05)
+    time.sleep(0.25)
+    return False
+
+
 def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0, retries: int = 1):
     # Round 62: under host CPU contention the bridge occasionally reports
     # "命令未执行（命令通道失败）... tick 线程未运行/超时/队列满" -- the command never ran.
@@ -2238,10 +2256,21 @@ def run_slug(slug: str, args) -> dict:
             time.sleep(0.05)
         tf['bot2_joined'] = bool(b2.error is None and b2.state == 'play')
         if tf['bot2_joined']:
-            time.sleep(0.5)
+            # 第 158 轮（round 114）：等 bot2 首屏/命令树收尾（宿主 PLAY 槽建立）后再
+            # /transfer；"Player is not connected" = 未写出 Transfer 包，安全重试。
+            tf['bot2_settled'] = wait_play_settled(b2)
+            time.sleep(0.3)
             st_tf = len(b2.packets)
-            r_tf = run_cmd(bot, '/transfer 127.0.0.1 %d HeavyProbe2' % port,
-                           'Transferred HeavyProbe2 to', timeout=6.0)
+            r_tf = None
+            tf['transfer_attempts'] = 0
+            for _tf_try in range(5):
+                tf['transfer_attempts'] += 1
+                st_tf = len(b2.packets)
+                r_tf = run_cmd(bot, '/transfer 127.0.0.1 %d HeavyProbe2' % port,
+                               'Transferred HeavyProbe2 to', timeout=6.0)
+                if 'is not connected' not in (r_tf['reply'] or ''):
+                    break
+                time.sleep(0.6)
             time.sleep(1.3)
             tf['reply'] = r_tf['reply'][:240]
             xfer = None
@@ -2277,6 +2306,7 @@ def run_slug(slug: str, args) -> dict:
                     time.sleep(0.05)
                 if (cand.error is None and cand.state == 'play'
                         and cand.entity_id is not None):
+                    wait_play_settled(cand)
                     b3 = cand
                     break
                 try:
@@ -2321,6 +2351,7 @@ def run_slug(slug: str, args) -> dict:
                     break
                 time.sleep(0.05)
             if cand.error is None and cand.state == 'play' and cand.entity_id is not None:
+                wait_play_settled(cand)
                 b4 = cand
                 break
             try:

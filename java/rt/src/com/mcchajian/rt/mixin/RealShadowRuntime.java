@@ -7187,8 +7187,15 @@ public final class RealShadowRuntime {
                 SERVER_LEVELS.put(dimension, level);
                 return level;
             } catch (Throwable t) {
-                System.out.println("[world] serverLevelFor(" + dimension + ") failed: " + t);
-                t.printStackTrace(System.out);
+                // 第 158 轮（round 114）：无 shadow 层的纯插件宿主/探针 host 中，调用方
+                // （如 eventWorldLevel）本就据此返回 null；缺 shadow 类时不再每次打印
+                // 整段堆栈（历史上每次 end-portal 跑 180 次，会与 log_net_hot 并发写
+                // stdout 发生行交错、破坏探针日志断言）。其它真实失败仍完整打印。
+                final String msg = String.valueOf(t.getMessage());
+                if (!msg.contains("real-shadow: shadow class")) {
+                    System.out.println("[world] serverLevelFor(" + dimension + ") failed: " + t);
+                    t.printStackTrace(System.out);
+                }
                 throw new IllegalStateException(
                         "real-shadow: cannot create ServerLevel shell " + dimension + ": " + t, t);
             }
