@@ -560,7 +560,8 @@ def generated_chunk_list():
             if not (-11 <= cx <= 14 and -11 <= cz <= 14)]
     far = [(-12, 0), (-12, -12), (0, -12), (0, 15), (15, 0), (15, 15),
            (20, 20), (40, 40), (-20, -20), (-20, 20), (20, -20),
-           (40, 0), (0, 40), (-40, 0), (0, -40), (17, -14), (-15, 31)]
+           (40, 0), (0, 40), (-40, 0), (0, -40), (17, -14), (-15, 31),
+           (31, -8)]  # 第 155 轮：全雪原足迹 7×7 的雪屋站点（(0,15) 足迹含 taiga 且与传送门重叠）
     return view + far
 
 
@@ -674,6 +675,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                             break
                     if ship_here:
                         break
+        # 第 155 轮：本区块是否含雪屋（x4..10,z4..10 的 snow_block，y 60..110）。
+        igloo_here = False
+        for ilz in range(4, 11):
+            if igloo_here:
+                break
+            for ilx in range(4, 11):
+                iwx, iwz = cx * 16 + ilx, cz * 16 + ilz
+                for iy in range(60, 111):
+                    if b.block_name(b.get(store, iwx, iy, iwz)) == 'snow_block':
+                        igloo_here = True
+                        break
+                if igloo_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -707,7 +721,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                                   'dark_oak_log', 'white_wool'))
                         and not (ship_here and 7 <= lx <= 15 and 7 <= lz <= 15
                                  and top_name in ('oak_planks', 'spruce_planks',
-                                                  'spruce_log', 'white_wool'))):
+                                                  'spruce_log', 'white_wool'))
+                        and not (igloo_here and 4 <= lx <= 10 and 4 <= lz <= 10
+                                 and top_name in ('snow_block', 'packed_ice'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -746,7 +762,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'crafting_table', 'mossy_cobblestone',
                                 'stone_bricks', 'chiseled_stone_bricks',
                                 'dark_oak_log', 'dark_oak_planks', 'white_wool',
-                                'oak_fence', 'iron_bars')
+                                'oak_fence', 'iron_bars',
+                                'snow_block', 'packed_ice', 'ice', 'white_carpet',
+                                'furnace')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -3015,6 +3033,136 @@ def main():
                          {'sites': len(ship_sites), 'footprint': [9, 9], 'hull': 39,
                           'sail': 8, 'mast_h': 7, 'cabin': [3, 3], 'door': [11, 12],
                           'bad': ship_bad[:4]})
+            # ---- 第 155 轮（round 113）：雪屋（7×7 雪块穹顶屋：浮冰地面 + 三向冰窗 + 南门 +
+            #      2×2 白地毯 + 工作台/熔炉；7/5/3 雪块穹顶） ----
+            #   站点：仅 snowy_plains；足迹 x∈[4,10], z∈[4,10]（7×7）；区块哈希 1/2
+            #   （salt 461，y 序 1030）；base_y=max h∈[66,100]（本种子 (31,-8)：h 72..77 →
+            #   base_y=77；原 (0,15) 足迹含 taiga 且与废弃传送门重叠 → 不生成）；低洼列
+            #   雪块填基；by 边雪块/内浮冰；墙 by+1..by+3 环：角雪块、南门 (7,by+1..2,10)
+            #   空气 + by+3 门楣、by+2 冰窗 (7,4)/(4,7)/(10,7)、其余雪块；室内 x5..9,z5..9：
+            #   by+1 白地毯 2×2 (6..7,6..7) + 工作台 (5,5) + 熔炉 (9,5) + 其余空气，by+2
+            #   空气；by+4 7×7 雪块、by+5 5×5、by+6 3×3 穹顶；上方仅 air/树叶。
+            SNOWY_ID = b.lib.mc_worldgen_biome_wire_id(b'minecraft:snowy_plains')
+            igloo_sites = []
+            igloo_bad = []
+            for (icx, icz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, icx, icz) != 1:
+                    continue
+                snow_ys = []
+                for ilz in range(4, 11):
+                    for ilx in range(4, 11):
+                        iwx, iwz = icx * 16 + ilx, icz * 16 + ilz
+                        for iy in range(60, 111):
+                            if b.block_name(b.get(store, iwx, iy, iwz)) == 'snow_block':
+                                snow_ys.append(iy)
+                if not snow_ys:
+                    continue
+                by = max(snow_ys) - 6
+                errs = []
+
+                def inm(lx, y, lz):
+                    return b.block_name(b.get(store, icx * 16 + lx, y, icz * 16 + lz))
+
+                if not (66 <= by <= 100):
+                    errs.append(('base_y', by))
+                max_hh = 0
+                for lz in range(4, 11):
+                    for lx in range(4, 11):
+                        wx, wz = icx * 16 + lx, icz * 16 + lz
+                        if b.lib.mc_worldgen_biome(noise_seed, wx, wz) != SNOWY_ID:
+                            errs.append(('biome', lx, lz,
+                                         b.lib.mc_worldgen_biome(noise_seed, wx, wz)))
+                        hh = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                        max_hh = max(max_hh, hh)
+                        if hh > by:
+                            errs.append(('hh>by', lx, lz, hh, by))
+                        if hh < by:
+                            if inm(lx, hh, lz) != 'grass_block':
+                                errs.append(('top', lx, lz, hh, inm(lx, hh, lz)))
+                            for y in range(hh + 1, by):
+                                if inm(lx, y, lz) != 'snow_block':
+                                    errs.append(('foundation', lx, y, lz, inm(lx, y, lz)))
+                                    break
+                if max_hh != by:
+                    errs.append(('by!=max_h', by, max_hh))
+                # by 层：边雪块/内浮冰。
+                for lz in range(4, 11):
+                    for lx in range(4, 11):
+                        border = lx in (4, 10) or lz in (4, 10)
+                        want = 'snow_block' if border else 'packed_ice'
+                        if inm(lx, by, lz) != want:
+                            errs.append(('floor', lx, lz, inm(lx, by, lz), want))
+                # 墙 by+1..by+3。
+                win = {(7, 4), (4, 7), (10, 7)}
+                for y in range(by + 1, by + 4):
+                    for lz in range(4, 11):
+                        for lx in range(4, 11):
+                            if not (lx in (4, 10) or lz in (4, 10)):
+                                continue
+                            nm = inm(lx, y, lz)
+                            if lz == 10 and lx == 7 and y <= by + 2:
+                                if nm != 'air':
+                                    errs.append(('door', lx, y, lz, nm))
+                                continue
+                            if y == by + 2 and (lx, lz) in win:
+                                if nm != 'ice':
+                                    errs.append(('window', lx, y, lz, nm))
+                                continue
+                            if nm != 'snow_block':
+                                errs.append(('wall', lx, y, lz, nm))
+                # 室内 x5..9,z5..9：by+1 地毯/工作台/熔炉/空气；by+2 空气。
+                for y in range(by + 1, by + 3):
+                    for lz in range(5, 10):
+                        for lx in range(5, 10):
+                            nm = inm(lx, y, lz)
+                            if y == by + 1 and lx in (6, 7) and lz in (6, 7):
+                                want = 'white_carpet'
+                            elif y == by + 1 and (lx, lz) == (5, 5):
+                                want = 'crafting_table'
+                            elif y == by + 1 and (lx, lz) == (9, 5):
+                                want = 'furnace'
+                            else:
+                                want = 'air'
+                            if nm != want:
+                                errs.append(('interior', lx, y, lz, nm, want))
+                # 穹顶 by+4 7×7、by+5 5×5、by+6 3×3。
+                for lz in range(4, 11):
+                    for lx in range(4, 11):
+                        if inm(lx, by + 4, lz) != 'snow_block':
+                            errs.append(('roof4', lx, lz, inm(lx, by + 4, lz)))
+                        n5 = inm(lx, by + 5, lz)
+                        want5 = 'snow_block' if (5 <= lx <= 9 and 5 <= lz <= 9) else 'air'
+                        if want5 == 'air':
+                            if n5 != 'air' and n5 not in LEAF_NAMES:
+                                errs.append(('roof5', lx, lz, n5))
+                        elif n5 != 'snow_block':
+                            errs.append(('roof5', lx, lz, n5))
+                        n6 = inm(lx, by + 6, lz)
+                        want6 = 'snow_block' if (6 <= lx <= 8 and 6 <= lz <= 8) else 'air'
+                        if want6 == 'air':
+                            if n6 != 'air' and n6 not in LEAF_NAMES:
+                                errs.append(('roof6', lx, lz, n6))
+                        elif n6 != 'snow_block':
+                            errs.append(('roof6', lx, lz, n6))
+                        for y in range(by + 7, by + 11):
+                            nm = inm(lx, y, lz)
+                            if nm != 'air' and nm not in LEAF_NAMES:
+                                errs.append(('above', lx, y, lz, nm))
+                                break
+                if errs:
+                    igloo_bad.append((icx, icz, by, errs[:6]))
+                else:
+                    igloo_sites.append((icx, icz, by))
+            checks.check('features.igloos',
+                         len(igloo_sites) >= 1 and not igloo_bad,
+                         {'igloos': igloo_sites[:4], 'count': len(igloo_sites),
+                          'bad': igloo_bad[:4]})
+            checks.check('features.igloo_layout',
+                         len(igloo_sites) >= 1 and not igloo_bad,
+                         {'sites': len(igloo_sites), 'footprint': [7, 7], 'windows': 3,
+                          'door': [7, 10], 'dome': [7, 5, 3], 'carpet': 4,
+                          'furniture': ['crafting_table', 'furnace'],
+                          'bad': igloo_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

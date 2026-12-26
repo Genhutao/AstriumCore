@@ -407,6 +407,12 @@ struct BlockPalette {
     std::uint16_t dark_oak_log = 0;
     std::uint16_t dark_oak_planks = 0;
     std::uint16_t white_wool = 0;
+    // 第 155 轮（round 113）：雪屋（雪块/浮冰/冰/白地毯/熔炉；工作台复用）。
+    std::uint16_t snow_block = 0;
+    std::uint16_t packed_ice = 0;
+    std::uint16_t ice = 0;
+    std::uint16_t white_carpet = 0;
+    std::uint16_t furnace = 0;
     bool ok = false;
 };
 
@@ -631,6 +637,12 @@ const BlockPalette& palette() {
         }
         out.dark_oak_planks = default_state_of("dark_oak_planks");
         out.white_wool = default_state_of("white_wool");
+        // 第 155 轮（round 113）：雪屋方块。
+        out.snow_block = default_state_of("snow_block");
+        out.packed_ice = default_state_of("packed_ice");
+        out.ice = default_state_of("ice");
+        out.white_carpet = default_state_of("white_carpet");
+        out.furnace = default_state_of("furnace");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1261,6 +1273,47 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 155 轮（round 113）：雪屋选址（仅 snowy_plains 群系；足迹本地 x∈[4,10],
+    //   z∈[4,10]（7×7）；区块哈希 1/2（salt 461，y 序 1030）；要求全足迹积雪平原、
+    //   h∈[63,100]、base_y=max h∈[66,100]；避开同区块水井/传送门/村庄/金字塔/女巫小屋/
+    //   丛林神庙/掠夺者前哨/船难。本种子生成集：原雪原区块 (0,15) 的 x4..10,z4..10
+    //   足迹含 taiga（z=7 x=10）→ 不满足；新增生成区块 (31,-8)：x4..10,z4..10 全
+    //   snowy_plains（h 72..77）→ base_y=77；全结构哈希均不命中；salt 461 命中 → 1 站点。
+    struct Igloo {
+        bool exists = false;
+        int base_y = 0;
+    };
+    Igloo igloo{};
+    if (p.snow_block != 0 && p.packed_ice != 0 && p.ice != 0 && p.white_carpet != 0
+            && p.furnace != 0 && p.crafting_table != 0) {
+        const std::uint64_t ih = hash3(s, cx, 1030, cz, 461);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
+                && !hut.exists && !temple.exists && !outpost.exists && !ship.exists
+                && (ih % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 4; lz <= 10 && ok; ++lz) {
+                for (int lx = 4; lx <= 10; ++lx) {
+                    const int hh = heights[lz][lx];
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (biomes[lz][lx] != Biome::SnowyPlains) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                igloo.exists = true;
+                igloo.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1724,6 +1777,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长植被
                 if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长植被
                 if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长植被
+                if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1834,6 +1888,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (temple.exists && lx >= 4 && lx <= 12 && lz >= 4 && lz <= 12) continue; // 丛林神庙足迹不长树
                 if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长树
                 if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长树
+                if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2566,6 +2621,77 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         // 8) by+6..by+7：桅杆。
         emit_at(11, by + 6, 11, p.spruce_log);
         emit_at(11, by + 7, 11, p.spruce_log);
+    }
+    // ---- 第 155 轮（round 113）：雪屋（7×7 雪块穹顶屋：浮冰地面 + 冰窗 + 2×2 白地毯 +
+    //   工作台/熔炉；南门 1×2） ----
+    //   足迹 x∈[4,10], z∈[4,10]（7×7）；低洼列 h+1..by-1 雪块填基；by 地面：边雪块/
+    //   内 x5..9,z5..9 浮冰；墙 by+1..by+3（环 x/z∈{4,10}）：4 角雪块；南门 z=10 的
+    //   (7,by+1..2) 空气、by+3 门楣；by+2 三向冰窗 (7,4)/(4,7)/(10,7)；其余雪块；室内
+    //   x5..9,z5..9：by+1 白地毯 2×2 (6..7,6..7)、工作台 (5,5)、熔炉 (9,5)、其余空气；
+    //   by+2 全空气；屋顶 by+4 7×7 雪块、by+5 5×5（x5..9,z5..9）雪块、by+6 3×3
+    //   （x6..8,z6..8）雪块。静态，无床/陷阱/雪屋地下室/村民/僵尸。
+    if (igloo.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int by = igloo.base_y;
+        // 1) 地基：足迹低洼列 h+1..by-1 雪块。
+        for (int lz = 4; lz <= 10; ++lz) {
+            for (int lx = 4; lx <= 10; ++lx) {
+                const int hh = heights[lz][lx];
+                for (int y = hh + 1; y <= by - 1; ++y) emit_at(lx, y, lz, p.snow_block);
+            }
+        }
+        // 2) by 地面：边雪块 / 内浮冰。
+        for (int lz = 4; lz <= 10; ++lz) {
+            for (int lx = 4; lx <= 10; ++lx) {
+                const bool border = lx == 4 || lx == 10 || lz == 4 || lz == 10;
+                emit_at(lx, by, lz, border ? p.snow_block : p.packed_ice);
+            }
+        }
+        // 3) 墙 by+1..by+3：环；角雪块；南门/门楣；by+2 三向冰窗。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 4; lz <= 10; ++lz) {
+                for (int lx = 4; lx <= 10; ++lx) {
+                    if (!(lx == 4 || lx == 10 || lz == 4 || lz == 10)) continue;
+                    if (lz == 10 && lx == 7 && y <= by + 2) {
+                        emit_at(lx, y, lz, 0xFFFFu); // 南门 1×2
+                        continue;
+                    }
+                    if (y == by + 2 && ((lx == 7 && lz == 4)
+                                        || (lz == 7 && (lx == 4 || lx == 10)))) {
+                        emit_at(lx, y, lz, p.ice);
+                        continue;
+                    }
+                    emit_at(lx, y, lz, p.snow_block);
+                }
+            }
+        }
+        // 4) 室内 by+1..by+2：空气 + 白地毯 2×2 + 工作台/熔炉。
+        for (int y = by + 1; y <= by + 2; ++y) {
+            for (int lz = 5; lz <= 9; ++lz) {
+                for (int lx = 5; lx <= 9; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        for (int lz = 6; lz <= 7; ++lz) {
+            for (int lx = 6; lx <= 7; ++lx) emit_at(lx, by + 1, lz, p.white_carpet);
+        }
+        emit_at(5, by + 1, 5, p.crafting_table);
+        emit_at(9, by + 1, 5, p.furnace);
+        // 5) 穹顶：by+4 7×7；by+5 5×5；by+6 3×3 雪块。
+        for (int lz = 4; lz <= 10; ++lz) {
+            for (int lx = 4; lx <= 10; ++lx) emit_at(lx, by + 4, lz, p.snow_block);
+        }
+        for (int lz = 5; lz <= 9; ++lz) {
+            for (int lx = 5; lx <= 9; ++lx) emit_at(lx, by + 5, lz, p.snow_block);
+        }
+        for (int lz = 6; lz <= 8; ++lz) {
+            for (int lx = 6; lx <= 8; ++lx) emit_at(lx, by + 6, lz, p.snow_block);
+        }
     }
     return 0;
 }
