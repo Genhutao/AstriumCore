@@ -1516,9 +1516,11 @@ def run_dimension_checks(b, fixture, tmp, checks):
     b.lib.mc_store_load_region(ns2, os.fsencode(str(dim_world / 'DIM-1' / 'region')),
                                0, 0, 1, 1, None)
     b.load_chunk(ns2, 0, 0)
+    b.load_chunk(ns2, 5, 5)
     checks.check('dimensions.nether_deterministic',
-                 b.digest(ns2, 0, 0) == b.digest(ns, 0, 0),
-                 'fresh store chunk(0,0) digest equal')
+                 b.digest(ns2, 0, 0) == b.digest(ns, 0, 0)
+                 and b.digest(ns2, 5, 5) == b.digest(ns, 5, 5),
+                 'fresh store chunk(0,0)+(5,5) digest equal')
     # ---------------- End (dimension=2) ----------------
     es = b.lib.mc_store_create()
     b.lib.mc_store_set_dimension(es, 2)
@@ -1719,6 +1721,18 @@ def run_dimension_checks(b, fixture, tmp, checks):
     checks.check('dimensions.end_biome_cells',
                  e_expected >= 0 and e_cells == {e_expected},
                  f'want={e_expected} got={sorted(e_cells)}')
+    # 第 171 轮（round 121）：末地新结构（末地城 (6,6) / 末地船 (7,6)）重载确定性。
+    es2 = b.lib.mc_store_create()
+    b.lib.mc_store_set_dimension(es2, 2)
+    b._regions.append(es2)
+    b.lib.mc_store_load_region(es2, os.fsencode(str(dim_world / 'DIM1' / 'region')),
+                               0, 0, 1, 1, None)
+    b.load_chunk(es2, 6, 6)
+    b.load_chunk(es2, 7, 6)
+    checks.check('dimensions.end_deterministic',
+                 b.digest(es2, 6, 6) == b.digest(es, 6, 6)
+                 and b.digest(es2, 7, 6) == b.digest(es, 7, 6),
+                 'fresh store chunks (6,6)+(7,6) digest equal')
     out = {
         'nether': dict(ncnt),
         'end': dict(ecnt),
@@ -4299,6 +4313,25 @@ def main():
                          b.digest(fresh, 16, 0) == default_digest)
             b.lib.mc_store_destroy(fresh)
             b._regions.remove(fresh)
+
+            # 第 171 轮（round 121）：新结构所在区块（古迹废墟 (22,8)、海底神殿 (-17,-27)）
+            # 重载/重生成后的 section digest 必须与主 store 一致。
+            ns_ok = True
+            ns_bad = []
+            for (dcx, dcz) in ((22, 8), (-17, -27)):
+                fresh_s = b.new_store(noise_world / 'region', dcx, dcz, dcx + 1, dcz + 1)
+                try:
+                    b.load_chunk(fresh_s, dcx, dcz)
+                    dmain = b.digest(store, dcx, dcz)
+                    dfresh = b.digest(fresh_s, dcx, dcz)
+                    if dfresh != dmain:
+                        ns_ok = False
+                        ns_bad.append((dcx, dcz, dmain[:12], dfresh[:12]))
+                finally:
+                    b.lib.mc_store_destroy(fresh_s)
+                    b._regions.remove(fresh_s)
+            checks.check('determinism.new_structures_regenerate', ns_ok,
+                         {'chunks': [[22, 8], [-17, -27]], 'bad': ns_bad})
 
             result['sections']['terrain'] = {
                 'generated_chunks_checked': len(gen_chunks),

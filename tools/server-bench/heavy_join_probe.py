@@ -4807,7 +4807,7 @@ def run_slug(slug: str, args) -> dict:
                         return ci, {sl[0]: (sl[1], sl[2]) for sl in ci['slots']}
                 return None, {}
 
-            def mr_click(wid, state, slot, button=0, mode=0, settle=0.6):
+            def mr_click(wid, state, slot, button=0, mode=0, settle=0.6, wait=4.0):
                 # Refresh the window stateId right before each click: furnace/smoker
                 # tick updates advance it, so a stale stateId is rejected silently.
                 pre, _ = win_latest(0)
@@ -4817,7 +4817,24 @@ def run_slug(slug: str, args) -> dict:
                 body = (fp.vi(wid) + fp.vi(state) + struct.pack('>h', slot)
                         + bytes([button]) + fp.vi(mode) + fp.vi(0) + b'\x00')
                 bot.send(0x11, body)
-                time.sleep(settle)
+                # 第 171 轮（round 121）：慢主机下固定 sleep 后点击回执可能尚未到达，
+                # 继而读到旧窗口/旧 stateId 使下一次点击被服务端按过期状态静默拒绝
+                # （fish 烟熏炉 after_feed 留在原槽/鱼在光标）。改为轮询本次点击后的
+                # 新 Window Items(0x12)（最多 wait 秒），拿到后再继续。
+                end = time.time() + max(wait, settle)
+                got = False
+                while time.time() < end:
+                    for pkt in reversed(bot.packets[st:]):
+                        if pkt[0] == 0x12:
+                            got = True
+                            break
+                    if got:
+                        break
+                    time.sleep(0.04)
+                if got:
+                    time.sleep(0.10)
+                else:
+                    time.sleep(min(settle, 0.5))
                 ci, slots = win_latest(st)
                 if ci is None:
                     ci, slots = win_latest(0)
@@ -4924,11 +4941,34 @@ def run_slug(slug: str, args) -> dict:
                         # Mod fish -> input slot by cursor (furnace input accept rules allow
                         # any item); coal -> fuel via shift-click (player stack gets the
                         # fuel classification; cursor stacks are not classified).
-                        state, slots3 = mr_click(wid, state, src_fish, 0, 0)
-                        state, slots3 = mr_click(wid, state, 0, 0, 0)
-                        state, slots3 = mr_click(wid, state, src_coal, 0, 1, settle=0.8)
+                        # 第 171 轮（round 121）：喂料最多 3 次尝试并逐次核对窗口槽位
+                        # （0=鱼、1=煤），处理慢主机点击/状态竞态。
+                        feed_attempts = 0
+                        for _feed_attempt in range(3):
+                            feed_attempts += 1
+                            _, sl_now = win_latest(0)
+                            if not sl_now:
+                                sl_now = slots3
+                            if find_slot(sl_now, ancientscale_id) is None:
+                                # 鱼不在任何窗口槽位：可能仍在光标上 → 点击输入槽 0 放下
+                                state, sl_now = mr_click(wid, state, 0, 0, 0)
+                            if sl_now.get(0, (0, 0))[0] != ancientscale_id:
+                                f_src = find_slot(sl_now, ancientscale_id)
+                                if f_src is not None:
+                                    state, sl_now = mr_click(wid, state, f_src, 0, 0)
+                                    state, sl_now = mr_click(wid, state, 0, 0, 0)
+                            if sl_now.get(1, (0, 0))[0] != coal_id:
+                                c_src = find_slot(sl_now, coal_id)
+                                if c_src is not None:
+                                    state, sl_now = mr_click(wid, state, c_src, 0, 1, settle=0.8)
+                            slots3 = sl_now
+                            if (sl_now.get(0, (0, 0))[0] == ancientscale_id
+                                    and sl_now.get(1, (0, 0))[0] == coal_id):
+                                break
+                            time.sleep(0.3)
+                        smelt['feed_attempts'] = feed_attempts
                         smelt['after_feed'] = {k: v for k, v in slots3.items() if v[1]}
-                        end = time.time() + 10.0
+                        end = time.time() + 15.0
                         smelt_out = None
                         while time.time() < end:
                             _, sl = win_latest(0)
@@ -5333,14 +5373,35 @@ def run_slug(slug: str, args) -> dict:
                             if sidecar_path.is_file() else '')
             restart['sidecar_has_block'] = block_id in sidecar_text
             restart['sidecar_lines'] = sidecar_text.strip().splitlines()[:8]
-            port2 = fp.free_port()
-            cmd2 = [str(host), '40', '--fast', '--no-probe', '--net-port', str(port2),
-                    '--bind-ip', '127.0.0.1', '--store-attach', str(world / 'region'),
-                    '--store-area', '4', '--hold-seconds', '45', '--classes', classes,
-                    '--max-players', '8', '--motd', 'HeavyJoin', '--world-time', '6000',
-                    '--mods', str(mods), '--mc-version', '1.21.11']
             host2_log = out / 'host2.log'
-            hp2 = HostProc(cmd2, out, env, host2_log, limit=not args.no_limit)
+            hp2 = None
+            port2 = None
+            restart['attempts'] = 0
+            # 第 171 轮（round 121）：重启宿主预重试 1 次 + 重启宿主内存限 1536 MiB
+            # （fish-of-thieves 49 模组在 1024 MiB 下偶发 registry-sync 后 exit 1、无 summary）。
+            for _h2_try in range(2):
+                restart['attempts'] += 1
+                port2 = fp.free_port()
+                cmd2 = [str(host), '40', '--fast', '--no-probe', '--net-port', str(port2),
+                        '--bind-ip', '127.0.0.1', '--store-attach', str(world / 'region'),
+                        '--store-area', '4', '--hold-seconds', '45', '--classes', classes,
+                        '--max-players', '8', '--motd', 'HeavyJoin', '--world-time', '6000',
+                        '--mods', str(mods), '--mc-version', '1.21.11']
+                hp2 = HostProc(cmd2, out, env, host2_log, limit=not args.no_limit,
+                               memory=1536)
+                sum_deadline = time.monotonic() + 75
+                while time.monotonic() < sum_deadline:
+                    if hp2.poll() is not None:
+                        break
+                    if SUMMARY_RE.search(read_log(host2_log)):
+                        break
+                    time.sleep(0.2)
+                if hp2.poll() is None:
+                    break
+                try:
+                    hp2.wait_exit(5.0)
+                except Exception:  # noqa: BLE001
+                    pass
             bot3 = None
             try:
                 # Wait for bootstrap to finish (mod summary printed == login_ready soon),
