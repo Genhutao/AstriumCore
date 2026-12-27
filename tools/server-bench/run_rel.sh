@@ -13,6 +13,13 @@
 #         休眠/末影之眼填框激活/传送至末地与返回，需要 host/bridge/fixture）
 #       - managed_early_probe.py（9，round 109；托管容器放置：进服早期/就绪延迟/commit
 #         重试一次，真实 host + 协议 bot，需要 host/fixture）
+#       - 红石回归（round 116 入库；历史已实现但未进统一 runner）：
+#         cprobe-redstone-r2（50，纯 DLL：红石火把反相/烧毁/恢复、阳光传感器、压力板、线供电）、
+#         cprobe-redstone-r3（48 带 oracle 陷阱箱 region / 44 无：绊线+钩、moving_piston 中间态、
+#         陷阱箱 analog）、cprobe-redstone-animoff（31，MCCHAJIAN_PISTON_ANIM=0 即时落终态）、
+#         rel-redstone（26，真实 host+协议 bot+/cmdstate：中继器/比较器/观察者/活塞/粘性/
+#         不可推/支撑掉落/交互，--piston-anim 中间态 0x08 更新；需 CommandStateProbe 插件，
+#         缺失时由 ensure_cmdstate_plugin.sh 从源码构建）
 #    B. REL 9 项（45/36/9 与容器/命令/功能/采集/生物/维度）：
 #       [1] CommandExecutionSelfTest（504）
 #       [2] crafting_probe（15）
@@ -29,7 +36,7 @@
 #    bash tools/server-bench/run_rel.sh --rel-only      # 只跑 REL 9 项
 #    bash tools/server-bench/run_rel.sh --extras-only   # 只跑探针/自测（A）
 #    bash tools/server-bench/run_rel.sh --with-worldgen --with-screen
-#                                                       # A + B + worldgen 101 项 + screen 19 项
+#                                                       # A 13 项 + B 9 项 + worldgen 112 项 + screen 19 项
 #    bash tools/server-bench/run_rel.sh --out build/rel-r142 --log build/tmp/lead17/rel-r142
 #
 #  前置（默认值可用环境变量覆盖）：
@@ -96,6 +103,9 @@ SHADOW_ABS="$(abs_path "$SHADOW")"
 MIXIN_SHADOW_ABS="$(abs_path "$MIXIN_SHADOW")"
 
 mkdir -p "$OUT" "$LOG" || exit 2
+
+# 红石/命令探针的 /cmdstate 插件：缺失或源码更新时从源码构建（失败不致命，对应项 SKIP）。
+JAVA_BIN="$JAVA_BIN" MCCHAJIAN_LIBS="$LIBS" bash tools/server-bench/ensure_cmdstate_plugin.sh >/dev/null 2>&1 || true
 
 NAMES=(); RESULTS=()
 record() { NAMES+=("$1"); RESULTS+=("$2"); }
@@ -172,6 +182,35 @@ if [ "$REL_ONLY" -eq 0 ]; then
       --host "$HOST_ABS" --fixture "$WORLD" --out "$OUT/managed-early"
   else
     skip managed-early "host/fixture world missing"
+  fi
+
+  # --- 红石回归（round 116 入库）--------------------------------------------
+  if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged cprobe-redstone-r2 120 python -B -X utf8 tools/server-bench/redstone_round2_probe.py \
+      --dll "$BRIDGE_ABS" --region "$WORLD/region"
+    if [ -d "$ROOT/build/analog8/trapped/region" ]; then
+      run_logged cprobe-redstone-r3 120 python -B -X utf8 tools/server-bench/redstone_round3_probe.py \
+        --dll "$BRIDGE_ABS" --region "$WORLD/region" \
+        --trapped-region "$ROOT_WIN/build/analog8/trapped/region"
+    else
+      run_logged cprobe-redstone-r3 120 python -B -X utf8 tools/server-bench/redstone_round3_probe.py \
+        --dll "$BRIDGE_ABS" --region "$WORLD/region"
+    fi
+    run_logged cprobe-redstone-animoff 120 env MCCHAJIAN_PISTON_ANIM=0 python -B -X utf8 \
+      tools/server-bench/redstone_round3_probe.py --dll "$BRIDGE_ABS" --region "$WORLD/region"
+  else
+    skip cprobe-redstone-r2 "bridge/fixture region missing"
+    skip cprobe-redstone-r3 "bridge/fixture region missing"
+    skip cprobe-redstone-animoff "bridge/fixture region missing"
+  fi
+
+  if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ] && [ -f "$ROOT/build/cmd-probe/plugins/CommandStateProbe.jar" ]; then
+    run_logged rel-redstone 420 python -B -X utf8 tools/server-bench/redstone_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" \
+      --plugins "$ROOT_WIN/build/cmd-probe/plugins" --out "$OUT/redstone" \
+      --seconds 220 --piston-anim
+  else
+    skip rel-redstone "host/fixture region/CommandStateProbe plugin missing"
   fi
 fi
 
