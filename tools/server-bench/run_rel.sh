@@ -20,6 +20,13 @@
 #         rel-redstone（26，真实 host+协议 bot+/cmdstate：中继器/比较器/观察者/活塞/粘性/
 #         不可推/支撑掉落/交互，--piston-anim 中间态 0x08 更新；需 CommandStateProbe 插件，
 #         缺失时由 ensure_cmdstate_plugin.sh 从源码构建）
+#       - 世界模拟/容器扩展回归（round 120 入库；历史已实现但未进统一 runner）：
+#         cprobe-worldsim（native worldplay：流体/重力/随机刻/火/树叶/作物/观察者广播）、
+#         cprobe-fluids2（12：岩浆-水反应/玄武岩/草褪色）、rel-worldspawn（/setworldspawn 重启）、
+#         rel-anvil（铁砧改名/附魔合并/冲突/XP）、rel-enchanting（附魔台 offers/按钮/扣级）、
+#         rel-stonecutter（切石机配方对照 vanilla jar + 交互）、rel-smithing（锻造升级对照 vanilla jar）；
+#         后两者需 vanilla server jar（J:/MC-chajian/build/tmp/server-1.21.11.jar，可用
+#         MCCHAJIAN_VANILLA_JAR 覆盖），缺失时 SKIP
 #    B. REL 9 项（45/36/9 与容器/命令/功能/采集/生物/维度）：
 #       [1] CommandExecutionSelfTest（504）
 #       [2] crafting_probe（15）
@@ -83,6 +90,8 @@ MCDATA="${MCCHAJIAN_MCDATA:-J:/MC-chajian/reference/mcdata}"
 MIXIN_SHADOW="${MCCHAJIAN_MIXIN_SHADOW_DIR:-J:/MC-chajian/tools/codegen/gen-nms/build/tmp/compile-real}"
 SCREEN_SHADOW="${MCCHAJIAN_SCREEN_SHADOW:-J:/MC-chajian/tools/codegen/gen-nms/classes-real-named}"
 LIBS="${MCCHAJIAN_LIBS:-J:/MC-chajian/_testserver/libraries}"
+VANILLA_JAR="${MCCHAJIAN_VANILLA_JAR:-J:/MC-chajian/build/tmp/server-1.21.11.jar}"
+FIXTURES_WORLD="$ROOT/fixtures/world-20261209"
 TAG="${MCCHAJIAN_REL_TAG:-rel}"
 
 JAVA_BIN="${MCCHAJIAN_JAVA:-}"
@@ -211,6 +220,44 @@ if [ "$REL_ONLY" -eq 0 ]; then
       --seconds 220 --piston-anim
   else
     skip rel-redstone "host/fixture region/CommandStateProbe plugin missing"
+  fi
+
+  # --- 世界模拟 / 容器扩展回归（round 120 入库）--------------------------------
+  if [ -f "$BRIDGE_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged cprobe-worldsim 180 python -B -X utf8 tools/server-bench/worldsim_probe.py \
+      "$BRIDGE_ABS" "$WORLD/region"
+    run_logged cprobe-fluids2 180 python -B -X utf8 tools/server-bench/fluids_round2_probe.py \
+      --dll "$BRIDGE_ABS"
+  else
+    skip cprobe-worldsim "bridge/fixture region missing"
+    skip cprobe-fluids2 "bridge/fixture region missing"
+  fi
+
+  if [ -f "$HOST_ABS" ] && [ -d "$FIXTURES_WORLD/region" ]; then
+    run_logged rel-worldspawn 180 python -B -X utf8 tools/server-bench/worldspawn_probe.py \
+      --host "$HOST_ABS"
+  else
+    skip rel-worldspawn "host/repo fixtures world missing"
+  fi
+
+  if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
+    run_logged rel-anvil 240 python -B -X utf8 tools/server-bench/anvil_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/anvil" --seconds 22
+    run_logged rel-enchanting 240 python -B -X utf8 tools/server-bench/enchanting_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/enchanting" --seconds 14
+  else
+    skip rel-anvil "host/fixture region missing"
+    skip rel-enchanting "host/fixture region missing"
+  fi
+
+  if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ] && [ -f "$VANILLA_JAR" ]; then
+    run_logged rel-stonecutter 240 python -B -X utf8 tools/server-bench/stonecutter_probe.py \
+      --host "$HOST_ABS" --jar "$VANILLA_JAR" --seconds 15
+    run_logged rel-smithing 240 python -B -X utf8 tools/server-bench/smithing_probe.py \
+      --host "$HOST_ABS" --jar "$VANILLA_JAR" --seconds 20
+  else
+    skip rel-stonecutter "host/fixture region/vanilla jar missing"
+    skip rel-smithing "host/fixture region/vanilla jar missing"
   fi
 fi
 
