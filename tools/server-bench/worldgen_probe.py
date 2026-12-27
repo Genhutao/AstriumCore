@@ -563,7 +563,8 @@ def generated_chunk_list():
            (40, 0), (0, 40), (-40, 0), (0, -40), (17, -14), (-15, 31),
            (31, -8),   # 第 155 轮：全雪原足迹 7×7 的雪屋站点（(0,15) 足迹含 taiga 且与传送门重叠）
            (-4, -40),  # 第 159 轮：全森林足迹 13×13 的林地府邸站点
-           (22, 8)]    # 第 164 轮：全针叶林足迹 9×9 的古迹废墟站点
+           (22, 8),    # 第 164 轮：全针叶林足迹 9×9 的古迹废墟站点
+           (-17, -27)] # 第 166 轮：全海洋足迹 15×15 的海底神殿站点
     return view + far
 
 
@@ -716,6 +717,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if trail_here:
                     break
+        # 第 166 轮：本区块是否含海底神殿（x1..15,z1..15 的 sea_lantern，y 50..62）。
+        monument_here = False
+        for mlz in range(1, 16):
+            if monument_here:
+                break
+            for mlx in range(1, 16):
+                mwx, mwz = cx * 16 + mlx, cz * 16 + mlz
+                for my in range(50, 63):
+                    if b.block_name(b.get(store, mwx, my, mwz)) == 'sea_lantern':
+                        monument_here = True
+                        break
+                if monument_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -764,10 +778,14 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                 if biome in WATER_BIOMES:
                     ocean_cols += 1
                     # h < 63; water fills h+1..63 and y=64 is air.
-                    for y in range(h + 1, 64):
-                        if b.block_name(b.get(store, wx, y, wz)) != 'water':
-                            bad.append(f'water({wx},{y},{wz})')
-                            break
+                    # 第 166 轮：海底神殿足迹 x1..15,z1..15（by=54..62 结构，水面 63 保留）——
+                    # 该足迹的水柱由 features.ocean_monument_layout 逐格校验（填基/海晶石/空气）。
+                    in_monument = (monument_here and 1 <= lx <= 15 and 1 <= lz <= 15)
+                    if not in_monument:
+                        for y in range(h + 1, 64):
+                            if b.block_name(b.get(store, wx, y, wz)) != 'water':
+                                bad.append(f'water({wx},{y},{wz})')
+                                break
                     if b.block_name(b.get(store, wx, 64, wz)) != 'air':
                         bad.append(f'above-water({wx},64,{wz})')
                     if top_name not in ('sand', 'gravel', 'clay'):
@@ -3795,6 +3813,160 @@ def main():
                           'terracotta': 3, 'white_terracotta': 3,
                           'light_blue_terracotta': 2, 'brown_terracotta': 2,
                           'yellow_terracotta': 1, 'bad': trail_bad[:4]})
+            # ---- 第 166 轮（round 119）：海底神殿（ocean monument，固定海洋区块 (-17,-27)） ----
+            #   站点：区块 (-17,-27)、足迹 x1..15,z1..15（15×15）全 ocean/deep_ocean、h∈[28,50]
+            #   （本种子 h 40..45）；固定 by=54，结构 y=54..62，水面 63 保留（高度图 128）；
+            #   h+1..by-1 海晶石填基（不触地表 h）。by：边海晶石/内海晶石砖/中央 3×3 暗海晶石；
+            #   by+1..+3：外墙环（4 角暗海晶石；by+2 四边中点海晶灯；其余海晶石）+ 室内空气 +
+            #   5×5 密室（墙环 x6..10,z6..10 海晶石砖；南门 (8,by+1..+2,10) 空气、by+3 门楣砖；
+            #   室内 x7..9,z7..9 空气 + 顶灯 (8,by+3,8) 海晶灯）；by+4 15×15 海晶石；
+            #   by+5 11×11 海晶石砖；by+6 7×7 海晶石；by+7 3×3 海晶石砖；四角塔 (1,1)(1,15)
+            #   (15,1)(15,15)：by+5..+6 暗海晶石、by+7 海晶灯；by+8 顶灯 (8,by+8,8) 海晶灯。
+            #   逐格 4 类方块期望地图精确比对 + 填基/地表/水面/上方校验。
+            OCEAN_IDS = {b.lib.mc_worldgen_biome_wire_id(b'minecraft:ocean'),
+                         b.lib.mc_worldgen_biome_wire_id(b'minecraft:deep_ocean')}
+            MON_BLOCKS = ('prismarine', 'prismarine_bricks', 'dark_prismarine', 'sea_lantern')
+            MON_COUNTS = {'prismarine': 482, 'prismarine_bricks': 336,
+                          'dark_prismarine': 29, 'sea_lantern': 10}
+            mon_sites = []
+            mon_bad = []
+            for (mcx, mcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, mcx, mcz) != 1:
+                    continue
+                lants = []
+                for mlx in range(1, 16):
+                    for mlz in range(1, 16):
+                        for my in range(50, 63):
+                            if b.block_name(b.get(store, mcx * 16 + mlx, my,
+                                                  mcz * 16 + mlz)) == 'sea_lantern':
+                                lants.append((mlx, my, mlz))
+                if not lants:
+                    continue
+                mby = min(y for (_x, y, _z) in lants) - 2
+                m_errs = []
+
+                def mnm(lx, y, lz):
+                    return b.block_name(b.get(store, mcx * 16 + lx, y, mcz * 16 + lz))
+
+                if mby != 54:
+                    m_errs.append(('base_y', mby))
+                if mby >= 0:
+                    def mring(lx, lz):
+                        return lx in (1, 15) or lz in (1, 15)
+
+                    def mcorner(lx, lz):
+                        return lx in (1, 15) and lz in (1, 15)
+
+                    def mmid(lx, lz):
+                        return ((lx == 8 and lz in (1, 15))
+                                or (lz == 8 and lx in (1, 15)))
+
+                    def mcwall(lx, lz):
+                        return (6 <= lx <= 10 and 6 <= lz <= 10
+                                and (lx in (6, 10) or lz in (6, 10)))
+
+                    exp = {}
+                    # by 层
+                    for mlz in range(1, 16):
+                        for mlx in range(1, 16):
+                            st = 'prismarine' if mring(mlx, mlz) else 'prismarine_bricks'
+                            if 7 <= mlx <= 9 and 7 <= mlz <= 9:
+                                st = 'dark_prismarine'
+                            exp[(mlx, mby, mlz)] = st
+                    # by+1..+3
+                    for dy in (1, 2, 3):
+                        for mlz in range(1, 16):
+                            for mlx in range(1, 16):
+                                if not mring(mlx, mlz):
+                                    continue
+                                if mcorner(mlx, mlz):
+                                    st = 'dark_prismarine'
+                                elif dy == 2 and mmid(mlx, mlz):
+                                    st = 'sea_lantern'
+                                else:
+                                    st = 'prismarine'
+                                exp[(mlx, mby + dy, mlz)] = st
+                        for mlz in range(6, 11):
+                            for mlx in range(6, 11):
+                                if not mcwall(mlx, mlz):
+                                    continue
+                                if mlz == 10 and mlx == 8 and dy <= 2:
+                                    continue  # 南门空气
+                                exp[(mlx, mby + dy, mlz)] = 'prismarine_bricks'
+                    exp[(8, mby + 3, 8)] = 'sea_lantern'
+                    # by+4..+8
+                    for mlz in range(1, 16):
+                        for mlx in range(1, 16):
+                            exp[(mlx, mby + 4, mlz)] = 'prismarine'
+                    for mlz in range(3, 14):
+                        for mlx in range(3, 14):
+                            exp[(mlx, mby + 5, mlz)] = 'prismarine_bricks'
+                    for mlz in range(5, 12):
+                        for mlx in range(5, 12):
+                            exp[(mlx, mby + 6, mlz)] = 'prismarine'
+                    for mlz in range(7, 10):
+                        for mlx in range(7, 10):
+                            exp[(mlx, mby + 7, mlz)] = 'prismarine_bricks'
+                    for (clx, clz) in ((1, 1), (1, 15), (15, 1), (15, 15)):
+                        exp[(clx, mby + 5, clz)] = 'dark_prismarine'
+                        exp[(clx, mby + 6, clz)] = 'dark_prismarine'
+                        exp[(clx, mby + 7, clz)] = 'sea_lantern'
+                    exp[(8, mby + 8, 8)] = 'sea_lantern'
+                    from collections import Counter as _MC
+                    ec = dict(_MC(exp.values()))
+                    if ec != MON_COUNTS:
+                        m_errs.append(('counts', {k: (ec.get(k), v) for k, v in MON_COUNTS.items()
+                                                  if ec.get(k) != v}))
+                    # 实际 4 类地图（by..by+8）
+                    act = {}
+                    for my in range(mby, mby + 9):
+                        for mlx in range(1, 16):
+                            for mlz in range(1, 16):
+                                nm = mnm(mlx, my, mlz)
+                                if nm in MON_BLOCKS:
+                                    act[(mlx, my, mlz)] = nm
+                    if act != exp:
+                        oa = sorted(set(act.items()) - set(exp.items()))
+                        oe = sorted(set(exp.items()) - set(act.items()))
+                        m_errs.append(('map', len(oa), oa[:5], len(oe), oe[:5]))
+                    # 逐列：海洋、h、自然海床、填基、水面 63、上方 64。
+                    max_hh = 0
+                    for mlz in range(1, 16):
+                        for mlx in range(1, 16):
+                            wx, wz = mcx * 16 + mlx, mcz * 16 + mlz
+                            if b.lib.mc_worldgen_biome(noise_seed, wx, wz) not in OCEAN_IDS:
+                                m_errs.append(('biome', mlx, mlz))
+                            hh = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                            max_hh = max(max_hh, hh)
+                            if not (28 <= hh <= 50):
+                                m_errs.append(('h', mlx, mlz, hh))
+                            if mnm(mlx, hh, mlz) not in ('sand', 'gravel', 'clay'):
+                                m_errs.append(('floor', mlx, mlz, hh, mnm(mlx, hh, mlz)))
+                            for y in range(hh + 1, 54):
+                                if mnm(mlx, y, mlz) != 'prismarine':
+                                    m_errs.append(('fill', mlx, y, mlz, mnm(mlx, y, mlz)))
+                                    break
+                            if mnm(mlx, 63, mlz) != 'water':
+                                m_errs.append(('water63', mlx, mlz, mnm(mlx, 63, mlz)))
+                            if mnm(mlx, 64, mlz) != 'air':
+                                m_errs.append(('above64', mlx, mlz, mnm(mlx, 64, mlz)))
+                    if max_hh > 50:
+                        m_errs.append(('max_h', max_hh))
+                if m_errs:
+                    mon_bad.append((mcx, mcz, mby, m_errs[:6]))
+                else:
+                    mon_sites.append((mcx, mcz, mby))
+            checks.check('features.ocean_monuments',
+                         len(mon_sites) >= 1 and not mon_bad,
+                         {'sites': mon_sites[:4], 'count': len(mon_sites),
+                          'bad': mon_bad[:4]})
+            checks.check('features.ocean_monument_layout',
+                         len(mon_sites) >= 1 and not mon_bad,
+                         {'sites': len(mon_sites), 'chunk': [-17, -27],
+                          'footprint': [15, 15], 'base_y': 54, 'top_lantern_y': 62,
+                          'water_y': 63, 'prismarine': 482, 'prismarine_bricks': 336,
+                          'dark_prismarine': 29, 'sea_lantern': 10,
+                          'bad': mon_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

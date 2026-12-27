@@ -427,6 +427,11 @@ struct BlockPalette {
     std::uint16_t packed_mud = 0;
     std::uint16_t coarse_dirt = 0;
     std::uint16_t light_blue_terracotta = 0;
+    // 第 166 轮（round 119）：海底神殿（海晶石/海晶石砖/暗海晶石/海晶灯）。
+    std::uint16_t prismarine = 0;
+    std::uint16_t prismarine_bricks = 0;
+    std::uint16_t dark_prismarine = 0;
+    std::uint16_t sea_lantern = 0;
     bool ok = false;
 };
 
@@ -670,6 +675,11 @@ const BlockPalette& palette() {
         out.packed_mud = default_state_of("packed_mud");
         out.coarse_dirt = default_state_of("coarse_dirt");
         out.light_blue_terracotta = default_state_of("light_blue_terracotta");
+        // 第 166 轮（round 119）：海底神殿。
+        out.prismarine = default_state_of("prismarine");
+        out.prismarine_bricks = default_state_of("prismarine_bricks");
+        out.dark_prismarine = default_state_of("dark_prismarine");
+        out.sea_lantern = default_state_of("sea_lantern");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -3025,6 +3035,125 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         // 路两侧栅栏
         put(2, 1, 3, p.oak_fence); put(2, 1, 5, p.oak_fence);
         put(6, 1, 3, p.oak_fence); put(6, 1, 5, p.oak_fence);
+    }
+    // ---- 第 166 轮（round 119）：海底神殿（ocean monument，固定海洋区块 (-17,-27)） ----
+    //   区块 (-17,-27)（世界 x -272..-257, z -432..-417；15×15 足迹 x1..15,z1..15 全
+    //   ocean/deep_ocean，h 40..45，全结构哈希不命中）；结构基准 by=54（固定），最高 y=62
+    //   （顶灯），水面 y=63 保留 → 海洋高度图仍 128；h+1..by-1 海晶石填基（不触地表 h）。
+    //   by：边海晶石/内海晶石砖/中央 3×3 暗海晶石；by+1..by+3 外墙环（4 角暗海晶石；by+2
+    //   四边中点海晶灯 (8,1)(8,15)(1,8)(15,8)；其余海晶石）+ 室内清空气 + 中央 5×5 密室
+    //   （墙环 x6..10,z6..10 海晶石砖；南门 (8,by+1..+2,10) 空气、by+3 门楣砖；室内
+    //   x7..9,z7..9 空气 + 顶灯 (8,by+3,8) 海晶灯）；by+4 整层 15×15 海晶石屋顶；
+    //   by+5 11×11 (x3..13) 海晶石砖；by+6 7×7 (x5..11) 海晶石；by+7 3×3 (x7..9) 海晶石砖；
+    //   四角塔 (1,1)(1,15)(15,1)(15,15)：by+5..+6 暗海晶石、by+7 海晶灯；by+8 顶灯
+    //   (8,by+8,8) 海晶灯。静态；无守卫者/远古守卫者/海绵/金块/潮涌核心/宝藏室/水呼吸。
+    if (cx == -17 && cz == -27 && p.prismarine != 0 && p.prismarine_bricks != 0
+            && p.dark_prismarine != 0 && p.sea_lantern != 0) {
+        bool mon_ok = true;
+        for (int lz = 1; lz <= 15 && mon_ok; ++lz) {
+            for (int lx = 1; lx <= 15; ++lx) {
+                const int hh = heights[lz][lx];
+                const Biome bb = biomes[lz][lx];
+                if ((bb != Biome::Ocean && bb != Biome::DeepOcean) || hh < 28 || hh > 50) {
+                    mon_ok = false;
+                    break;
+                }
+            }
+        }
+        if (mon_ok) {
+            auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                if (st == 0 || lx < 1 || lx > 15 || lz < 1 || lz > 15
+                        || y < 0 || y > 319) {
+                    return;
+                }
+                sink.emit(sink.ctx, lx, y, lz, st);
+            };
+            const int by = 54;
+            auto ring = [](int lx, int lz) {
+                return lx == 1 || lx == 15 || lz == 1 || lz == 15;
+            };
+            auto corner = [](int lx, int lz) {
+                return (lx == 1 || lx == 15) && (lz == 1 || lz == 15);
+            };
+            auto mid = [](int lx, int lz) {
+                return (lx == 8 && (lz == 1 || lz == 15))
+                    || (lz == 8 && (lx == 1 || lx == 15));
+            };
+            auto cwall = [](int lx, int lz) {
+                return lx >= 6 && lx <= 10 && lz >= 6 && lz <= 10
+                    && (lx == 6 || lx == 10 || lz == 6 || lz == 10);
+            };
+            // 1) 地基：h+1..by-1 海晶石（不覆盖地表 h）。
+            for (int lz = 1; lz <= 15; ++lz) {
+                for (int lx = 1; lx <= 15; ++lx) {
+                    for (int y = heights[lz][lx] + 1; y <= by - 1; ++y) {
+                        emit_at(lx, y, lz, p.prismarine);
+                    }
+                }
+            }
+            // 2) by 层：边海晶石 / 内海晶石砖 / 中央 3×3 暗海晶石。
+            for (int lz = 1; lz <= 15; ++lz) {
+                for (int lx = 1; lx <= 15; ++lx) {
+                    std::uint16_t st = ring(lx, lz) ? p.prismarine : p.prismarine_bricks;
+                    if (lx >= 7 && lx <= 9 && lz >= 7 && lz <= 9) st = p.dark_prismarine;
+                    emit_at(lx, by, lz, st);
+                }
+            }
+            // 3) by+1..by+3：清室内 + 外墙环 + 中央密室。
+            for (int dy = 1; dy <= 3; ++dy) {
+                const int y = by + dy;
+                for (int lz = 2; lz <= 14; ++lz) {
+                    for (int lx = 2; lx <= 14; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+                }
+                for (int lz = 1; lz <= 15; ++lz) {
+                    for (int lx = 1; lx <= 15; ++lx) {
+                        if (!ring(lx, lz)) continue;
+                        if (corner(lx, lz)) {
+                            emit_at(lx, y, lz, p.dark_prismarine);
+                        } else if (dy == 2 && mid(lx, lz)) {
+                            emit_at(lx, y, lz, p.sea_lantern);
+                        } else {
+                            emit_at(lx, y, lz, p.prismarine);
+                        }
+                    }
+                }
+                for (int lz = 6; lz <= 10; ++lz) {
+                    for (int lx = 6; lx <= 10; ++lx) {
+                        if (!cwall(lx, lz)) continue;
+                        if (lz == 10 && lx == 8 && dy <= 2) {
+                            emit_at(lx, y, lz, 0xFFFFu); // 南门 2 高
+                        } else {
+                            emit_at(lx, y, lz, p.prismarine_bricks);
+                        }
+                    }
+                }
+            }
+            emit_at(8, by + 3, 8, p.sea_lantern); // 密室顶灯
+            // 4) by+4 整层屋顶。
+            for (int lz = 1; lz <= 15; ++lz) {
+                for (int lx = 1; lx <= 15; ++lx) emit_at(lx, by + 4, lz, p.prismarine);
+            }
+            // 5) 阶梯顶 + 四角塔 + 顶灯。
+            for (int lz = 3; lz <= 13; ++lz) {
+                for (int lx = 3; lx <= 13; ++lx) emit_at(lx, by + 5, lz, p.prismarine_bricks);
+            }
+            for (int lz = 5; lz <= 11; ++lz) {
+                for (int lx = 5; lx <= 11; ++lx) emit_at(lx, by + 6, lz, p.prismarine);
+            }
+            for (int lz = 7; lz <= 9; ++lz) {
+                for (int lx = 7; lx <= 9; ++lx) emit_at(lx, by + 7, lz, p.prismarine_bricks);
+            }
+            for (int dx = 0; dx < 2; ++dx) {
+                for (int dz = 0; dz < 2; ++dz) {
+                    const int cxl = dx == 0 ? 1 : 15;
+                    const int czl = dz == 0 ? 1 : 15;
+                    emit_at(cxl, by + 5, czl, p.dark_prismarine);
+                    emit_at(cxl, by + 6, czl, p.dark_prismarine);
+                    emit_at(cxl, by + 7, czl, p.sea_lantern);
+                }
+            }
+            emit_at(8, by + 8, 8, p.sea_lantern);
+        }
     }
     return 0;
 }
