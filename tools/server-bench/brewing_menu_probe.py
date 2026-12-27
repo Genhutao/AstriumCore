@@ -16,7 +16,7 @@ from pathlib import Path
 
 from container_round2_probe import (ROOT, DEFAULT_HOST, click_raw, connect, find_region,
                                    free_port, item_id, offline_uuid, place_block,
-                                   read_vi, start_host, vi)
+                                   read_vi, start_host, vi, wait_join_settled)
 
 POS = (0, -59, 0)
 POTION = item_id('POTION')
@@ -120,7 +120,15 @@ class Menu:
 
 
 def gameplay(bot):
-    placed = place_block(bot, 0, -60, 0, 'BREWING_STAND', 1, POS)
+    # 第 174 轮（round 123）：等进服收尾（Chunk Batch Finished/initial sequence）再放置，
+    # 并像 container 探针一样对 managed placement 竞态重试一次（seq 1/3）。
+    wait_join_settled(bot)
+    placed = None
+    for attempt in range(2):
+        placed = place_block(bot, 0, -60, 0, 'BREWING_STAND', 1 if attempt == 0 else 3, POS)
+        if placed is not None:
+            break
+        time.sleep(0.6)
     assert placed is not None, 'failed to place brewing stand'
     for index in (36, 37, 38):
         creative_potion(bot, index, 0)

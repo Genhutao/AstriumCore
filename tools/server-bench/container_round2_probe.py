@@ -524,13 +524,30 @@ def connect(port, result, attempts=200):
         try:
             bot = Bot(port, 1, 'ProbeA', result)
             bot.start()
-            if bot.ready.wait(3):
+            # 第 174 轮（round 123）：初始序列（Update Recipes 等）在慢启动/重载 host 上可能
+            # >3s；原 3s ready 超时会提前关闭 bot，服务端 PLAY 注册未清理，重试随即命中
+            # "该用户名已在线"（duplicate name）而被当成致命错误。这里改为**短间隔轮询**
+            # ready（最多 8s）：若连接在 host 启动瞬间被静默关闭（Bot 线程结束/无 error），
+            # 立即重试而不是空等满 8s（空等会把下一次 join 挤到 host hold 末尾，导致
+            # managed_early 的 wait_join 用例撞上关服 → ConnectionAborted 10053）。
+            ok = False
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                if bot.ready.wait(0.15):
+                    ok = True
+                    break
+                if not bot.is_alive() or bot.error is not None:
+                    break
+            if ok and bot.error is None and bot.state == 'play':
                 return bot
-            if (bot.error and '正在启动' in bot.error) or bot.error is None:
-                bot.close()
-                time.sleep(0.3)
+            err = str(bot.error or '')
+            bot.close()
+            transient = ((not ok and bot.error is None) or '正在启动' in err
+                         or '该用户名已在线' in err or 'duplicate' in err.lower())
+            if transient:
+                time.sleep(0.25)
                 continue
-            raise RuntimeError('join failed: ' + str(bot.error))
+            raise RuntimeError('join failed: ' + err)
         except OSError:
             time.sleep(0.2)
     raise RuntimeError('host not ready')

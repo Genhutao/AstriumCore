@@ -24,6 +24,9 @@
 #         cprobe-worldsim（native worldplay：流体/重力/随机刻/火/树叶/作物/观察者广播）、
 #         cprobe-fluids2（12：岩浆-水反应/玄武岩/草褪色）、rel-worldspawn（/setworldspawn 重启）、
 #         rel-anvil（铁砧改名/附魔合并/冲突/XP）、rel-enchanting（附魔台 offers/按钮/扣级）、
+#         rel-brewing（round 123 入库：酿造台 GUI 协议 0x39/0x37/0x11/0x12/0x13 + 药水组件 49；
+#         真实 host+协议 bot：放置/水+地狱疣+烈焰粉酿造/时间与燃料同步/过时 state 拒绝/重启持久化/
+#         满背包关闭掉落/生存挖掉掉落；约 60s）、
 #         rel-stonecutter（切石机配方对照 vanilla jar + 交互）、rel-smithing（锻造升级对照 vanilla jar）；
 #         后两者需 vanilla server jar（J:/MC-chajian/build/tmp/server-1.21.11.jar，可用
 #         MCCHAJIAN_VANILLA_JAR 覆盖），缺失时 SKIP
@@ -245,9 +248,12 @@ if [ "$REL_ONLY" -eq 0 ]; then
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/anvil" --seconds 22
     run_logged rel-enchanting 240 python -B -X utf8 tools/server-bench/enchanting_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/enchanting" --seconds 14
+    run_logged rel-brewing 240 python -B -X utf8 tools/server-bench/brewing_menu_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/brewing"
   else
     skip rel-anvil "host/fixture region missing"
     skip rel-enchanting "host/fixture region missing"
+    skip rel-brewing "host/fixture region missing"
   fi
 
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ] && [ -f "$VANILLA_JAR" ]; then
