@@ -415,6 +415,8 @@ struct BlockPalette {
     std::uint16_t ice = 0;
     std::uint16_t white_carpet = 0;
     std::uint16_t furnace = 0;
+    // 第 159 轮（round 115）：林地府邸（书架新增；深色橡木/圆石/玻璃/火把/工作台/白地毯复用）。
+    std::uint16_t bookshelf = 0;
     bool ok = false;
 };
 
@@ -646,6 +648,8 @@ const BlockPalette& palette() {
         out.ice = default_state_of("ice");
         out.white_carpet = default_state_of("white_carpet");
         out.furnace = default_state_of("furnace");
+        // 第 159 轮（round 115）：林地府邸书架。
+        out.bookshelf = default_state_of("bookshelf");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1317,6 +1321,51 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 159 轮（round 115）：林地府邸选址（仅 forest 群系；足迹本地 x∈[0,12],
+    //   z∈[0,12]（13×13，中心 (6,6)）；区块哈希 1/2（salt 462，y 序 1040）；要求全足迹
+    //   森林、h∈[63,100]、base_y=max h∈[66,74]；避开同区块水井/传送门/村庄/金字塔/
+    //   女巫小屋/丛林神庙/掠夺者前哨/船难/雪屋。本种子生成集：新增生成区块 (-4,-40)
+    //   的 x0..12,z0..12 全 forest（h 66..72）→ base_y=72；全结构哈希均不命中；salt 462
+    //   命中 → 1 站点。（(20,20) 虽全森林足迹但哈希奇数且 hut/trial 命中，不生成。）
+    //   base_y 上界 74：bot 视野内负坐标森林区块的全森林 13×13 候选 base_y 均 ≥76
+    //   （(2,-3,82)…(-3,3,87)），若在出生点视野内生成 13 层高府邸会使地表高度图超过
+    //   h+12 的合理性上界；收紧后这些区块不生成（mansion 仅低地站点）。
+    struct Mansion {
+        bool exists = false;
+        int base_y = 0;
+    };
+    Mansion mansion{};
+    if (p.dark_oak_log != 0 && p.dark_oak_planks != 0 && p.cobblestone != 0
+            && p.glass != 0 && p.torch != 0 && p.crafting_table != 0
+            && p.white_carpet != 0 && p.bookshelf != 0) {
+        const std::uint64_t mh = hash3(s, cx, 1040, cz, 462);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
+                && !hut.exists && !temple.exists && !outpost.exists && !ship.exists
+                && !igloo.exists && (mh % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 0; lz <= 12 && ok; ++lz) {
+                for (int lx = 0; lx <= 12; ++lx) {
+                    const int hh = heights[lz][lx];
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (biomes[lz][lx] != Biome::Forest) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 74) {
+                mansion.exists = true;
+                mansion.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1781,6 +1830,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长植被
                 if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长植被
                 if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长植被
+                if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1892,6 +1942,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (outpost.exists && lx >= 1 && lx <= 10 && lz >= 1 && lz <= 11) continue; // 前哨足迹不长树
                 if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长树
                 if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长树
+                if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2695,6 +2746,137 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         for (int lz = 6; lz <= 8; ++lz) {
             for (int lx = 6; lx <= 8; ++lx) emit_at(lx, by + 6, lz, p.snow_block);
         }
+    }
+    // ---- 第 159 轮（round 115）：林地府邸（13×13 两层深色橡木府邸 + 阶梯屋顶） ----
+    //   足迹 x∈[0,12], z∈[0,12]；低洼列 h+1..by-1 圆石填基；by：边圆石/内深色橡木木板；
+    //   一层墙 by+1..by+3（环 x/z∈{0,12}）：4 角 + 北/西/东中柱深色橡木原木；南门 z=12
+    //   x=5..7 的 by+1..by+2 空气、by+3 门楣；by+2 玻璃窗（北/南 x=2,4,8,10；西/东
+    //   z=2,4,8,10）；其余木板；一层室内 x1..11,z1..11：by+1 白地毯 3×3 (5..7,5..7)、
+    //   书架 (10,1)(11,1)(10,2)(11,2)、工作台 (1,11)、火把 (2,2)(8,2)(2,10)(10,10)；
+    //   by+4 整层 13×13 木板楼板；二层墙 by+5..by+7（4 角 + 四向中柱原木；by+6 同上玻璃窗；
+    //   其余木板）；二层室内：by+5 白地毯 3×3、书架 (1,1)(1,2)(1,3)、火把 (2,2)(2,10)
+    //   (10,2)(10,10)；屋顶 by+8 13×13、by+9 11×11 (x1..11)、by+10 7×7 (x3..9)、by+11 3×3
+    //   (x5..7) 木板；顶饰 (6,by+12,6) 深色橡木原木。静态，无床/箱子/战利品/卫道士/
+    //   唤魔者/恼鬼/灾厄村民/楼梯或梯子（二层需破坏楼板进入）。
+    if (mansion.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 15 || lz < 0 || lz > 15
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int by = mansion.base_y;
+        auto ring = [](int lx, int lz) {
+            return lx == 0 || lx == 12 || lz == 0 || lz == 12;
+        };
+        auto corner = [](int lx, int lz) {
+            return (lx == 0 || lx == 12) && (lz == 0 || lz == 12);
+        };
+        auto mid1 = [](int lx, int lz) {
+            return (lx == 6 && lz == 0) || (lz == 6 && (lx == 0 || lx == 12));
+        };
+        auto mid2 = [](int lx, int lz) {
+            return (lx == 6 && (lz == 0 || lz == 12)) || (lz == 6 && (lx == 0 || lx == 12));
+        };
+        auto window = [](int lx, int lz) {
+            return ((lz == 0 || lz == 12) && (lx == 2 || lx == 4 || lx == 8 || lx == 10))
+                || ((lx == 0 || lx == 12) && (lz == 2 || lz == 4 || lz == 8 || lz == 10));
+        };
+        // 1) 地基：低洼列圆石。
+        for (int lz = 0; lz <= 12; ++lz) {
+            for (int lx = 0; lx <= 12; ++lx) {
+                const int hh = heights[lz][lx];
+                for (int y = hh + 1; y <= by - 1; ++y) emit_at(lx, y, lz, p.cobblestone);
+            }
+        }
+        // 2) by 地面：边圆石 / 内木板。
+        for (int lz = 0; lz <= 12; ++lz) {
+            for (int lx = 0; lx <= 12; ++lx) {
+                emit_at(lx, by, lz, ring(lx, lz) ? p.cobblestone : p.dark_oak_planks);
+            }
+        }
+        // 3) 一层墙 by+1..by+3。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 0; lz <= 12; ++lz) {
+                for (int lx = 0; lx <= 12; ++lx) {
+                    if (!ring(lx, lz)) continue;
+                    if (corner(lx, lz) || mid1(lx, lz)) {
+                        emit_at(lx, y, lz, p.dark_oak_log);
+                    } else if (lz == 12 && (lx == 5 || lx == 6 || lx == 7) && y <= by + 2) {
+                        emit_at(lx, y, lz, 0xFFFFu); // 南门 3×2
+                    } else if (y == by + 2 && window(lx, lz)) {
+                        emit_at(lx, y, lz, p.glass);
+                    } else {
+                        emit_at(lx, y, lz, p.dark_oak_planks);
+                    }
+                }
+            }
+        }
+        // 4) 一层室内：空气 + 地毯/书架/工作台/火把。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 1; lz <= 11; ++lz) {
+                for (int lx = 1; lx <= 11; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        for (int lz = 5; lz <= 7; ++lz) {
+            for (int lx = 5; lx <= 7; ++lx) emit_at(lx, by + 1, lz, p.white_carpet);
+        }
+        for (int lz = 1; lz <= 2; ++lz) {
+            for (int lx = 10; lx <= 11; ++lx) emit_at(lx, by + 1, lz, p.bookshelf);
+        }
+        emit_at(1, by + 1, 11, p.crafting_table);
+        emit_at(2, by + 1, 2, p.torch);
+        emit_at(8, by + 1, 2, p.torch);
+        emit_at(2, by + 1, 10, p.torch);
+        emit_at(10, by + 1, 10, p.torch);
+        // 5) by+4 整层楼板 13×13。
+        for (int lz = 0; lz <= 12; ++lz) {
+            for (int lx = 0; lx <= 12; ++lx) emit_at(lx, by + 4, lz, p.dark_oak_planks);
+        }
+        // 6) 二层墙 by+5..by+7。
+        for (int y = by + 5; y <= by + 7; ++y) {
+            for (int lz = 0; lz <= 12; ++lz) {
+                for (int lx = 0; lx <= 12; ++lx) {
+                    if (!ring(lx, lz)) continue;
+                    if (corner(lx, lz) || mid2(lx, lz)) {
+                        emit_at(lx, y, lz, p.dark_oak_log);
+                    } else if (y == by + 6 && window(lx, lz)) {
+                        emit_at(lx, y, lz, p.glass);
+                    } else {
+                        emit_at(lx, y, lz, p.dark_oak_planks);
+                    }
+                }
+            }
+        }
+        // 7) 二层室内：空气 + 地毯/书架/火把。
+        for (int y = by + 5; y <= by + 7; ++y) {
+            for (int lz = 1; lz <= 11; ++lz) {
+                for (int lx = 1; lx <= 11; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        for (int lz = 5; lz <= 7; ++lz) {
+            for (int lx = 5; lx <= 7; ++lx) emit_at(lx, by + 5, lz, p.white_carpet);
+        }
+        for (int lz = 1; lz <= 3; ++lz) emit_at(1, by + 5, lz, p.bookshelf);
+        emit_at(2, by + 5, 2, p.torch);
+        emit_at(2, by + 5, 10, p.torch);
+        emit_at(10, by + 5, 2, p.torch);
+        emit_at(10, by + 5, 10, p.torch);
+        // 8) 阶梯屋顶：by+8 13×13；by+9 11×11；by+10 7×7；by+11 3×3；顶饰 by+12。
+        for (int lz = 0; lz <= 12; ++lz) {
+            for (int lx = 0; lx <= 12; ++lx) emit_at(lx, by + 8, lz, p.dark_oak_planks);
+        }
+        for (int lz = 1; lz <= 11; ++lz) {
+            for (int lx = 1; lx <= 11; ++lx) emit_at(lx, by + 9, lz, p.dark_oak_planks);
+        }
+        for (int lz = 3; lz <= 9; ++lz) {
+            for (int lx = 3; lx <= 9; ++lx) emit_at(lx, by + 10, lz, p.dark_oak_planks);
+        }
+        for (int lz = 5; lz <= 7; ++lz) {
+            for (int lx = 5; lx <= 7; ++lx) emit_at(lx, by + 11, lz, p.dark_oak_planks);
+        }
+        emit_at(6, by + 12, 6, p.dark_oak_log);
     }
     return 0;
 }

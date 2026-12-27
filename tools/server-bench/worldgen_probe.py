@@ -561,7 +561,8 @@ def generated_chunk_list():
     far = [(-12, 0), (-12, -12), (0, -12), (0, 15), (15, 0), (15, 15),
            (20, 20), (40, 40), (-20, -20), (-20, 20), (20, -20),
            (40, 0), (0, 40), (-40, 0), (0, -40), (17, -14), (-15, 31),
-           (31, -8)]  # 第 155 轮：全雪原足迹 7×7 的雪屋站点（(0,15) 足迹含 taiga 且与传送门重叠）
+           (31, -8),   # 第 155 轮：全雪原足迹 7×7 的雪屋站点（(0,15) 足迹含 taiga 且与传送门重叠）
+           (-4, -40)]  # 第 159 轮：全森林足迹 13×13 的林地府邸站点
     return view + far
 
 
@@ -688,6 +689,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if igloo_here:
                     break
+        # 第 159 轮：本区块是否含林地府邸（x0..12,z0..12 的 bookshelf，y 60..120）。
+        mansion_here = False
+        for mlz in range(0, 13):
+            if mansion_here:
+                break
+            for mlx in range(0, 13):
+                mwx, mwz = cx * 16 + mlx, cz * 16 + mlz
+                for my in range(60, 121):
+                    if b.block_name(b.get(store, mwx, my, mwz)) == 'bookshelf':
+                        mansion_here = True
+                        break
+                if mansion_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -723,7 +737,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                  and top_name in ('oak_planks', 'spruce_planks',
                                                   'spruce_log', 'white_wool'))
                         and not (igloo_here and 4 <= lx <= 10 and 4 <= lz <= 10
-                                 and top_name in ('snow_block', 'packed_ice'))):
+                                 and top_name in ('snow_block', 'packed_ice'))
+                        and not (mansion_here and 0 <= lx <= 12 and 0 <= lz <= 12
+                                 and top_name in ('cobblestone', 'dark_oak_planks'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -764,7 +780,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'dark_oak_log', 'dark_oak_planks', 'white_wool',
                                 'oak_fence', 'iron_bars',
                                 'snow_block', 'packed_ice', 'ice', 'white_carpet',
-                                'furnace')
+                                'furnace', 'bookshelf')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -3279,6 +3295,192 @@ def main():
                           'door': [7, 10], 'dome': [7, 5, 3], 'carpet': 4,
                           'furniture': ['crafting_table', 'furnace'],
                           'bad': igloo_bad[:4]})
+            # ---- 第 159 轮（round 115）：林地府邸（13×13 两层深色橡木府邸 + 阶梯屋顶） ----
+            #   站点：仅 forest；足迹 x∈[0,12], z∈[0,12]；区块哈希 1/2（salt 462，y 序 1040）；
+            #   base_y=max h∈[66,74]（本种子 (-4,-40)：h 66..72 → base_y=72；上界 74 使
+            #   出生点视野内 base_y≥76 的森林候选不生成，避免 bot 高度图越界）；低洼列圆石
+            #   填基；by 边圆石/内木板；一层墙 by+1..by+3（角+北/西/东中柱原木；南门 3×2
+            #   z=12 x=5..7；by+2 玻璃窗北/南 x=2,4,8,10 / 西/东 z=2,4,8,10；其余木板）；
+            #   一层室内：by+1 白地毯 3×3、书架 4、工作台 (1,11)、火把 4；by+4 整层木板；
+            #   二层墙 by+5..by+7（角+四向中柱原木；by+6 玻璃窗；其余木板）；二层室内：
+            #   by+5 白地毯 3×3、书架 3、火把 4；屋顶 by+8 13×13、by+9 11×11、by+10 7×7、
+            #   by+11 3×3 木板；顶饰 (6,by+12,6) 原木；上方 only air/树叶。
+            FOREST_ID = b.lib.mc_worldgen_biome_wire_id(b'minecraft:forest')
+            mansion_sites = []
+            mansion_bad = []
+            for (mcx, mcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, mcx, mcz) != 1:
+                    continue
+                bss = set()
+                for mlz in range(0, 13):
+                    for mlx in range(0, 13):
+                        mwx, mwz = mcx * 16 + mlx, mcz * 16 + mlz
+                        for my in range(60, 121):
+                            if b.block_name(b.get(store, mwx, my, mwz)) == 'bookshelf':
+                                bss.add((mlx, my, mlz))
+                if not bss:
+                    continue
+                by = min(y for (_x, y, _z) in bss) - 1
+                errs = []
+
+                def mnm(lx, y, lz):
+                    return b.block_name(b.get(store, mcx * 16 + lx, y, mcz * 16 + lz))
+
+                def ring(lx, lz):
+                    return lx in (0, 12) or lz in (0, 12)
+
+                def corner(lx, lz):
+                    return lx in (0, 12) and lz in (0, 12)
+
+                def mid1(lx, lz):
+                    return (lx == 6 and lz == 0) or (lz == 6 and lx in (0, 12))
+
+                def mid2(lx, lz):
+                    return (lx == 6 and lz in (0, 12)) or (lz == 6 and lx in (0, 12))
+
+                def window(lx, lz):
+                    return ((lz in (0, 12) and lx in (2, 4, 8, 10))
+                            or (lx in (0, 12) and lz in (2, 4, 8, 10)))
+
+                # 精确藏书集合（一层 4 + 二层 3）。
+                exp_bs = {(10, by + 1, 1), (11, by + 1, 1), (10, by + 1, 2), (11, by + 1, 2),
+                          (1, by + 5, 1), (1, by + 5, 2), (1, by + 5, 3)}
+                if bss != exp_bs:
+                    errs.append(('bookshelf_set', sorted(bss - exp_bs)[:4],
+                                 sorted(exp_bs - bss)[:4]))
+                if not (66 <= by <= 74):
+                    errs.append(('base_y', by))
+                max_hh = 0
+                for lz in range(0, 13):
+                    for lx in range(0, 13):
+                        wx, wz = mcx * 16 + lx, mcz * 16 + lz
+                        if b.lib.mc_worldgen_biome(noise_seed, wx, wz) != FOREST_ID:
+                            errs.append(('biome', lx, lz,
+                                         b.lib.mc_worldgen_biome(noise_seed, wx, wz)))
+                        hh = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                        max_hh = max(max_hh, hh)
+                        if hh > by:
+                            errs.append(('hh>by', lx, lz, hh, by))
+                        if hh < by:
+                            # 森林水塘列：hh 顶面为 water（结构以圆石填基覆盖其上，保留 hh 处水面）。
+                            if mnm(lx, hh, lz) not in ('grass_block', 'water'):
+                                errs.append(('top', lx, lz, hh, mnm(lx, hh, lz)))
+                            for y in range(hh + 1, by):
+                                if mnm(lx, y, lz) != 'cobblestone':
+                                    errs.append(('foundation', lx, y, lz, mnm(lx, y, lz)))
+                                    break
+                if max_hh != by:
+                    errs.append(('by!=max_h', by, max_hh))
+                # by 层：边圆石/内木板。
+                for lz in range(0, 13):
+                    for lx in range(0, 13):
+                        want = 'cobblestone' if ring(lx, lz) else 'dark_oak_planks'
+                        if mnm(lx, by, lz) != want:
+                            errs.append(('floor', lx, lz, mnm(lx, by, lz), want))
+                # 一层墙 by+1..by+3。
+                for y in range(by + 1, by + 4):
+                    for lz in range(0, 13):
+                        for lx in range(0, 13):
+                            if not ring(lx, lz):
+                                continue
+                            if corner(lx, lz) or mid1(lx, lz):
+                                want = 'dark_oak_log'
+                            elif lz == 12 and lx in (5, 6, 7) and y <= by + 2:
+                                want = 'air'
+                            elif y == by + 2 and window(lx, lz):
+                                want = 'glass'
+                            else:
+                                want = 'dark_oak_planks'
+                            if mnm(lx, y, lz) != want:
+                                errs.append(('wall1', lx, y, lz, mnm(lx, y, lz), want))
+                # 一层室内 x1..11,z1..11：by+1 地毯/书架/工作台/火把；其余空气。
+                for y in range(by + 1, by + 4):
+                    for lz in range(1, 12):
+                        for lx in range(1, 12):
+                            want = 'air'
+                            if y == by + 1:
+                                if 5 <= lx <= 7 and 5 <= lz <= 7:
+                                    want = 'white_carpet'
+                                elif (lx, lz) in ((10, 1), (11, 1), (10, 2), (11, 2)):
+                                    want = 'bookshelf'
+                                elif (lx, lz) == (1, 11):
+                                    want = 'crafting_table'
+                                elif (lx, lz) in ((2, 2), (8, 2), (2, 10), (10, 10)):
+                                    want = 'torch'
+                            if mnm(lx, y, lz) != want:
+                                errs.append(('in1', lx, y, lz, mnm(lx, y, lz), want))
+                # by+4 整层楼板。
+                for lz in range(0, 13):
+                    for lx in range(0, 13):
+                        if mnm(lx, by + 4, lz) != 'dark_oak_planks':
+                            errs.append(('slab', lx, lz, mnm(lx, by + 4, lz)))
+                # 二层墙 by+5..by+7。
+                for y in range(by + 5, by + 8):
+                    for lz in range(0, 13):
+                        for lx in range(0, 13):
+                            if not ring(lx, lz):
+                                continue
+                            if corner(lx, lz) or mid2(lx, lz):
+                                want = 'dark_oak_log'
+                            elif y == by + 6 and window(lx, lz):
+                                want = 'glass'
+                            else:
+                                want = 'dark_oak_planks'
+                            if mnm(lx, y, lz) != want:
+                                errs.append(('wall2', lx, y, lz, mnm(lx, y, lz), want))
+                # 二层室内 x1..11,z1..11：by+5 地毯/书架/火把；其余空气。
+                for y in range(by + 5, by + 8):
+                    for lz in range(1, 12):
+                        for lx in range(1, 12):
+                            want = 'air'
+                            if y == by + 5:
+                                if 5 <= lx <= 7 and 5 <= lz <= 7:
+                                    want = 'white_carpet'
+                                elif lx == 1 and lz in (1, 2, 3):
+                                    want = 'bookshelf'
+                                elif (lx, lz) in ((2, 2), (2, 10), (10, 2), (10, 10)):
+                                    want = 'torch'
+                            if mnm(lx, y, lz) != want:
+                                errs.append(('in2', lx, y, lz, mnm(lx, y, lz), want))
+                # 阶梯屋顶 + 顶饰 + 上方。
+                for lz in range(0, 13):
+                    for lx in range(0, 13):
+                        for (ry, inside) in (
+                                (by + 8, True),
+                                (by + 9, 1 <= lx <= 11 and 1 <= lz <= 11),
+                                (by + 10, 3 <= lx <= 9 and 3 <= lz <= 9),
+                                (by + 11, 5 <= lx <= 7 and 5 <= lz <= 7)):
+                            nm = mnm(lx, ry, lz)
+                            if inside:
+                                if nm != 'dark_oak_planks':
+                                    errs.append(('roof', lx, ry, lz, nm))
+                            elif nm != 'air' and nm not in LEAF_NAMES:
+                                errs.append(('roof', lx, ry, lz, nm))
+                        nm12 = mnm(lx, by + 12, lz)
+                        if (lx, lz) == (6, 6):
+                            if nm12 != 'dark_oak_log':
+                                errs.append(('finial', lx, lz, nm12))
+                        elif nm12 != 'air' and nm12 not in LEAF_NAMES:
+                            errs.append(('finial', lx, lz, nm12))
+                        for y in range(by + 13, by + 17):
+                            nm = mnm(lx, y, lz)
+                            if nm != 'air' and nm not in LEAF_NAMES:
+                                errs.append(('above', lx, y, lz, nm))
+                                break
+                if errs:
+                    mansion_bad.append((mcx, mcz, by, errs[:6]))
+                else:
+                    mansion_sites.append((mcx, mcz, by))
+            checks.check('features.mansions',
+                         len(mansion_sites) >= 1 and not mansion_bad,
+                         {'mansions': mansion_sites[:4], 'count': len(mansion_sites),
+                          'bad': mansion_bad[:4]})
+            checks.check('features.mansion_layout',
+                         len(mansion_sites) >= 1 and not mansion_bad,
+                         {'sites': len(mansion_sites), 'footprint': [13, 13],
+                          'floors': 2, 'bookshelves': 7, 'carpet': 18, 'torches': 8,
+                          'roof_steps': [13, 11, 7, 3], 'finial': [6, 6],
+                          'bad': mansion_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

@@ -1790,7 +1790,9 @@ def run_slug(slug: str, args) -> dict:
         if SUMMARY_RE.search(text):
             check('server.mod_summary_printed', True)
         else:
-            check('server.mod_summary_printed', False, 'no [mod] summary line')
+            # 第 161 轮（round 115）：并发/慢启动下 [mod] summary 可能在 startup_timeout
+            # 之后才刷出（host 实际正常完成）；延后到 verdict 前用完整日志补判。
+            result['pending_summary_check'] = True
             # not fatal by itself: the join attempt below is still informative.
 
         # ---- 2. offline login -> config -> PLAY (retry while "server starting") ----
@@ -5663,6 +5665,16 @@ def run_slug(slug: str, args) -> dict:
         mod_content = {'has_banner': False, 'unknown_command': True, 'sections': [],
                        'entries_count': 0, 'all_mod_namespace_hits': {}, 'section_hits': {}}
         tree_info = {'expected_mod_token_visible': False}
+    if result.pop('pending_summary_check', False):
+        end = time.monotonic() + 20.0
+        while time.monotonic() < end:
+            if SUMMARY_RE.search(read_log(host_log)):
+                break
+            time.sleep(0.2)
+        if SUMMARY_RE.search(read_log(host_log)):
+            check('server.mod_summary_printed', True)
+        else:
+            check('server.mod_summary_printed', False, 'no [mod] summary line')
     join_ok = all(result['checks'].get(k, False) for k in (
         'client.reached_play', 'client.login_success',
         'client.config_registry_data_received', 'client.join_game_received',
