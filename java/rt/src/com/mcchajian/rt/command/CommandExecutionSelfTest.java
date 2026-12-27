@@ -150,6 +150,19 @@ public final class CommandExecutionSelfTest {
         check("registry.86 names dispatchable (not Unknown command)",
                 registeredBuiltins == EXPECTED_KNOWN_NAMES,
                 "registered=" + registeredBuiltins);
+        // 第 162 轮（round 117）：显式枚举 86 个已知名，断言全部落到真实执行器
+        // （无 UnimplementedCommand 占位；旧“48 占位”口径的机器可验证收尾）。
+        int realExecutors = 0;
+        for (final String name : BuiltinCommands.knownNames(server)) {
+            final Command command = map.getCommand(name);
+            if (command instanceof com.mcchajian.rt.command.builtin.BuiltinCommandAdapter adapter
+                    && !(adapter.builtin() instanceof UnimplementedCommand)) {
+                realExecutors++;
+            }
+        }
+        check("registry.86 names all real executors (none Unimplemented)",
+                realExecutors == EXPECTED_KNOWN_NAMES,
+                "real=" + realExecutors);
         check("registry.gamemode adapter",
                 map.getCommand("gamemode")
                         instanceof com.mcchajian.rt.command.builtin.BuiltinCommandAdapter,

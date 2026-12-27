@@ -341,6 +341,11 @@ struct BlockPalette {
     // 第 120 轮：下界要塞桥（下界砖 + 下界砖栅栏）。
     std::uint16_t nether_bricks = 0;
     std::uint16_t nether_brick_fence = 0;
+    // 第 162 轮（round 117）：下界堡垒遗迹（磨制黑石/黑石砖/雕纹黑石/镀金黑石；黑石/金块/菌光体复用）。
+    std::uint16_t polished_blackstone = 0;
+    std::uint16_t polished_blackstone_bricks = 0;
+    std::uint16_t chiseled_polished_blackstone = 0;
+    std::uint16_t gilded_blackstone = 0;
     // 第 122 轮：废弃传送门（黑曜石框/哭黑曜石/金块）。
     std::uint16_t crying_obsidian = 0;
     std::uint16_t gold_block = 0;
@@ -559,6 +564,11 @@ const BlockPalette& palette() {
         out.crimson_wart_block = default_state_of("nether_wart_block");
         out.warped_wart_block = default_state_of("warped_wart_block");
         out.shroomlight = default_state_of("shroomlight");
+        // 第 162 轮（round 117）：下界堡垒遗迹。
+        out.polished_blackstone = default_state_of("polished_blackstone");
+        out.polished_blackstone_bricks = default_state_of("polished_blackstone_bricks");
+        out.chiseled_polished_blackstone = default_state_of("chiseled_polished_blackstone");
+        out.gilded_blackstone = default_state_of("gilded_blackstone");
         out.oak_planks = default_state_of("oak_planks");
         out.cobblestone = default_state_of("cobblestone");
         out.glass = default_state_of("glass");
@@ -3192,6 +3202,159 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
                 }
             }
         }
+    }
+    // ---- 第 162 轮（round 117）：下界堡垒遗迹（bastion remnant：桥式前哨，固定区块 (5,5)） ----
+    //   位置：区块 (5,5)（世界 x80..95,z80..95，远离 x 轴要塞桥 z6..10）；足迹本地 x∈[1,13],
+    //   z∈[1,13]（13×13，中心 (7,7)）；by = 足迹内最大地面 h + 1（确定性派生，无固定 y）。
+    //   低洼列 h+1..by-1 黑石填基；by：边黑石砖/内磨制黑石 + 4 镀金角饰 (3,3)(11,3)(3,11)(11,11)；
+    //   外墙 by+1..by+3（环 x/z∈{1,13}）：4 角雕纹黑石；南门 z=13 x=6..8 的 by+1..by+2 空气、
+    //   by+3 门楣雕纹；北窗 z=1 x=6..7、东窗 x=13 z=6..7、西窗 x=1 z=6..7（均 by+2 空气）；其余
+    //   黑石砖；室内 x2..12,z2..12：by+1..by+3 空气，by+1 中央 2×2 金块 (6..7,6..7) + 4 镀金
+    //   基座 (5,6)(8,6)(5,7)(8,7)；by+4 整层 13×13 黑石砖屋顶；by+5 垛口（环上 lx+lz 奇数为
+    //   黑石砖，8 个灯位 (1,6)(1,8)(13,6)(13,8)(6,1)(8,1)(6,13)(8,13) 为菌光体，4 角雕纹）；
+    //   中央 3×3 塔 x6..8,z6..8：by+5..by+7 砖环 + 中心空气、by+8 全 3×3 雕纹黑石、
+    //   by+9 顶饰 (7,7) 金块；by+5..by+9 足迹先清空气（防巨型菌残留），再放垛口/塔/顶饰。
+    //   静态，无猪灵/疣猪兽/金块战利品箱/岩浆/塔桥；不跨区块。
+    if (cx == 5 && cz == 5 && p.polished_blackstone != 0
+            && p.polished_blackstone_bricks != 0
+            && p.chiseled_polished_blackstone != 0 && p.gilded_blackstone != 0
+            && p.gold_block != 0 && p.shroomlight != 0 && p.blackstone != 0) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 1 || lx > 13 || lz < 1 || lz > 13
+                    || y < 1 || y > 126) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        auto ground_h = [&](int lx, int lz) -> int {
+            const double x = static_cast<double>(base_x + lx);
+            const double z = static_cast<double>(base_z + lz);
+            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
+            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
+            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
+            if (h < 22) h = 22;
+            if (h > 70) h = 70;
+            return h;
+        };
+        int max_h = 0;
+        for (int lz = 1; lz <= 13; ++lz) {
+            for (int lx = 1; lx <= 13; ++lx) {
+                const int hh = ground_h(lx, lz);
+                if (hh > max_h) max_h = hh;
+            }
+        }
+        const int by = max_h + 1;
+        auto ring = [](int lx, int lz) {
+            return lx == 1 || lx == 13 || lz == 1 || lz == 13;
+        };
+        auto corner = [](int lx, int lz) {
+            return (lx == 1 || lx == 13) && (lz == 1 || lz == 13);
+        };
+        auto lantern = [](int lx, int lz) {
+            return (lx == 1 || lx == 13) && (lz == 6 || lz == 8);
+        };
+        auto lantern2 = [](int lx, int lz) {
+            return (lz == 1 || lz == 13) && (lx == 6 || lx == 8);
+        };
+        auto gate = [](int lx, int lz) {
+            return lz == 13 && lx >= 6 && lx <= 8;
+        };
+        auto win = [](int lx, int lz) {
+            return (lz == 1 && (lx == 6 || lx == 7))
+                || (lx == 13 && (lz == 6 || lz == 7))
+                || (lx == 1 && (lz == 6 || lz == 7));
+        };
+        // 1) 地基：低洼列黑石。
+        for (int lz = 1; lz <= 13; ++lz) {
+            for (int lx = 1; lx <= 13; ++lx) {
+                for (int y = ground_h(lx, lz) + 1; y <= by - 1; ++y) {
+                    emit_at(lx, y, lz, p.blackstone);
+                }
+            }
+        }
+        // 2) by 平台：边黑石砖；内磨制黑石；4 镀金角饰。
+        for (int lz = 1; lz <= 13; ++lz) {
+            for (int lx = 1; lx <= 13; ++lx) {
+                std::uint16_t st = ring(lx, lz) ? p.polished_blackstone_bricks
+                                                : p.polished_blackstone;
+                if ((lx == 3 || lx == 11) && (lz == 3 || lz == 11)) {
+                    st = p.gilded_blackstone;
+                }
+                emit_at(lx, by, lz, st);
+            }
+        }
+        // 3) 外墙 by+1..by+3。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 1; lz <= 13; ++lz) {
+                for (int lx = 1; lx <= 13; ++lx) {
+                    if (!ring(lx, lz)) continue;
+                    if (corner(lx, lz)) {
+                        emit_at(lx, y, lz, p.chiseled_polished_blackstone);
+                    } else if (gate(lx, lz) && y <= by + 2) {
+                        emit_at(lx, y, lz, 0xFFFFu);
+                    } else if (gate(lx, lz) && y == by + 3) {
+                        emit_at(lx, y, lz, p.chiseled_polished_blackstone);
+                    } else if (y == by + 2 && win(lx, lz)) {
+                        emit_at(lx, y, lz, 0xFFFFu);
+                    } else {
+                        emit_at(lx, y, lz, p.polished_blackstone_bricks);
+                    }
+                }
+            }
+        }
+        // 4) 室内 by+1..by+3 空气 + by+1 金块 2×2 + 4 镀金基座。
+        for (int y = by + 1; y <= by + 3; ++y) {
+            for (int lz = 2; lz <= 12; ++lz) {
+                for (int lx = 2; lx <= 12; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        for (int lz = 6; lz <= 7; ++lz) {
+            for (int lx = 6; lx <= 7; ++lx) emit_at(lx, by + 1, lz, p.gold_block);
+        }
+        emit_at(5, by + 1, 6, p.gilded_blackstone);
+        emit_at(8, by + 1, 6, p.gilded_blackstone);
+        emit_at(5, by + 1, 7, p.gilded_blackstone);
+        emit_at(8, by + 1, 7, p.gilded_blackstone);
+        // 5) by+4 整层屋顶。
+        for (int lz = 1; lz <= 13; ++lz) {
+            for (int lx = 1; lx <= 13; ++lx) {
+                emit_at(lx, by + 4, lz, p.polished_blackstone_bricks);
+            }
+        }
+        // 6) by+5..by+9 先清空（巨型菌/地形残留），再放垛口/塔/顶饰。
+        for (int y = by + 5; y <= by + 9; ++y) {
+            for (int lz = 1; lz <= 13; ++lz) {
+                for (int lx = 1; lx <= 13; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        // 垛口 by+5：角雕纹 / 8 灯位菌光体 / 奇数和黑石砖。
+        for (int lz = 1; lz <= 13; ++lz) {
+            for (int lx = 1; lx <= 13; ++lx) {
+                if (!ring(lx, lz)) continue;
+                if (corner(lx, lz)) {
+                    emit_at(lx, by + 5, lz, p.chiseled_polished_blackstone);
+                } else if (lantern(lx, lz) || lantern2(lx, lz)) {
+                    emit_at(lx, by + 5, lz, p.shroomlight);
+                } else if (((lx + lz) & 1) == 1) {
+                    emit_at(lx, by + 5, lz, p.polished_blackstone_bricks);
+                }
+            }
+        }
+        // 中央 3×3 塔：by+5..by+7 砖环 + 中心空气；by+8 全雕纹；by+9 顶饰金块。
+        for (int y = by + 5; y <= by + 7; ++y) {
+            for (int lz = 6; lz <= 8; ++lz) {
+                for (int lx = 6; lx <= 8; ++lx) {
+                    if (lx == 7 && lz == 7) continue;
+                    emit_at(lx, y, lz, p.polished_blackstone_bricks);
+                }
+            }
+        }
+        for (int lz = 6; lz <= 8; ++lz) {
+            for (int lx = 6; lx <= 8; ++lx) {
+                emit_at(lx, by + 8, lz, p.chiseled_polished_blackstone);
+            }
+        }
+        emit_at(7, by + 9, 7, p.gold_block);
     }
     return 0;
 }

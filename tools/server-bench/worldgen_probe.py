@@ -1201,6 +1201,10 @@ def run_dimension_checks(b, fixture, tmp, checks):
     # 熔岩海（y<=31）覆盖的列顶层为 lava，对所有群系合法；其余列必须与该群系表面规则一致。
     # 下界要塞桥（nether_bricks/fence）覆盖在任意群系地表之上，顶层允许。
     bridge_top = {'nether_bricks', 'nether_brick_fence'}
+    # 第 162 轮（round 117）：下界堡垒遗迹（固定区块 (5,5)，足迹 x1..13,z1..13）顶层允许块。
+    BASTION_CHUNK = (5, 5)
+    BASTION_TOPS = {'polished_blackstone_bricks', 'chiseled_polished_blackstone',
+                    'shroomlight', 'gold_block'}
     # 第 125 轮：巨型菌（菌柄/疣块/菌光体）位于地表上方，顶层判定跳过它们。
     huge_fungi = {'crimson_stem', 'warped_stem', 'nether_wart_block',
                   'warped_wart_block', 'shroomlight'}
@@ -1237,7 +1241,11 @@ def run_dimension_checks(b, fixture, tmp, checks):
                         break
                 if top is not None:
                     n_biome_top[cid][top[1]] += 1
-                    if top[1] not in allowed_top.get(cid, set()):
+                    allowed = allowed_top.get(cid, set())
+                    if ((cx, cz) == BASTION_CHUNK and 1 <= lx <= 13
+                            and 1 <= lz <= 13):
+                        allowed = allowed | BASTION_TOPS
+                    if top[1] not in allowed:
                         n_bad_top[(cid, top[1])] += 1
                 for y in range(128):
                     nm = b.block_name(b.get(ns, wx, y, wz))
@@ -1249,7 +1257,10 @@ def run_dimension_checks(b, fixture, tmp, checks):
                               'warped_fungus', 'crimson_roots', 'warped_roots',
                               'nether_bricks', 'nether_brick_fence',
                               'crimson_stem', 'warped_stem', 'nether_wart_block',
-                              'warped_wart_block', 'shroomlight'):
+                              'warped_wart_block', 'shroomlight',
+                              'polished_blackstone', 'polished_blackstone_bricks',
+                              'chiseled_polished_blackstone', 'gilded_blackstone',
+                              'gold_block'):
                         ncnt['quartz_ore' if nm == 'nether_quartz_ore' else nm] += 1
                     elif nm != 'air':
                         ncnt['other:' + nm] += 1
@@ -1345,6 +1356,121 @@ def run_dimension_checks(b, fixture, tmp, checks):
                  and b_pier == 25 * 5 * 24 and b_bad == 0 and b_outside == 0,
                  {'deck': b_deck, 'fence': b_fence, 'pier': b_pier, 'bad': b_bad,
                   'outside_range': b_outside, 'span_x': [-96, 96], 'z': [6, 10]})
+    # ---- 第 162 轮（round 117）：下界堡垒遗迹（固定区块 (5,5)；13×13 桥式前哨） ----
+    #   by = 足迹内最大地面 h + 1（确定性派生；由最小金块 y - 1 反推）；黑石填基；by 平台：
+    #   边黑石砖/内磨制黑石 + 4 镀金角饰；外墙 by+1..+3（4 角雕纹、南门 3×2 x6..8 z13 空气 +
+    #   by+3 门楣雕纹、北/东/西 2 宽窗 by+2 空气、其余黑石砖）；室内 by+1..+3 空气，by+1 中央
+    #   2×2 金块 + 4 镀金基座；by+4 全屋顶黑石砖；by+5 垛口（角雕纹 / 8 灯位菌光体 / 奇数和
+    #   黑石砖）；中央 3×3 塔 x6..8,z6..8：by+5..+7 砖环+中心空气、by+8 全雕纹、by+9 (7,7)
+    #   金块；by+5..+9 先清空再放（防巨型菌残留）。逐格期望地图精确比对 6 类方块。
+    BCX, BCZ = BASTION_CHUNK
+    b_actual = {}
+    b_names = ('gold_block', 'gilded_blackstone', 'chiseled_polished_blackstone',
+               'shroomlight', 'polished_blackstone_bricks', 'polished_blackstone')
+    for blx in range(1, 14):
+        for blz in range(1, 14):
+            for byy in range(20, 96):
+                nm = b.block_name(b.get(ns, BCX * 16 + blx, byy, BCZ * 16 + blz))
+                if nm in b_names:
+                    b_actual[(blx, byy, blz)] = nm
+    b_golds = [k for k, v in b_actual.items() if v == 'gold_block']
+    by = (min(y for (_x, y, _z) in b_golds) - 1) if b_golds else -1
+    b_errs = []
+    b_exp = {}
+    if by >= 24 and by <= 80:
+        def brings(lx, lz):
+            return lx in (1, 13) or lz in (1, 13)
+
+        def bcorner(lx, lz):
+            return lx in (1, 13) and lz in (1, 13)
+
+        def bgate(lx, lz):
+            return lz == 13 and 6 <= lx <= 8
+
+        def bwin(lx, lz):
+            return ((lz == 1 and lx in (6, 7)) or (lx == 13 and lz in (6, 7))
+                    or (lx == 1 and lz in (6, 7)))
+
+        def blant(lx, lz):
+            return ((lx in (1, 13) and lz in (6, 8))
+                    or (lz in (1, 13) and lx in (6, 8)))
+
+        for blz in range(1, 14):
+            for blx in range(1, 14):
+                # by 平台
+                if brings(blx, blz):
+                    b_exp[(blx, by, blz)] = 'polished_blackstone_bricks'
+                elif blx in (3, 11) and blz in (3, 11):
+                    b_exp[(blx, by, blz)] = 'gilded_blackstone'
+                else:
+                    b_exp[(blx, by, blz)] = 'polished_blackstone'
+                # 外墙与室内
+                for yy in range(by + 1, by + 4):
+                    if brings(blx, blz):
+                        if bcorner(blx, blz):
+                            b_exp[(blx, yy, blz)] = 'chiseled_polished_blackstone'
+                        elif bgate(blx, blz) and yy <= by + 2:
+                            pass  # 南门空气
+                        elif bgate(blx, blz) and yy == by + 3:
+                            b_exp[(blx, yy, blz)] = 'chiseled_polished_blackstone'
+                        elif yy == by + 2 and bwin(blx, blz):
+                            pass  # 窗空气
+                        else:
+                            b_exp[(blx, yy, blz)] = 'polished_blackstone_bricks'
+                    else:
+                        if yy == by + 1 and 6 <= blx <= 7 and 6 <= blz <= 7:
+                            b_exp[(blx, yy, blz)] = 'gold_block'
+                        elif yy == by + 1 and blx in (5, 8) and blz in (6, 7):
+                            b_exp[(blx, yy, blz)] = 'gilded_blackstone'
+                        # 其余室内空气
+                # by+4 屋顶
+                b_exp[(blx, by + 4, blz)] = 'polished_blackstone_bricks'
+                # by+5 垛口（环）
+                if brings(blx, blz):
+                    if bcorner(blx, blz):
+                        b_exp[(blx, by + 5, blz)] = 'chiseled_polished_blackstone'
+                    elif blant(blx, blz):
+                        b_exp[(blx, by + 5, blz)] = 'shroomlight'
+                    elif (blx + blz) % 2 == 1:
+                        b_exp[(blx, by + 5, blz)] = 'polished_blackstone_bricks'
+                # 中央 3×3 塔
+                if 6 <= blx <= 8 and 6 <= blz <= 8:
+                    for yy in range(by + 5, by + 8):
+                        if not (blx == 7 and blz == 7):
+                            b_exp[(blx, yy, blz)] = 'polished_blackstone_bricks'
+                    b_exp[(blx, by + 8, blz)] = 'chiseled_polished_blackstone'
+                if blx == 7 and blz == 7:
+                    b_exp[(blx, by + 9, blz)] = 'gold_block'
+        # 顶层不得出现 6 类之外的结构块（actual 仅收 6 类）；精确比对
+        if b_actual != b_exp:
+            only_act = sorted(set(b_actual.items()) - set(b_exp.items()))
+            only_exp = sorted(set(b_exp.items()) - set(b_actual.items()))
+            b_errs.append(('mismatch', len(only_act), only_act[:5], len(only_exp),
+                           only_exp[:5]))
+        # 精确计数（expected）
+        b_cnt = collections.Counter(b_exp.values())
+        exp_gold = 5
+        if len(b_golds) != exp_gold:
+            b_errs.append(('gold_count', len(b_golds), exp_gold))
+        exp_cnt = {'gold_block': 5, 'gilded_blackstone': 8,
+                   'chiseled_polished_blackstone': 28, 'shroomlight': 8,
+                   'polished_blackstone_bricks': 374,
+                   'polished_blackstone': 117}
+        for k, v in exp_cnt.items():
+            if b_cnt.get(k, 0) != v:
+                b_errs.append(('count', k, b_cnt.get(k, 0), v))
+    else:
+        b_errs.append(('base_y', by, len(b_actual)))
+    b_ok = bool(b_actual) and not b_errs
+    checks.check('features.bastions', b_ok,
+                 {'bastion': [BCX, BCZ, by], 'blocks': len(b_actual),
+                  'gold_blocks': len(b_golds), 'bad': b_errs[:4]})
+    checks.check('features.bastion_layout', b_ok,
+                 {'chunk': [BCX, BCZ], 'base_y': by, 'footprint': [13, 13],
+                  'gold_blocks': 5, 'gilded': 8, 'chiseled': 28, 'shroomlight': 8,
+                  'bricks': 374, 'polished': 117,
+                  'gate': [[6, 7, 8], 13], 'tower': [[6, 8], [6, 8]],
+                  'bad': b_errs[:4]})
     ns2 = b.lib.mc_store_create()
     b.lib.mc_store_set_dimension(ns2, 1)
     b._regions.append(ns2)
