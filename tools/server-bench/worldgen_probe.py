@@ -562,7 +562,8 @@ def generated_chunk_list():
            (20, 20), (40, 40), (-20, -20), (-20, 20), (20, -20),
            (40, 0), (0, 40), (-40, 0), (0, -40), (17, -14), (-15, 31),
            (31, -8),   # 第 155 轮：全雪原足迹 7×7 的雪屋站点（(0,15) 足迹含 taiga 且与传送门重叠）
-           (-4, -40)]  # 第 159 轮：全森林足迹 13×13 的林地府邸站点
+           (-4, -40),  # 第 159 轮：全森林足迹 13×13 的林地府邸站点
+           (22, 8)]    # 第 164 轮：全针叶林足迹 9×9 的古迹废墟站点
     return view + far
 
 
@@ -702,6 +703,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if mansion_here:
                     break
+        # 第 164 轮：本区块是否含古迹废墟（x0..8,z0..8 的 mud_bricks，y 60..95）。
+        trail_here = False
+        for tlz in range(0, 9):
+            if trail_here:
+                break
+            for tlx in range(0, 9):
+                twx, twz = cx * 16 + tlx, cz * 16 + tlz
+                for ty in range(60, 96):
+                    if b.block_name(b.get(store, twx, ty, twz)) == 'mud_bricks':
+                        trail_here = True
+                        break
+                if trail_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -739,7 +753,11 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         and not (igloo_here and 4 <= lx <= 10 and 4 <= lz <= 10
                                  and top_name in ('snow_block', 'packed_ice'))
                         and not (mansion_here and 0 <= lx <= 12 and 0 <= lz <= 12
-                                 and top_name in ('cobblestone', 'dark_oak_planks'))):
+                                 and top_name in ('cobblestone', 'dark_oak_planks'))
+                        and not (trail_here and 0 <= lx <= 8 and 0 <= lz <= 8
+                                 and top_name in ('coarse_dirt', 'gravel', 'mud_bricks',
+                                                  'packed_mud', 'mossy_cobblestone',
+                                                  'cobblestone'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -780,7 +798,10 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'dark_oak_log', 'dark_oak_planks', 'white_wool',
                                 'oak_fence', 'iron_bars',
                                 'snow_block', 'packed_ice', 'ice', 'white_carpet',
-                                'furnace', 'bookshelf')
+                                'furnace', 'bookshelf',
+                                'coarse_dirt', 'mud_bricks', 'packed_mud',
+                                'terracotta', 'white_terracotta', 'yellow_terracotta',
+                                'brown_terracotta', 'light_blue_terracotta')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -3607,6 +3628,173 @@ def main():
                           'floors': 2, 'bookshelves': 7, 'carpet': 18, 'torches': 8,
                           'roof_steps': [13, 11, 7, 3], 'finial': [6, 6],
                           'bad': mansion_bad[:4]})
+            # ---- 第 164 轮（round 118）：古迹废墟（trail ruins：9×9 三塔遗迹 + 十字砾石路） ----
+            #   站点：仅 taiga；足迹 x∈[0,8], z∈[0,8]；区块哈希 1/2（salt 464，y 序 1050）；
+            #   base_y=max h∈[68,80]（本种子 (22,8)：h 70..74 → base_y=74）；低洼列 h+1..by-1
+            #   夯土填基；by：砂土 + 十字砾石路（行 z=4 / 列 x=4，17 格）+ 西北/东南泥砖塔基
+            #   + 东北夯土塔基 + 4 碎块；by+1..by+4：西北塔（by+1 环 8：泥砖 + 赤陶 (1,2)(2,2)；
+            #   by+2 北/西 5 泥砖 + (2,2) 白赤陶；by+3 (0,0) 泥砖/(1,0) 白赤陶/(0,1) 赤陶）；
+            #   东南塔（by+1 环 8：泥砖 + (7,6) 淡蓝赤陶；by+2 环 8：泥砖 + (8,8) 黄赤陶；
+            #   by+3 南/东 L 5 泥砖；by+4 (8,8) 泥砖/(8,7) 淡蓝赤陶/(7,8) 白赤陶）；东北塔
+            #   （by+1 北/西 5 夯土；by+2 (6,0)(7,0) 泥砖 + (6,1) 棕赤陶；by+3 (6,0) 夯土/
+            #   (7,0) 棕赤陶）；栅栏 by+1 (2,3)(2,5)(6,3)(6,5)。逐格 12 类方块期望地图精确比对。
+            TAIGA_ID = b.lib.mc_worldgen_biome_wire_id(b'minecraft:taiga')
+            TRAIL_BLOCKS = ('coarse_dirt', 'gravel', 'mud_bricks', 'packed_mud',
+                            'mossy_cobblestone', 'cobblestone', 'terracotta',
+                            'white_terracotta', 'light_blue_terracotta',
+                            'brown_terracotta', 'yellow_terracotta', 'oak_fence')
+            TRAIL_COUNTS = {'mud_bricks': 52, 'packed_mud': 15, 'terracotta': 3,
+                            'white_terracotta': 3, 'light_blue_terracotta': 2,
+                            'brown_terracotta': 2, 'yellow_terracotta': 1,
+                            'oak_fence': 4, 'gravel': 17, 'coarse_dirt': 33,
+                            'mossy_cobblestone': 2, 'cobblestone': 2}
+            trail_sites = []
+            trail_bad = []
+            for (tcx, tcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, tcx, tcz) != 1:
+                    continue
+                muds = 0
+                for tlx in range(0, 9):
+                    for tlz in range(0, 9):
+                        for ty in range(60, 96):
+                            if b.block_name(b.get(store, tcx * 16 + tlx, ty,
+                                                  tcz * 16 + tlz)) == 'mud_bricks':
+                                muds += 1
+                if muds == 0:
+                    continue
+                tr_errs = []
+
+                def tnm(lx, y, lz):
+                    return b.block_name(b.get(store, tcx * 16 + lx, y, tcz * 16 + lz))
+
+                gravel_ys = []
+                for tlx in range(0, 9):
+                    for tlz in range(0, 9):
+                        for ty in range(60, 96):
+                            if tnm(tlx, ty, tlz) == 'gravel':
+                                gravel_ys.append(ty)
+                tby = min(gravel_ys) if gravel_ys else -1
+                if not (68 <= tby <= 80):
+                    tr_errs.append(('base_y', tby))
+                exp = {}
+                if tby >= 0:
+                    for tlz in range(0, 9):
+                        for tlx in range(0, 9):
+                            st = 'coarse_dirt'
+                            if tlz == 4 or tlx == 4:
+                                st = 'gravel'
+                            if tlx <= 2 and tlz <= 2:
+                                st = 'mud_bricks'
+                            if tlx >= 6 and tlz >= 6:
+                                st = 'mud_bricks'
+                            if tlx >= 6 and tlz <= 2:
+                                st = 'packed_mud'
+                            if (tlx, tlz) in ((3, 3), (2, 6)):
+                                st = 'mossy_cobblestone'
+                            if (tlx, tlz) in ((5, 3), (5, 6)):
+                                st = 'cobblestone'
+                            exp[(tlx, tby, tlz)] = st
+
+                    def tput(lx, dy, lz, st):
+                        exp[(lx, tby + dy, lz)] = st
+
+                    # 西北塔（x0..2, z0..2）
+                    tput(0, 1, 0, 'mud_bricks'); tput(1, 1, 0, 'mud_bricks')
+                    tput(2, 1, 0, 'mud_bricks'); tput(0, 1, 1, 'mud_bricks')
+                    tput(2, 1, 1, 'mud_bricks'); tput(0, 1, 2, 'mud_bricks')
+                    tput(1, 1, 2, 'terracotta'); tput(2, 1, 2, 'terracotta')
+                    tput(0, 2, 0, 'mud_bricks'); tput(1, 2, 0, 'mud_bricks')
+                    tput(2, 2, 0, 'mud_bricks'); tput(0, 2, 1, 'mud_bricks')
+                    tput(0, 2, 2, 'mud_bricks'); tput(2, 2, 2, 'white_terracotta')
+                    tput(0, 3, 0, 'mud_bricks'); tput(1, 3, 0, 'white_terracotta')
+                    tput(0, 3, 1, 'terracotta')
+                    # 东南塔（x6..8, z6..8）
+                    tput(6, 1, 6, 'mud_bricks'); tput(7, 1, 6, 'light_blue_terracotta')
+                    tput(8, 1, 6, 'mud_bricks'); tput(6, 1, 7, 'mud_bricks')
+                    tput(8, 1, 7, 'mud_bricks'); tput(6, 1, 8, 'mud_bricks')
+                    tput(7, 1, 8, 'mud_bricks'); tput(8, 1, 8, 'mud_bricks')
+                    tput(6, 2, 6, 'mud_bricks'); tput(7, 2, 6, 'mud_bricks')
+                    tput(8, 2, 6, 'mud_bricks'); tput(6, 2, 7, 'mud_bricks')
+                    tput(8, 2, 7, 'mud_bricks'); tput(6, 2, 8, 'mud_bricks')
+                    tput(7, 2, 8, 'mud_bricks'); tput(8, 2, 8, 'yellow_terracotta')
+                    tput(6, 3, 8, 'mud_bricks'); tput(7, 3, 8, 'mud_bricks')
+                    tput(8, 3, 8, 'mud_bricks'); tput(8, 3, 7, 'mud_bricks')
+                    tput(8, 3, 6, 'mud_bricks')
+                    tput(8, 4, 8, 'mud_bricks'); tput(8, 4, 7, 'light_blue_terracotta')
+                    tput(7, 4, 8, 'white_terracotta')
+                    # 东北塔（x6..8, z0..2）
+                    tput(6, 1, 0, 'packed_mud'); tput(7, 1, 0, 'packed_mud')
+                    tput(8, 1, 0, 'packed_mud'); tput(6, 1, 1, 'packed_mud')
+                    tput(6, 1, 2, 'packed_mud')
+                    tput(6, 2, 0, 'mud_bricks'); tput(7, 2, 0, 'mud_bricks')
+                    tput(6, 2, 1, 'brown_terracotta')
+                    tput(6, 3, 0, 'packed_mud'); tput(7, 3, 0, 'brown_terracotta')
+                    # 栅栏
+                    tput(2, 1, 3, 'oak_fence'); tput(2, 1, 5, 'oak_fence')
+                    tput(6, 1, 3, 'oak_fence'); tput(6, 1, 5, 'oak_fence')
+                    # 精确计数
+                    from collections import Counter as _C
+                    ec = dict(_C(exp.values()))
+                    if ec != TRAIL_COUNTS:
+                        tr_errs.append(('counts', {k: (ec.get(k), v) for k, v in TRAIL_COUNTS.items()
+                                                    if ec.get(k) != v}))
+                    # 逐格实际地图（by..by+4）
+                    act = {}
+                    for ty in range(tby, tby + 5):
+                        for tlx in range(0, 9):
+                            for tlz in range(0, 9):
+                                nm = tnm(tlx, ty, tlz)
+                                if nm in TRAIL_BLOCKS:
+                                    act[(tlx, ty, tlz)] = nm
+                    if act != exp:
+                        oa = sorted(set(act.items()) - set(exp.items()))
+                        oe = sorted(set(exp.items()) - set(act.items()))
+                        tr_errs.append(('map', len(oa), oa[:5], len(oe), oe[:5]))
+                    # 地形/填基：全 taiga、hh<=by、max_hh==by；hh<by 处 h 顶自然、h+1..by-1 夯土。
+                    max_hh = 0
+                    for tlz in range(0, 9):
+                        for tlx in range(0, 9):
+                            wx, wz = tcx * 16 + tlx, tcz * 16 + tlz
+                            if b.lib.mc_worldgen_biome(noise_seed, wx, wz) != TAIGA_ID:
+                                tr_errs.append(('biome', tlx, tlz))
+                            hh = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                            max_hh = max(max_hh, hh)
+                            if hh > tby:
+                                tr_errs.append(('hh>by', tlx, tlz, hh, tby))
+                            if hh < tby:
+                                if tnm(tlx, hh, tlz) not in ('grass_block', 'snow'):
+                                    tr_errs.append(('top', tlx, tlz, hh, tnm(tlx, hh, tlz)))
+                                for ty in range(hh + 1, tby):
+                                    if tnm(tlx, ty, tlz) != 'packed_mud':
+                                        tr_errs.append(('foundation', tlx, ty, tlz,
+                                                        tnm(tlx, ty, tlz)))
+                                        break
+                    if max_hh != tby:
+                        tr_errs.append(('by!=max_h', tby, max_hh))
+                    # 上方 by+5..by+8：仅 air/树叶。
+                    for ty in range(tby + 5, tby + 9):
+                        for tlx in range(0, 9):
+                            for tlz in range(0, 9):
+                                nm = tnm(tlx, ty, tlz)
+                                if nm != 'air' and nm not in LEAF_NAMES:
+                                    tr_errs.append(('above', tlx, ty, tlz, nm))
+                                    break
+                if tr_errs:
+                    trail_bad.append((tcx, tcz, tby, tr_errs[:6]))
+                else:
+                    trail_sites.append((tcx, tcz, tby))
+            checks.check('features.trail_ruins',
+                         len(trail_sites) >= 1 and not trail_bad,
+                         {'sites': trail_sites[:4], 'count': len(trail_sites),
+                          'bad': trail_bad[:4]})
+            checks.check('features.trail_ruins_layout',
+                         len(trail_sites) >= 1 and not trail_bad,
+                         {'sites': len(trail_sites), 'footprint': [9, 9],
+                          'towers': 3, 'gravel_path': 17, 'fence': 4,
+                          'mud_bricks': 52, 'packed_mud': 15, 'coarse_dirt': 33,
+                          'terracotta': 3, 'white_terracotta': 3,
+                          'light_blue_terracotta': 2, 'brown_terracotta': 2,
+                          'yellow_terracotta': 1, 'bad': trail_bad[:4]})
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

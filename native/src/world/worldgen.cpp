@@ -422,6 +422,11 @@ struct BlockPalette {
     std::uint16_t furnace = 0;
     // 第 159 轮（round 115）：林地府邸（书架新增；深色橡木/圆石/玻璃/火把/工作台/白地毯复用）。
     std::uint16_t bookshelf = 0;
+    // 第 164 轮（round 118）：古迹废墟（泥砖/夯土/砂土/淡蓝赤陶新增；砾石/赤陶/苔石/圆石/橡木栅栏复用）。
+    std::uint16_t mud_bricks = 0;
+    std::uint16_t packed_mud = 0;
+    std::uint16_t coarse_dirt = 0;
+    std::uint16_t light_blue_terracotta = 0;
     bool ok = false;
 };
 
@@ -660,6 +665,11 @@ const BlockPalette& palette() {
         out.furnace = default_state_of("furnace");
         // 第 159 轮（round 115）：林地府邸书架。
         out.bookshelf = default_state_of("bookshelf");
+        // 第 164 轮（round 118）：古迹废墟。
+        out.mud_bricks = default_state_of("mud_bricks");
+        out.packed_mud = default_state_of("packed_mud");
+        out.coarse_dirt = default_state_of("coarse_dirt");
+        out.light_blue_terracotta = default_state_of("light_blue_terracotta");
         // 必需方块：缺任一则拒绝生成（不伪造/不静默降级）。
         out.ok = out.bedrock != 0 && out.stone != 0 && out.dirt != 0 &&
                  out.grass != 0 && out.sand != 0 && out.gravel != 0 && out.water != 0;
@@ -1376,6 +1386,47 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
     }
 
+    // ---- 第 164 轮（round 118）：古迹废墟（trail ruins）选址（仅 taiga；足迹本地
+    //   x∈[0,8], z∈[0,8]（9×9）；区块哈希 1/2（salt 464，y 序 1050）；全足迹 taiga、
+    //   h∈[63,100]、base_y=max h∈[68,80]；避开同区块水井/传送门/村庄/金字塔/女巫小屋/
+    //   丛林神庙/掠夺者前哨/船难/雪屋/林地府邸。本种子：新增生成区块 (22,8) 的
+    //   x0..8,z0..8 全 taiga（h 70..74）→ base_y=74；全结构哈希不命中；salt 464
+    //   命中 → 1 站点。遗址：三塔残墙（西北 3 高泥砖/赤陶、东南 4 高泥砖/淡蓝赤陶/黄赤陶、
+    //   东北 2 高夯土/棕赤陶）+ 十字砾石路 + 4 橡木栅栏 + 4 砾石/苔石碎块，静态。
+    struct TrailRuins {
+        bool exists = false;
+        int base_y = 0;
+    };
+    TrailRuins trail{};
+    if (p.mud_bricks != 0 && p.packed_mud != 0 && p.coarse_dirt != 0
+            && p.gravel != 0 && p.terracotta != 0 && p.white_terracotta != 0
+            && p.yellow_terracotta != 0 && p.brown_terracotta != 0
+            && p.light_blue_terracotta != 0 && p.mossy_cobblestone != 0
+            && p.cobblestone != 0 && p.oak_fence != 0) {
+        const std::uint64_t th = hash3(s, cx, 1050, cz, 464);
+        const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+        if (!well_chunk && !portal.exists && !village.exists && !pyramid.exists
+                && !hut.exists && !temple.exists && !outpost.exists && !ship.exists
+                && !igloo.exists && !mansion.exists && (th % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 0; lz <= 8 && ok; ++lz) {
+                for (int lx = 0; lx <= 8; ++lx) {
+                    const int hh = heights[lz][lx];
+                    if (hh < 63 || hh > 100 || biomes[lz][lx] != Biome::Taiga) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) base_y = hh;
+                }
+            }
+            if (ok && base_y >= 68 && base_y <= 80) {
+                trail.exists = true;
+                trail.base_y = base_y;
+            }
+        }
+    }
+
     // ---- 1) 地形（基岩/石/矿/洞穴/表层/水） ---------------------------------
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
@@ -1841,6 +1892,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长植被
                 if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长植被
                 if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长植被
+                if (trail.exists && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -1953,6 +2005,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (ship.exists && lx >= 7 && lx <= 15 && lz >= 7 && lz <= 15) continue; // 船难足迹不长树
                 if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长树
                 if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长树
+                if (trail.exists && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -2887,6 +2940,91 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             for (int lx = 5; lx <= 7; ++lx) emit_at(lx, by + 11, lz, p.dark_oak_planks);
         }
         emit_at(6, by + 12, 6, p.dark_oak_log);
+    }
+    // ---- 第 164 轮（round 118）：古迹废墟（trail ruins：9×9 三塔遗迹 + 十字砾石路 + 赤陶残墙） ----
+    //   足迹 x∈[0,8], z∈[0,8]；by=max h（本种子 74）。低洼列 h+1..by-1 夯土填基；by 层：
+    //   默认砂土；十字砾石路（行 z=4 / 列 x=4）；西北塔 x0..2,z0..2 泥砖 3×3；东南塔
+    //   x6..8,z6..8 泥砖 3×3；东北塔 x6..8,z0..2 夯土 3×3；碎块 (3,3)(2,6) 苔石、
+    //   (5,3)(5,6) 圆石。by+1..by+4 足迹先清空（防邻树冠/地形），再放：
+    //   西北塔：by+1 环 8（泥砖，含 (2,1)；赤陶 (1,2)(2,2)）；by+2 北排+西排 5 泥砖 +
+    //   (2,2) 白赤陶；by+3 (0,0) 泥砖、(1,0) 白赤陶、(0,1) 赤陶。
+    //   东南塔：by+1 环 8（泥砖 + (7,6) 淡蓝赤陶）；by+2 环 8（泥砖 + (8,8) 黄赤陶）；
+    //   by+3 南/东 L 5 泥砖 (6,8)(7,8)(8,8)(8,7)(8,6)；by+4 (8,8) 泥砖、(8,7) 淡蓝赤陶、
+    //   (7,8) 白赤陶。
+    //   东北塔：by+1 北排+西排 5 夯土 (6,0)(7,0)(8,0)(6,1)(6,2)；by+2 (6,0)(7,0) 泥砖 +
+    //   (6,1) 棕赤陶；by+3 (6,0) 夯土、(7,0) 棕赤陶。
+    //   栅栏：by+1 (2,3)(2,5)(6,3)(6,5) 橡木栅栏（路两侧）。
+    //   静态；无刷子/可疑沙砾/可疑沙子/考古战利品/陶罐/蜡烛/营火；自定义布局。
+    if (trail.exists) {
+        auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 0 || lx > 8 || lz < 0 || lz > 8
+                    || y < 0 || y > 319) {
+                return;
+            }
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        const int by = trail.base_y;
+        // 1) 地基：低洼列夯土。
+        for (int lz = 0; lz <= 8; ++lz) {
+            for (int lx = 0; lx <= 8; ++lx) {
+                for (int y = heights[lz][lx] + 1; y <= by - 1; ++y) {
+                    emit_at(lx, y, lz, p.packed_mud);
+                }
+            }
+        }
+        // 2) by 层：砂土 + 十字砾石路 + 三塔基座 + 碎块。
+        for (int lz = 0; lz <= 8; ++lz) {
+            for (int lx = 0; lx <= 8; ++lx) {
+                std::uint16_t st = p.coarse_dirt;
+                if (lz == 4 || lx == 4) st = p.gravel;
+                if (lx <= 2 && lz <= 2) st = p.mud_bricks;
+                if (lx >= 6 && lz >= 6) st = p.mud_bricks;
+                if (lx >= 6 && lz <= 2) st = p.packed_mud;
+                if (lx == 3 && lz == 3) st = p.mossy_cobblestone;
+                if (lx == 5 && lz == 3) st = p.cobblestone;
+                if (lx == 2 && lz == 6) st = p.mossy_cobblestone;
+                if (lx == 5 && lz == 6) st = p.cobblestone;
+                emit_at(lx, by, lz, st);
+            }
+        }
+        // 3) by+1..by+4 先清空。
+        for (int y = by + 1; y <= by + 4; ++y) {
+            for (int lz = 0; lz <= 8; ++lz) {
+                for (int lx = 0; lx <= 8; ++lx) emit_at(lx, y, lz, 0xFFFFu);
+            }
+        }
+        auto put = [&](int lx, int dy, int lz, std::uint16_t st) {
+            emit_at(lx, by + dy, lz, st);
+        };
+        const std::uint16_t m = p.mud_bricks, pm = p.packed_mud;
+        const std::uint16_t tt = p.terracotta, wt = p.white_terracotta;
+        const std::uint16_t yt = p.yellow_terracotta, bt = p.brown_terracotta;
+        const std::uint16_t lb = p.light_blue_terracotta;
+        // 西北塔（x0..2, z0..2）
+        put(0, 1, 0, m); put(1, 1, 0, m); put(2, 1, 0, m);
+        put(0, 1, 1, m); put(2, 1, 1, m);
+        put(0, 1, 2, m); put(1, 1, 2, tt); put(2, 1, 2, tt);
+        put(0, 2, 0, m); put(1, 2, 0, m); put(2, 2, 0, m);
+        put(0, 2, 1, m); put(0, 2, 2, m); put(2, 2, 2, wt);
+        put(0, 3, 0, m); put(1, 3, 0, wt); put(0, 3, 1, tt);
+        // 东南塔（x6..8, z6..8）
+        put(6, 1, 6, m); put(7, 1, 6, lb); put(8, 1, 6, m);
+        put(6, 1, 7, m); put(8, 1, 7, m);
+        put(6, 1, 8, m); put(7, 1, 8, m); put(8, 1, 8, m);
+        put(6, 2, 6, m); put(7, 2, 6, m); put(8, 2, 6, m);
+        put(6, 2, 7, m); put(8, 2, 7, m);
+        put(6, 2, 8, m); put(7, 2, 8, m); put(8, 2, 8, yt);
+        put(6, 3, 8, m); put(7, 3, 8, m); put(8, 3, 8, m);
+        put(8, 3, 7, m); put(8, 3, 6, m);
+        put(8, 4, 8, m); put(8, 4, 7, lb); put(7, 4, 8, wt);
+        // 东北塔（x6..8, z0..2）
+        put(6, 1, 0, pm); put(7, 1, 0, pm); put(8, 1, 0, pm);
+        put(6, 1, 1, pm); put(6, 1, 2, pm);
+        put(6, 2, 0, m); put(7, 2, 0, m); put(6, 2, 1, bt);
+        put(6, 3, 0, pm); put(7, 3, 0, bt);
+        // 路两侧栅栏
+        put(2, 1, 3, p.oak_fence); put(2, 1, 5, p.oak_fence);
+        put(6, 1, 3, p.oak_fence); put(6, 1, 5, p.oak_fence);
     }
     return 0;
 }
