@@ -432,6 +432,9 @@ struct BlockPalette {
     std::uint16_t chiseled_sandstone = 0;
     std::uint16_t cut_sandstone = 0;
     std::uint16_t chest = 0;
+    // 第 175 轮（round 124）：雪屋地下室（酿造台/梯子新增；炼药锅/圆石/苔石/箱子复用）。
+    std::uint16_t brewing_stand = 0;
+    std::uint16_t ladder = 0;
     // 第 166 轮（round 119）：海底神殿（海晶石/海晶石砖/暗海晶石/海晶灯）。
     std::uint16_t prismarine = 0;
     std::uint16_t prismarine_bricks = 0;
@@ -684,6 +687,8 @@ const BlockPalette& palette() {
         out.chiseled_sandstone = default_state_of("chiseled_sandstone");
         out.cut_sandstone = default_state_of("cut_sandstone");
         out.chest = default_state_of("chest");
+        out.brewing_stand = default_state_of("brewing_stand");
+        out.ladder = default_state_of("ladder");
         // 第 166 轮（round 119）：海底神殿。
         out.prismarine = default_state_of("prismarine");
         out.prismarine_bricks = default_state_of("prismarine_bricks");
@@ -2829,6 +2834,65 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
         }
         for (int lz = 6; lz <= 8; ++lz) {
             for (int lx = 6; lx <= 8; ++lx) emit_at(lx, by + 6, lz, p.snow_block);
+        }
+    }
+    // ---- 第 175 轮（round 124）：雪屋地下室（igloo basement：静态 7×7 石室 + 酿造台/炼药锅/箱子/梯子） ----
+    //   在雪屋 (31,-8) 足迹 x4..10,z4..10 下方：by=77（h 72..77；min h=72）。
+    //   石室 floor y=60（7×7 圆石）、内 61..64、ceiling y=65（7×7 圆石）；墙环 61..64：
+    //   角与 (lx+lz)%2==0 为苔石（每层 12）、其余圆石（每层 12）；室内空气，放
+    //   brewing_stand (6,61,6)、cauldron (5,61,8)、chest (9,61,8)（静态，无 BE/战利品）；
+    //   梯子竖井在 (8,6)（h=76）：ladder 从 y=61 连续到 y=77（穿 ceiling 65、自然 66..76、
+    //   浮冰地板 77），需 top/subsurface/above 例外（见探针）。
+    //   深度：guard min_h >= by-5（本站点 min h=72=by-5）。此时 ceiling=by-12=min_h-7，
+    //   石室内部最高 64 < h-7（低列受保护顶层 [h-7,h] 全实心：65 ceiling 实心），且
+    //   ceiling=65 < h-4=68 → 不改地表/次表层断言。
+    if (igloo.exists && p.brewing_stand != 0 && p.ladder != 0 && p.cauldron != 0
+            && p.chest != 0 && p.cobblestone != 0 && p.mossy_cobblestone != 0) {
+        int min_h = 1000;
+        for (int lz = 4; lz <= 10; ++lz) {
+            for (int lx = 4; lx <= 10; ++lx) {
+                if (heights[lz][lx] < min_h) min_h = heights[lz][lx];
+            }
+        }
+        const int by = igloo.base_y;
+        if (min_h >= by - 5 && by - 15 >= 1) {
+            auto emit_b = [&](int lx, int y, int lz, std::uint16_t st) {
+                if (st == 0 || lx < 4 || lx > 10 || lz < 4 || lz > 10
+                        || y < 0 || y > 319) {
+                    return;
+                }
+                sink.emit(sink.ctx, lx, y, lz, st);
+            };
+            const int fy = by - 17;  // floor: 60 when by=77
+            // 1) floor fy（60）：7×7 圆石。
+            for (int lz = 4; lz <= 10; ++lz) {
+                for (int lx = 4; lx <= 10; ++lx) emit_b(lx, fy, lz, p.cobblestone);
+            }
+            // 2) 墙环 + 室内空气 fy+1..fy+4。
+            for (int y = fy + 1; y <= fy + 4; ++y) {
+                for (int lz = 4; lz <= 10; ++lz) {
+                    for (int lx = 4; lx <= 10; ++lx) {
+                        const bool ring = (lx == 4 || lx == 10 || lz == 4 || lz == 10);
+                        if (ring) {
+                            const bool corner = (lx == 4 || lx == 10) && (lz == 4 || lz == 10);
+                            const bool mossy = corner || ((lx + lz) % 2 == 0);
+                            emit_b(lx, y, lz, mossy ? p.mossy_cobblestone : p.cobblestone);
+                        } else {
+                            emit_b(lx, y, lz, 0xFFFFu);  // air
+                        }
+                    }
+                }
+            }
+            // 3) ceiling fy+5：7×7 圆石（竖井列稍后覆盖为梯子）。
+            for (int lz = 4; lz <= 10; ++lz) {
+                for (int lx = 4; lx <= 10; ++lx) emit_b(lx, fy + 5, lz, p.cobblestone);
+            }
+            // 4) 静态陈设（室内 y=fy+1）：酿造台/炼药锅/箱子。
+            emit_b(6, fy + 1, 6, p.brewing_stand);
+            emit_b(5, fy + 1, 8, p.cauldron);
+            emit_b(9, fy + 1, 8, p.chest);
+            // 5) 梯子竖井 (8,6)：fy+1..by（61..77）连续梯子。
+            for (int y = fy + 1; y <= by; ++y) emit_b(8, y, 6, p.ladder);
         }
     }
     // ---- 第 159 轮（round 115）：林地府邸（13×13 两层深色橡木府邸 + 阶梯屋顶） ----

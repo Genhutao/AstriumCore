@@ -779,6 +779,8 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                                   'spruce_log', 'white_wool'))
                         and not (igloo_here and 4 <= lx <= 10 and 4 <= lz <= 10
                                  and top_name in ('snow_block', 'packed_ice'))
+                        and not (igloo_here and lx == 8 and lz == 6
+                                 and top_name == 'ladder')
                         and not (mansion_here and 0 <= lx <= 12 and 0 <= lz <= 12
                                  and top_name in ('cobblestone', 'dark_oak_planks'))
                         and not (trail_here and 0 <= lx <= 8 and 0 <= lz <= 8
@@ -814,8 +816,10 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                     sub = ('red_sand' if biome in RED_SAND_SUBSURFACE
                            else ('sand' if biome in SAND_SUBSURFACE else 'dirt'))
                     for y in (h - 1, h - 2, h - 3):
-                        if b.block_name(b.get(store, wx, y, wz)) != sub:
-                            bad.append(f'subsurface({wx},{y},{wz})={b.block_name(b.get(store, wx, y, wz))} want {sub} biome={biome}')
+                        nm_sub = b.block_name(b.get(store, wx, y, wz))
+                        if nm_sub != sub and not (igloo_here and lx == 8 and lz == 6
+                                                  and nm_sub == 'ladder'):
+                            bad.append(f'subsurface({wx},{y},{wz})={nm_sub} want {sub} biome={biome}')
                             break
                     # 第 112 轮：树冠/树干/短草/花可出现在地表上方 h+1。
                     above_ok = ('air', 'oak_log', 'oak_leaves', 'birch_log', 'birch_leaves',
@@ -839,7 +843,7 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'terracotta', 'white_terracotta', 'yellow_terracotta',
                                 'brown_terracotta', 'light_blue_terracotta',
                                 'sand', 'mossy_stone_bricks', 'cracked_stone_bricks',
-                                'chiseled_sandstone', 'cut_sandstone')
+                                'chiseled_sandstone', 'cut_sandstone', 'ladder')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -3409,7 +3413,8 @@ def main():
                             errs.append(('hh>by', lx, lz, hh, by))
                         if hh < by:
                             if inm(lx, hh, lz) != 'grass_block':
-                                errs.append(('top', lx, lz, hh, inm(lx, hh, lz)))
+                                if not ((lx, lz) == (8, 6) and inm(lx, hh, lz) == 'ladder'):
+                                    errs.append(('top', lx, lz, hh, inm(lx, hh, lz)))
                             for y in range(hh + 1, by):
                                 if inm(lx, y, lz) != 'snow_block':
                                     errs.append(('foundation', lx, y, lz, inm(lx, y, lz)))
@@ -3422,7 +3427,8 @@ def main():
                         border = lx in (4, 10) or lz in (4, 10)
                         want = 'snow_block' if border else 'packed_ice'
                         if inm(lx, by, lz) != want:
-                            errs.append(('floor', lx, lz, inm(lx, by, lz), want))
+                            if not ((lx, lz) == (8, 6) and inm(lx, by, lz) == 'ladder'):
+                                errs.append(('floor', lx, lz, inm(lx, by, lz), want))
                 # 墙 by+1..by+3。
                 win = {(7, 4), (4, 7), (10, 7)}
                 for y in range(by + 1, by + 4):
@@ -3494,6 +3500,128 @@ def main():
                           'door': [7, 10], 'dome': [7, 5, 3], 'carpet': 4,
                           'furniture': ['crafting_table', 'furnace'],
                           'bad': igloo_bad[:4]})
+            # ---- 第 175 轮（round 124）：雪屋地下室（静态 7×7 石室 + 酿造台/炼药锅/箱子/梯子） ----
+            #   区块 (31,-8) 脚印 x4..10,z4..10；by=77；floor fy=60，室内 61..64，ceiling 65；
+            #   墙环 61..64：角或 (lx+lz)%2==0 苔石（12/层）、其余圆石（12/层）；室内空气 +
+            #   brewing_stand (6,61,6)、cauldron (5,61,8)、chest (9,61,8)；梯子竖井 (8,6)：
+            #   ladder y=61..77（穿 ceiling/自然 66..76/浮冰地板 77）。逐格期望地图比对 +
+            #   精确计数（圆石 145 = 49+48+48、苔石 48、梯子 17、空气 93、3 陈设）+ 石室
+            #   完全位于 h-3 之下且低列受保护顶层 [h-7,h] 全实心（min h=72：ceiling 65 在
+            #   [65,72] 内且实心，内部 61..64 < 65）。
+            igb_sites = []
+            igb_bad = []
+            for (icx, icz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, icx, icz) != 1:
+                    continue
+                stands = []
+                for ilz in range(4, 11):
+                    for ilx in range(4, 11):
+                        for iy in range(58, 70):
+                            if b.block_name(b.get(store, icx * 16 + ilx, iy,
+                                                  icz * 16 + ilz)) == 'brewing_stand':
+                                stands.append((ilx, iy, ilz))
+                if not stands:
+                    continue
+                errs = []
+                if (icx, icz) != (31, -8):
+                    errs.append(('chunk', icx, icz))
+                if len(stands) != 1:
+                    errs.append(('stand_count', len(stands)))
+                else:
+                    slx, sly, slz = stands[0]
+                    fy = sly - 1
+                    by = fy + 17
+
+                    def ibm(lx, y, lz):
+                        return b.block_name(b.get(store, icx * 16 + lx, y, icz * 16 + lz))
+
+                    if (slx, slz) != (6, 6) or sly != 61:
+                        errs.append(('stand_pos', slx, sly, slz))
+                    if fy != 60 or by != 77:
+                        errs.append(('fy_by', fy, by))
+                    exp = {}
+                    for lz in range(4, 11):
+                        for lx in range(4, 11):
+                            exp[(lx, fy, lz)] = 'cobblestone'
+                            exp[(lx, fy + 5, lz)] = 'cobblestone'
+                            exp[(lx, fy + 1, lz)] = 'cobblestone'
+                            exp[(lx, fy + 2, lz)] = 'cobblestone'
+                            exp[(lx, fy + 3, lz)] = 'cobblestone'
+                            exp[(lx, fy + 4, lz)] = 'cobblestone'
+                    for y in range(fy + 1, fy + 5):
+                        for lz in range(4, 11):
+                            for lx in range(4, 11):
+                                ring = lx in (4, 10) or lz in (4, 10)
+                                if ring:
+                                    corner = lx in (4, 10) and lz in (4, 10)
+                                    mossy = corner or ((lx + lz) % 2 == 0)
+                                    exp[(lx, y, lz)] = ('mossy_cobblestone' if mossy
+                                                        else 'cobblestone')
+                                else:
+                                    exp[(lx, y, lz)] = 'air'
+                    exp[(6, fy + 1, 6)] = 'brewing_stand'
+                    exp[(5, fy + 1, 8)] = 'cauldron'
+                    exp[(9, fy + 1, 8)] = 'chest'
+                    for y in range(fy + 1, by + 1):
+                        exp[(8, y, 6)] = 'ladder'
+                    from collections import Counter as _IC
+                    act = {key: ibm(*key) for key in exp}
+                    ac = dict(_IC(act.values()))
+                    want_c = {'cobblestone': 145, 'mossy_cobblestone': 48, 'air': 93,
+                              'ladder': 17, 'brewing_stand': 1, 'cauldron': 1,
+                              'chest': 1}
+                    if ac != want_c:
+                        errs.append(('counts', {k: (ac.get(k), v) for k, v in want_c.items()
+                                                if ac.get(k) != v}))
+                    if act != exp:
+                        oa = sorted(set(act.items()) - set(exp.items()))
+                        oe = sorted(set(exp.items()) - set(act.items()))
+                        errs.append(('map', len(oa), oa[:5], len(oe), oe[:5]))
+                    # 竖井延伸到浮冰地板之上：y=77 ladder、y=78 室内空气。
+                    for y in range(fy + 1, by + 1):
+                        if ibm(8, y, 6) != 'ladder':
+                            errs.append(('shaft', y, ibm(8, y, 6)))
+                    if ibm(8, by + 1, 6) != 'air':
+                        errs.append(('shaft_top', by + 1, ibm(8, by + 1, 6)))
+                    # 石室顶 65 必须低于每列 h-3（不改地表/次表层），且低列受保护顶层
+                    # [h-7,h] 全实心（内部 61..64 < h-7；min h=72 → h-7=65=ceiling）。
+                    for lz in range(4, 11):
+                        for lx in range(4, 11):
+                            hh = b.lib.mc_worldgen_height(noise_seed, icx * 16 + lx,
+                                                          icz * 16 + lz)
+                            if hh - 3 <= fy + 5:
+                                errs.append(('depth', lx, lz, hh, fy + 5))
+                            if hh - 7 < fy + 5:
+                                errs.append(('protected', lx, lz, hh, fy + 5))
+                    # 地下室所在区块里 酿造台/炼药锅/箱子 各 1（箱子唯一性）。
+                    for nm in ('brewing_stand', 'cauldron', 'chest', 'ladder'):
+                        cnt = 0
+                        for lz in range(16):
+                            for lx in range(16):
+                                for yy in range(58, 80):
+                                    if ibm(lx, yy, lz) == nm:
+                                        cnt += 1
+                        if nm == 'chest' and cnt != 1:
+                            errs.append(('chunk_chests', cnt))
+                        if nm == 'ladder' and cnt != 17:
+                            errs.append(('chunk_ladders', cnt))
+                        if nm in ('brewing_stand', 'cauldron') and cnt != 1:
+                            errs.append(('chunk_' + nm, cnt))
+                if errs:
+                    igb_bad.append((icx, icz, errs[:6]))
+                else:
+                    igb_sites.append((icx, icz, 60, 77))
+            checks.check('features.igloo_basements',
+                         len(igb_sites) >= 1 and not igb_bad,
+                         {'sites': igb_sites[:4], 'count': len(igb_sites),
+                          'bad': igb_bad[:4]})
+            checks.check('features.igloo_basement_layout',
+                         len(igb_sites) >= 1 and not igb_bad,
+                         {'sites': len(igb_sites), 'chunk': [31, -8],
+                          'footprint': [7, 7], 'floor_y': 60, 'ceiling_y': 65,
+                          'cobblestone': 145, 'mossy_cobblestone': 48, 'air': 93,
+                          'ladder': 17, 'brewing_stand': 1, 'cauldron': 1, 'chest': 1,
+                          'shaft': [8, 6], 'bad': igb_bad[:4]})
             # ---- 第 159 轮（round 115）：林地府邸（13×13 两层深色橡木府邸 + 阶梯屋顶） ----
             #   站点：仅 forest；足迹 x∈[0,12], z∈[0,12]；区块哈希 1/2（salt 462，y 序 1040）；
             #   base_y=max h∈[66,74]（本种子 (-4,-40)：h 66..72 → base_y=72；上界 74 使
@@ -4138,6 +4266,11 @@ def main():
             tr_bad = []
             for (tcx, tcz) in gen_chunks:
                 if b.lib.mc_store_has_chunk(store, tcx, tcz) != 1:
+                    continue
+                # 第 175 轮（round 124）：雪屋地下室 (31,-8) 也有箱子；埋藏宝藏固定在海滩
+                # 区块（本地 (8,8) 为 beach），只扫描中心为 beach 的区块以免误判。
+                if b.lib.mc_worldgen_biome(noise_seed, tcx * 16 + 8,
+                                           tcz * 16 + 8) != BEACH_ID:
                     continue
                 chests = []
                 for tlz in range(0, 16):
