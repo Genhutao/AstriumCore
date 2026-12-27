@@ -730,6 +730,19 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         break
                 if monument_here:
                     break
+        # 第 173 轮：本区块是否含海底废墟（x9..15,z0..6 的 mossy_stone_bricks，y 60..75）。
+        oceanruin_here = False
+        for rlz in range(0, 7):
+            if oceanruin_here:
+                break
+            for rlx in range(9, 16):
+                rwx, rwz = cx * 16 + rlx, cz * 16 + rlz
+                for ry in range(60, 76):
+                    if b.block_name(b.get(store, rwx, ry, rwz)) == 'mossy_stone_bricks':
+                        oceanruin_here = True
+                        break
+                if oceanruin_here:
+                    break
         for lz in range(16):
             for lx in range(16):
                 wx, wz = cx * 16 + lx, cz * 16 + lz
@@ -771,7 +784,12 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                         and not (trail_here and 0 <= lx <= 8 and 0 <= lz <= 8
                                  and top_name in ('coarse_dirt', 'gravel', 'mud_bricks',
                                                   'packed_mud', 'mossy_cobblestone',
-                                                  'cobblestone'))):
+                                                  'cobblestone'))
+                        and not (oceanruin_here and 9 <= lx <= 15 and 0 <= lz <= 6
+                                 and top_name in ('sand', 'mossy_stone_bricks',
+                                                  'stone_bricks', 'chiseled_stone_bricks',
+                                                  'sandstone', 'chiseled_sandstone',
+                                                  'cut_sandstone'))):
                     bad.append(f'surface({wx},{h},{wz})={top_name} biome={biome}')
                 if len(bad) > 12:
                     break
@@ -819,7 +837,9 @@ def check_generated_terrain(b, store, seed, chunks, checks):
                                 'furnace', 'bookshelf',
                                 'coarse_dirt', 'mud_bricks', 'packed_mud',
                                 'terracotta', 'white_terracotta', 'yellow_terracotta',
-                                'brown_terracotta', 'light_blue_terracotta')
+                                'brown_terracotta', 'light_blue_terracotta',
+                                'sand', 'mossy_stone_bricks', 'cracked_stone_bricks',
+                                'chiseled_sandstone', 'cut_sandstone')
                     if b.block_name(b.get(store, wx, h + 1, wz)) not in above_ok:
                         bad.append(f'land-above({wx},{h + 1},{wz})={b.block_name(b.get(store, wx, h + 1, wz))}')
                     # Bedrock gradient protects bottom: -60..-57 never air/cave.
@@ -3981,6 +4001,191 @@ def main():
                           'water_y': 63, 'prismarine': 482, 'prismarine_bricks': 336,
                           'dark_prismarine': 29, 'sea_lantern': 10,
                           'bad': mon_bad[:4]})
+            # ---- 第 173 轮（round 122）：海底废墟（海滩 7×7 石砖/砂岩遗迹，固定 (17,3)） ----
+            #   足迹 x9..15,z0..6；全 beach、h∈[62,72]、by=max h（本种子 h 65..65 → by=65）；
+            #   低洼列 h+1..by-1 砾石填基；by（u=lx-9,v=lz）：默认沙；中央 5×5 平台 u1..5/v1..5
+            #   （边苔石砖 16、内石砖 8、中心雕纹石砖 1）；四角石砖；四边中点苔石砖；砂岩
+            #   (1,0)(5,0)(1,6)(5,6)；雕纹砂岩 (2,0)(4,0)(2,6)(4,6)；切制砂岩 (0,1)(0,5)(6,1)
+            #   (6,5)；其余 (0,2)(0,4)(6,2)(6,4) 沙；by+1 四角苔石砖 + 四边中点石砖；
+            #   by+2 (0,0)(6,6) 裂纹石砖。逐格 8 类方块期望地图精确比对 + 精确计数。
+            OR_BLOCKS = ('sand', 'mossy_stone_bricks', 'stone_bricks',
+                         'chiseled_stone_bricks', 'cracked_stone_bricks', 'sandstone',
+                         'chiseled_sandstone', 'cut_sandstone')
+            OR_COUNTS = {'mossy_stone_bricks': 24, 'stone_bricks': 16,
+                         'chiseled_stone_bricks': 1, 'cracked_stone_bricks': 2,
+                         'sandstone': 4, 'chiseled_sandstone': 4, 'cut_sandstone': 4,
+                         'sand': 4}
+            ru_sites = []
+            ru_bad = []
+            for (rcx, rcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, rcx, rcz) != 1:
+                    continue
+                rmoss = []
+                for rlz in range(0, 7):
+                    for rlx in range(9, 16):
+                        for ry in range(60, 76):
+                            if b.block_name(b.get(store, rcx * 16 + rlx, ry,
+                                                  rcz * 16 + rlz)) == 'mossy_stone_bricks':
+                                rmoss.append((rlx, ry, rlz))
+                if not rmoss:
+                    continue
+                rby = min(y for (_x, y, _z) in rmoss)
+                r_errs = []
+
+                def rnm(lx, y, lz):
+                    return b.block_name(b.get(store, rcx * 16 + lx, y, rcz * 16 + lz))
+
+                if not (62 <= rby <= 72):
+                    r_errs.append(('base_y', rby))
+                if rby >= 0:
+                    exp = {}
+                    for v in range(0, 7):
+                        for u in range(0, 7):
+                            st = 'sand'
+                            if 1 <= u <= 5 and 1 <= v <= 5:
+                                if u in (1, 5) or v in (1, 5):
+                                    st = 'mossy_stone_bricks'
+                                elif (u, v) == (3, 3):
+                                    st = 'chiseled_stone_bricks'
+                                else:
+                                    st = 'stone_bricks'
+                            if u in (0, 6) and v in (0, 6):
+                                st = 'stone_bricks'
+                            if u in (0, 6) and v == 3:
+                                st = 'mossy_stone_bricks'
+                            if u == 3 and v in (0, 6):
+                                st = 'mossy_stone_bricks'
+                            if u in (1, 5) and v in (0, 6):
+                                st = 'sandstone'
+                            if u in (2, 4) and v in (0, 6):
+                                st = 'chiseled_sandstone'
+                            if u in (0, 6) and v in (1, 5):
+                                st = 'cut_sandstone'
+                            exp[(9 + u, rby, v)] = st
+                    for (u, v) in ((0, 0), (0, 6), (6, 0), (6, 6)):
+                        exp[(9 + u, rby + 1, v)] = 'mossy_stone_bricks'
+                    for (u, v) in ((0, 3), (6, 3), (3, 0), (3, 6)):
+                        exp[(9 + u, rby + 1, v)] = 'stone_bricks'
+                    exp[(9, rby + 2, 0)] = 'cracked_stone_bricks'
+                    exp[(15, rby + 2, 6)] = 'cracked_stone_bricks'
+                    from collections import Counter as _RC
+                    ec = dict(_RC(exp.values()))
+                    if ec != OR_COUNTS:
+                        r_errs.append(('counts', {k: (ec.get(k), v) for k, v in OR_COUNTS.items()
+                                                  if ec.get(k) != v}))
+                    act = {}
+                    for ry in range(rby, rby + 3):
+                        for rlx in range(9, 16):
+                            for rlz in range(0, 7):
+                                nm = rnm(rlx, ry, rlz)
+                                if nm in OR_BLOCKS:
+                                    act[(rlx, ry, rlz)] = nm
+                    if act != exp:
+                        oa = sorted(set(act.items()) - set(exp.items()))
+                        oe = sorted(set(exp.items()) - set(act.items()))
+                        r_errs.append(('map', len(oa), oa[:5], len(oe), oe[:5]))
+                    max_hh = 0
+                    for rlz in range(0, 7):
+                        for rlx in range(9, 16):
+                            wx, wz = rcx * 16 + rlx, rcz * 16 + rlz
+                            if b.lib.mc_worldgen_biome(noise_seed, wx, wz) != BEACH_ID:
+                                r_errs.append(('biome', rlx, rlz,
+                                               b.lib.mc_worldgen_biome(noise_seed, wx, wz)))
+                            hh = b.lib.mc_worldgen_height(noise_seed, wx, wz)
+                            max_hh = max(max_hh, hh)
+                            if not (62 <= hh <= 72):
+                                r_errs.append(('h', rlx, rlz, hh))
+                            if hh > rby:
+                                r_errs.append(('hh>by', rlx, rlz, hh, rby))
+                            if hh < rby:
+                                if rnm(rlx, hh, rlz) != 'sand':
+                                    r_errs.append(('top', rlx, rlz, hh, rnm(rlx, hh, rlz)))
+                                for ry in range(hh + 1, rby):
+                                    if rnm(rlx, ry, rlz) != 'gravel':
+                                        r_errs.append(('foundation', rlx, ry, rlz,
+                                                       rnm(rlx, ry, rlz)))
+                                        break
+                    if max_hh != rby:
+                        r_errs.append(('by!=max_h', rby, max_hh))
+                    for ry in range(rby + 3, rby + 7):
+                        for rlx in range(9, 16):
+                            for rlz in range(0, 7):
+                                nm = rnm(rlx, ry, rlz)
+                                if nm != 'air' and nm not in LEAF_NAMES:
+                                    r_errs.append(('above', rlx, ry, rlz, nm))
+                                    break
+                if r_errs:
+                    ru_bad.append((rcx, rcz, rby, r_errs[:6]))
+                else:
+                    ru_sites.append((rcx, rcz, rby))
+            checks.check('features.ocean_ruins',
+                         len(ru_sites) >= 1 and not ru_bad,
+                         {'sites': ru_sites[:4], 'count': len(ru_sites),
+                          'bad': ru_bad[:4]})
+            checks.check('features.ocean_ruin_layout',
+                         len(ru_sites) >= 1 and not ru_bad,
+                         {'sites': len(ru_sites), 'chunk': [17, 3], 'footprint': [7, 7],
+                          'mossy_stone_bricks': 24, 'stone_bricks': 16,
+                          'chiseled_stone_bricks': 1, 'cracked_stone_bricks': 2,
+                          'sandstone': 4, 'chiseled_sandstone': 4, 'cut_sandstone': 4,
+                          'sand': 4, 'bad': ru_bad[:4]})
+
+            # ---- 第 173 轮（round 122）：埋藏宝藏（海滩沙下 4 格箱子，固定 (18,-1)） ----
+            #   本地 (8,8)（世界 (296,-8)），h=64（beach）：y=h-4=60 为 chest（默认
+            #   chest[facing=north,type=single]），h-3..h 为自然沙（未破坏地表/次表层）；
+            #   无 BlockEntity/战利品表（诚实边界）。扫描 gen_chunks 的 chest 唯一识别。
+            tr_sites = []
+            tr_bad = []
+            for (tcx, tcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, tcx, tcz) != 1:
+                    continue
+                chests = []
+                for tlz in range(0, 16):
+                    for tlx in range(0, 16):
+                        for ty in range(55, 91):
+                            if b.block_name(b.get(store, tcx * 16 + tlx, ty,
+                                                  tcz * 16 + tlz)) == 'chest':
+                                chests.append((tlx, ty, tlz))
+                if not chests:
+                    continue
+                t_errs = []
+                if (tcx, tcz) != (18, -1):
+                    t_errs.append(('chunk', tcx, tcz))
+                elif len(chests) != 1:
+                    t_errs.append(('count', len(chests)))
+                else:
+                    clx, cty, clz = chests[0]
+                    th = b.lib.mc_worldgen_height(noise_seed, tcx * 16 + 8, tcz * 16 + 8)
+                    if (clx, clz) != (8, 8):
+                        t_errs.append(('pos', clx, clz))
+                    if cty != th - 4:
+                        t_errs.append(('y', cty, th - 4))
+                    if b.lib.mc_worldgen_biome(noise_seed, tcx * 16 + 8,
+                                               tcz * 16 + 8) != BEACH_ID:
+                        t_errs.append(('biome',))
+                    for dy, want in ((0, 'sand'), (-1, 'sand'), (-2, 'sand'), (-3, 'sand'),
+                                     (1, 'air')):
+                        nm = b.block_name(b.get(store, tcx * 16 + 8, th + dy,
+                                                tcz * 16 + 8))
+                        if nm != want:
+                            t_errs.append(('col', dy, nm, want))
+                    if b.block_name(b.get(store, tcx * 16 + 8, cty, tcz * 16 + 8)) != 'chest':
+                        t_errs.append(('chest',))
+                if t_errs:
+                    tr_bad.append((tcx, tcz, t_errs[:6]))
+                else:
+                    th = b.lib.mc_worldgen_height(noise_seed, tcx * 16 + 8, tcz * 16 + 8)
+                    tr_sites.append((tcx, tcz, th - 4, th))
+            checks.check('features.buried_treasures',
+                         len(tr_sites) >= 1 and not tr_bad,
+                         {'sites': tr_sites[:4], 'count': len(tr_sites),
+                          'bad': tr_bad[:4]})
+            checks.check('features.buried_treasure_layout',
+                         len(tr_sites) >= 1 and not tr_bad,
+                         {'sites': len(tr_sites), 'chunk': [18, -1], 'local': [8, 8],
+                          'chest_y': 60, 'surface_h': 64, 'cover_sand': 4,
+                          'loot_or_be': False, 'bad': tr_bad[:4]})
+
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []
             for (pcx, pcz) in gen_chunks:

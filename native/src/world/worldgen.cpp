@@ -427,6 +427,11 @@ struct BlockPalette {
     std::uint16_t packed_mud = 0;
     std::uint16_t coarse_dirt = 0;
     std::uint16_t light_blue_terracotta = 0;
+    // 第 173 轮（round 122）：海底废墟（苔石砖/裂纹石砖/雕纹砂岩/切制砂岩新增；石砖/砂岩/沙/砾石复用）
+    // 与埋藏宝藏（箱子新增；无 BlockEntity/战利品）。
+    std::uint16_t chiseled_sandstone = 0;
+    std::uint16_t cut_sandstone = 0;
+    std::uint16_t chest = 0;
     // 第 166 轮（round 119）：海底神殿（海晶石/海晶石砖/暗海晶石/海晶灯）。
     std::uint16_t prismarine = 0;
     std::uint16_t prismarine_bricks = 0;
@@ -675,6 +680,10 @@ const BlockPalette& palette() {
         out.packed_mud = default_state_of("packed_mud");
         out.coarse_dirt = default_state_of("coarse_dirt");
         out.light_blue_terracotta = default_state_of("light_blue_terracotta");
+        // 第 173 轮（round 122）：海底废墟 + 埋藏宝藏。
+        out.chiseled_sandstone = default_state_of("chiseled_sandstone");
+        out.cut_sandstone = default_state_of("cut_sandstone");
+        out.chest = default_state_of("chest");
         // 第 166 轮（round 119）：海底神殿。
         out.prismarine = default_state_of("prismarine");
         out.prismarine_bricks = default_state_of("prismarine_bricks");
@@ -1903,6 +1912,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长植被
                 if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长植被
                 if (trail.exists && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长植被
+                if (cx == 17 && cz == 3 && lx >= 9 && lx <= 15 && lz >= 0 && lz <= 6) continue; // 海底废墟足迹不长植被
                 const int y = h + 1;
                 if (y > kMaxY) continue;
                 if (b == Biome::Desert || b == Biome::Badlands) {
@@ -2016,6 +2026,7 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 if (igloo.exists && lx >= 4 && lx <= 10 && lz >= 4 && lz <= 10) continue; // 雪屋足迹不长树
                 if (mansion.exists && lx >= 0 && lx <= 12 && lz >= 0 && lz <= 12) continue; // 林地府邸足迹不长树
                 if (trail.exists && lx >= 0 && lx <= 8 && lz >= 0 && lz <= 8) continue; // 古迹废墟足迹不长树
+                if (cx == 17 && cz == 3 && lx >= 9 && lx <= 15 && lz >= 0 && lz <= 6) continue; // 海底废墟足迹不长树
                 const double roll = unit01(hash3(s, wx, 0, wz, 50));
                 if (roll >= chance) continue;
                 int kind = 0;
@@ -3153,6 +3164,92 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
                 }
             }
             emit_at(8, by + 8, 8, p.sea_lantern);
+        }
+    }
+    // ---- 第 173 轮（round 122）：海底废墟（ocean ruins：海滩 7×7 石砖/砂岩遗迹，固定 (17,3)） ----
+    //   区块 (17,3) 本地足迹 x∈[9,15], z∈[0,6]（7×7；全 beach，h 65..65 → by=max h=65）；
+    //   低洼列 h+1..by-1 砾石填基（本站点 h=65=by，无填基）。by 层（默认沙，u=lx-9, v=lz）：
+    //   中央 5×5 平台 u1..5/v1..5（边苔石砖 16、内石砖 8、中心 (u3,v3) 雕纹石砖 1）；
+    //   四角 (0,0)(0,6)(6,0)(6,6) 石砖；四边中点 (0,3)(6,3)(3,0)(3,6) 苔石砖；
+    //   砂岩残块 (1,0)(5,0)(1,6)(5,6) 砂岩；雕纹砂岩 (2,0)(4,0)(2,6)(4,6)；
+    //   切制砂岩 (0,1)(0,5)(6,1)(6,5)；其余 (0,2)(0,4)(6,2)(6,4) 沙。
+    //   by+1：四角苔石砖（4）+ 四边中点石砖（4）；by+2：(0,0)(6,6) 裂纹石砖（2）。
+    //   静态；无箱子/战利品/海带/珊瑚/溺尸；自定义 7×7 布局；单站点固定。
+    if (cx == 17 && cz == 3 && p.mossy_stone_bricks != 0 && p.cracked_stone_bricks != 0
+            && p.chiseled_sandstone != 0 && p.cut_sandstone != 0 && p.sandstone != 0
+            && p.stone_bricks != 0 && p.chiseled_stone_bricks != 0 && p.sand != 0
+            && p.gravel != 0) {
+        bool or_ok = true;
+        int max_h = 0;
+        for (int lz = 0; lz <= 6 && or_ok; ++lz) {
+            for (int lx = 9; lx <= 15; ++lx) {
+                if (biomes[lz][lx] != Biome::Beach) {
+                    or_ok = false;
+                    break;
+                }
+                const int hh = heights[lz][lx];
+                if (hh < 62 || hh > 72) {
+                    or_ok = false;
+                    break;
+                }
+                if (hh > max_h) max_h = hh;
+            }
+        }
+        if (or_ok) {
+            auto emit_at = [&](int lx, int y, int lz, std::uint16_t st) {
+                if (st == 0 || lx < 9 || lx > 15 || lz < 0 || lz > 6
+                        || y < 0 || y > 319) {
+                    return;
+                }
+                sink.emit(sink.ctx, lx, y, lz, st);
+            };
+            const int by = max_h;
+            for (int lz = 0; lz <= 6; ++lz) {
+                for (int lx = 9; lx <= 15; ++lx) {
+                    for (int y = heights[lz][lx] + 1; y <= by - 1; ++y) {
+                        emit_at(lx, y, lz, p.gravel);
+                    }
+                }
+            }
+            for (int v = 0; v <= 6; ++v) {
+                for (int u = 0; u <= 6; ++u) {
+                    std::uint16_t st = p.sand;
+                    if (u >= 1 && u <= 5 && v >= 1 && v <= 5) {
+                        if (u == 1 || u == 5 || v == 1 || v == 5) {
+                            st = p.mossy_stone_bricks;
+                        } else if (u == 3 && v == 3) {
+                            st = p.chiseled_stone_bricks;
+                        } else {
+                            st = p.stone_bricks;
+                        }
+                    }
+                    if ((u == 0 || u == 6) && (v == 0 || v == 6)) st = p.stone_bricks;
+                    if ((u == 0 || u == 6) && v == 3) st = p.mossy_stone_bricks;
+                    if (u == 3 && (v == 0 || v == 6)) st = p.mossy_stone_bricks;
+                    if ((u == 1 || u == 5) && (v == 0 || v == 6)) st = p.sandstone;
+                    if ((u == 2 || u == 4) && (v == 0 || v == 6)) st = p.chiseled_sandstone;
+                    if ((u == 0 || u == 6) && (v == 1 || v == 5)) st = p.cut_sandstone;
+                    emit_at(9 + u, by, v, st);
+                }
+            }
+            const std::uint16_t mb = p.mossy_stone_bricks;
+            const std::uint16_t sb = p.stone_bricks;
+            emit_at(9, by + 1, 0, mb); emit_at(9, by + 1, 6, mb);
+            emit_at(15, by + 1, 0, mb); emit_at(15, by + 1, 6, mb);
+            emit_at(9, by + 2, 0, p.cracked_stone_bricks);
+            emit_at(15, by + 2, 6, p.cracked_stone_bricks);
+            emit_at(9, by + 1, 3, sb); emit_at(15, by + 1, 3, sb);
+            emit_at(12, by + 1, 0, sb); emit_at(12, by + 1, 6, sb);
+        }
+    }
+    // ---- 第 173 轮（round 122）：埋藏宝藏（buried treasure：海滩沙下 4 格箱子，固定 (18,-1)） ----
+    //   区块 (18,-1) 本地 (8,8)（世界 (296,-8)），h=64（b=beach）：在 y=h-4=60 放箱子（默认
+    //   chest[facing=north,type=single]），上方 h-3..h 保留自然沙层、地表/次表层断言不变。
+    //   无 BlockEntity/战利品表/藏宝图/Heart of the Sea；静态标记性宝箱；单站点固定。
+    if (cx == 18 && cz == -1 && p.chest != 0) {
+        const int th = heights[8][8];
+        if (biomes[8][8] == Biome::Beach && th >= 62 && th <= 70 && th - 4 >= 1) {
+            sink.emit(sink.ctx, 8, th - 4, 8, p.chest);
         }
     }
     return 0;
