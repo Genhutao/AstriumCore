@@ -30,6 +30,9 @@ import org.bukkit.command.CommandSender;
  *   <li>{@code doMobLoot}：写入宿主 {@code mc_mobs} 击杀掉落门控，{@code false} 时玩家
  *       击杀 mob 不生成掉落物、{@code true} 恢复（击杀/伤害/移除/击退不变）；运行期生效，
  *       不写 level.dat（诚实边界）；</li>
+ *   <li>{@code doFireTick}：写入宿主 {@code worldplay} 火方块刻门控，{@code false} 时
+ *       已排程/新排程的火方块刻均不执行（火不老化/不蔓延/不烧尽，已有火保留），
+ *       {@code true} 恢复；水/重力/随机刻不受影响；运行期生效，不写 level.dat；</li>
  *   <li>{@code max_block_modifications} / {@code commandModificationBlockLimit}：
  *       写入 {@code McWorld} 的运行期覆盖，{@code /fill} 立即按新上限校验（整数 ≥ 1；
  *       不写 level.dat，重启恢复存档值 —— 诚实边界）；</li>
@@ -72,7 +75,8 @@ public final class GameRuleCommand implements BuiltinCommand {
     private static boolean query(final CommandSender sender, final World world,
                                  final String rule, final String normalized) {
         if (isAdvanceTime(normalized) || isBlockLimit(normalized) || isWeatherCycle(normalized)
-                || isMobSpawning(normalized) || isMobLoot(normalized)) {
+                || isMobSpawning(normalized) || isMobLoot(normalized)
+                || isFireTick(normalized)) {
             try {
                 final String value = world.getGameRuleValue(rule);
                 if (value == null) {
@@ -171,6 +175,21 @@ public final class GameRuleCommand implements BuiltinCommand {
             CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
             return true;
         }
+        if (isFireTick(normalized)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return CommandSupport.error(sender, "Expected true or false");
+            }
+            try {
+                if (!world.setGameRuleValue(rule, value)) {
+                    return CommandSupport.error(sender, "Gamerule " + rule + " could not be changed");
+                }
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
+            }
+            CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
+            return true;
+        }
         if (isBlockLimit(normalized)) {
             final int parsed;
             try {
@@ -233,6 +252,10 @@ public final class GameRuleCommand implements BuiltinCommand {
         return "domobloot".equals(normalized) || "minecraft:domobloot".equals(normalized);
     }
 
+    private static boolean isFireTick(final String normalized) {
+        return "dofiretick".equals(normalized) || "minecraft:dofiretick".equals(normalized);
+    }
+
     private static boolean isBlockLimit(final String normalized) {
         return "max_block_modifications".equals(normalized)
                 || "commandmodificationblocklimit".equals(normalized);
@@ -246,6 +269,7 @@ public final class GameRuleCommand implements BuiltinCommand {
             names.add(ADVANCE_TIME);
             names.add("doDaylightCycle");
             names.add("doWeatherCycle");
+            names.add("doFireTick");
             names.add("doMobLoot");
             names.add("doMobSpawning");
             names.add(MAX_BLOCK_MODIFICATIONS);
@@ -272,7 +296,8 @@ public final class GameRuleCommand implements BuiltinCommand {
         if (args.length == 2) {
             final String normalized = normalize(args[0]);
             if (isAdvanceTime(normalized) || isWeatherCycle(normalized)
-                    || isMobSpawning(normalized) || isMobLoot(normalized)) {
+                    || isMobSpawning(normalized) || isMobLoot(normalized)
+                    || isFireTick(normalized)) {
                 return List.of("true", "false");
             }
         }

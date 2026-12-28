@@ -668,6 +668,10 @@ public final class CommandExecutionSelfTest {
                 "/gamerule doMobLoot", "No world is available.");
         expectContains(allowed, "gamerule.doMobLoot set no world",
                 "/gamerule doMobLoot false", "No world is available.");
+        expectContains(allowed, "gamerule.doFireTick query no world",
+                "/gamerule doFireTick", "No world is available.");
+        expectContains(allowed, "gamerule.doFireTick set no world",
+                "/gamerule doFireTick false", "No world is available.");
 
         // ---------------- 7d 管理命令：纯 JVM 无 native 的明确报错 / 真实写回 ----------------
         expectContains(allowed, "save-all.bad arg", "/save-all bogus",
@@ -835,6 +839,15 @@ public final class CommandExecutionSelfTest {
                         CommandRegistry.tabComplete(allowed, "/gamerule doMobLoot t", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed,
                         "/gamerule doMobLoot t", null)));
+        check("tab.gamerule rule [doFireTick]",
+                list("doFireTick").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule doF", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule doF", null)));
+        check("tab.gamerule doFireTick value [true]",
+                list("true").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule doFireTick t", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed,
+                        "/gamerule doFireTick t", null)));
         check("tab.gamerule doMobSpawning value [true]",
                 list("true").equals(
                         CommandRegistry.tabComplete(allowed, "/gamerule doMobSpawning t", null)),

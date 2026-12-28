@@ -2237,6 +2237,19 @@ void JNICALL mc_jni_mobsSetLootEnabled(JNIEnv* env, jclass, jboolean enable) {
     MC_JNI_GUARD_END_VOID(env, "mc_jni_mobsSetLootEnabled")
 }
 
+// doFireTick（round 131）：worldplay 火方块刻门控 getter/setter（仅 tick 线程）。
+jboolean JNICALL mc_jni_worldplayDoFireTick(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return mc_worldplay_do_fire_tick() != 0 ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldplayDoFireTick", JNI_FALSE)
+}
+
+void JNICALL mc_jni_worldplaySetDoFireTick(JNIEnv* env, jclass, jboolean enable) {
+    MC_JNI_GUARD_BEGIN
+    mc_worldplay_set_do_fire_tick(enable == JNI_TRUE ? 1 : 0);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldplaySetDoFireTick")
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3423,6 +3436,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("mobsSetNaturalSpawning"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetNaturalSpawning)},
         {const_cast<char*>("mobsLootEnabled"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_mobsLootEnabled)},
         {const_cast<char*>("mobsSetLootEnabled"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetLootEnabled)},
+        {const_cast<char*>("worldplayDoFireTick"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldplayDoFireTick)},
+        {const_cast<char*>("worldplaySetDoFireTick"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldplaySetDoFireTick)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},

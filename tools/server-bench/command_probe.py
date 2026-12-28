@@ -649,6 +649,20 @@ def main() -> int:
         p.expect('gamerule.mobloot.on.query', a, '/gamerule doMobLoot',
                  'Gamerule doMobLoot is currently set to: true')
 
+        # doFireTick（真实火方块刻门控；实际抑制/恢复由 worldsim_probe 的 worldplay 场景验证）
+        p.expect('gamerule.firetick.initial', a, '/gamerule doFireTick',
+                 'Gamerule doFireTick is currently set to: true')
+        p.expect('gamerule.firetick.bad value', a, '/gamerule doFireTick maybe',
+                 'Expected true or false')
+        p.expect('gamerule.firetick.off', a, '/gamerule doFireTick false',
+                 'Gamerule doFireTick is now set to: false')
+        p.expect('gamerule.firetick.off.query', a, '/gamerule doFireTick',
+                 'Gamerule doFireTick is currently set to: false')
+        p.expect('gamerule.firetick.on', a, '/gamerule doFireTick true',
+                 'Gamerule doFireTick is now set to: true')
+        p.expect('gamerule.firetick.on.query', a, '/gamerule doFireTick',
+                 'Gamerule doFireTick is currently set to: true')
+
         # ================= 3. setblock（默认 state / 属性 / 模式 / 错误） =================
         joined, st = p.run(a, '/setblock 10 100 10 stone', 'Changed the block at 10, 100, 10')
         time.sleep(0.35)

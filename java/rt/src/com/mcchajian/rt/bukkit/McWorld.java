@@ -1263,6 +1263,36 @@ public final class McWorld implements org.bukkit.World {
         return "domobloot".equals(lower);
     }
 
+    /** doFireTick 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
+    private static boolean isFireTickRule(String name) {
+        if (name == null) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("minecraft:")) {
+            lower = lower.substring("minecraft:".length());
+        }
+        return "dofiretick".equals(lower);
+    }
+
+    private static volatile int worldplayNativeState;
+
+    /** 探测 worldplay JNI 是否已绑定（进程内恒定，只探一次；与 worldtimeNative 同模式）。 */
+    private static boolean worldplayNative() {
+        int state = worldplayNativeState;
+        if (state != 0) {
+            return state == 1;
+        }
+        try {
+            com.mcchajian.rt.NativeBridge.worldplayDoFireTick();
+            worldplayNativeState = 1;
+            return true;
+        } catch (final LinkageError | RuntimeException unbound) {
+            worldplayNativeState = 2;
+            return false;
+        }
+    }
+
     private static volatile int mobsNativeState;
 
     /** 探测天然刷怪 JNI 是否已绑定（进程内恒定，只探一次；与 worldtimeNative 同模式）。 */
@@ -1351,6 +1381,9 @@ public final class McWorld implements org.bukkit.World {
         if (isMobLootRule(p0) && mobsNative()) {
             return Boolean.toString(com.mcchajian.rt.NativeBridge.mobsLootEnabled());
         }
+        if (isFireTickRule(p0) && worldplayNative()) {
+            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldplayDoFireTick());
+        }
         if (p0 != null) {
             final String canonical = canonicalGameRuleId(p0);
             final String override = liveGameRuleOverrides.get(canonical);
@@ -1368,6 +1401,9 @@ public final class McWorld implements org.bukkit.World {
             }
             if ("domobloot".equals(canonical) && mobsNative()) {
                 return Boolean.toString(com.mcchajian.rt.NativeBridge.mobsLootEnabled());
+            }
+            if ("dofiretick".equals(canonical) && worldplayNative()) {
+                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldplayDoFireTick());
             }
         }
         // 真实数据源：level.dat 的 game_rules（布尔规则存 TAG_Byte → "true"/"false"，
@@ -1991,6 +2027,9 @@ public final class McWorld implements org.bukkit.World {
         if (isMobLootRule(p0) && mobsNative()) {
             return true; // doMobLoot：宿主 mob 子系统在跑即可直接读写（不依赖 level.dat）
         }
+        if (isFireTickRule(p0) && worldplayNative()) {
+            return true; // doFireTick：宿主 worldplay 在跑即可直接读写（不依赖 level.dat）
+        }
         // 真实数据源：level.dat 的 game_rules 名单（该名字是否是已知 gamerule）。
         final LevelDat.Snapshot s = LevelDat.require("isGameRule");
         if (s.gameRules.containsKey(LevelDat.gameRuleKey(p0))) {
@@ -2524,6 +2563,16 @@ public final class McWorld implements org.bukkit.World {
                 throw new UnsupportedOperationException("Changing doMobLoot requires a running host");
             }
             com.mcchajian.rt.NativeBridge.mobsSetLootEnabled(Boolean.parseBoolean(value));
+            return true;
+        }
+        if (isFireTickRule(name)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return false;
+            }
+            if (!worldplayNative()) {
+                throw new UnsupportedOperationException("Changing doFireTick requires a running host");
+            }
+            com.mcchajian.rt.NativeBridge.worldplaySetDoFireTick(Boolean.parseBoolean(value));
             return true;
         }
         final String canonical = canonicalGameRuleId(name);

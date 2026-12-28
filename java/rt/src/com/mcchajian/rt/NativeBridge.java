@@ -447,6 +447,10 @@ public final class NativeBridge {
     public static native boolean mobsLootEnabled();
     public static native void mobsSetLootEnabled(boolean enable);
 
+    /** doFireTick：worldplay 火方块刻是否执行（真实火刻排程/老化/蔓延/烧尽门控）。 */
+    public static native boolean worldplayDoFireTick();
+    public static native void worldplaySetDoFireTick(boolean enable);
+
     /**
      * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
      *

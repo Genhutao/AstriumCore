@@ -248,6 +248,7 @@ struct Worldplay {
     bool ready = false;
     bool fast = false;
     bool watch_enabled = false;  // watch 热点表仅在 FAST / 探针加速模式开启
+    bool do_fire_tick = true;    // doFireTick（round 131）：false 时抑制火方块刻
     mc_chunk_store* store = nullptr;
     int sample_per_section = 3;  // 生产默认每段 3 个均匀采样；FAST=8；SAMPLE 可覆盖
 
@@ -1208,6 +1209,7 @@ void leaf_schedule_near(int x, int y, int z, uint32_t cur, uint64_t now) {
 // 火方块刻：Paper fireTickDelay=30+rand(10)；FAST/探针加速模式用 kFireDelayFast。
 bool schedule_fire_tick(int x, int y, int z, uint64_t now) {
     if (g.fire_block == 0u || !g.fire_props.ok) return false;
+    if (!g.do_fire_tick) return false;  // doFireTick=false：不排任何新火刻
     if (g.pending_used >= kPendingLimit) return false;
     if (mc::world::has_scheduled_tick(x, y, z, kKindFireTick)) return false;
     int delay = kFireDelayBase;
@@ -1226,6 +1228,7 @@ bool schedule_fire_tick(int x, int y, int z, uint64_t now) {
 
 void ensure_fire_ticks_near(int x, int y, int z, uint32_t cur, uint64_t now) {
     if (g.fire_block == 0u || !g.fire_props.ok) return;
+    if (!g.do_fire_tick) return;
     if (block_of(cur) == g.fire_block) (void)schedule_fire_tick(x, y, z, now);
     static const int dx[6] = {0, 0, 1, -1, 0, 0};
     static const int dy[6] = {1, -1, 0, 0, 0, 0};
@@ -1488,6 +1491,11 @@ uint32_t rule_random(void* ctx, int x, int y, int z, uint32_t cur, uint32_t caus
             return cur;
         }
         if (g.fire_block == 0u || !g.fire_props.ok || block_of(cur) != g.fire_block) return cur;
+        if (!g.do_fire_tick) {
+            // doFireTick=false：marker 已消费，跳过 fire_tick_at 且不续排（火不老化/不蔓延/
+            // 不烧尽）；恢复后由邻接更新或重新放置触发重新排程。
+            return cur;
+        }
         const uint32_t next = fire_tick_at(x, y, z, cur, now);
         if (next != 0u) (void)schedule_fire_tick(x, y, z, now);
         return next;
@@ -1718,6 +1726,7 @@ int mc_worldplay_init(struct mc_chunk_store* store) {
     if (mc_world_updates_ready() == 0) return -1;
 
     std::memset(&g, 0, sizeof(g));
+    g.do_fire_tick = true;  // doFireTick 默认 true（memset 清零后必须显式恢复）
     g.store = store;
 
     if (!find_block("water", &g.water_block)) return -1;
@@ -1922,6 +1931,14 @@ void mc_worldplay_shutdown(void) {
     g.ready = false;
     g.store = nullptr;
     reset_transient();
+}
+
+void mc_worldplay_set_do_fire_tick(int enable) {
+    g.do_fire_tick = enable != 0;
+}
+
+int mc_worldplay_do_fire_tick(void) {
+    return g.do_fire_tick ? 1 : 0;
 }
 
 // ===========================================================================
@@ -2499,6 +2516,92 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
                       static_cast<unsigned long long>(probe_obs_writes), seen);
         probe_report("observer.writes_broadcast",
                      probe_obs_writes > 0 && seen == 5, detail);
+    }
+
+    // ---- 断言 20/21：doFireTick 门控（关闭抑制火刻 / 恢复后火刻恢复；round 131） ----
+    {
+        const bool probe_old_gate = g.do_fire_tick;
+        g.do_fire_tick = true;
+        // 预热：消化前序场景残留火刻，避免污染关闭窗口的 fire_ticks 统计。
+        for (uint64_t t = 150; t <= 190; ++t) {
+            probe_engine_tick(t, store);
+            mc_worldplay_tick(t, store);
+        }
+        const int gx = bx + 2, gy = 268, gz = bz + 2;
+        probe_set(store, gx, gy - 1, gz, stone_state);
+        probe_set(store, gx, gy - 1, gz - 1, stone_state);
+        probe_set(store, gx - 1, gy - 1, gz, stone_state);
+        probe_notify(gx, gy - 1, gz, stone_state);
+        if (planks_state != 0u) {
+            probe_set(store, gx, gy, gz - 1, planks_state);
+            probe_set(store, gx - 1, gy, gz, planks_state);
+            probe_notify(gx, gy, gz - 1, planks_state);
+            probe_notify(gx - 1, gy, gz, planks_state);
+        }
+        mc_worldplay_set_do_fire_tick(0);
+        probe_set(store, gx, gy, gz, g.fire_default);
+        probe_notify(gx, gy, gz, g.fire_default);
+        const uint64_t off_ticks0 = g.stat_fire_ticks;
+        for (uint64_t t = 200; t <= 260; ++t) {
+            probe_engine_tick(t, store);
+            mc_worldplay_tick(t, store);
+        }
+        const uint32_t off_fire = mc_store_get(store, gx, gy, gz);
+        const bool off_fire_kept = block_of(off_fire) == g.fire_block;
+        const bool off_planks_ok = planks_state == 0u ||
+            (mc_store_get(store, gx, gy, gz - 1) == planks_state &&
+             mc_store_get(store, gx - 1, gy, gz) == planks_state);
+        int off_near_fires = 0;
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                if (block_of(mc_store_get(store, gx + dx, gy, gz + dz)) == g.fire_block) {
+                    ++off_near_fires;
+                }
+            }
+        }
+        const uint64_t off_delta = g.stat_fire_ticks - off_ticks0;
+        std::snprintf(detail, sizeof(detail),
+                      "gate=off fire_kept=%d planks_ok=%d fires_near=%d fire_ticks_delta=%llu",
+                      off_fire_kept ? 1 : 0, off_planks_ok ? 1 : 0, off_near_fires,
+                      static_cast<unsigned long long>(off_delta));
+        probe_report("fire.dofiretick_false_suppresses",
+                     off_fire_kept && off_planks_ok && off_near_fires == 1 && off_delta == 0,
+                     detail);
+
+        // 恢复门控：对火自身 notify（等价邻接更新/重新放置）触发重新排程。
+        mc_worldplay_set_do_fire_tick(1);
+        probe_notify(gx, gy, gz, g.fire_default);
+        const uint64_t on_ticks0 = g.stat_fire_ticks;
+        bool on_spread = false;
+        for (uint64_t t = 300; t <= 380; ++t) {
+            probe_engine_tick(t, store);
+            mc_worldplay_tick(t, store);
+            int fires = 0;
+            for (int dy = 0; dy <= 2; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        if (block_of(mc_store_get(store, gx + dx, gy + dy, gz + dz)) ==
+                            g.fire_block) {
+                            ++fires;
+                        }
+                    }
+                }
+            }
+            if (fires >= 2) on_spread = true;
+        }
+        const uint32_t on_fire = mc_store_get(store, gx, gy, gz);
+        const bool on_burned = block_of(on_fire) != g.fire_block;
+        const bool on_planks_changed = planks_state != 0u &&
+            (mc_store_get(store, gx, gy, gz - 1) != planks_state ||
+             mc_store_get(store, gx - 1, gy, gz) != planks_state);
+        const uint64_t on_delta = g.stat_fire_ticks - on_ticks0;
+        std::snprintf(detail, sizeof(detail),
+                      "gate=on fire_ticks_delta=%llu burned=%d spread=%d planks_changed=%d",
+                      static_cast<unsigned long long>(on_delta), on_burned ? 1 : 0,
+                      on_spread ? 1 : 0, on_planks_changed ? 1 : 0);
+        probe_report("fire.dofiretick_true_resumes",
+                     on_delta > 0 && (on_burned || on_spread || on_planks_changed), detail);
+        g.do_fire_tick = probe_old_gate;
     }
 
     // ---- 断言 18/19：移除水源后水流干涸；移除原木后树叶 distance 升至 7 腐烂 ----
