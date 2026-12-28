@@ -2448,6 +2448,35 @@ void JNICALL mc_jni_setIdleTimeoutMinutes(JNIEnv*, jclass, jint minutes) {
 }
 
 // /fillbiome：群系 key（namespace:path）→ 线缆 biome id（-1 = 未知）。
+// /fillbiome 群系 tag：应用已量化区域，每个 cell 从 wire_ids 中确定性选一个。
+// 返回 FillStatus（0 ok / -1 not loaded / -2 invalid / -3 persist failed）；outCounts[0]=cells。
+jint JNICALL mc_jni_worldFillBiomeTags(JNIEnv* env, jclass, jint min_x, jint min_y, jint min_z,
+                                       jint max_x, jint max_y, jint max_z, jintArray wire_ids,
+                                       jintArray out_counts) {
+    int cells = 0;
+    int chunks = 0;
+    std::string err;
+    if (wire_ids == nullptr) return -2;
+    const jsize n = env->GetArrayLength(wire_ids);
+    if (n < 1 || n > 64) return -2;
+    std::vector<jint> jids(static_cast<std::size_t>(n));
+    env->GetIntArrayRegion(wire_ids, 0, n, jids.data());
+    std::vector<int> ids(jids.begin(), jids.end());
+    const mc::biomeoverrides::FillStatus st = mc::biomeoverrides::fill_region_multi(
+        static_cast<int>(min_x), static_cast<int>(min_y), static_cast<int>(min_z),
+        static_cast<int>(max_x), static_cast<int>(max_y), static_cast<int>(max_z),
+        ids.data(), static_cast<int>(n), &cells, &chunks, &err);
+    if (out_counts != nullptr) {
+        const jint vals[2] = {static_cast<jint>(cells), static_cast<jint>(chunks)};
+        env->SetIntArrayRegion(out_counts, 0, 2, vals);
+    }
+    if (st != mc::biomeoverrides::kOk) {
+        std::fprintf(stderr, "[fillbiome] native tag fill failed (status=%d): %s\n",
+                     static_cast<int>(st), err.c_str());
+    }
+    return static_cast<jint>(st);
+}
+
 jint JNICALL mc_jni_worldBiomeWireId(JNIEnv* env, jclass, jstring key) {
     if (key == nullptr) return -1;
     const char* raw = env->GetStringUTFChars(key, nullptr);
@@ -3276,6 +3305,27 @@ bool JvmHost::bind_bridge(std::string& error) {
                 rc = JNI_ERR;
             } else {
                 std::fprintf(stderr, "[host] legacy NativeBridge: world spawn JNI unavailable\n");
+            }
+            if (missing) env_->DeleteLocalRef(missing);
+            if (pending) env_->DeleteLocalRef(pending);
+        }
+    }
+    // 可选：/fillbiome 群系 tag（新 Java 运行时提供；旧运行时缺方法时按 NoSuchMethodError 放行）。
+    if (rc == JNI_OK) {
+        if (env_->GetStaticMethodID(local, "worldFillBiomeTags", "(IIIIII[I[I)I")) {
+            JNINativeMethod tag_methods[] = {
+                {const_cast<char*>("worldFillBiomeTags"), const_cast<char*>("(IIIIII[I[I)I"), to_jni_fn(&mc_jni_worldFillBiomeTags)},
+            };
+            rc = env_->RegisterNatives(local, tag_methods, 1);
+        } else {
+            jthrowable pending = env_->ExceptionOccurred();
+            env_->ExceptionClear();
+            jclass missing = env_->FindClass("java/lang/NoSuchMethodError");
+            if (!pending || !missing || !env_->IsInstanceOf(pending, missing)) {
+                if (pending && missing) env_->Throw(pending);
+                rc = JNI_ERR;
+            } else {
+                std::fprintf(stderr, "[host] legacy NativeBridge: biome tag JNI unavailable\n");
             }
             if (missing) env_->DeleteLocalRef(missing);
             if (pending) env_->DeleteLocalRef(pending);

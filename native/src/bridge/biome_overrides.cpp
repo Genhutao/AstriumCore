@@ -221,13 +221,36 @@ void set_region_dir(const std::string& region_dir) {
     st.overrides = std::move(loaded);
 }
 
-FillStatus fill_region(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
-                       int wire_id, int* out_cells, int* out_chunks, std::string* err) {
+namespace {
+
+// 多群系（tag）填充：每个 cell 以量化原点 (bx,by,bz) 的确定性哈希从候选集选一个（与 salt 混合）。
+int pick_tag_biome(const int* wire_ids, int id_count, int bx, int by, int bz) noexcept {
+    if (id_count <= 1) return wire_ids[0];
+    std::uint64_t h = 0x9E3779B97F4A7C15ULL;
+    h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(bx)) * 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(by)) * 0xC2B2AE3D27D4EB4FULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(bz)) * 0x165667B19E3779F9ULL;
+    h = (h ^ (h >> 31)) * 0xD6E8FEB86659FD93ULL;
+    h ^= h >> 31;
+    return wire_ids[static_cast<int>(h % static_cast<std::uint64_t>(id_count))];
+}
+
+FillStatus fill_region_impl(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
+                            const int* wire_ids, int id_count, int* out_cells,
+                            int* out_chunks, std::string* err) {
     if (out_cells != nullptr) *out_cells = 0;
     if (out_chunks != nullptr) *out_chunks = 0;
-    if (wire_id < 0 || wire_id > 64) {
-        if (err != nullptr) *err = "wire biome id out of range";
+    if (wire_ids == nullptr || id_count < 1 || id_count > 64) {
+        if (err != nullptr) *err = "wire biome id set invalid";
         return kInvalid;
+    }
+    for (int i = 0; i < id_count; ++i) {
+        if (wire_ids[i] < 0 || wire_ids[i] > 64) {
+            if (err != nullptr) *err = "wire biome id out of range";
+            return kInvalid;
+        }
     }
     if ((min_x & 3) != 0 || (min_y & 3) != 0 || (min_z & 3) != 0 ||
         (max_x & 3) != 0 || (max_y & 3) != 0 || (max_z & 3) != 0) {
@@ -286,8 +309,8 @@ FillStatus fill_region(int min_x, int min_y, int min_z, int max_x, int max_y, in
                     const int lz = (bz & 15) >> 2;
                     const std::uint16_t idx = static_cast<std::uint16_t>(
                         si * kCellsPerSection + (ly * 4 + lz) * 4 + lx);
-                    st.overrides[chunk_key(cx, cz)][idx] =
-                        static_cast<std::uint8_t>(wire_id);
+                    st.overrides[chunk_key(cx, cz)][idx] = static_cast<std::uint8_t>(
+                        pick_tag_biome(wire_ids, id_count, bx, by, bz));
                 }
             }
         }
@@ -303,6 +326,21 @@ FillStatus fill_region(int min_x, int min_y, int min_z, int max_x, int max_y, in
     if (out_cells != nullptr) *out_cells = cells;
     if (out_chunks != nullptr) *out_chunks = chunks;
     return kOk;
+}
+
+} // namespace
+
+FillStatus fill_region(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
+                       int wire_id, int* out_cells, int* out_chunks, std::string* err) {
+    return fill_region_impl(min_x, min_y, min_z, max_x, max_y, max_z, &wire_id, 1,
+                            out_cells, out_chunks, err);
+}
+
+FillStatus fill_region_multi(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
+                             const int* wire_ids, int id_count, int* out_cells,
+                             int* out_chunks, std::string* err) {
+    return fill_region_impl(min_x, min_y, min_z, max_x, max_y, max_z, wire_ids, id_count,
+                            out_cells, out_chunks, err);
 }
 
 std::uint32_t apply_chunk(int cx, int cz, std::uint8_t* cells_1536) {

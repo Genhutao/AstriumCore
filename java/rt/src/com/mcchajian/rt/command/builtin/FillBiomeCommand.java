@@ -34,8 +34,14 @@ import com.mcchajian.rt.bukkit.McWorld;
  * 写入后 bump 覆盖代际、通知所有在线连接重发其已发送区块（{@code Level Chunk With Light 0x2C}，
  * 客户端立即看到新群系），并原子写回 {@code <world>/biomes.dat} 侧车（重启后保持）。
  *
- * <p><b>不支持（明确报错，不静默忽略）</b>：{@code replace <filter>}（按群系/标签过滤替换）、
- * 群系标签（{@code #minecraft:is_forest} 等）；仅支持直接群系 id（如 {@code minecraft:desert}）。
+ * <p><b>群系标签</b>：支持 {@code #minecraft:is_forest} 等 vanilla 1.21.11 群系 tag
+ * （{@link BiomeTags} 由 vanilla 数据生成，共 68 个 tag、递归展开 {@code #} 引用）。
+ * 单成员 tag（如 {@code #minecraft:has_structure/desert_pyramid}）等价直接 id；
+ * 多成员 tag 对每个 4×4×4 cell 以坐标确定性哈希从成员中选一个（保证每个 cell 都属于该 tag；
+ * 原生 vanilla 使用 level RNG 逐 cell 随机，本实现确定性可复现，属诚实边界）。
+ * 未知 tag → {@code Unknown biome: #...}；tag 无可注册成员 → 明确报错不伪造。
+ *
+ * <p><b>不支持（明确报错，不静默忽略）</b>：{@code replace <filter>}（按群系/标签过滤替换）。
  * 相对坐标 {@code ~}/{@code ~N} 以玩家发送者位置为基准；控制台不支持相对坐标。
  *
  * <p>权限：{@code minecraft.command.fillbiome}（默认 OP；vanilla 权限等级 2）。
@@ -180,37 +186,76 @@ public final class FillBiomeCommand implements BuiltinCommand {
                     + " (maximum " + limit + ", but specified " + volume + ")");
         }
         final String biomeToken = args[6];
-        if (biomeToken.startsWith("#")) {
-            return CommandSupport.error(sender, "Biome tags are not supported by /fillbiome in"
-                    + " this runtime: " + biomeToken + " (only a direct biome id such as"
-                    + " minecraft:desert is supported)");
-        }
-        String norm = biomeToken.trim().toLowerCase(Locale.ROOT);
-        if (norm.indexOf(':') < 0) {
-            norm = "minecraft:" + norm;
-        }
-        if (!norm.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
-            return CommandSupport.error(sender, "Unknown biome: " + biomeToken);
-        }
-        final int wireId;
-        try {
-            wireId = NativeBridge.worldBiomeWireId(norm);
-        } catch (final LinkageError | RuntimeException ex) {
-            return CommandSupport.error(sender, "Biome registry is unavailable:"
-                    + " NativeBridge.worldBiomeWireId is not bound (" + ex
-                    + "); not faking biome fill.");
-        }
-        if (wireId < 0) {
-            return CommandSupport.error(sender, "Unknown biome: " + biomeToken);
+        // 解析群系：直接 id 或群系 tag（#namespace:path；BiomeTags 由 vanilla 数据生成）。
+        final boolean isTag = biomeToken != null && biomeToken.startsWith("#");
+        final List<Integer> wireIds = new ArrayList<Integer>();
+        if (isTag) {
+            final String rawTag = biomeToken.substring(1).trim().toLowerCase(Locale.ROOT);
+            final String tagKey = rawTag.indexOf(':') < 0 ? "minecraft:" + rawTag : rawTag;
+            if (!tagKey.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
+                return CommandSupport.error(sender, "Unknown biome: " + biomeToken);
+            }
+            final List<String> members = BiomeTags.members(tagKey);
+            if (members.isEmpty()) {
+                return CommandSupport.error(sender, "Unknown biome: " + biomeToken);
+            }
+            try {
+                for (final String key : members) {
+                    final int id = NativeBridge.worldBiomeWireId(key);
+                    if (id >= 0 && !wireIds.contains(Integer.valueOf(id))) {
+                        wireIds.add(Integer.valueOf(id));
+                    }
+                }
+            } catch (final LinkageError | RuntimeException ex) {
+                return CommandSupport.error(sender, "Biome registry is unavailable:"
+                        + " NativeBridge.worldBiomeWireId is not bound (" + ex
+                        + "); not faking biome fill.");
+            }
+            if (wireIds.isEmpty()) {
+                return CommandSupport.error(sender, "Biome tag resolves to no registered biomes: "
+                        + biomeToken);
+            }
+        } else {
+            String norm = biomeToken == null ? "" : biomeToken.trim().toLowerCase(Locale.ROOT);
+            if (norm.isEmpty()) {
+                return CommandSupport.error(sender, "Unknown biome: " + biomeToken);
+            }
+            if (norm.indexOf(':') < 0) {
+                norm = "minecraft:" + norm;
+            }
+            if (!norm.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
+                return CommandSupport.error(sender, "Unknown biome: " + biomeToken);
+            }
+            final int wireId;
+            try {
+                wireId = NativeBridge.worldBiomeWireId(norm);
+            } catch (final LinkageError | RuntimeException ex) {
+                return CommandSupport.error(sender, "Biome registry is unavailable:"
+                        + " NativeBridge.worldBiomeWireId is not bound (" + ex
+                        + "); not faking biome fill.");
+            }
+            if (wireId < 0) {
+                return CommandSupport.error(sender, "Unknown biome: " + biomeToken);
+            }
+            wireIds.add(Integer.valueOf(wireId));
         }
         final int[] counts = new int[2];
         final int rc;
         try {
-            rc = NativeBridge.worldFillBiome(minX, minY, minZ, maxX, maxY, maxZ, wireId,
-                    counts);
+            if (wireIds.size() == 1) {
+                rc = NativeBridge.worldFillBiome(minX, minY, minZ, maxX, maxY, maxZ,
+                        wireIds.get(0).intValue(), counts);
+            } else {
+                final int[] ids = new int[wireIds.size()];
+                for (int i = 0; i < ids.length; i++) {
+                    ids[i] = wireIds.get(i).intValue();
+                }
+                rc = NativeBridge.worldFillBiomeTags(minX, minY, minZ, maxX, maxY, maxZ,
+                        ids, counts);
+            }
         } catch (final LinkageError | RuntimeException ex) {
             return CommandSupport.error(sender, "Biome fill is unavailable:"
-                    + " NativeBridge.worldFillBiome is not bound (" + ex
+                    + " NativeBridge biome fill is not bound (" + ex
                     + "); nothing was changed.");
         }
         switch (rc) {
@@ -242,6 +287,15 @@ public final class FillBiomeCommand implements BuiltinCommand {
         if (args.length == 7) {
             final String prefix = args[6] == null ? "" : args[6].toLowerCase(Locale.ROOT);
             final List<String> out = new ArrayList<String>();
+            if (prefix.startsWith("#")) {
+                final String bare = prefix.substring(1);
+                for (final String tag : BiomeTags.tagKeys()) {
+                    if (tag.startsWith(bare)) {
+                        out.add("#" + tag);
+                    }
+                }
+                return out;
+            }
             for (final Biome biome : McBiomeRegistry.values()) {
                 final String key = biome.getKey().toString();
                 if (key.startsWith(prefix)) {

@@ -1,6 +1,6 @@
 # 最终差距 / 阻塞清单与结项报告（round 128，2026-12-28）
 
-> 口径：以当前 HEAD（`a158518` B4-104 + 本轮 B4-105 化石提交）的代码、探针与最新 audits（round 104–125）为准。
+> 口径：以当前 HEAD（`a158518` B4-104 + B4-105 化石 + **B4-106 `/fillbiome` 群系 tag**，round 104–126）的代码、探针与最新 audits 为准。
 > 前序对照：[`2026-12-18-complete-gap-inventory.md`](2026-12-18-complete-gap-inventory.md)（round 42 时代基线）、[`2026-12-28-round123-gap-inventory-v2.md`](2026-12-28-round123-gap-inventory-v2.md)（round 123 版；本文件为其收官更新，新增 round 124 雪屋地下室、round 125 化石，并给出最终逐项结论）。
 > 分类：**已实现（有当前实测证据）** / **部分实现（简化模型）** / **真缺（完全未实现）** / **阻塞/环境限制（缺硬件/客户端/数据源，非代码可短时闭合）** / **验证边界（仅协议/ctypes/影子树，未真机/真客户端）**。
 > 原则：不把“计划”“仅注册”“init-safe”“静态标记方块”写成“完整玩法”；每项给证据位置。
@@ -9,15 +9,15 @@
 
 | 验证面 | 最终结果 | 证据 |
 | --- | --- | --- |
-| 统一回归 `run_rel`（低负载，32 项） | **32/32 PASS**（r179：`11:42:21–12:00:51`，exit 0）：A 21 + B 9 + C 2 | `build/tmp/lead17/r179-evidence/`、`build/rel-r179/` |
+| 统一回归 `run_rel`（低负载，32 项） | **32/32 PASS**（r181：`13:57:27–14:15:53`，exit 0）：A 21 + B 9 + C 2 | `build/tmp/lead17/r181-evidence/`、`build/rel-r181/` |
 | 重型 `--all`（独立运行，13 slug） | **13/13 通过**：r177 **13/13 首跑全绿**；收官 r179 **12/13 首跑 + big-globe 重试 1 次 PASS**（见 §6） | `r177-evidence/join-r177-final.log`、`r179-evidence/join-r179-final.log` |
 | 重型屏幕 `screen-heavy` | 19/19 root-init、95/95 loaded/initialized、failed=0、skipped=15、discovered=110、mixin-targets=469、RSS 672 | `r179-evidence/rel-screen-heavy.log` |
 | 世界生成 `worldgen_probe` | no-bot **122/122**、full **130/130**（含 4 项确定性） | `worldgen-r177/`、`r179-evidence/` |
-| 命令 | 86/86 已知名真实执行器；`CommandExecutionSelfTest` **505/505**；`command_probe` **485** | `r179-evidence/rel-rel-command-selftest.log` |
+| 命令 | 86/86 已知名真实执行器；`CommandExecutionSelfTest` **511/511**；`command_probe` **485**；`/fillbiome` 支持 68 个群系 tag | `r181-evidence/` |
 | 红石 | 26+50+48/31 + 26（**155** 断言）+ animoff 31；moving_piston 动画、火把烧毁、压力板、绊线、阳光、陷阱箱 analog | `rel-redstone`、`cprobe-redstone-*` |
 | 容器/交互 | container **66/66**、crafting 15、anvil 10、enchanting 16、brewing PASS（34 条）、stonecutter PASS、smithing PASS | `r179-evidence/` |
 | 生物/维度/流体/世界模拟/火 | mob 14、dimension 14、end-portal 17、managed-early 9、fluids2 12、worldsim PASS（0 failure）、worldspawn PASS | `r179-evidence/` |
-| 新闭合（round 104–125） | 多维度/下界 5 群系/末地；27 项结构/特征（含雪屋地下室、海底废墟、埋藏宝藏、2 类化石）；附魔/铁砧/酿造 GUI/切石/锻造；重型 95/95 init + 13/13 join | 各轮 audits（见 §5） |
+| 新闭合（round 104–126） | 多维度/下界 5 群系/末地；27 项结构/特征（含雪屋地下室、海底废墟、埋藏宝藏、2 类化石）；附魔/铁砧/酿造 GUI/切石/锻造；重型 95/95 init + 13/13 join；**`/fillbiome` 群系 tag（68 tags，逐 cell 确定性填充 + 持久化）** | 各轮 audits（见 §5） |
 
 ## 1. 四条过时陈述（再次确认）
 
@@ -63,13 +63,12 @@
 
 ### 2.5 原版命令
 
-- **已实现**：86/86 真实执行器；selftest 505；command_probe 485；`/place jigsaw|structure`、`/loot give|spawn`、`/data storage+玩家只读`、`/execute` 核心、`/function|return|schedule`、`/recipe`、`/fillbiome`（直接 id）、`/setworldspawn`、`/forceload`、`/tick` 等。
+- **已实现**：86/86 真实执行器；selftest 511；command_probe 485；`/place jigsaw|structure`、`/loot give|spawn`、`/data storage+玩家只读`、`/execute` 核心、`/function|return|schedule`、`/recipe`、`/fillbiome`（直接 id + `#tag` 68 个群系 tag）、`/setworldspawn`、`/forceload`、`/tick` 等。
 - **真缺（本轮核对/证据）**：
   1. `/data get block`：`Block-entity NBT access is not implemented by this runtime`（r120 fish host 日志；无 BlockEntity NBT 视图）；
-  2. `/fillbiome` 群系 tag：`Biome tags are not supported by /fillbiome in this runtime: #minecraft:is_forest`（同上；`FillBiomeCommand.java:183-186` 显式拒绝）；
-  3. `/gamerule` 仅 4 条写规则：`advance_time`、`doDaylightCycle`、`max_block_modifications`、`commandModificationBlockLimit`（`BuiltinCommands.java:87-89` 本轮核对）；
-  4. `/place feature` 未实现；`/place structure` 仅 jigsaw `start_pool`（旧基线，未逐项复测）；
-  5. `/loot insert` 未实现、`bonus_rolls`/函数/条件缺；`/locate structure` 不支持、`/locate biome` 仅 ±64 已载入扫描；`/debug function` 未实现；`/data` 玩家仅只读子集；`/execute in` 未支持、`if function/items/loaded/predicate` 报错；`/give`/`/item`/`/summon` 不支持组件/NBT；`/function` 宏参数/`with` 未实现；`/spectate`/`/attribute`/`/ride` 仅玩家；`/forceload`/`/datapack` 仅进程内；`/particle` 复杂 options 拒绝；`/advancement` 无自动触发（以上 4–5 为 12-18 旧基线，未逐项复测，标注以免误报）。
+  2. `/gamerule` 仅 4 条写规则：`advance_time`、`doDaylightCycle`、`max_block_modifications`、`commandModificationBlockLimit`（`BuiltinCommands.java:87-89` 本轮核对；下一轮补 `doWeatherCycle`）；
+  3. `/place feature` 未实现；`/place structure` 仅 jigsaw `start_pool`（旧基线，未逐项复测）；
+  4. `/loot insert` 未实现、`bonus_rolls`/函数/条件缺；`/locate structure` 不支持、`/locate biome` 仅 ±64 已载入扫描；`/debug function` 未实现；`/data` 玩家仅只读子集；`/execute in` 未支持、`if function/items/loaded/predicate` 报错；`/give`/`/item`/`/summon` 不支持组件/NBT；`/function` 宏参数/`with` 未实现；`/spectate`/`/attribute`/`/ride` 仅玩家；`/forceload`/`/datapack` 仅进程内；`/particle` 复杂 options 拒绝；`/advancement` 无自动触发（以上 4–5 为 12-18 旧基线，未逐项复测，标注以免误报）。
 
 ### 2.6 容器扩展
 
@@ -118,7 +117,7 @@
 ## 4. 已闭合清单（round 104–125，防误报）
 
 - 世界生成：下界 5 群系/地形/矿/巨型菌/要塞桥；末地外岛/城/船/紫颂/柱/传送门；13 群系；矿/深板岩/岩浆/池塘/南瓜/树/植被；要塞/末地门/试炼密室/远古城市/女巫小屋/丛林神庙/前哨/船难/雪屋(+地下室)/金字塔/村庄/水井/废墟传送门/矿井/紫晶洞/府邸/古迹/海底神殿/海底废墟/埋藏宝藏/沙漠+下界化石；4 项确定性。
-- 命令：86/86 执行器；505 selftest；485 probe；`/place`、`/loot`、`/data`、`/execute`、`/function`、`/recipe`、`/fillbiome`（直接 id）、`/setworldspawn`、`/forceload` 等。
+- 命令：86/86 执行器；511 selftest；485 probe；`/place`、`/loot`、`/data`、`/execute`、`/function`、`/recipe`、`/fillbiome`（直接 id + `#tag` 68 个群系 tag；round 126）、`/setworldspawn`、`/forceload` 等。
 - 多维度/末地：3 store、维度测试 14、末地传送门 17、`/setworldspawn` 重启、下界/末地生成 + 确定性。
 - 容器/交互：crafing/container(66)/anvil/enchanting/brewing(34 PASS)/stonecutter/smithing/barrel/shulker/hopper/dispenser/brewing BE。
 - 红石：155 断言 + animoff 31 + managed-early 9；moving_piston 动画、火把烧毁、压力板、绊线、阳光、陷阱箱 analog。
@@ -127,19 +126,19 @@
 
 ## 5. 证据索引
 
-- 审计：`docs/audits/2026-12-28-round123-gap-inventory-v2.md`、`2026-12-28-round124-igloo-basement.md`、`2026-12-28-round125-fossils.md`、`2026-12-28-round123-brewing-gap-audit.md`、`2026-12-27-round116-redstone-regression.md`、`2026-12-27-round119-ocean-monument.md`、`2026-12-27-round120-gameplay-probes-regression.md`、`2026-12-28-round121-heavy-hardening-determinism.md`、`2026-12-28-round122-ocean-ruins-buried-treasure.md`、`2026-12-18-complete-gap-inventory.md`（历史）等。
-- 证据目录：`build/tmp/lead17/r179-evidence/`（最终 runner/世界生成/重型）、`r177-evidence/`、`r176-evidence/`、`r175-evidence/`、`r173-evidence/`、`r171-evidence/`、`r168-evidence/` 等。
+- 审计：`docs/audits/2026-12-28-round123-gap-inventory-v2.md`、`2026-12-28-round124-igloo-basement.md`、`2026-12-28-round125-fossils.md`、`2026-12-28-round126-fillbiome-tags.md`、`2026-12-28-round123-brewing-gap-audit.md`、`2026-12-27-round116-redstone-regression.md`、`2026-12-27-round119-ocean-monument.md`、`2026-12-27-round120-gameplay-probes-regression.md`、`2026-12-28-round121-heavy-hardening-determinism.md`、`2026-12-28-round122-ocean-ruins-buried-treasure.md`、`2026-12-18-complete-gap-inventory.md`（历史）等。
+- 证据目录：`build/tmp/lead17/r181-evidence/`（round 126 runner/世界生成/重型）、`r179-evidence/`、`r177-evidence/`、`r176-evidence/`、`r175-evidence/`、`r173-evidence/`、`r171-evidence/`、`r168-evidence/` 等。
 - 复现：`bash tools/server-bench/run_rel.sh --with-worldgen --with-screen --out build/rel-final`；`python -B -X utf8 tools/server-bench/worldgen_probe.py --out build/worldgen-final`；`python -B -X utf8 tools/server-bench/heavy_join_probe.py --all --shadow build/fabric-r12z/classes-real-intermediary`（独立运行）；`python -B -X utf8 tools/server-bench/container_round2_probe.py ...` 等。
 
-## 6. 最终回归（收官 r179）
+## 6. 最终回归（r181，round 126 代码）
 
-- **runner r179**（低负载，32 项，`11:42:21–12:00:51`，exit 0）：**32/32 PASS，0 FAIL / 0 SKIP**（详见 `2026-12-28-round125-fossils.md` §5.2 与 `r179-evidence/`）：A 21（红石 155、7 项玩法探针、managed-early 9、brewing PASS、end-portal 17 等）、B 9（selftest **505**、container **66**、command 485、func-op 45、func-nonop 36、harvest 44、mob 14、dimension 14）、C 2（worldgen **130/130**、screen **19/19 root、95/95 init、469、RSS 672**）。
-- **heavy `--all`**（独立运行，`12:00:51–12:34:15`，exit 0）：**首跑 12/13 清洁**；`big-globe` 首跑仅 `server.mod_block_states_tool_loot` 失败（`rock3_drop_item_rock/count3=false`、`break_rock3_adds=[]`；其余 `rock3_broken`、草/剪刀、楼梯/原木/门/镜像 17 子检查全过、日志无错）→ 单 slug 重试 **PASS（242.8s，failed=[]，rock3_drop count=3）**，判为慢主机掉落同步/采集瞬态；其余 12：cc-tweaked、artifacts、farmers-delight、magic-vibe-decorations、graveyard、streams-reflowing（wire_only）、prefab、friends-and-foes、decocraft、roadweaver（wire_only）、roguelikedungeons（`MOD WORLD CONTENT VERIFIED`、diff 25,010、y −60..116、36/36、113.2s）、fish-of-thieves（**243.7s 一次通过**；restart attempts=1/joined/exit 0、feed_attempts=1）。
-- **结论**：最终构建（`a158518` + B4-105 化石）在 runner 32/32、worldgen 130/130、heavy 13/13（12 首跑 + big-globe 重试）下无回归；r179 后仅文档/审计变更（B4-106 无运行时改动），故 r179 即当前 HEAD 行为证据。
+- **runner r181**（低负载，32 项，`13:57:27–14:15:53`，exit 0）：**32/32 PASS，0 FAIL / 0 SKIP**（详见 `2026-12-28-round126-fillbiome-tags.md` §5.2 与 `r181-evidence/`）：A 21（红石 155、7 项玩法探针、managed-early 9、brew/enchant/anvil/stonecutter/smithing、end-portal 17）、B 9（selftest **511**、command 485、container 66、crafting 15、func-op 45、func-nonop 36、harvest 44、mob 14、dimension 14）、C 2（worldgen **130/130**、screen **19/19 root、95/95 init、469、RSS 673**）。
+- **heavy `--all`**（独立运行，`14:16:00–14:48:04`，exit 0）：**13/13 首跑全绿**（`failed=[]`，无重试）：cc-tweaked 119.5s、artifacts 127.1s、farmers-delight 119.2s、magic-vibe 112.0s、graveyard 165.0s、streams-reflowing 109.9s（wire_only）、prefab 113.0s、friends-and-foes 132.8s、decocraft 158.5s、roadweaver 113.2s（wire_only）、roguelikedungeons 116.4s（saved-world diff 25,010 y −60..116 36/36）、big-globe 265.6s、fish-of-thieves 269.0s；均 `root_init=true join=true`。全部 slug 的 `server.fillbiome_command` 含新增 tag 6 项断言为真（`unknown_tag/tag_forest_reply/tag_forest_subset/tag_forest_variety/tag_pyramid_reply/tag_pyramid_all_desert`）；有重启检查的 3 slug（big-globe/decocraft/fish）`desert_ok/taiga_ok/forest_ok/pyramid_ok` 全真。
+- **结论**：当前 HEAD（B4-105 + **B4-106 `/fillbiome` 群系 tag**）在 runner 32/32、worldgen 130/130、heavy 13/13 首跑下无回归；`/fillbiome` 直接 id 行为不变、`#tag` 新增闭合。后续轮次继续追加回归。
 
 ## 7. 结论
 
 - **已取得**：主玩法与重型模组的绝大部分“从无到有/从 load 到真实运行”目标已落地并有当前实测：86/86 命令执行器、13 群系 + 27 项结构/特征（含雪屋地下室与 2 类化石）、下界/末地、红石 155 断言、容器/附魔/铁砧/酿造/切石/锻造实测、世界模拟/流体/火、重型 95/95 init + 13/13 首跑进服与真实世界内容（roguelike 存档 diff）。
-- **未达成 objective 全量**：世界生成仍为 13 群系/固定站点/静态简化（试炼密室玩法、海底废墟/埋藏宝藏/雪屋地下室/化石的 loot+BE、无原版 64 群系/模板）；红石事件/analog/移动方块碰撞光照/铜灯氧化未补；命令子语法（`/data block`、`/fillbiome` tags、`/gamerule` 4 条、`/place feature` 等）未补；容器长尾与 cursor/组件边界仍在；生物 AI/战斗/流体/物理/随机刻为简化模型；重型 2 个 wire-only、长尾未实跑、Mixin 高级特性、无真实客户端/无 ARM64 真机；fish 偶发根因未定位。
+- **未达成 objective 全量**：世界生成仍为 13 群系/固定站点/静态简化（试炼密室玩法、海底废墟/埋藏宝藏/雪屋地下室/化石的 loot+BE、无原版 64 群系/模板）；`/fillbiome` 已支持 68 个群系 tag（round 126；多成员 tag 为确定性逐 cell 选取，`replace` 过滤仍缺）；红石事件/analog/移动方块碰撞光照/铜灯氧化未补；命令子语法（`/data block`、`/fillbiome` tags、`/gamerule` 4 条、`/place feature` 等）未补；容器长尾与 cursor/组件边界仍在；生物 AI/战斗/流体/物理/随机刻为简化模型；重型 2 个 wire-only、长尾未实跑、Mixin 高级特性、无真实客户端/无 ARM64 真机；fish 偶发根因未定位。
 - **阻塞性质**：剩余大项多需 ① ARM64/真实客户端环境；② 实体/BlockEntity NBT/群系 tag 等运行时基础设施；③ 大量独立 AI/渲染/内容工作；非本轮可短时闭合。
 - **goal 状态**：**objective 未全量达成，goal 保持 active（不标记 complete）**；本报告即最终差距/阻塞清单与证据索引，供后续轮次/接手者继续。

@@ -498,6 +498,16 @@ public final class NativeBridge {
                                             int wireId, int[] outCounts);
 
     /**
+     * 群系 tag 填充：区域量化/校验/持久化同 {@link #worldFillBiome}；每个 4×4×4 cell 从
+     * {@code wireIds}（tag 的已注册群系 id 集合，1..64）以坐标确定性哈希选一个。
+     *
+     * @return 同 {@link #worldFillBiome}（0=成功；-1=未装载；-2=非法；-3=已应用但落盘失败）
+     */
+    public static native int worldFillBiomeTags(int minX, int minY, int minZ,
+                                                int maxX, int maxY, int maxZ,
+                                                int[] wireIds, int[] outCounts);
+
+    /**
      * B2：/execute in &lt;dimension&gt; run tp 的跨维度传送请求。dim: 0=overworld /
      * 1=the_nether / 2=the_end。native 连接线程在下一次 ≤200ms 循环里发 Respawn +
      * 全量新区块 + Sync Position 完成切换。返回 true = 已登记请求。

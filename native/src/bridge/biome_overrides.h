@@ -60,6 +60,16 @@ FillStatus fill_region(int min_x, int min_y, int min_z, int max_x, int max_y, in
                        int wire_id, int* out_cells, int* out_chunks, std::string* err);
 
 /**
+ * 群系标签填充（/fillbiome ... #tag）：wire_ids 为该 tag 的已注册群系 id 集合（1..64）。
+ * 单成员等价 fill_region；多成员时对每个 4×4×4 cell 以 (bx,by,bz) 确定性哈希从集合中选一个
+ * （vanilla 用 level.random 逐 cell 随机；本实现确定性可复现，保证每 cell 均属于 tag 集合）。
+ * 其余校验/覆盖/重发/落盘语义与 fill_region 相同。
+ */
+FillStatus fill_region_multi(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z,
+                             const int* wire_ids, int id_count, int* out_cells,
+                             int* out_chunks, std::string* err);
+
+/**
  * 把该区块的覆盖叠加到 cells（24×64 字节，段主序）；返回被覆盖的段位掩码（无覆盖 = 0）。
  * 线程安全（与 fill_region/set_region_dir 共用互斥锁）。
  */

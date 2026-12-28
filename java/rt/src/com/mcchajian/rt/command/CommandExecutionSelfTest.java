@@ -1,6 +1,7 @@
 package com.mcchajian.rt.command;
 
 import com.mcchajian.rt.bukkit.AttributeInstanceImpl;
+import com.mcchajian.rt.command.builtin.BiomeTags;
 import com.mcchajian.rt.command.builtin.FillBiomeCommand;
 import com.mcchajian.rt.command.builtin.PlaceCommand;
 import com.mcchajian.rt.recipe.RecipeBook;
@@ -1980,9 +1981,47 @@ public final class CommandExecutionSelfTest {
                 String.valueOf(allowed.last()));
         expectContains(allowed, "fillbiome.missing biome usage explicit",
                 "/fillbiome 0 0 0 15 15 15", "Usage: /fillbiome");
-        expectContains(allowed, "fillbiome.tag unsupported explicit",
+        expectContains(allowed, "fillbiome.unknown tag explicit",
+                "/fillbiome 0 0 0 15 15 15 #minecraft:nope",
+                "Unknown biome: #minecraft:nope");
+        expectContains(allowed, "fillbiome.tag known resolves then native unavailable",
                 "/fillbiome 0 0 0 15 15 15 #minecraft:is_forest",
-                "Biome tags are not supported");
+                "Biome registry is unavailable");
+        expectContains(allowed, "fillbiome.tag single-member known resolves then native",
+                "/fillbiome 0 0 0 15 15 15 #minecraft:has_structure/desert_pyramid",
+                "Biome registry is unavailable");
+        check("fillbiome.BiomeTags is_forest members",
+                BiomeTags.members("minecraft:is_forest").equals(java.util.List.of(
+                        "minecraft:forest", "minecraft:flower_forest",
+                        "minecraft:birch_forest", "minecraft:old_growth_birch_forest",
+                        "minecraft:dark_forest", "minecraft:pale_garden", "minecraft:grove")),
+                String.valueOf(BiomeTags.members("minecraft:is_forest")));
+        check("fillbiome.BiomeTags recursive tag #refs resolved",
+                BiomeTags.members("minecraft:is_ocean").contains("minecraft:ocean")
+                        && BiomeTags.members("minecraft:is_ocean").contains("minecraft:deep_ocean")
+                        && BiomeTags.members("minecraft:is_ocean").contains("minecraft:warm_ocean")
+                        && BiomeTags.members("minecraft:is_overworld").size() == 54
+                        && BiomeTags.members("minecraft:is_overworld").contains("minecraft:deep_dark")
+                        && BiomeTags.members("minecraft:is_overworld")
+                                .contains("minecraft:mushroom_fields"),
+                "is_ocean=" + BiomeTags.members("minecraft:is_ocean")
+                        + " is_overworld_size=" + BiomeTags.members("minecraft:is_overworld").size());
+        check("fillbiome.BiomeTags single-member + unknown + size",
+                BiomeTags.members("minecraft:has_structure/desert_pyramid").equals(
+                        java.util.List.of("minecraft:desert"))
+                        && BiomeTags.members("minecraft:is_nether").size() == 5
+                        && BiomeTags.members("minecraft:is_beach").size() == 2
+                        && BiomeTags.members("minecraft:nope").isEmpty()
+                        && BiomeTags.size() == 68,
+                "size=" + BiomeTags.size() + " desert_pyramid="
+                        + BiomeTags.members("minecraft:has_structure/desert_pyramid"));
+        final java.util.List<String> tagTab = CommandRegistry.tabComplete(allowed,
+                "/fillbiome 0 0 0 15 15 15 #minecraft:is_f", null);
+        check("tab.fillbiome biome tag #minecraft:is_f -> is_forest",
+                tagTab.contains("#minecraft:is_forest")
+                        && !tagTab.contains("#minecraft:is_beach")
+                        && !tagTab.contains("minecraft:forest"),
+                String.valueOf(tagTab));
         expectContains(allowed, "fillbiome.replace filter unsupported explicit",
                 "/fillbiome 0 0 0 15 15 15 replace minecraft:desert",
                 "Biome filter replacement");

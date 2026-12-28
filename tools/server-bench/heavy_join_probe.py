@@ -2829,7 +2829,7 @@ def run_slug(slug: str, args) -> dict:
         pre_s5 = pre00['sections'][5]['biomes'] if pre00 else None
         r_fb_usage = run_cmd(bot, '/fillbiome')
         r_fb_unk = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 minecraft:nope')
-        r_fb_tag = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 #minecraft:is_forest')
+        r_fb_tag_unk = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 #minecraft:nope')
         r_fb_rep = run_cmd(bot, '/fillbiome 0 -64 0 15 -49 15 replace minecraft:desert')
         r_fb_oow = run_cmd(bot, '/fillbiome 0 -100 0 15 15 15 minecraft:desert')
         r_fb_big = run_cmd(bot, '/fillbiome -8000 -64 -8000 8000 319 8000 minecraft:desert')
@@ -2868,10 +2868,32 @@ def run_slug(slug: str, args) -> dict:
         time.sleep(1.2)
         tai10 = decode_chunk_biomes(bot.packets[st_tai:], 1, 0)
         tai_s0 = tai10['sections'][0]['biomes'] if tai10 else None
+        # /fillbiome with biome tags: is_forest (7 members -> deterministic per-cell pick
+        # in section 2 of chunk (0,0)) and single-member has_structure/desert_pyramid
+        # (deterministic mapping to desert in section 3).
+        st_tf = len(bot.packets)
+        r_fb_tag_f = run_cmd(bot, '/fillbiome 0 -32 0 15 -17 15 #minecraft:is_forest',
+                             '64 biome entry/entries set between 0, -32, 0 and 12, -20, 12',
+                             timeout=8.0)
+        time.sleep(1.2)
+        tagf00 = decode_chunk_biomes(bot.packets[st_tf:], 0, 0)
+        tagf_s2 = tagf00['sections'][2]['biomes'] if tagf00 else None
+        st_tp = len(bot.packets)
+        r_fb_tag_p = run_cmd(
+            bot, '/fillbiome 0 -16 0 15 -1 15 #minecraft:has_structure/desert_pyramid',
+            '64 biome entry/entries set between 0, -16, 0 and 12, -4, 12', timeout=8.0)
+        time.sleep(1.2)
+        tagp00 = decode_chunk_biomes(bot.packets[st_tp:], 0, 0)
+        tagp_s3 = tagp00['sections'][3]['biomes'] if tagp00 else None
+        forest_names = ['minecraft:forest', 'minecraft:flower_forest',
+                        'minecraft:birch_forest', 'minecraft:old_growth_birch_forest',
+                        'minecraft:dark_forest', 'minecraft:pale_garden',
+                        'minecraft:grove']
+        forest_ids = {biome_ids[n] for n in forest_names if n in biome_ids}
         fb.update({
             'pre_s0_first': pre00['sections'][0]['biomes'][0] if pre00 else None,
             'usage': r_fb_usage['reply'][:160], 'unknown': r_fb_unk['reply'][:160],
-            'tag': r_fb_tag['reply'][:200], 'replace': r_fb_rep['reply'][:200],
+            'tag': r_fb_tag_unk['reply'][:200], 'replace': r_fb_rep['reply'][:200],
             'out_of_world': r_fb_oow['reply'][:160], 'too_big': r_fb_big['reply'][:220],
             'not_loaded': r_fb_unl['reply'][:160],
             'relative': r_fb_rel['reply'][:200], 'relative_coord': rel_coord,
@@ -2882,11 +2904,17 @@ def run_slug(slug: str, args) -> dict:
             'other_section_unchanged': bool(des_s5 and pre_s5 and des_s5 == pre_s5),
             'taiga': r_fb_tai['reply'][:200],
             'taiga_s0_sample': tai_s0[:8] if tai_s0 else None,
+            'tag_unknown': r_fb_tag_unk['reply'][:200],
+            'tag_forest': r_fb_tag_f['reply'][:200],
+            'tag_forest_ids': sorted(forest_ids),
+            'tag_forest_s2_sample': tagf_s2[:8] if tagf_s2 else None,
+            'tag_pyramid': r_fb_tag_p['reply'][:200],
+            'tag_pyramid_s3_sample': tagp_s3[:8] if tagp_s3 else None,
         })
         fb['checks'] = {
             'usage': 'Usage: /fillbiome' in r_fb_usage['reply'],
             'unknown_biome': 'Unknown biome: minecraft:nope' in r_fb_unk['reply'],
-            'tag_unsupported': 'Biome tags are not supported' in r_fb_tag['reply'],
+            'unknown_tag': 'Unknown biome: #minecraft:nope' in r_fb_tag_unk['reply'],
             'replace_unsupported': 'Biome filter replacement' in r_fb_rep['reply'],
             'out_of_world': 'That position is out of this world!' in r_fb_oow['reply'],
             'too_big': ('Too many blocks in the specified volume (maximum 32768, but specified '
@@ -2906,8 +2934,18 @@ def run_slug(slug: str, args) -> dict:
             'taiga_resent_0x2c': tai10 is not None,
             'taiga_section0_all_taiga': bool(tai_s0) and len(tai_s0) == 64
                                         and all(v == taiga_id for v in tai_s0),
+            'tag_forest_reply': ('64 biome entry/entries set between 0, -32, 0 and 12, -20, 12')
+                                in r_fb_tag_f['reply'],
+            'tag_forest_subset': bool(tagf_s2) and len(tagf_s2) == 64
+                                 and all(v in forest_ids for v in tagf_s2),
+            'tag_forest_variety': bool(tagf_s2) and len(set(tagf_s2)) >= 2,
+            'tag_pyramid_reply': ('64 biome entry/entries set between 0, -16, 0 and 12, -4, 12')
+                                 in r_fb_tag_p['reply'],
+            'tag_pyramid_all_desert': bool(tagp_s3) and len(tagp_s3) == 64
+                                      and all(v == desert_id for v in tagp_s3),
         }
-        fill_state.update({'desert_id': desert_id, 'taiga_id': taiga_id})
+        fill_state.update({'desert_id': desert_id, 'taiga_id': taiga_id,
+                           'forest_ids': forest_ids, 'pyramid_id': desert_id})
         result['evidence']['server_fillbiome'] = fb
         check('server.fillbiome_command', all(fb['checks'].values()), fb)
 
@@ -5535,6 +5573,9 @@ def run_slug(slug: str, args) -> dict:
                         r10 = decode_chunk_biomes(bot3.packets, 1, 0)
                         rs0 = r00['sections'][0]['biomes'] if r00 else None
                         rt0 = r10['sections'][0]['biomes'] if r10 else None
+                        rs2 = r00['sections'][2]['biomes'] if r00 else None
+                        rs3 = r00['sections'][3]['biomes'] if r00 else None
+                        fset = set(fill_state.get('forest_ids') or set())
                         restart['biome'] = {
                             'desert_expected': fill_state['desert_id'],
                             'taiga_expected': fill_state['taiga_id'],
@@ -5544,6 +5585,15 @@ def run_slug(slug: str, args) -> dict:
                                         and all(v == fill_state['taiga_id'] for v in rt0),
                             'desert_sample': rs0[:8] if rs0 else None,
                             'taiga_sample': rt0[:8] if rt0 else None,
+                            'forest_expected': sorted(fset),
+                            'forest_ok': bool(rs2) and len(rs2) == 64 and bool(fset)
+                                         and all(v in fset for v in rs2)
+                                         and len(set(rs2)) >= 2,
+                            'forest_sample': rs2[:8] if rs2 else None,
+                            'pyramid_expected': fill_state.get('pyramid_id'),
+                            'pyramid_ok': bool(rs3) and len(rs3) == 64
+                                          and all(v == fill_state.get('pyramid_id') for v in rs3),
+                            'pyramid_sample': rs3[:8] if rs3 else None,
                         }
                     lx, ly, lz = placed_leave_pos
                     r_mb = run_cmd(
@@ -5582,7 +5632,8 @@ def run_slug(slug: str, args) -> dict:
         if restart.get('attempted'):
             rb = restart.get('biome')
             check('server.fillbiome_persist',
-                  bool(rb and rb.get('desert_ok') and rb.get('taiga_ok')),
+                  bool(rb and rb.get('desert_ok') and rb.get('taiga_ok')
+                       and rb.get('forest_ok') and rb.get('pyramid_ok')),
                   rb if rb else {'error': 'restart joined but no biome chunk decode'})
             rd = restart.get('data')
             check('server.data_persist',
