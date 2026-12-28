@@ -1252,6 +1252,10 @@ def run_dimension_checks(b, fixture, tmp, checks):
                 n_chunks.append(c)
     # 每个群系至少保留 2 个候选区块（提高非熔岩表面采样概率），总量控制 <= 14。
     n_chunks = n_chunks[:14]
+    # 第 177 轮（round 125）：下界化石固定站点 (14,8)（3×3 群系 cell 全 soul_sand_valley，
+    # h 47..50 无熔岩海；x=224..239, z=128..143，避开桥/堡垒）。
+    if (14, 8) not in n_chunks:
+        n_chunks.append((14, 8))
     # 第 120 轮：下界要塞桥沿 x 轴 z=6..10、x∈[-96,96] → 区块 cx -6..6, cz 0。
     bridge_chunks = [(bx, 0) for bx in range(-6, 7)]
     n_chunks = bridge_chunks + [c for c in n_chunks if c not in bridge_chunks]
@@ -1273,7 +1277,7 @@ def run_dimension_checks(b, fixture, tmp, checks):
                   'warped_wart_block', 'shroomlight'}
     allowed_top = {
         n_ids['wastes']: {'netherrack', 'soul_sand', 'gravel', 'blackstone', 'lava'} | bridge_top,
-        n_ids['soul_sand_valley']: {'soul_sand', 'soul_soil', 'lava'} | bridge_top,
+        n_ids['soul_sand_valley']: {'soul_sand', 'soul_soil', 'lava', 'bone_block'} | bridge_top,
         n_ids['crimson_forest']: {'crimson_nylium', 'lava'} | bridge_top,
         n_ids['warped_forest']: {'warped_nylium', 'lava'} | bridge_top,
         n_ids['basalt_deltas']: {'basalt', 'blackstone', 'lava'} | bridge_top,
@@ -1323,7 +1327,7 @@ def run_dimension_checks(b, fixture, tmp, checks):
                               'warped_wart_block', 'shroomlight',
                               'polished_blackstone', 'polished_blackstone_bricks',
                               'chiseled_polished_blackstone', 'gilded_blackstone',
-                              'gold_block'):
+                              'gold_block', 'bone_block'):
                         ncnt['quartz_ore' if nm == 'nether_quartz_ore' else nm] += 1
                     elif nm != 'air':
                         ncnt['other:' + nm] += 1
@@ -1380,6 +1384,101 @@ def run_dimension_checks(b, fixture, tmp, checks):
                   'top_by_biome': {id_to_name.get(k, k): dict(v) for k, v in n_biome_top.items()},
                   'bad_top': {f'{id_to_name.get(k[0], k[0])}:{k[1]}': v
                               for k, v in n_bad_top.items()}})
+    # ---- 第 177 轮（round 125）：下界化石（灵魂沙峡谷地表骨块，固定 (14,8)） ----
+    #   足迹 x2..8,z2..8（7×7）；3×3 群系 cell 全 soul_sand_valley；地面 h 47..50（无熔岩海）。
+    #   骨块替换各列地表顶（y=h）：脊柱 (x,5) x2..8（7）、肋 (3,4)(3,6)(5,4)(5,6)（4）、
+    #   两端 (2,4)(2,6)(8,4)(8,6)（4）→ 15。扫描全部 n_chunks 的 bone_block 唯一性；
+    #   逐列表层推导 h（骨块列 = 首个非空气骨块 y；其它列 = 首个非空气表层 y；跳过植物/
+    #   菌光体/巨型菌），逐列核对 骨块/灵魂沙/灵魂土 与 expected 15 格地图；骨块列下方
+    #   h-1,h-2 为 soul_soil；生物群系 cells 全为 soul_sand_valley。
+    NF_CELLS = {(2, 5), (3, 5), (4, 5), (5, 5), (6, 5), (7, 5), (8, 5),
+                (3, 4), (3, 6), (5, 4), (5, 6),
+                (2, 4), (2, 6), (8, 4), (8, 6)}
+    NF_SKIP = {'crimson_fungus', 'warped_fungus', 'crimson_roots', 'warped_roots',
+               'glowstone'} | huge_fungi
+    nf_bones = []
+    for (ncx, ncz) in n_chunks:
+        if b.lib.mc_store_has_chunk(ns, ncx, ncz) != 1:
+            continue
+        for nlz in range(16):
+            for nlx in range(16):
+                for ny in range(20, 96):
+                    if b.block_name(b.get(ns, ncx * 16 + nlx, ny,
+                                          ncz * 16 + nlz)) == 'bone_block':
+                        nf_bones.append((ncx, ncz, nlx, ny, nlz))
+    nf_errs = []
+    nf_found = [(x[2], x[3], x[4]) for x in nf_bones]
+    if sorted(nf_found) != sorted([(x, 0, z) for (x, z) in []]) and False:
+        pass
+    nf_expected = set(NF_CELLS)
+    nf_bad_sites = []
+    nf_top = {}
+    nf_biomes = {}
+    for (ncx, ncz) in n_chunks:
+        if b.lib.mc_store_has_chunk(ns, ncx, ncz) != 1:
+            continue
+        if not any(x[0] == ncx and x[1] == ncz for x in nf_bones):
+            continue
+        ccells = (ct.c_uint8 * (24 * 64))()
+        b.lib.mc_worldgen_chunk_biomes_dim(seed64, 1, ncx, ncz, ccells)
+        e = []
+        for nlz in range(2, 9):
+            for nlx in range(2, 9):
+                cid = int(ccells[(nlz // 4) * 4 + (nlx // 4)])
+                nf_biomes[(nlx, nlz)] = cid
+                if cid != n_ids['soul_sand_valley']:
+                    e.append(('biome', nlx, nlz, cid))
+                # derive natural top: scan down; skip plants/glowstone; stop at first non-air.
+                top = None
+                for ny in range(95, 0, -1):
+                    nm = b.block_name(b.get(ns, ncx * 16 + nlx, ny, ncz * 16 + nlz))
+                    if nm == 'air' or nm in NF_SKIP:
+                        continue
+                    top = (ny, nm)
+                    break
+                if top is None:
+                    e.append(('no_top', nlx, nlz))
+                    continue
+                ty, tnm = top
+                nf_top[(nlx, nlz)] = top
+                if (nlx, nlz) in NF_CELLS:
+                    if tnm != 'bone_block':
+                        e.append(('expected_bone', nlx, nlz, ty, tnm))
+                    elif not (44 <= ty <= 60):
+                        e.append(('bone_y', nlx, nlz, ty))
+                    else:
+                        for dy in (1, 2):
+                            subn = b.block_name(b.get(ns, ncx * 16 + nlx, ty - dy,
+                                                       ncz * 16 + nlz))
+                            if subn != 'soul_soil':
+                                e.append(('sub', nlx, nlz, ty - dy, subn))
+                                break
+                else:
+                    if tnm not in ('soul_sand', 'soul_soil'):
+                        e.append(('top', nlx, nlz, ty, tnm))
+        # footprint 里除 expected 外不得有 bone_block
+        for (bx, bz, blx, by, blz) in nf_bones:
+            if (bx, bz) == (ncx, ncz) and (blx, blz) not in NF_CELLS:
+                e.append(('extra_bone', blx, by, blz))
+        nf_bad_sites.append((ncx, ncz, e[:8]))
+    nf_ok = (len(nf_bones) == 15 and len(nf_bad_sites) == 1
+             and nf_bad_sites[0][0] == 14 and nf_bad_sites[0][1] == 8
+             and not nf_bad_sites[0][2]
+             and sorted((x[2], x[3], x[4]) for x in nf_bones)
+             == sorted((lx, nf_top[(lx, lz)][0], lz) for (lx, lz) in NF_CELLS))
+    if not nf_ok:
+        nf_errs.append(('bones', len(nf_bones), [(x[2], x[3], x[4]) for x in nf_bones][:8],
+                        nf_bad_sites[:2]))
+    checks.check('features.nether_fossils', nf_ok,
+                 {'sites': [(14, 8)], 'count': 1 if nf_ok else 0,
+                  'bone_blocks': len(nf_bones), 'bad': nf_errs[:3]})
+    checks.check('features.nether_fossil_layout',
+                 nf_ok and nf_top.get((4, 5), (0, ''))[0] in range(44, 61),
+                 {'sites': 1, 'chunk': [14, 8], 'footprint': [7, 7], 'bone_blocks': 15,
+                  'spine': 7, 'ribs': 8, 'surface_h': {k: nf_top[k][0]
+                                                       for k in ((2, 5), (5, 5), (8, 5))},
+                  'loot_or_be': False, 'bad': nf_errs[:3]})
+
     # ---- 第 120 轮：下界要塞桥（跨区块确定性拼接） ----
     b_deck = 0
     b_fence = 0
@@ -4318,6 +4417,90 @@ def main():
                          {'sites': len(tr_sites), 'chunk': [18, -1], 'local': [8, 8],
                           'chest_y': 60, 'surface_h': 64, 'cover_sand': 4,
                           'loot_or_be': False, 'bad': tr_bad[:4]})
+
+            # ---- 第 177 轮（round 125）：沙漠化石（地下 9×9 骨块/煤矿，固定 (16,2)） ----
+            #   足迹 x0..8,z4..12（9×9；全 Desert，h 62..72 → min_h=66，base=min_h-6=60）。
+            #   单层 y=60：脊柱 (x,8) x0..8（9）；肋 x∈{1,3,5,7},z∈{6,10}（8）；肋
+            #   x∈{2,4,6},z∈{7,9}（6）；煤矿 (0,6)(0,10)（2）→ 骨块 23 + 煤矿 2。
+            #   全在 h-4 以下（最低列 h=66 → h-4=62 > 60）；地表/次表层/受保护顶层不变。
+            DF_BONES = {(0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (6, 8), (7, 8),
+                        (8, 8), (1, 6), (3, 6), (5, 6), (7, 6), (1, 10), (3, 10),
+                        (5, 10), (7, 10), (2, 7), (4, 7), (6, 7), (2, 9), (4, 9),
+                        (6, 9)}
+            DF_COAL = {(0, 6), (0, 10)}
+            df_bones = []
+            for (dcx, dcz) in gen_chunks:
+                if b.lib.mc_store_has_chunk(store, dcx, dcz) != 1:
+                    continue
+                for dlz in range(16):
+                    for dlx in range(16):
+                        for dy in range(45, 81):
+                            if b.block_name(b.get(store, dcx * 16 + dlx, dy,
+                                                  dcz * 16 + dlz)) == 'bone_block':
+                                df_bones.append((dcx, dcz, dlx, dy, dlz))
+            df_sites = []
+            df_bad = []
+            if df_bones:
+                for (dcx, dcz) in sorted({(x[0], x[1]) for x in df_bones}):
+                    errs = []
+                    if (dcx, dcz) != (16, 2):
+                        errs.append(('chunk', dcx, dcz))
+                    min_h = 1000
+                    max_h = 0
+                    for dlz in range(4, 13):
+                        for dlx in range(0, 9):
+                            dwx, dwz = dcx * 16 + dlx, dcz * 16 + dlz
+                            if b.lib.mc_worldgen_biome(noise_seed, dwx, dwz) != 14:
+                                errs.append(('biome', dlx, dlz))
+                            hh = b.lib.mc_worldgen_height(noise_seed, dwx, dwz)
+                            min_h = min(min_h, hh)
+                            max_h = max(max_h, hh)
+                    base = min_h - 6
+                    if not (62 <= min_h and max_h <= 72) or base != 60:
+                        errs.append(('h', min_h, max_h, base))
+                    for dlz in range(4, 13):
+                        for dlx in range(0, 9):
+                            dwx, dwz = dcx * 16 + dlx, dcz * 16 + dlz
+                            hh = b.lib.mc_worldgen_height(noise_seed, dwx, dwz)
+                            if base > hh - 4:
+                                errs.append(('depth', dlx, dlz, hh, base))
+                            if b.block_name(b.get(store, dwx, hh, dwz)) != 'sand':
+                                errs.append(('top', dlx, dlz, hh,
+                                             b.block_name(b.get(store, dwx, hh, dwz))))
+                    # actual bone/coal map at y=base over footprint
+                    act = {}
+                    for dlz in range(4, 13):
+                        for dlx in range(0, 9):
+                            nm = b.block_name(b.get(store, dcx * 16 + dlx, base,
+                                                    dcz * 16 + dlz))
+                            if nm in ('bone_block', 'coal_ore'):
+                                act[(dlx, dlz)] = nm
+                    exp = {c: 'bone_block' for c in DF_BONES}
+                    exp.update({c: 'coal_ore' for c in DF_COAL})
+                    if act != exp:
+                        oa = sorted(set(act.items()) - set(exp.items()))
+                        oe = sorted(set(exp.items()) - set(act.items()))
+                        errs.append(('map', len(oa), oa[:5], len(oe), oe[:5]))
+                    # all bones in chunk must equal DF_BONES at base; count 23
+                    cb = [(x[2], x[3], x[4]) for x in df_bones if (x[0], x[1]) == (dcx, dcz)]
+                    want_b = sorted((lx, base, lz) for (lx, lz) in DF_BONES)
+                    if sorted(cb) != want_b:
+                        errs.append(('bones', len(cb), cb[:6]))
+                    if len(cb) != 23:
+                        errs.append(('bone_count', len(cb)))
+                    if errs:
+                        df_bad.append((dcx, dcz, errs[:8]))
+                    else:
+                        df_sites.append((dcx, dcz, base, min_h, max_h))
+            checks.check('features.desert_fossils',
+                         len(df_sites) == 1 and not df_bad and len(df_bones) == 23,
+                         {'sites': df_sites[:4], 'count': len(df_sites),
+                          'bones_total': len(df_bones), 'bad': df_bad[:4]})
+            checks.check('features.desert_fossil_layout',
+                         len(df_sites) == 1 and not df_bad,
+                         {'sites': len(df_sites), 'chunk': [16, 2], 'footprint': [9, 9],
+                          'base_y': 60, 'bone_blocks': 23, 'coal_ore': 2,
+                          'surface_h': [66, 72], 'loot_or_be': False, 'bad': df_bad[:4]})
 
             # ---- 第 129 轮：沙漠金字塔（9/7/5/3 阶梯 + 橙色陶瓦角饰 + 地下密室 4 金块） ----
             pyr_sites = []

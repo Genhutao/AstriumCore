@@ -435,6 +435,8 @@ struct BlockPalette {
     // 第 175 轮（round 124）：雪屋地下室（酿造台/梯子新增；炼药锅/圆石/苔石/箱子复用）。
     std::uint16_t brewing_stand = 0;
     std::uint16_t ladder = 0;
+    // 第 177 轮（round 125）：化石（骨块；煤矿/下界岩等复用）。
+    std::uint16_t bone_block = 0;
     // 第 166 轮（round 119）：海底神殿（海晶石/海晶石砖/暗海晶石/海晶灯）。
     std::uint16_t prismarine = 0;
     std::uint16_t prismarine_bricks = 0;
@@ -689,6 +691,7 @@ const BlockPalette& palette() {
         out.chest = default_state_of("chest");
         out.brewing_stand = default_state_of("brewing_stand");
         out.ladder = default_state_of("ladder");
+        out.bone_block = default_state_of("bone_block");
         // 第 166 轮（round 119）：海底神殿。
         out.prismarine = default_state_of("prismarine");
         out.prismarine_bricks = default_state_of("prismarine_bricks");
@@ -3316,6 +3319,48 @@ int generate_chunk(std::int64_t seed, int cx, int cz, const ChunkSink& sink,
             sink.emit(sink.ctx, 8, th - 4, 8, p.chest);
         }
     }
+    // ---- 第 177 轮（round 125）：沙漠化石（desert fossil：地下 9×9 骨块/煤矿，固定 (16,2)） ----
+    //   区块 (16,2) 本地足迹 x0..8,z4..12（9×9；全 Desert，h 66..72 → min_h=66）。
+    //   在单层 y=base=min_h-6=60 放置：脊柱 (x,8) x0..8（9）；肋 x∈{1,3,5,7},z∈{6,10}（8）；
+    //   肋 x∈{2,4,6},z∈{7,9}（6）；煤矿 (0,6)(0,10)（2）→ 骨块 23 + 煤矿 2。
+    //   全部在 h-4 以下（最低列 h=66：h-4=62 > 60；h-3=63），不改地表/次表层；全实心，
+    //   受保护顶层 [h-7,h] 保持实心（h=66 时 60 在 [59,66] 内且为骨块/煤或天然石）。
+    //   静态，无 loot/BE/头颅细节；固定单站点。
+    if (cx == 16 && cz == 2 && p.bone_block != 0 && p.coal_ore != 0) {
+        bool ok = true;
+        int min_h = 1000;
+        for (int lz = 4; lz <= 12 && ok; ++lz) {
+            for (int lx = 0; lx <= 8; ++lx) {
+                if (biomes[lz][lx] != Biome::Desert) {
+                    ok = false;
+                    break;
+                }
+                const int hh = heights[lz][lx];
+                if (hh < 62 || hh > 72) {
+                    ok = false;
+                    break;
+                }
+                if (hh < min_h) min_h = hh;
+            }
+        }
+        const int base = min_h - 6;
+        if (ok && base >= 1 && base <= 250) {
+            auto emit_d = [&](int lx, int y, int lz, std::uint16_t st) {
+                if (st == 0 || lx < 0 || lx > 8 || lz < 4 || lz > 12 || y < 0 || y > 319) {
+                    return;
+                }
+                sink.emit(sink.ctx, lx, y, lz, st);
+            };
+            static const int DBONE[][2] = {
+                {0, 8}, {1, 8}, {2, 8}, {3, 8}, {4, 8}, {5, 8}, {6, 8}, {7, 8}, {8, 8},
+                {1, 6}, {3, 6}, {5, 6}, {7, 6}, {1, 10}, {3, 10}, {5, 10}, {7, 10},
+                {2, 7}, {4, 7}, {6, 7}, {2, 9}, {4, 9}, {6, 9},
+            };
+            for (const auto& c : DBONE) emit_d(c[0], base, c[1], p.bone_block);
+            emit_d(0, base, 6, p.coal_ore);
+            emit_d(0, base, 10, p.coal_ore);
+        }
+    }
     return 0;
 }
 
@@ -3598,6 +3643,56 @@ int generate_nether_chunk(std::uint64_t s, int cx, int cz, const ChunkSink& sink
             emit_at(best_lx - 2, base_y, best_lz, p.shroomlight);
             emit_at(best_lx, base_y, best_lz + 2, p.shroomlight);
             emit_at(best_lx, base_y, best_lz - 2, p.shroomlight);
+        }
+    }
+    // ---- 第 177 轮（round 125）：下界化石（nether fossil：灵魂沙峡谷地表骨块，固定 (14,8)） ----
+    //   区块 (14,8) 本地足迹 x2..8,z2..8（7×7；对应 3×3 群系 cell 全 soul_sand_valley；
+    //   地面 h 47..50 → 无熔岩海）。骨块替换各列地表顶（y=h）：脊柱 (x,5) x2..8（7）；
+    //   肋 (3,4)(3,6)(5,4)(5,6)（4）；两端 (2,4)(2,6)(8,4)(8,6)（4）→ 共 15 骨块。
+    //   静态标本地表化石（无 loot/BE/头颅细节）；固定单站点。
+    if (cx == 14 && cz == 8 && p.bone_block != 0) {
+        auto emit_f = [&](int lx, int y, int lz, std::uint16_t st) {
+            if (st == 0 || lx < 2 || lx > 8 || lz < 2 || lz > 8 || y < 1 || y > 126) return;
+            sink.emit(sink.ctx, lx, y, lz, st);
+        };
+        auto ground_h2 = [&](int wx, int wz) -> int {
+            const double x = static_cast<double>(wx);
+            const double z = static_cast<double>(wz);
+            const double floor_n = fbm2(s, x / 46.0, z / 46.0, 3, 301);
+            const double floor_d = fbm2(s, x / 13.0, z / 13.0, 2, 302);
+            int h = static_cast<int>(std::floor(31.0 + floor_n * 26.0 + floor_d * 6.0 + 0.5));
+            if (h < 22) h = 22;
+            if (h > 70) h = 70;
+            return h;
+        };
+        bool ok = true;
+        for (int lz = 2; lz <= 8 && ok; ++lz) {
+            for (int lx = 2; lx <= 8; ++lx) {
+                const int wx = base_x + lx;
+                const int wz = base_z + lz;
+                if (nether_biome_at(s, (wx & ~3) + 2, (wz & ~3) + 2)
+                        != NetherBiome::SoulSandValley) {
+                    ok = false;
+                    break;
+                }
+                const int hh = ground_h2(wx, wz);
+                if (hh < 32 || hh > 90) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            static const int NFOSSIL[][2] = {
+                {2, 5}, {3, 5}, {4, 5}, {5, 5}, {6, 5}, {7, 5}, {8, 5},
+                {3, 4}, {3, 6}, {5, 4}, {5, 6},
+                {2, 4}, {2, 6}, {8, 4}, {8, 6},
+            };
+            for (const auto& c : NFOSSIL) {
+                const int lx = c[0];
+                const int lz = c[1];
+                emit_f(lx, ground_h2(base_x + lx, base_z + lz), lz, p.bone_block);
+            }
         }
     }
     // ---- 第 120 轮：下界要塞桥（沿 x 轴，z=6..10，x∈[-96,96]） ----
