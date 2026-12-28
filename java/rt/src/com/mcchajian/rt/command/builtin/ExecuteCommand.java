@@ -21,8 +21,11 @@ import org.bukkit.scoreboard.Scoreboard;
 
 import com.mcchajian.rt.bukkit.McBiomeRegistry;
 import com.mcchajian.rt.bukkit.McBlock;
+import com.mcchajian.rt.bukkit.McPlayer;
 import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.command.CommandRegistry;
+import com.mcchajian.rt.command.Snbt;
+import com.mcchajian.rt.inventory.Nbt;
 
 /**
  * {@code /execute} 子集（第四轮扩展）—— 真实递归分发已注册命令。
@@ -37,8 +40,13 @@ import com.mcchajian.rt.command.CommandRegistry;
  *   <li>{@code rotated <yaw> <pitch>} / {@code rotated as <targets>}：设置朝向；</li>
  *   <li>{@code facing <x> <y> <z>} / {@code facing entity <targets> [feet|eyes]}：朝目标点；</li>
  *   <li>{@code anchored feet|eyes}：局部坐标/朝向起点锚点（eyes 加真实眼高）；</li>
- *   <li>{@code if|unless block|blocks|score|entity|biome|dimension ...}：逐上下文求值条件，
+ *   <li>{@code if|unless block|blocks|score|entity|biome|dimension|data ...}：逐上下文求值条件，
  *       不满足的上下文被过滤；全部不满足时发 {@code Condition failed: ...} 并返回 false；</li>
+ *   <li>{@code if|unless data block <x> <y> <z> <path>}：读容器 BE 真实 NBT 视图
+ *       （round 134 的只读快照，支持路径查询；非 BE 方块 → 条件为 false；非容器 BE →
+ *       明确报 "has no NBT view"）；{@code data entity <target> <path>}：玩家 NBT 只读子集；
+ *       {@code data storage <id> <path>}：命令存储；路径须恰好命中 1 个标签（与
+ *       {@code /data get} 单标签语义一致），0 个或多于 1 个 → 条件为 false；</li>
  *   <li>{@code run <command...>}：剩余文本经 {@link CommandRegistry#dispatch} 递归分发。</li>
  * </ul>
  *
@@ -46,7 +54,8 @@ import com.mcchajian.rt.command.CommandRegistry;
  * （控制台用 {@code execute as <player> ...}）；未支持 {@code store/align/in/on/summon/
  * if function/if items/if loaded/if predicate} 等，遇到明确报
  * "Unsupported execute subcommand/condition"，不静默忽略。条件求值全部读当前真实状态
- * （方块 state、主计分板分数、在线玩家、存档群系、单世界维度=overworld）。
+ * （方块 state、主计分板分数、在线玩家、存档群系、单世界维度=overworld；{@code if data}
+ * 读容器 BE 快照/玩家 NBT 子集/命令存储，非容器 BE 与无宿主时明确报错，不伪装条件失败）。
  *
  * <p>权限：{@code minecraft.command.execute}（默认 OP）。
  */
@@ -575,6 +584,29 @@ public final class ExecuteCommand implements BuiltinCommand {
 
     // ---------------------------------------------------------------- conditions
 
+    /** 解析 if data 路径；非法路径按命令语法错误明确报出。 */
+    private static List<Snbt.PathNode> parseDataPath(final String pathRaw)
+            throws ConditionError {
+        try {
+            return Snbt.parsePath(pathRaw);
+        } catch (final IllegalArgumentException ex) {
+            throw new ConditionError("Invalid NBT path: " + ex.getMessage());
+        }
+    }
+
+    /** if data 单标签语义：路径恰好命中 1 个标签为真（与 /data get 一致）。 */
+    private static boolean dataPathMatches(final Nbt.CompoundTag root,
+                                           final List<Snbt.PathNode> path,
+                                           final String pathRaw) throws ConditionError {
+        final List<Nbt.Tag> tags;
+        try {
+            tags = Snbt.get(root, path);
+        } catch (final IllegalArgumentException ex) {
+            throw new ConditionError("Invalid NBT path: " + ex.getMessage());
+        }
+        return tags.size() == 1;
+    }
+
     private static ParsedCondition parseCondition(final CommandSender sender, final String[] args,
                                                   final int p) throws ConditionError {
         if (p >= args.length) {
@@ -792,6 +824,131 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return desc;
                     }
                 }, p + 2);
+            }
+            case "data": {
+                if (p + 2 >= args.length) {
+                    throw new ConditionError("Usage: if|unless data <block|entity|storage> ...");
+                }
+                final String source = CommandSupport.lower(args[p + 1]);
+                switch (source) {
+                    case "block": {
+                        if (p + 5 >= args.length) {
+                            throw new ConditionError(
+                                    "Usage: if|unless data block <x> <y> <z> <path>");
+                        }
+                        final String xs = args[p + 2];
+                        final String ys = args[p + 3];
+                        final String zs = args[p + 4];
+                        final String pathRaw = args[p + 5];
+                        final List<Snbt.PathNode> path = parseDataPath(pathRaw);
+                        final String desc = "data block " + xs + " " + ys + " " + zs + " "
+                                + pathRaw;
+                        return new ParsedCondition(new Condition() {
+                            @Override
+                            public boolean test(final CommandSender src, final Ctx ctx)
+                                    throws ConditionError {
+                                final Location origin = requireLocation(src, ctx,
+                                        "if data block");
+                                final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
+                                        xs, ys, zs);
+                                final String[] berr = new String[1];
+                                final Nbt.CompoundTag root = DataCommand.readBlockNbt(
+                                        pos.getBlockX(), pos.getBlockY(), pos.getBlockZ(), berr);
+                                if (root == null) {
+                                    if ("The target block is not a block entity"
+                                            .equals(berr[0])) {
+                                        return false;
+                                    }
+                                    throw new ConditionError("if data block: " + berr[0]);
+                                }
+                                return dataPathMatches(root, path, pathRaw);
+                            }
+
+                            @Override
+                            public String describe() {
+                                return desc;
+                            }
+                        }, p + 6);
+                    }
+                    case "entity": {
+                        if (p + 3 >= args.length) {
+                            throw new ConditionError(
+                                    "Usage: if|unless data entity <target> <path>");
+                        }
+                        final String token = args[p + 2];
+                        final String pathRaw = args[p + 3];
+                        final List<Snbt.PathNode> path = parseDataPath(pathRaw);
+                        final String desc = "data entity " + token + " " + pathRaw;
+                        return new ParsedCondition(new Condition() {
+                            @Override
+                            public boolean test(final CommandSender src, final Ctx ctx)
+                                    throws ConditionError {
+                                final CommandSender resolver = (ctx != null && ctx.base != null)
+                                        ? ctx.base : src;
+                                final List<Player> found;
+                                try {
+                                    found = CommandSupport.playerTargets(resolver, token);
+                                } catch (IllegalArgumentException ex) {
+                                    throw new ConditionError(ex.getMessage());
+                                }
+                                if (found.isEmpty()) {
+                                    throw new ConditionError("No entity was found: " + token);
+                                }
+                                if (found.size() > 1) {
+                                    throw new ConditionError("Only one entity is allowed, but the"
+                                            + " provided selector allows more than one");
+                                }
+                                if (!(found.get(0) instanceof McPlayer)) {
+                                    throw new ConditionError("No entity was found: " + token);
+                                }
+                                final Nbt.CompoundTag root = DataCommand.playerNbt(
+                                        (McPlayer) found.get(0));
+                                return dataPathMatches(root, path, pathRaw);
+                            }
+
+                            @Override
+                            public String describe() {
+                                return desc;
+                            }
+                        }, p + 4);
+                    }
+                    case "storage": {
+                        if (p + 3 >= args.length) {
+                            throw new ConditionError(
+                                    "Usage: if|unless data storage <id> <path>");
+                        }
+                        final String id = args[p + 2];
+                        final String pathRaw = args[p + 3];
+                        final List<Snbt.PathNode> path = parseDataPath(pathRaw);
+                        final String desc = "data storage " + id + " " + pathRaw;
+                        return new ParsedCondition(new Condition() {
+                            @Override
+                            public boolean test(final CommandSender src, final Ctx ctx)
+                                    throws ConditionError {
+                                final Nbt.CompoundTag root;
+                                try {
+                                    root = DataCommand.storageRoot(id, false);
+                                } catch (RuntimeException ex) {
+                                    throw new ConditionError("Failed to read command storage: "
+                                            + ex.getMessage());
+                                }
+                                if (root == null) {
+                                    throw new ConditionError(
+                                            "Failed to read command storage: " + id);
+                                }
+                                return dataPathMatches(root, path, pathRaw);
+                            }
+
+                            @Override
+                            public String describe() {
+                                return desc;
+                            }
+                        }, p + 4);
+                    }
+                    default:
+                        throw new ConditionError("Unsupported execute data source: "
+                                + args[p + 1] + " (supported: block, entity, storage)");
+                }
             }
             case "biome": {
                 if (p + 4 >= args.length) {
@@ -1344,7 +1501,10 @@ public final class ExecuteCommand implements BuiltinCommand {
             return List.of("feet", "eyes");
         }
         if ("if".equals(previous) || "unless".equals(previous)) {
-            return List.of("block", "blocks", "score", "entity", "biome", "dimension");
+            return List.of("block", "blocks", "score", "entity", "biome", "dimension", "data");
+        }
+        if ("data".equals(previous)) {
+            return List.of("block", "entity", "storage");
         }
         final String first = CommandSupport.lower(args[0]);
         if (!"run".equals(first) && args.length >= 2 && !"positioned".equals(previous)) {

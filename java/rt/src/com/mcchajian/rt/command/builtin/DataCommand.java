@@ -221,7 +221,7 @@ public final class DataCommand implements BuiltinCommand {
         return root;
     }
 
-    private static Nbt.CompoundTag storageRoot(final String id, final boolean forWrite) {
+    static Nbt.CompoundTag storageRoot(final String id, final boolean forWrite) {
         return forWrite ? CommandStorage.open(id) : CommandStorage.peek(id);
     }
 
@@ -318,12 +318,23 @@ public final class DataCommand implements BuiltinCommand {
         return query(sender, t.kind, label, tag);
     }
 
-    /** 读取容器方块实体的真实 NBT 视图（native 快照 SNBT → Nbt；失败写 err[0]）。 */
+    /** 供 /execute if data block 复用：读取容器 BE 根 NBT（失败写 err[0]，不发送消息）。 */
+    static Nbt.CompoundTag readBlockNbt(final int x, final int y, final int z,
+                                        final String[] err) {
+        return blockNbtAt(x, y, z, err);
+    }
+
     private static Nbt.CompoundTag blockNbt(final Target t, final String[] err) {
-        final String pos = t.blockX + ", " + t.blockY + ", " + t.blockZ;
+        return blockNbtAt(t.blockX, t.blockY, t.blockZ, err);
+    }
+
+    /** 读取容器方块实体的真实 NBT 视图（native 快照 SNBT → Nbt；失败写 err[0]）。 */
+    private static Nbt.CompoundTag blockNbtAt(final int x, final int y, final int z,
+                                              final String[] err) {
+        final String pos = x + ", " + y + ", " + z;
         final String raw;
         try {
-            raw = com.mcchajian.rt.NativeBridge.worldBlockData(t.blockX, t.blockY, t.blockZ);
+            raw = com.mcchajian.rt.NativeBridge.worldBlockData(x, y, z);
         } catch (final LinkageError | RuntimeException unbound) {
             err[0] = "Block-entity NBT data source unavailable (requires a running host;"
                     + " no block data was read)";

@@ -1417,6 +1417,52 @@ def main() -> int:
         p.expect('data.block.write read-only', a, '/data merge block 20 100 20 {a:1}',
                  'Block-entity NBT writes are not implemented')
 
+        # ================= 6g-3. /execute if data（真实 block/entity/storage 条件） =================
+        p.expect('execute.if.data.block.hit', a,
+                 '/execute if data block 20 100 20 id run data get block 20 100 20 x',
+                 '20, 100, 20 has the following block data: 20')
+        p.expect('execute.if.data.block.list', a,
+                 '/execute if data block 20 100 20 Items run data get block 20 100 20 x',
+                 '20, 100, 20 has the following block data: 20')
+        p.expect('execute.if.data.block.empty_list', a,
+                 '/execute if data block 20 100 20 Items[] run data get block 20 100 20 x',
+                 'Condition failed: if data block 20 100 20 Items[]')
+        p.expect('execute.if.data.block.missing', a,
+                 '/execute if data block 20 100 20 nope run data get block 20 100 20 x',
+                 'Condition failed: if data block 20 100 20 nope')
+        p.expect('execute.if.data.block.not_be', a,
+                 '/execute if data block 20 100 23 id run data get block 20 100 20 x',
+                 'Condition failed: if data block 20 100 23 id')
+        p.expect('execute.if.data.block.sign_no_view', a,
+                 '/execute if data block 20 100 21 id run tps',
+                 'if data block: Block entity minecraft:oak_sign at 20, 100, 21 has no NBT view')
+        p.expect('execute.if.data.block.unless', a,
+                 '/execute unless data block 20 100 20 nope run data get block 20 100 20 x',
+                 '20, 100, 20 has the following block data: 20')
+        p.expect('execute.if.data.entity.hit', a,
+                 '/execute if data entity ProbeA Health run data get entity ProbeA Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('execute.if.data.entity.missing', a,
+                 '/execute if data entity ProbeA NoSuch run data get entity ProbeA Dimension',
+                 'Condition failed: if data entity ProbeA NoSuch')
+        p.expect('execute.if.data.entity.not_found', a,
+                 '/execute if data entity Nobody Health run tps',
+                 'No entity was found: Nobody')
+        p.expect('execute.if.data.entity.multi', a,
+                 '/execute if data entity @a Health run tps',
+                 'Only one entity is allowed, but the provided selector allows more than one')
+        p.expect('execute.if.data.storage.setup', a,
+                 '/data merge storage exec:cond {a:1,b:[1,2]}', 'Modified storage exec:cond')
+        p.expect('execute.if.data.storage.hit', a,
+                 '/execute if data storage exec:cond a run data get storage exec:cond a',
+                 'Storage exec:cond has the following contents: 1')
+        p.expect('execute.if.data.storage.multi', a,
+                 '/execute if data storage exec:cond b[] run tps',
+                 'Condition failed: if data storage exec:cond b[]')
+        p.expect('execute.if.data.storage.miss', a,
+                 '/execute if data storage exec:cond nope run tps',
+                 'Condition failed: if data storage exec:cond nope')
+
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)
         m = re.search(r'Random value is (-?\d+) \(range 1\.\.6\)', joined)

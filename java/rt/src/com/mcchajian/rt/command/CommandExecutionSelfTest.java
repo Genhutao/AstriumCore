@@ -469,6 +469,37 @@ public final class CommandExecutionSelfTest {
                 "requires a player executor");
         expectContains(allowed, "execute.if block needs position", "/execute if block 0 100 0 stone run tps",
                 "requires a position source");
+        expectContains(allowed, "execute.if data block needs position",
+                "/execute if data block 0 100 0 id run tps", "requires a position source");
+        expectContains(allowed, "execute.if data block usage",
+                "/execute if data block 0 100", "Usage: if|unless data block <x> <y> <z> <path>");
+        expectContains(allowed, "execute.if data usage", "/execute if data",
+                "Usage: if|unless data <block|entity|storage> ...");
+        expectContains(allowed, "execute.if data unknown source",
+                "/execute if data bogus x run tps",
+                "Unsupported execute data source: bogus");
+        expectContains(allowed, "execute.if data entity not found",
+                "/execute if data entity Nobody Health run tps",
+                "No entity was found: Nobody");
+        // 幂等性（round 135 修复）：本段在第 13j 的临时 storage 目录隔离之前运行，
+        // 默认持久化存储可能残留上次运行的 exec:cond；先静默清掉 a/b，保证 merge 必为 Modified。
+        dispatch(allowed, "/data remove storage exec:cond a");
+        dispatch(allowed, "/data remove storage exec:cond b");
+        expectContains(allowed, "execute.if data storage setup",
+                "/data merge storage exec:cond {a:1,b:[1,2]}", "Modified storage exec:cond");
+        clear(allowed);
+        dispatch(allowed, "/execute if data storage exec:cond a run tps");
+        check("execute.if data storage hit -> inner runs",
+                allowed.last() != null && allowed.last().contains("TPS"),
+                String.valueOf(allowed.last()));
+        expectContains(allowed, "execute.if data storage missing -> condition failed",
+                "/execute if data storage exec:cond nope run tps",
+                "Condition failed: if data storage exec:cond nope");
+        expectContains(allowed, "execute.if data storage multi-match -> condition failed",
+                "/execute if data storage exec:cond b[] run tps",
+                "Condition failed: if data storage exec:cond b[]");
+        expectContains(allowed, "execute.if data storage invalid path",
+                "/execute if data storage exec:cond bad[ run tps", "Invalid NBT path:");
         expectContains(allowed, "execute.if biome unknown", "/execute if biome 0 0 0 notabiome run tps",
                 "Unknown biome: notabiome");
         expectContains(allowed, "execute.if score unknown objective",
