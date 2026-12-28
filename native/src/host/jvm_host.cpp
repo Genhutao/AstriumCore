@@ -2326,6 +2326,20 @@ jstring JNICALL mc_jni_worldBlockData(JNIEnv* env, jclass, jint x, jint y, jint 
     MC_JNI_GUARD_END(env, "mc_jni_worldBlockData", nullptr)
 }
 
+// /execute if loaded（round 136）：区块是否已在权威 store 加载（含 forceload /
+// 懒加载；不触发加载）。tick 线程通过 world_data_for_java 取 store。
+jboolean JNICALL mc_jni_worldChunkLoaded(JNIEnv* env, jclass, jint cx, jint cz) {
+    MC_JNI_GUARD_BEGIN
+    HostWorldData* const wd = world_data_for_java(env, "worldChunkLoaded(int,int)");
+    if (wd == nullptr || wd->store == nullptr) {
+        return JNI_FALSE;
+    }
+    return mc_store_chunk_is_loaded(wd->store, static_cast<int>(cx), static_cast<int>(cz)) > 0
+               ? JNI_TRUE
+               : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldChunkLoaded", JNI_FALSE)
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3519,6 +3533,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldPvpEnabled"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldPvpEnabled)},
         {const_cast<char*>("worldSetPvp"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldSetPvp)},
         {const_cast<char*>("worldBlockData"), const_cast<char*>("(III)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBlockData)},
+        {const_cast<char*>("worldChunkLoaded"), const_cast<char*>("(II)Z"), to_jni_fn(&mc_jni_worldChunkLoaded)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},

@@ -1463,6 +1463,29 @@ def main() -> int:
                  '/execute if data storage exec:cond nope run tps',
                  'Condition failed: if data storage exec:cond nope')
 
+        # ================= 6g-4. /execute if loaded（真实区块加载查询） =================
+        p.expect('execute.if.loaded.relative', a,
+                 '/execute if loaded ~ ~ ~ run data get block 20 100 20 x',
+                 '20, 100, 20 has the following block data: 20')
+        p.expect('execute.if.loaded.abs_loaded', a,
+                 '/execute if loaded 20 100 20 run data get block 20 100 20 x',
+                 '20, 100, 20 has the following block data: 20')
+        p.expect('execute.if.loaded.far_unloaded', a,
+                 '/execute if loaded 1000000 64 1000000 run data get block 20 100 20 x',
+                 'Condition failed: if loaded 1000000 64 1000000')
+        p.expect('execute.unless.loaded.far', a,
+                 '/execute unless loaded 1000000 64 1000000 run data get block 20 100 20 x',
+                 '20, 100, 20 has the following block data: 20')
+        p.expect('execute.if.loaded.forceload_add', a, '/forceload add -8 -8',
+                 'Force-loaded chunk (-8, -8)')
+        p.expect('execute.if.loaded.forceload_hit', a,
+                 '/execute if loaded -120 100 -120 run data get block 20 100 20 x',
+                 '20, 100, 20 has the following block data: 20')
+        p.expect('execute.if.loaded.forceload_remove', a, '/forceload remove -8 -8',
+                 'Removed force-load for chunk (-8, -8)')
+        p.expect('execute.if.loaded.usage', a, '/execute if loaded 1 2',
+                 'Usage: if|unless loaded <x> <y> <z>')
+
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)
         m = re.search(r'Random value is (-?\d+) \(range 1\.\.6\)', joined)

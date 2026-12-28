@@ -1426,6 +1426,10 @@ public final class CommandExecutionSelfTest {
             writeText(pack.resolve("data/r19test/function/failer.mcfunction"), "return fail\n");
             writeText(pack.resolve("data/r19test/function/chainer.mcfunction"),
                     "return run function r19test:returner\n");
+            writeText(pack.resolve("data/r19test/function/cond_ok.mcfunction"), "return 0\n");
+            writeText(pack.resolve("data/r19test/function/cond_fail.mcfunction"), "return fail\n");
+            writeText(pack.resolve("data/r19test/function/cond_none.mcfunction"),
+                    "say r19test-if-func-none\n");
             writeText(pack.resolve("data/r19test/function/macro.mcfunction"),
                     "$say unsupported\n");
             writeText(pack.resolve("data/r19test/function/scheduled.mcfunction"),
@@ -1589,6 +1593,41 @@ public final class CommandExecutionSelfTest {
                     allowed.last() != null && allowed.last().equals(
                             "Function r19test:chainer returned 7 (3 commands, 1 nested function calls)"),
                     String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/execute if function r19test:cond_ok run tps");
+            check("execute.if function return 0 -> inner runs",
+                    allowed.last() != null && allowed.last().contains("TPS"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/execute if function r19test:returner run tps");
+            check("execute.if function returner (return 7) -> inner runs",
+                    allowed.last() != null && allowed.last().contains("TPS"),
+                    String.valueOf(allowed.last()));
+            clear(allowed);
+            dispatch(allowed, "/execute if function r19test:chainer run tps");
+            check("execute.if function chainer (return run function) -> inner runs",
+                    allowed.last() != null && allowed.last().contains("TPS"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "execute.if function fail -> condition failed",
+                    "/execute if function r19test:cond_fail run tps",
+                    "Condition failed: if function r19test:cond_fail");
+            clear(allowed);
+            dispatch(allowed, "/execute unless function r19test:cond_fail run tps");
+            check("execute.unless function fail -> inner runs",
+                    allowed.last() != null && allowed.last().contains("TPS"),
+                    String.valueOf(allowed.last()));
+            expectContains(allowed, "execute.if function no-return -> condition failed",
+                    "/execute if function r19test:cond_none run tps",
+                    "Condition failed: if function r19test:cond_none");
+            expectContains(allowed, "execute.if function unknown explicit",
+                    "/execute if function r19test:nope run tps",
+                    "Unknown function: r19test:nope");
+            expectContains(allowed, "execute.if function usage",
+                    "/execute if function", "Usage: if|unless function <name>");
+            expectContains(allowed, "execute.if loaded needs position",
+                    "/execute if loaded 0 100 0 run tps", "requires a position source");
+            expectContains(allowed, "execute.if loaded usage",
+                    "/execute if loaded 0 100", "Usage: if|unless loaded <x> <y> <z>");
             expectContains(allowed, "function.unknown explicit",
                     "/function r19test:nope", "Unknown function: r19test:nope");
             expectContains(allowed, "function.macro rejected explicitly",

@@ -23,6 +23,7 @@ import com.mcchajian.rt.bukkit.McBiomeRegistry;
 import com.mcchajian.rt.bukkit.McBlock;
 import com.mcchajian.rt.bukkit.McPlayer;
 import com.mcchajian.rt.bukkit.McWorld;
+import com.mcchajian.rt.command.CommandFunctions;
 import com.mcchajian.rt.command.CommandRegistry;
 import com.mcchajian.rt.command.Snbt;
 import com.mcchajian.rt.inventory.Nbt;
@@ -40,8 +41,15 @@ import com.mcchajian.rt.inventory.Nbt;
  *   <li>{@code rotated <yaw> <pitch>} / {@code rotated as <targets>}：设置朝向；</li>
  *   <li>{@code facing <x> <y> <z>} / {@code facing entity <targets> [feet|eyes]}：朝目标点；</li>
  *   <li>{@code anchored feet|eyes}：局部坐标/朝向起点锚点（eyes 加真实眼高）；</li>
- *   <li>{@code if|unless block|blocks|score|entity|biome|dimension|data ...}：逐上下文求值条件，
- *       不满足的上下文被过滤；全部不满足时发 {@code Condition failed: ...} 并返回 false；</li>
+ *   <li>{@code if|unless block|blocks|score|entity|biome|dimension|loaded|function|data ...}：
+ *       逐上下文求值条件，不满足的上下文被过滤；全部不满足时发 {@code Condition failed: ...}
+ *       并返回 false；</li>
+ *   <li>{@code if|unless loaded <x> <y> <z>}：区块 (x&gt;&gt;4, z&gt;&gt;4) 是否已在权威 store
+ *       加载（含 forceload/懒加载，不触发加载）；坐标支持绝对/相对/局部，需位置源；无 store
+ *       或 native 未绑定时明确报错；</li>
+ *   <li>{@code if|unless function <name>}：以当前 {@code as} 身份与 {@code at/positioned} 位置
+ *       上下文执行数据包函数；函数真实 {@code /return} 成功为真（{@code return 0} 真、
+ *       {@code return fail} 与未 return 为假）；未知函数/宏/深度超限明确报错；</li>
  *   <li>{@code if|unless data block <x> <y> <z> <path>}：读容器 BE 真实 NBT 视图
  *       （round 134 的只读快照，支持路径查询；非 BE 方块 → 条件为 false；非容器 BE →
  *       明确报 "has no NBT view"）；{@code data entity <target> <path>}：玩家 NBT 只读子集；
@@ -52,8 +60,9 @@ import com.mcchajian.rt.inventory.Nbt;
  *
  * <p><b>诚实边界</b>：{@code at/positioned/rotated/facing/anchored} 需要 Player 执行者
  * （控制台用 {@code execute as <player> ...}）；未支持 {@code store/align/in/on/summon/
- * if function/if items/if loaded/if predicate} 等，遇到明确报
- * "Unsupported execute subcommand/condition"，不静默忽略。条件求值全部读当前真实状态
+ * if items/if predicate} 等，遇到明确报
+ * "Unsupported execute subcommand/condition"，不静默忽略；{@code if function} 无返回值存储
+ * （不支持 {@code store result/success}），函数副作用真实发生、每个上下文各执行一次；条件求值全部读当前真实状态
  * （方块 state、主计分板分数、在线玩家、存档群系、单世界维度=overworld；{@code if data}
  * 读容器 BE 快照/玩家 NBT 子集/命令存储，非容器 BE 与无宿主时明确报错，不伪装条件失败）。
  *
@@ -825,6 +834,75 @@ public final class ExecuteCommand implements BuiltinCommand {
                     }
                 }, p + 2);
             }
+            case "loaded": {
+                if (p + 4 >= args.length) {
+                    throw new ConditionError("Usage: if|unless loaded <x> <y> <z>");
+                }
+                final String xs = args[p + 1];
+                final String ys = args[p + 2];
+                final String zs = args[p + 3];
+                final String desc = "loaded " + xs + " " + ys + " " + zs;
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public boolean test(final CommandSender src, final Ctx ctx)
+                            throws ConditionError {
+                        final Location origin = requireLocation(src, ctx, "if loaded");
+                        final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
+                                xs, ys, zs);
+                        try {
+                            return com.mcchajian.rt.NativeBridge.worldChunkLoaded(
+                                    pos.getBlockX() >> 4, pos.getBlockZ() >> 4);
+                        } catch (final LinkageError | RuntimeException unavailable) {
+                            throw new ConditionError("if loaded: chunk loaded query unavailable"
+                                    + " (requires a running host with store data): "
+                                    + (unavailable.getMessage() == null
+                                            ? unavailable.toString()
+                                            : unavailable.getMessage()));
+                        }
+                    }
+
+                    @Override
+                    public String describe() {
+                        return desc;
+                    }
+                }, p + 4);
+            }
+            case "function": {
+                if (p + 1 >= args.length) {
+                    throw new ConditionError("Usage: if|unless function <name>");
+                }
+                final String fn = args[p + 1];
+                final String desc = "function " + fn;
+                return new ParsedCondition(new Condition() {
+                    @Override
+                    public boolean test(final CommandSender src, final Ctx ctx)
+                            throws ConditionError {
+                        // 与 run 相同：函数以当前 as 身份 + at/positioned 位置上下文执行。
+                        final CommandSender effective;
+                        if (ctx == null || ctx.base == null) {
+                            effective = src;
+                        } else if (ctx.location == null && !ctx.anchoredEyes) {
+                            effective = ctx.base;
+                        } else {
+                            effective = positionedPlayer(ctx);
+                        }
+                        final CommandFunctions.Result result;
+                        try {
+                            result = CommandFunctions.callFromCommand(effective, fn);
+                        } catch (final IllegalArgumentException | IllegalStateException ex) {
+                            throw new ConditionError(ex.getMessage() == null
+                                    ? String.valueOf(ex) : ex.getMessage());
+                        }
+                        // 必须真实 /return 成功：return 0 为真；return fail / 未 return 为假。
+                        return result.returned() && !result.failed();
+                    }
+
+                    @Override
+                    public String describe() {
+                        return desc;
+                    }
+                }, p + 2);
+            }
             case "data": {
                 if (p + 2 >= args.length) {
                     throw new ConditionError("Usage: if|unless data <block|entity|storage> ...");
@@ -1501,10 +1579,14 @@ public final class ExecuteCommand implements BuiltinCommand {
             return List.of("feet", "eyes");
         }
         if ("if".equals(previous) || "unless".equals(previous)) {
-            return List.of("block", "blocks", "score", "entity", "biome", "dimension", "data");
+            return List.of("block", "blocks", "score", "entity", "biome", "dimension",
+                    "loaded", "function", "data");
         }
         if ("data".equals(previous)) {
             return List.of("block", "entity", "storage");
+        }
+        if ("function".equals(previous)) {
+            return CommandFunctions.listDatapackFunctions(args[args.length - 1]);
         }
         final String first = CommandSupport.lower(args[0]);
         if (!"run".equals(first) && args.length >= 2 && !"positioned".equals(previous)) {
