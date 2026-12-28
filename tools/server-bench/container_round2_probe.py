@@ -39,8 +39,21 @@ FIXTURE_CANDIDATES = [
 ]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from functional_probe import Bot, free_port, item_id, offline_uuid, read_vi, vi, \
-    unpack_block_pos
+from functional_probe import Bot, free_port, item_id, nbt_texts, offline_uuid, read_vi, \
+    vi, unpack_block_pos
+
+
+def _wait_chat(bot, needle, timeout=3.0, start=0):
+    """Wait for a system-chat packet containing needle; return joined decoded text."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        for p in bot.packets[start:]:
+            if p[0] in (0x77, 0x3F, 0x21):
+                texts = nbt_texts(p[1])
+                if any(needle in t for t in texts):
+                    return ' | '.join(texts)
+        time.sleep(0.03)
+    return ''
 
 
 class Checks:
@@ -784,6 +797,18 @@ def run_gui_protocol(host, region, out, args, ck):
             ci, slots = click_wait(bot, w1['window_id'], 2, 0, 0)
         ck.check('hopper.place_slot2_mapping', slots.get(2) == (STONE, 64),
                  f'hopper_slot2={slots.get(2)}')
+        # round 134: /data get block reads the real native container snapshot -> SNBT.
+        st_data = len(bot.packets)
+        bot.command(f'data get block {x} {y} {z}')
+        hopper_data = _wait_chat(bot, 'has the following block data', 3.0, st_data)
+        ck.check('data_get_block.hopper_items',
+                 hopper_data != ''
+                 and f'{x}, {y}, {z} has the following block data:' in hopper_data
+                 and 'id:"minecraft:hopper"' in hopper_data
+                 and 'Slot:2b' in hopper_data
+                 and 'id:"minecraft:stone"' in hopper_data
+                 and 'count:64' in hopper_data,
+                 hopper_data[:360])
 
         # swap mode 2: hopper slot 2 <-> hotbar 0 (button 0)
         ci, slots = click_wait(bot, w1['window_id'], 2, 0, 2)
@@ -833,6 +858,18 @@ def run_gui_protocol(host, region, out, args, ck):
         ck.check('hopper.chest_above_supplied_powered', chest_ok,
                  f'chest_type={wc.get("type")} chest_slot0={chest_slot0} '
                  f'(hopper powered -> no pull yet)')
+        # round 134: /data get block on the chest that holds 6 real stones (Slot 0).
+        st_data = len(bot.packets)
+        bot.command(f'data get block {x} {y + 1} {z}')
+        chest_data = _wait_chat(bot, 'has the following block data', 3.0, st_data)
+        ck.check('data_get_block.chest_items',
+                 chest_data != ''
+                 and f'{x}, {y + 1}, {z} has the following block data:' in chest_data
+                 and 'id:"minecraft:chest"' in chest_data
+                 and 'Slot:0b' in chest_data
+                 and 'id:"minecraft:stone"' in chest_data
+                 and 'count:6' in chest_data,
+                 chest_data[:360])
 
         # tick -> GUI: open hopper while powered/empty; unpower it with /setblock air
         # and watch the open window resync from the same BE as the hopper pulls.

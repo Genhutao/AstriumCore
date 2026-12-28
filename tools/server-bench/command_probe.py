@@ -1392,6 +1392,31 @@ def main() -> int:
                  "Missing 'run <command>' in /execute")
         p.expect('nonop.execute', b, '/execute run seed', 'do not have permission')
 
+        # ================= 6g-2. /data get block（容器 BE 只读 NBT 视图） =================
+        p.expect('data.block.place chest', a, '/setblock 20 100 20 chest',
+                 'Changed the block at 20, 100, 20')
+        p.expect('data.block.place sign', a, '/setblock 20 100 21 oak_sign',
+                 'Changed the block at 20, 100, 21')
+        p.expect('data.block.place air', a, '/setblock 20 100 23 air',
+                 'Changed the block at 20, 100, 23')
+        p.expect('data.block.chest.query', a, '/data get block 20 100 20',
+                 '20, 100, 20 has the following block data: '
+                 '{id:"minecraft:chest",x:20,y:100,z:20,Items:[]}')
+        p.expect('data.block.chest.id', a, '/data get block 20 100 20 id',
+                 '20, 100, 20 has the following block data: "minecraft:chest"')
+        p.expect('data.block.chest.items', a, '/data get block 20 100 20 Items',
+                 '20, 100, 20 has the following block data: []')
+        p.expect('data.block.chest.missing', a, '/data get block 20 100 20 Items[0]',
+                 "Can't get Items[0]; tag doesn't exist")
+        p.expect('data.block.chest.scale', a, '/data get block 20 100 20 x 2',
+                 'x on block 20, 100, 20 after scale factor of 2.00 is 40')
+        p.expect('data.block.not_be', a, '/data get block 20 100 23',
+                 'The target block is not a block entity')
+        p.expect('data.block.sign.unsupported', a, '/data get block 20 100 21',
+                 'Block entity minecraft:oak_sign at 20, 100, 21 has no NBT view in this runtime')
+        p.expect('data.block.write read-only', a, '/data merge block 20 100 20 {a:1}',
+                 'Block-entity NBT writes are not implemented')
+
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)
         m = re.search(r'Random value is (-?\d+) \(range 1\.\.6\)', joined)

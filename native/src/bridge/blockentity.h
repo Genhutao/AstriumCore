@@ -71,6 +71,17 @@ int mc_brewing_state(struct mc_chunk_store* store, int x, int y, int z, int* bre
 int mc_brewing_potion(struct mc_chunk_store* store, int x, int y, int z, int slot,
                       char* potion_out, int cap);
 
+// /data get block 只读 NBT 视图（round 134）：把坐标处容器方块实体的权威快照输出为
+// SNBT：{id:"minecraft:chest",x:..,y:..,z:..,Items:[{Slot:0b,id:"minecraft:stone",
+// count:6},...]}，另附容器计时字段（hopper TransferCooldown；dispenser/dropper
+// Triggered；熔炉族 BurnTime/CookTime/CookTimeTotal；酿造台 BrewTime/Fuel）。
+// 返回：0 成功（out 写 SNBT）；1 该坐标不是方块实体；2 是方块实体但本运行时不暴露
+// NBT（非容器 BE；id_out 写其 id）；-1 参数/未加载区块/读取失败（err_out 写原因）；
+// -2 out 缓冲不足。物品的额外 NBT 载荷（药水等）暂不输出（只输出 Slot/id/count）。
+int mc_be_data_snbt(const struct mc_chunk_store* store, int x, int y, int z,
+                    char* out, int cap, char* id_out, int id_cap,
+                    char* err_out, int err_cap);
+
 #ifdef __cplusplus
 }
 

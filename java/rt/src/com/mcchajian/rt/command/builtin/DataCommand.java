@@ -32,10 +32,18 @@ import com.mcchajian.rt.inventory.Nbt;
  *       对玩家报 {@code Unable to modify player data}。</li>
  * </ul>
  *
+ * <p><b>block 只读视图（round 134）</b>：{@code /data get block <x> <y> <z> [path] [scale]}
+ * 读取容器方块实体（箱子/陷阱箱/木桶/潜影盒/熔炉族/漏斗/发射器/投掷器/酿造台）的权威
+ * native 快照，SNBT 形如 {@code {id:"minecraft:chest",x:..,y:..,z:..,Items:[{Slot:0b,
+ * id:"minecraft:stone",count:6},...]}}，并附容器计时字段（hopper TransferCooldown/
+ * dispenser Triggered/熔炉 BurnTime+CookTime+CookTimeTotal/酿造台 BrewTime+Fuel）；
+ * 物品只输出 Slot/id/count（药水等额外 NBT 载荷暂不输出 —— 诚实边界）。
+ * 非容器方块实体（告示牌等）与普通方块分别明确报错；{@code merge/modify/remove block}
+ * 仍为只读外不支持（明确报错，不伪造写入）。</li>
+ * </ul>
+ *
  * <p><b>明确不支持（如实报错，不伪造）</b>：
  * <ul>
- *   <li>{@code block} 分支：本运行时无方块实体 NBT 视图（容器/熔炉等由 native 容器子系统管理），
- *       读取/修改均明确报错；</li>
  *   <li>玩家 NBT 仅上述子集（不含 Inventory/属性/PDC 等）；非玩家实体选择器（{@code @e}/生物）不在
  *       玩家选择器层内，报找不到实体；</li>
  *   <li>{@code modify} 的 {@code string} 源与路径复合过滤 {@code [{...}]}/引号键未实现；
@@ -47,9 +55,8 @@ import com.mcchajian.rt.inventory.Nbt;
 public final class DataCommand implements BuiltinCommand {
 
     private static final String BLOCK_UNSUPPORTED =
-            "Block-entity NBT access is not implemented by this runtime (no BlockEntity NBT view;"
-                    + " containers/block entities are managed natively); nothing was read or"
-                    + " modified.";
+            "Block-entity NBT writes are not implemented by this runtime (only the read-only"
+                    + " /data get block container view is available); nothing was modified.";
     private static final String PLAYER_READONLY = "Unable to modify player data";
 
     public DataCommand() {
@@ -60,6 +67,9 @@ public final class DataCommand implements BuiltinCommand {
         McPlayer player;
         String storageId;
         int next;
+        int blockX;
+        int blockY;
+        int blockZ;
     }
 
     private static String joinFrom(final String[] args, final int from) {
@@ -147,6 +157,9 @@ public final class DataCommand implements BuiltinCommand {
                         return null;
                     }
                 }
+                t.blockX = CommandSupport.parseInt(args[idx]);
+                t.blockY = CommandSupport.parseInt(args[idx + 1]);
+                t.blockZ = CommandSupport.parseInt(args[idx + 2]);
                 t.next = idx + 3;
                 return t;
             }
@@ -244,12 +257,16 @@ public final class DataCommand implements BuiltinCommand {
             }
             scale = parsed;
         }
-        if ("block".equals(t.kind)) {
-            return CommandSupport.error(sender, BLOCK_UNSUPPORTED);
-        }
         final Nbt.CompoundTag root;
         final String label;
-        if ("entity".equals(t.kind)) {
+        if ("block".equals(t.kind)) {
+            final String[] berr = new String[1];
+            root = blockNbt(t, berr);
+            if (root == null) {
+                return CommandSupport.error(sender, berr[0]);
+            }
+            label = t.blockX + ", " + t.blockY + ", " + t.blockZ;
+        } else if ("entity".equals(t.kind)) {
             root = playerNbt(t.player);
             label = t.player.getName();
         } else {
@@ -284,21 +301,72 @@ public final class DataCommand implements BuiltinCommand {
                         + "; only numeric tags are allowed");
             }
             final int result = (int) Math.floor(num.doubleValue() * scale.doubleValue());
-            final String msg = "entity".equals(t.kind)
-                    ? pathRaw + " on " + label + " after scale factor of " + fmt2(scale)
-                            + " is " + result
-                    : pathRaw + " in storage " + label + " after scale factor of "
-                            + fmt2(scale) + " is " + result;
+            final String msg;
+            if ("block".equals(t.kind)) {
+                msg = pathRaw + " on block " + label + " after scale factor of "
+                        + fmt2(scale) + " is " + result;
+            } else if ("entity".equals(t.kind)) {
+                msg = pathRaw + " on " + label + " after scale factor of " + fmt2(scale)
+                        + " is " + result;
+            } else {
+                msg = pathRaw + " in storage " + label + " after scale factor of "
+                        + fmt2(scale) + " is " + result;
+            }
             CommandSupport.send(sender, msg);
             return true;
         }
         return query(sender, t.kind, label, tag);
     }
 
+    /** 读取容器方块实体的真实 NBT 视图（native 快照 SNBT → Nbt；失败写 err[0]）。 */
+    private static Nbt.CompoundTag blockNbt(final Target t, final String[] err) {
+        final String pos = t.blockX + ", " + t.blockY + ", " + t.blockZ;
+        final String raw;
+        try {
+            raw = com.mcchajian.rt.NativeBridge.worldBlockData(t.blockX, t.blockY, t.blockZ);
+        } catch (final LinkageError | RuntimeException unbound) {
+            err[0] = "Block-entity NBT data source unavailable (requires a running host;"
+                    + " no block data was read)";
+            return null;
+        }
+        if (raw == null) {
+            err[0] = "Block-entity NBT data source unavailable at " + pos
+                    + " (running host has no store data for this call; no block data was read)";
+            return null;
+        }
+        if (raw.startsWith("OK:")) {
+            try {
+                return Snbt.parseCompound(raw.substring(3));
+            } catch (final IllegalArgumentException ex) {
+                err[0] = "Failed to parse block-entity NBT at " + pos + ": " + ex.getMessage();
+                return null;
+            }
+        }
+        if ("NOT_BE".equals(raw)) {
+            err[0] = "The target block is not a block entity";
+            return null;
+        }
+        if (raw.startsWith("UNSUPPORTED:")) {
+            err[0] = "Block entity " + raw.substring("UNSUPPORTED:".length()) + " at " + pos
+                    + " has no NBT view in this runtime (only container block entities are"
+                    + " exposed)";
+            return null;
+        }
+        if (raw.startsWith("ERROR:")) {
+            err[0] = "Failed to read block entity data at " + pos + ": "
+                    + raw.substring("ERROR:".length());
+            return null;
+        }
+        err[0] = "Failed to read block entity data at " + pos + " (unexpected native reply)";
+        return null;
+    }
+
     private static boolean query(final CommandSender sender, final String kind, final String label,
                                  final Nbt.Tag tag) {
         final String text = Snbt.stringify(tag);
-        if ("entity".equals(kind)) {
+        if ("block".equals(kind)) {
+            CommandSupport.send(sender, label + " has the following block data: " + text);
+        } else if ("entity".equals(kind)) {
             CommandSupport.send(sender, label + " has the following entity data: " + text);
         } else {
             CommandSupport.send(sender, "Storage " + label + " has the following contents: " + text);

@@ -57,6 +57,7 @@ std::uint32_t mc_reg_runtime_state_count(uint32_t block_index);
 #include "../net/play_state.h"  // P0：World.save() 落盘期间持 store 写锁
 #include "attrs.h" // P1-12：mc_attrs_biome / mc_attrs_biome_name（群系数据）
 #include "store.h" // P1-12：mc_store_has_chunk / mc_store_chunk_bounds（光照/群系数据源）
+#include "../bridge/blockentity.h" // round 134：mc_be_data_snbt（/data get block）
 #include "mcchajian/bridge/natives.h"
 #include "mcchajian/registry/state.h"
 #include "shadowmem.h"
@@ -2278,6 +2279,53 @@ void JNICALL mc_jni_worldSetPvp(JNIEnv* env, jclass, jboolean enable) {
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetPvp")
 }
 
+// /data get block（round 134）：容器 BE 只读 NBT 视图（SNBT）。
+// 返回 "OK:<snbt>" / "NOT_BE" / "UNSUPPORTED:<id>" / "ERROR:<msg>"。
+jstring JNICALL mc_jni_worldBlockData(JNIEnv* env, jclass, jint x, jint y, jint z) {
+    MC_JNI_GUARD_BEGIN
+    if (y < -64 || y > 319 || x < -30000000 || x > 30000000 || z < -30000000 ||
+        z > 30000000) {
+        return nullptr;
+    }
+    HostWorldData* const wd = world_data_for_java(env, "worldBlockData(int,int,int)");
+    if (wd == nullptr || wd->store == nullptr) {
+        return nullptr;
+    }
+    char buf[8192];
+    char id[128];
+    char err[256];
+    int rc = mc_be_data_snbt(wd->store, x, y, z, buf, static_cast<int>(sizeof(buf)), id,
+                             static_cast<int>(sizeof(id)), err, static_cast<int>(sizeof(err)));
+    if (rc == -2) {
+        std::vector<char> big(65536);
+        rc = mc_be_data_snbt(wd->store, x, y, z, big.data(),
+                             static_cast<int>(big.size()), id, static_cast<int>(sizeof(id)),
+                             err, static_cast<int>(sizeof(err)));
+        if (rc == 0) {
+            std::string s = "OK:";
+            s += big.data();
+            return env->NewStringUTF(s.c_str());
+        }
+    }
+    if (rc == 0) {
+        std::string s = "OK:";
+        s += buf;
+        return env->NewStringUTF(s.c_str());
+    }
+    if (rc == 1) {
+        return env->NewStringUTF("NOT_BE");
+    }
+    if (rc == 2) {
+        std::string s = "UNSUPPORTED:";
+        s += id;
+        return env->NewStringUTF(s.c_str());
+    }
+    std::string s = "ERROR:";
+    s += err[0] != '\0' ? err : "read failed";
+    return env->NewStringUTF(s.c_str());
+    MC_JNI_GUARD_END(env, "mc_jni_worldBlockData", nullptr)
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3470,6 +3518,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldplaySetRandomTickSpeed"), const_cast<char*>("(I)Z"), to_jni_fn(&mc_jni_worldplaySetRandomTickSpeed)},
         {const_cast<char*>("worldPvpEnabled"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldPvpEnabled)},
         {const_cast<char*>("worldSetPvp"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldSetPvp)},
+        {const_cast<char*>("worldBlockData"), const_cast<char*>("(III)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBlockData)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},

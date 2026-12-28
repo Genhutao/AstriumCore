@@ -460,6 +460,13 @@ public final class NativeBridge {
     public static native void worldSetPvp(boolean enable);
 
     /**
+     * /data get block（round 134）：容器方块实体的只读 NBT 视图。
+     * 返回 {@code "OK:<SNBT>"} / {@code "NOT_BE"} / {@code "UNSUPPORTED:<id>"} /
+     * {@code "ERROR:<msg>"}；纯 JVM 未绑定 native 或宿主无 store 时抛错/返回 null。
+     */
+    public static native String worldBlockData(int x, int y, int z);
+
+    /**
      * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
      *
      * <p>返回分配的 network {@code entity_type} id（原版 157 个类型之后，从 157 起）；{@code <=0}

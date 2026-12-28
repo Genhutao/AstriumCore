@@ -2157,11 +2157,17 @@ public final class CommandExecutionSelfTest {
                     "Unknown data target: bogus");
             expectContains(allowed, "data.get entity not found explicit",
                     "/data get entity Nobody Health", "No entity was found: Nobody");
-            expectContains(allowed, "data.block get explicit unsupported",
-                    "/data get block 0 100 0", "Block-entity NBT access is not implemented");
+            expectContains(allowed, "data.block get no-host explicit",
+                    "/data get block 0 100 0", "Block-entity NBT data source unavailable");
+            expectContains(allowed, "data.block get usage explicit",
+                    "/data get block 0 100",
+                    "Usage: /data <get|merge|modify|remove> block <x> <y> <z> ...");
+            expectContains(allowed, "data.block get invalid coord explicit",
+                    "/data get block a 100 0", "Invalid coordinate: a");
+            expectContains(allowed, "data.block get invalid path explicit",
+                    "/data get block 0 100 0 bad[", "Invalid NBT path:");
             expectContains(allowed, "data.block merge explicit unsupported",
-                    "/data merge block 0 100 0 {a:1}",
-                    "Block-entity NBT access is not implemented");
+                    "/data merge block 0 100 0 {a:1}", "Block-entity NBT writes are not implemented");
             expectContains(allowed, "data.storage empty query",
                     "/data get storage probe:test",
                     "Storage probe:test has the following contents: {}");

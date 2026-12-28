@@ -2232,6 +2232,82 @@ bool apply_chunk(const ChunkUpdates& updates, mc_nbt_tag* chunk, std::string& er
 }  // namespace mc::containers
 
 // ===========================================================================
+//  /data get block 辅助（round 134）：容器 BE 快照 -> SNBT
+// ===========================================================================
+namespace {
+
+const char* be_container_kind_id(mc::containers::Kind kind) noexcept {
+    switch (kind) {
+        case mc::containers::Kind::chest: return "minecraft:chest";
+        case mc::containers::Kind::trapped_chest: return "minecraft:trapped_chest";
+        case mc::containers::Kind::furnace: return "minecraft:furnace";
+        case mc::containers::Kind::blast_furnace: return "minecraft:blast_furnace";
+        case mc::containers::Kind::smoker: return "minecraft:smoker";
+        case mc::containers::Kind::hopper: return "minecraft:hopper";
+        case mc::containers::Kind::dispenser: return "minecraft:dispenser";
+        case mc::containers::Kind::dropper: return "minecraft:dropper";
+        case mc::containers::Kind::brewing_stand: return "minecraft:brewing_stand";
+        case mc::containers::Kind::barrel: return "minecraft:barrel";
+        case mc::containers::Kind::shulker_box: return "minecraft:shulker_box";
+        default: return nullptr;
+    }
+}
+
+int be_container_slot_count(mc::containers::Kind kind) noexcept {
+    switch (kind) {
+        case mc::containers::Kind::hopper: return 5;
+        case mc::containers::Kind::dispenser:
+        case mc::containers::Kind::dropper: return 9;
+        case mc::containers::Kind::furnace:
+        case mc::containers::Kind::blast_furnace:
+        case mc::containers::Kind::smoker: return 3;
+        case mc::containers::Kind::brewing_stand: return 4;
+        default: return 27;
+    }
+}
+
+// 非容器方块实体识别（启发式）：g_be 持久列表未命中时的后备，用于把“确实是 BE 但
+// 本运行时不暴露 NBT”与“根本不是 BE 的普通方块”区分开（如 /setblock oak_sign）。
+bool be_looks_like_other_block_entity(const char* name) noexcept {
+    if (name == nullptr || *name == '\0') return false;
+    const std::string n(name);
+    static constexpr const char* kSuffixes[] = {
+        "_sign", "_hanging_sign", "_banner", "_wall_banner", "_head", "_wall_head",
+        "_skull", "_wall_skull",
+    };
+    for (const char* s : kSuffixes) {
+        const std::string suf(s);
+        if (n.size() > suf.size() && n.compare(n.size() - suf.size(), suf.size(), suf) == 0) {
+            return true;
+        }
+    }
+    static constexpr const char* kExact[] = {
+        "jukebox", "lectern", "beehive", "bee_nest", "chiseled_bookshelf", "decorated_pot",
+        "campfire", "soul_campfire", "command_block", "chain_command_block",
+        "repeating_command_block", "structure_block", "jigsaw", "enchanting_table",
+        "end_portal", "end_gateway", "mob_spawner", "trial_spawner", "vault", "bell",
+        "conduit", "creaking_heart", "test_block", "test_instance_block", "light", "crafter",
+        "sign", "hanging_sign", "banner", "head", "skull",
+    };
+    for (const char* e : kExact) {
+        if (n == e) return true;
+    }
+    return false;
+}
+
+std::string be_snbt_string(const std::string& v) {
+    std::string out = "\"";
+    for (const char c : v) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+}  // namespace
+
+// ===========================================================================
 //  C API：容器 tick / 槽位辅助（task-190；供 acceptor 与无客户端探针使用）
 // ===========================================================================
 extern "C" {
@@ -2421,6 +2497,104 @@ int mc_brewing_potion(struct mc_chunk_store* store, int x, int y, int z, int slo
         potion_out[0] = '\0';
         return -1;
     }
+    return 0;
+}
+
+int mc_be_data_snbt(const struct mc_chunk_store* store, int x, int y, int z,
+                    char* out, int cap, char* id_out, int id_cap,
+                    char* err_out, int err_cap) {
+    auto set_text = [](char* buf, int buf_cap, const std::string& text) {
+        if (buf == nullptr || buf_cap <= 0) return;
+        const std::size_t room = static_cast<std::size_t>(buf_cap - 1);
+        const std::size_t n = text.size() < room ? text.size() : room;
+        std::memcpy(buf, text.data(), n);
+        buf[n] = '\0';
+    };
+    if (out != nullptr && cap > 0) out[0] = '\0';
+    if (id_out != nullptr && id_cap > 0) id_out[0] = '\0';
+    if (err_out != nullptr && err_cap > 0) err_out[0] = '\0';
+    if (store == nullptr || out == nullptr || cap <= 0) {
+        set_text(err_out, err_cap, "invalid arguments");
+        return -1;
+    }
+    if (!mc_store_has_chunk(store, x >> 4, z >> 4)) {
+        set_text(err_out, err_cap, "chunk not loaded");
+        return -1;
+    }
+    const std::uint32_t state = mc_store_get(store, x, y, z);
+    const mc::containers::Kind kind = mc::containers::kind_of_state(state);
+    const std::uint32_t block = mc_reg_block_of_state_exact(state);
+    const char* block_name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    if (kind == mc::containers::Kind::none) {
+        std::string be_id;
+        for (const auto& info : g_be) {
+            if (info.x == x && info.y == y && info.z == z) {
+                be_id = info.id;
+                break;
+            }
+        }
+        if (be_id.empty() && be_looks_like_other_block_entity(block_name)) {
+            be_id = std::string("minecraft:") + block_name;
+        }
+        if (!be_id.empty()) {
+            set_text(id_out, id_cap, be_id);
+            return 2;
+        }
+        return 1;
+    }
+    const std::string id =
+        (kind == mc::containers::Kind::shulker_box && block_name != nullptr)
+            ? (std::string("minecraft:") + block_name)
+            : std::string(be_container_kind_id(kind) != nullptr ? be_container_kind_id(kind)
+                                                                : "minecraft:chest");
+    mc::containers::Snapshot snap;
+    const auto status =
+        mc::containers::read(store, mc::containers::Position{x, y, z}, kind, snap);
+    int slots = 0;
+    if (status == mc::containers::Status::ok) {
+        slots = snap.slot_count > 0 ? snap.slot_count : be_container_slot_count(kind);
+    } else if (status != mc::containers::Status::absent) {
+        set_text(err_out, err_cap, "block entity data unreadable or stale");
+        return -1;
+    }
+    std::string s = "{id:" + be_snbt_string(id) + ",x:" + std::to_string(x)
+                  + ",y:" + std::to_string(y) + ",z:" + std::to_string(z) + ",Items:[";
+    bool first = true;
+    if (status == mc::containers::Status::ok) {
+        for (int i = 0; i < slots && i < mc::containers::kMaxSlots; ++i) {
+            const auto& st = snap.slots[static_cast<std::size_t>(i)];
+            if (st.count <= 0 || st.id.empty()) continue;
+            if (!first) s.push_back(',');
+            first = false;
+            s += "{Slot:" + std::to_string(i) + "b,id:" + be_snbt_string(st.id)
+               + ",count:" + std::to_string(st.count) + "}";
+        }
+    }
+    s += "]";
+    const bool have = status == mc::containers::Status::ok;
+    if (kind == mc::containers::Kind::hopper) {
+        s += ",TransferCooldown:" + std::to_string(have ? snap.transfer_cooldown : 0);
+    } else if (kind == mc::containers::Kind::dispenser ||
+               kind == mc::containers::Kind::dropper) {
+        s += std::string(",Triggered:") + (have && snap.triggered ? "1b" : "0b");
+    } else if (kind == mc::containers::Kind::furnace ||
+               kind == mc::containers::Kind::blast_furnace ||
+               kind == mc::containers::Kind::smoker) {
+        s += ",BurnTime:" + std::to_string(have ? snap.timers.lit_time_remaining : 0);
+        s += ",CookTime:" + std::to_string(have ? snap.timers.cooking_time_spent : 0);
+        s += ",CookTimeTotal:" +
+             std::to_string(have ? snap.timers.cooking_total_time : 0);
+    } else if (kind == mc::containers::Kind::brewing_stand) {
+        s += ",BrewTime:" + std::to_string(have ? snap.brew_time : 0);
+        s += ",Fuel:" + std::to_string(have ? snap.brew_fuel : 0);
+    }
+    s += "}";
+    if (static_cast<int>(s.size()) + 1 > cap) {
+        set_text(err_out, err_cap, "output buffer too small");
+        return -2;
+    }
+    std::memcpy(out, s.data(), s.size());
+    out[s.size()] = '\0';
     return 0;
 }
 

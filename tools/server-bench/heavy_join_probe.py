@@ -2964,8 +2964,9 @@ def run_slug(slug: str, args) -> dict:
         result['evidence']['server_fillbiome'] = fb
         check('server.fillbiome_command', all(fb['checks'].values()), fb)
 
-        # 4b-quaterdecies. /data: command storage (SNBT + NBT paths + persistence) and
-        # player entity NBT subset; vanilla errors for player modification / block NBT.
+        # 4b-quaterdecies. /data: command storage (SNBT + NBT paths + persistence),
+        # player entity NBT subset, and the round-134 read-only container /data get block
+        # view (writes remain explicit unsupported; non-BE/non-container blocks reject).
         da = {'attempted': True}
         r_da_usage = run_cmd(bot, '/data')
         r_da_badact = run_cmd(bot, '/data bogus storage x')
@@ -3091,8 +3092,14 @@ def run_slug(slug: str, args) -> dict:
             'usage': 'Usage: /data' in r_da_usage['reply'],
             'unknown_action': 'Unknown data action: bogus' in r_da_badact['reply'],
             'unknown_target': 'Unknown data target: bogus' in r_da_badtgt['reply'],
-            'block_get_unsupported': 'Block-entity NBT access is not implemented' in r_da_block['reply'],
-            'block_merge_unsupported': 'Block-entity NBT access is not implemented' in r_da_block_m['reply'],
+            # round 134: /data get block now reads container block entities (SNBT) and
+            # explicitly distinguishes non-BE blocks / non-container BEs; writes stay
+            # unsupported. Accept any honest outcome for whatever block is at (0,100,0).
+            'block_get_readonly': ('The target block is not a block entity' in r_da_block['reply']
+                                   or 'has the following block data: {' in r_da_block['reply']
+                                   or 'has no NBT view in this runtime' in r_da_block['reply']
+                                   or 'Failed to read block entity data' in r_da_block['reply']),
+            'block_merge_readonly': 'Block-entity NBT writes are not implemented' in r_da_block_m['reply'],
             'empty_storage': 'Storage probe:test has the following contents: {}' in r_da_empty['reply'],
             'merge_reply': 'Modified storage probe:test' in r_da_merge['reply'],
             'get_all_snbt': ('Storage probe:test has the following contents:'
