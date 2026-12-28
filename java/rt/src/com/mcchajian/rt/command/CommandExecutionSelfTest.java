@@ -1986,6 +1986,21 @@ public final class CommandExecutionSelfTest {
                         && allowed.last().contains("not bound"),
                 String.valueOf(allowed.last()));
 
+        // ---------------- 13h-2 群系定位：/locate（结构/未知群系/无世界明确报错 + tab） ----------------
+        expectContains(allowed, "locate.structure unsupported explicit",
+                "/locate structure minecraft:village_plains",
+                "Locating structures is not supported");
+        expectContains(allowed, "locate.unknown biome explicit", "/locate biome notabiome",
+                "Unknown biome: notabiome");
+        expectContains(allowed, "locate.no world", "/locate biome plains",
+                "No world is available.");
+        check("tab.locate action [biome]",
+                list("biome").equals(CommandRegistry.tabComplete(allowed, "/locate b", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/locate b", null)));
+        check("tab.locate biome names include plains",
+                CommandRegistry.tabComplete(allowed, "/locate biome pla", null).contains("plains"),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/locate biome pla", null)));
+
         // ---------------- 13i 群系填充：/fillbiome（静态量化 + 错误路径；独立 JVM 无 native 明确报不可用） ----------------
         clear(allowed);
         dispatch(allowed, "/fillbiome");

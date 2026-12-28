@@ -2132,6 +2132,14 @@ extern "C" int mc_store_dimension(const mc_chunk_store* s) {
     return s->dimension;
 }
 
+extern "C" int mc_store_worldgen_enabled(const mc_chunk_store* s) {
+    return s != nullptr && s->worldgen_enabled ? 1 : 0;
+}
+
+extern "C" std::int64_t mc_store_worldgen_seed(const mc_chunk_store* s) {
+    return s != nullptr ? s->worldgen_seed : mc::worldgen::kDefaultSeed;
+}
+
 extern "C" void mc_store_set_dimension(mc_chunk_store* s, int dim) {
     if (s == nullptr) return;
     if (dim < 0 || dim > 2) return;

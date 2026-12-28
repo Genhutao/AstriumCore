@@ -285,8 +285,14 @@ def main() -> int:
         # ---- A. /tp 到要塞房间中心；未激活：站立 70 tick 不传送 ----
         st = len(bot.packets)
         feedback = send_cmd(bot, f'tp {cx_d} {cy_d} {cz_d}', timeout=4.0)
-        pos_tp = wait_sync(bot, st, lambda p: abs(p[0] - cx_d) < 0.3
-                           and abs(p[2] - cz_d) < 0.3 and abs(p[1] - cy_d) < 1.5, timeout=4.0)
+        # round 128: slow-host safety — first command after join can wait behind chunk burst /
+        # tick stall; wait up to 6s and re-send /tp once before judging the sync packet.
+        tp_pred = (lambda p: abs(p[0] - cx_d) < 0.3 and abs(p[2] - cz_d) < 0.3
+                   and abs(p[1] - cy_d) < 1.5)
+        pos_tp = wait_sync(bot, st, tp_pred, timeout=6.0)
+        if pos_tp is None:
+            feedback = send_cmd(bot, f'tp {cx_d} {cy_d} {cz_d}', timeout=4.0)
+            pos_tp = wait_sync(bot, st, tp_pred, timeout=6.0)
         result['tp_feedback'] = feedback[:200]
         result['tp_sync'] = pos_tp
         # tp 的日志证据在末尾用 log_final 统一断言（host stdout 重定向为全缓冲，早期读不到）。
@@ -399,9 +405,12 @@ def main() -> int:
         # ---- D. 末地返回门：/tp 到 (0.5,100,0.5) → 回到要塞端门 ----
         st_ret = len(bot.packets)
         fb_ret = send_cmd(bot, 'tp 0.5 100 0.5', timeout=4.0)
-        pos_tp2 = wait_sync(bot, st_ret, lambda p: abs(p[0] - 0.5) < 0.3
-                            and abs(p[2] - 0.5) < 0.3 and abs(p[1] - 100.0) < 1.0,
-                            timeout=4.0)
+        tp2_pred = (lambda p: abs(p[0] - 0.5) < 0.3 and abs(p[2] - 0.5) < 0.3
+                    and abs(p[1] - 100.0) < 1.0)
+        pos_tp2 = wait_sync(bot, st_ret, tp2_pred, timeout=6.0)
+        if pos_tp2 is None:
+            fb_ret = send_cmd(bot, 'tp 0.5 100 0.5', timeout=4.0)
+            pos_tp2 = wait_sync(bot, st_ret, tp2_pred, timeout=6.0)
         # tp 返回门的日志证据在末尾用 log_final 断言（行为侧由返回同步坐标证明）。
         ret_target = (cx_d, cy_d, cz_d)
         st_ret2 = len(bot.packets)

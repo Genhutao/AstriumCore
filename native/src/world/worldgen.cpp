@@ -4238,6 +4238,74 @@ void chunk_biome_cells(std::int64_t seed, int cx, int cz, std::uint8_t* out_24x6
     }
 }
 
+// /locate biome：纯世界生成最近群系 cell（群系为列群系；取 0 段 cell = 列值）。
+// 代表点 = origin 在该 4×4 cell 内的最近点；以 (d2, x, z) 确定性取最小。
+bool locate_biome_impl(std::int64_t seed, int dimension, int wire_id, int origin_x,
+                       int origin_z, int radius, int* out_x, int* out_z) {
+    const int cx0 = origin_x >> 4;
+    const int cz0 = origin_z >> 4;
+    const int max_ring = (radius + 15) / 16 + 2;
+    const double radius_sq = static_cast<double>(radius) * static_cast<double>(radius);
+    bool found = false;
+    double best_d2 = 0.0;
+    int best_x = 0;
+    int best_z = 0;
+    std::uint8_t cells[24 * 64];
+    for (int r = 0; r <= max_ring; ++r) {
+        if (found) {
+            // 第 r 环内任意区块距 origin 的最近可能距离下界：r*16 - 15。
+            const double ring_min = (r == 0) ? 0.0 : static_cast<double>(r * 16 - 15);
+            if (ring_min * ring_min > best_d2) break;
+        }
+        auto visit_chunk = [&](int cx, int cz) {
+            const int x_lo = cx * 16;
+            const int z_lo = cz * 16;
+            const int dx = origin_x < x_lo ? x_lo - origin_x
+                                           : (origin_x > x_lo + 15 ? origin_x - (x_lo + 15) : 0);
+            const int dz = origin_z < z_lo ? z_lo - origin_z
+                                           : (origin_z > z_lo + 15 ? origin_z - (z_lo + 15) : 0);
+            const double min_d2 = static_cast<double>(dx) * dx + static_cast<double>(dz) * dz;
+            if (min_d2 > radius_sq) return;
+            if (found && min_d2 > best_d2) return;
+            chunk_biome_cells_dim(seed, dimension, cx, cz, cells);
+            for (int lz = 0; lz < 4; ++lz) {
+                const int z0 = z_lo + lz * 4;
+                const int rz = origin_z < z0 ? z0 : (origin_z > z0 + 3 ? z0 + 3 : origin_z);
+                const double ddz = static_cast<double>(rz - origin_z);
+                for (int lx = 0; lx < 4; ++lx) {
+                    const int x0 = x_lo + lx * 4;
+                    const int rx = origin_x < x0 ? x0 : (origin_x > x0 + 3 ? x0 + 3 : origin_x);
+                    const double ddx = static_cast<double>(rx - origin_x);
+                    const double d2 = ddx * ddx + ddz * ddz;
+                    if (d2 > radius_sq) continue;
+                    if (found && d2 > best_d2) continue;
+                    if (static_cast<int>(cells[lz * 4 + lx]) != wire_id) continue;
+                    if (!found || d2 < best_d2 ||
+                        (d2 == best_d2 &&
+                         (rx < best_x || (rx == best_x && rz < best_z)))) {
+                        found = true;
+                        best_d2 = d2;
+                        best_x = rx;
+                        best_z = rz;
+                    }
+                }
+            }
+        };
+        if (r == 0) {
+            visit_chunk(cx0, cz0);
+        } else {
+            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 - r);
+            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 + r);
+            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 - r, cz0 + k);
+            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 + r, cz0 + k);
+        }
+    }
+    if (!found) return false;
+    if (out_x != nullptr) *out_x = best_x;
+    if (out_z != nullptr) *out_z = best_z;
+    return true;
+}
+
 } // namespace mc::worldgen
 
 // ============================================================================
@@ -4288,6 +4356,23 @@ int mc_worldgen_chunk_biomes_dim(std::int64_t seed, int dimension, int cx, int c
     if (out_24x64 == nullptr) return -1;
     mc::worldgen::chunk_biome_cells_dim(seed, dimension, cx, cz, out_24x64);
     return 0;
+}
+
+int mc_worldgen_locate_biome(std::int64_t seed, int dimension, int wire_id,
+                             int origin_x, int origin_z, int radius,
+                             int* out_x, int* out_z) {
+    if (out_x == nullptr || out_z == nullptr) return -1;
+    if (dimension < 0 || dimension > 2) return -1;
+    if (wire_id < 0 || wire_id > 64) return -1;
+    if (radius < 1 || radius > 8192) return -1;
+    if (origin_x < -30000000 || origin_x > 30000000 || origin_z < -30000000 ||
+        origin_z > 30000000) {
+        return -1;
+    }
+    return mc::worldgen::locate_biome_impl(seed, dimension, wire_id, origin_x, origin_z,
+                                           radius, out_x, out_z)
+               ? 0
+               : 1;
 }
 
 } // extern "C"

@@ -47,6 +47,7 @@ import ctypes as ct
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -247,6 +248,11 @@ class Bridge:
             'mc_worldgen_biome_by_key': (I, [S]),
             'mc_worldgen_chunk_biomes': (I, [I64, I, I, P]),
             'mc_worldgen_chunk_biomes_dim': (I, [I64, I, I, I, P]),
+            'mc_worldgen_locate_biome': (I, [I64, I, I, I, I, I, ct.POINTER(I), ct.POINTER(I)]),
+            'mc_attrs_load': (I, [P, S, P]),
+            'mc_attrs_has_biomes': (I, [P, I, I]),
+            'mc_attrs_biome': (U, [P, I, I, I]),
+            'mc_attrs_biome_name': (S, [U]),
             'mc_worldgen_store_chunk_biomes': (I, [P, I, I, P]),
             'mc_worldgen_biome_wire_id': (I, [S]),
             'mc_store_set_dimension': (None, [P, I]),
@@ -961,6 +967,238 @@ def scan_features(b, store, seed, chunks):
 
 
 # ---------------------------------------------------------------------------
+#  Round 128: pure-worldgen /locate biome brute-force checks (C ABI).
+# ---------------------------------------------------------------------------
+def locate_bruteforce(bridge, seed, dim, origin_x, origin_z, radius, targets):
+    """Independent Python brute force over 4x4 cells: representative = origin clamped into
+    cell; key (d2, x, z); radius in blocks. targets: iterable of wire ids."""
+    cx0 = origin_x >> 4
+    cz0 = origin_z >> 4
+    max_ring = (radius + 15) // 16 + 2
+    r2 = radius * radius
+    cells = (ct.c_uint8 * (24 * 64))()
+    best = {t: None for t in targets}
+    spec = {'badlands': 0}
+    for cx in range(cx0 - max_ring, cx0 + max_ring + 1):
+        for cz in range(cz0 - max_ring, cz0 + max_ring + 1):
+            x_lo = cx * 16
+            z_lo = cz * 16
+            bx = 0 if x_lo <= origin_x <= x_lo + 15 else min(abs(x_lo - origin_x),
+                                                             abs(x_lo + 15 - origin_x))
+            bz = 0 if z_lo <= origin_z <= z_lo + 15 else min(abs(z_lo - origin_z),
+                                                             abs(z_lo + 15 - origin_z))
+            if bx * bx + bz * bz > r2:
+                continue
+            bridge.lib.mc_worldgen_chunk_biomes_dim(seed, dim, cx, cz, cells)
+            for lz in range(4):
+                z0 = z_lo + lz * 4
+                rz = z0 if origin_z < z0 else (z0 + 3 if origin_z > z0 + 3 else origin_z)
+                for lx in range(4):
+                    x0 = x_lo + lx * 4
+                    rx = x0 if origin_x < x0 else (x0 + 3 if origin_x > x0 + 3 else origin_x)
+                    d2 = (rx - origin_x) ** 2 + (rz - origin_z) ** 2
+                    if d2 > r2:
+                        continue
+                    bid = int(cells[lz * 4 + lx])
+                    if bid in best:
+                        key = (d2, rx, rz)
+                        if best[bid] is None or key < best[bid]:
+                            best[bid] = key
+    return best
+
+
+def run_locate_cabi_checks(bridge, seed, checks, result):
+    """Round 128: mc_worldgen_locate_biome (pure worldgen) vs independent brute force."""
+    names = ['swamp', 'jungle', 'desert', 'badlands', 'plains']
+    ids = {n: int(bridge.lib.mc_worldgen_biome_wire_id(('minecraft:' + n).encode()))
+           for n in names + ['mushroom_fields', 'soul_sand_valley', 'the_end']}
+    out_x = ct.c_int(0)
+    out_z = ct.c_int(0)
+
+    def call(seed_, dim, target, ox, oz, radius):
+        out_x.value, out_z.value = 0, 0
+        rc = int(bridge.lib.mc_worldgen_locate_biome(
+            seed_, dim, target, ox, oz, radius, ct.byref(out_x), ct.byref(out_z)))
+        return rc, out_x.value, out_z.value
+
+    checks.check('locate_cabi.wire_ids',
+                 all(ids[n] >= 0 for n in names + ['mushroom_fields', 'soul_sand_valley',
+                                                   'the_end']) and ids['badlands'] == 0,
+                 str(ids))
+    # Overworld: nearest cells at origin (0,0). Expected from independent brute force.
+    exp = locate_bruteforce(bridge, seed, 0, 0, 0, 1024,
+                            [ids[n] for n in names + ['mushroom_fields']])
+    results = {}
+    for n in names:
+        rc, x, z = call(seed, 0, ids[n], 0, 0, 1024)
+        e = exp[ids[n]]
+        results[n] = {'rc': rc, 'got': [x, z], 'expected': list(e[1:]) if e else None,
+                      'd2': e[0] if e else None}
+        checks.check('locate_cabi.overworld_%s_matches_bruteforce' % n,
+                     e is not None and rc == 0 and (x, z) == (e[1], e[2]),
+                     'got=(%d,%d) rc=%d expected=%s' % (x, z, rc, e))
+    # radius boundary: swamp rep (36,-57) d2=67.4^2 -> absent at 64, found at 68
+    rc64, _, _ = call(seed, 0, ids['swamp'], 0, 0, 64)
+    rc68, x68, z68 = call(seed, 0, ids['swamp'], 0, 0, 68)
+    checks.check('locate_cabi.radius_boundary_swamp_64_vs_68',
+                 rc64 == 1 and rc68 == 0 and (x68, z68) == (36, -57),
+                 'rc64=%d rc68=%d coords=(%d,%d)' % (rc64, rc68, x68, z68))
+    # absent biome (valid registry id, not in 13-biome worldgen) -> not found (1)
+    rc_abs, _, _ = call(seed, 0, ids['mushroom_fields'], 0, 0, 1024)
+    checks.check('locate_cabi.absent_mushroom_not_found', rc_abs == 1, 'rc=%d' % rc_abs)
+    # determinism
+    rc_a, xa, za = call(seed, 0, ids['desert'], 0, 0, 1024)
+    rc_b, xb, zb = call(seed, 0, ids['desert'], 0, 0, 1024)
+    checks.check('locate_cabi.deterministic_repeat',
+                 rc_a == rc_b == 0 and (xa, za) == (xb, zb), '(%d,%d) vs (%d,%d)' % (xa, za, xb, zb))
+    # Nether: soul_sand_valley nearest vs brute force (dim=1)
+    exp_n = locate_bruteforce(bridge, seed, 1, 0, 0, 512, [ids['soul_sand_valley']])
+    e_n = exp_n[ids['soul_sand_valley']]
+    rc_n, xn, zn = call(seed, 1, ids['soul_sand_valley'], 0, 0, 512)
+    checks.check('locate_cabi.nether_soul_sand_valley_matches_bruteforce',
+                 e_n is not None and rc_n == 0 and (xn, zn) == (e_n[1], e_n[2]),
+                 'got=(%d,%d) rc=%d expected=%s' % (xn, zn, rc_n, e_n))
+    # End: single biome -> origin cell rep (0,0), distance 0
+    rc_e, xe, ze = call(seed, 2, ids['the_end'], 0, 0, 64)
+    checks.check('locate_cabi.end_the_end_at_origin',
+                 rc_e == 0 and (xe, ze) == (0, 0), 'rc=%d coords=(%d,%d)' % (rc_e, xe, ze))
+    # invalid params -> -1
+    bad = [call(seed, 3, ids['swamp'], 0, 0, 64)[0],
+           call(seed, 0, 65, 0, 0, 64)[0],
+           call(seed, 0, -1, 0, 0, 64)[0],
+           call(seed, 0, ids['swamp'], 0, 0, 0)[0]]
+    checks.check('locate_cabi.invalid_params_rejected', all(b == -1 for b in bad), str(bad))
+    result['locate_cabi'] = results
+
+
+# ---------------------------------------------------------------------------
+#  Round 128: /locate biome hybrid expected model + live-bot command checks.
+# ---------------------------------------------------------------------------
+def locate_hybrid_expected(bridge, seed, world, origin_x, origin_y, origin_z, radius,
+                           targets):
+    """Independent Python model of host `/locate biome`: loaded save attrs cells override
+    worldgen cells; other chunks use worldgen (worldgen is enabled for the staged world).
+    Returns {wire_id: (d2, x, z) or None} with representative point = origin clamped into
+    the 4x4 cell, key (d2, x, z)."""
+    attrs_store = bridge.new_store(world / 'region', 0, 0, 4, 4)
+    rc = bridge.lib.mc_attrs_load(attrs_store, os.fsencode(str(world / 'region')), None)
+    if rc != 0:
+        raise RuntimeError(f'mc_attrs_load rc={rc}')
+    cx0 = origin_x >> 4
+    cz0 = origin_z >> 4
+    max_ring = (radius + 15) // 16 + 2
+    r2 = radius * radius
+    cells = (ct.c_uint8 * (24 * 64))()
+    best = {t: None for t in targets}
+    for cx in range(cx0 - max_ring, cx0 + max_ring + 1):
+        for cz in range(cz0 - max_ring, cz0 + max_ring + 1):
+            x_lo = cx * 16
+            z_lo = cz * 16
+            bx = 0 if x_lo <= origin_x <= x_lo + 15 else min(abs(x_lo - origin_x),
+                                                             abs(x_lo + 15 - origin_x))
+            bz = 0 if z_lo <= origin_z <= z_lo + 15 else min(abs(z_lo - origin_z),
+                                                             abs(z_lo + 15 - origin_z))
+            if bx * bx + bz * bz > r2:
+                continue
+            has_attrs = bool(bridge.lib.mc_attrs_has_biomes(attrs_store, cx, cz))
+            if not has_attrs:
+                bridge.lib.mc_worldgen_chunk_biomes_dim(seed, 0, cx, cz, cells)
+            for lz in range(4):
+                z0 = z_lo + lz * 4
+                rz = z0 if origin_z < z0 else (z0 + 3 if origin_z > z0 + 3 else origin_z)
+                for lx in range(4):
+                    x0 = x_lo + lx * 4
+                    rx = x0 if origin_x < x0 else (x0 + 3 if origin_x > x0 + 3 else origin_x)
+                    d2 = (rx - origin_x) ** 2 + (rz - origin_z) ** 2
+                    if d2 > r2:
+                        continue
+                    if has_attrs:
+                        # attrs local biome id -> name -> worldgen wire id (same space as target)
+                        _aname = bridge.lib.mc_attrs_biome_name(
+                            int(bridge.lib.mc_attrs_biome(attrs_store, rx, origin_y, rz)))
+                        bid = (int(bridge.lib.mc_worldgen_biome_wire_id(_aname))
+                               if _aname else -1)
+                    else:
+                        bid = int(cells[lz * 4 + lx])
+                    if bid in best:
+                        key = (d2, rx, rz)
+                        if best[bid] is None or key < best[bid]:
+                            best[bid] = key
+    return best, attrs_store
+
+
+def run_locate_checks(world, seed, bridge, bot, checks, result):
+    """Round 128: /locate biome hybrid runtime checks on the staged non-flat world."""
+    sys.path.insert(0, str(ROOT / 'tools' / 'server-bench'))
+    import functional_probe as fp  # noqa: E402
+    origin_x = int(math.floor(bot.pos[0])) if bot.pos else 0
+    origin_y = int(math.floor(bot.pos[1])) if bot.pos else -59
+    origin_z = int(math.floor(bot.pos[2])) if bot.pos else 0
+    names = ('plains', 'swamp', 'badlands', 'jungle', 'desert', 'mushroom_fields')
+    ids = {n: int(bridge.lib.mc_worldgen_biome_wire_id(('minecraft:' + n).encode()))
+           for n in names}
+    expected, _attrs_store = locate_hybrid_expected(
+        bridge, seed, world, origin_x, origin_y, origin_z, 1024,
+        [ids[n] for n in names])
+
+    def run_cmd(cmd, expect, timeout=8.0):
+        start = len(bot.packets)
+        bot.command(cmd)
+        end = time.monotonic() + timeout
+        joined = ''
+        while time.monotonic() < end:
+            texts = []
+            for p in bot.packets[start:]:
+                if p[0] in (0x77, 0x3F, 0x21):
+                    texts.extend(fp.nbt_texts(p[1]))
+            joined = ' | '.join(texts)
+            if expect in joined:
+                break
+            time.sleep(0.03)
+        return joined
+
+    def parse_hit(text):
+        return re.search(
+            r'The nearest minecraft:([a-z0-9_]+) is at \[(-?\d+), (-?\d+), (-?\d+)\] '
+            r'\((\d+) blocks? away; ([^)]*)\)', text)
+
+    loc = {'origin': [origin_x, origin_y, origin_z], 'replies': {}}
+    checks.check('locate.model_wire_ids',
+                 all(ids[n] >= 0 for n in names) and ids['badlands'] == 0,
+                 str(ids))
+    for name in ('plains', 'swamp', 'badlands', 'jungle', 'desert'):
+        exp = expected[ids[name]]
+        joined = run_cmd('/locate biome ' + name, 'The nearest', 8.0)
+        loc['replies'][name] = joined[:260]
+        m = parse_hit(joined)
+        got = (int(m.group(2)), int(m.group(4))) if m else None
+        checks.check('locate.%s_hybrid_coords_match' % name,
+                     m is not None and m.group(1) == name and exp is not None
+                     and got == (exp[1], exp[2]),
+                     'expected=%s got=%s text=%r' % (exp, got, joined[:220]))
+        if m is not None and exp is not None:
+            dist = int(m.group(5))
+            exp_dist = int(round(exp[0] ** 0.5))
+            checks.check('locate.%s_distance_and_y' % name,
+                         abs(dist - exp_dist) <= 1 and int(m.group(3)) == origin_y,
+                         'dist=%d expected~%d y=%s origin_y=%d' % (
+                             dist, exp_dist, m.group(3), origin_y))
+            checks.check('locate.%s_scope_loaded_save_plus_worldgen' % name,
+                         'searched loaded save + worldgen within 1024 blocks' in joined,
+                         joined[:220])
+    joined = run_cmd('/locate biome mushroom_fields', 'Could not find biome', 10.0)
+    loc['replies']['mushroom_fields'] = joined[:260]
+    checks.check('locate.absent_biome_not_found_within_1024',
+                 'Could not find biome minecraft:mushroom_fields within 1024 blocks' in joined
+                 and 'loaded save chunks and worldgen columns' in joined, joined[:260])
+    joined2 = run_cmd('/locate biome swamp', 'The nearest', 8.0)
+    checks.check('locate.deterministic_repeat_same_reply',
+                 joined2 == loc['replies'].get('swamp'),
+                 '%r vs %r' % (joined2[:160], (loc['replies'].get('swamp') or '')[:160]))
+    result['locate'] = loc
+
+
+# ---------------------------------------------------------------------------
 #  Bot join test (real host + protocol 774 bot)
 # ---------------------------------------------------------------------------
 def run_bot_join(args, fixture, bridge, out_dir, checks):
@@ -1071,6 +1309,11 @@ def run_bot_join(args, fixture, bridge, out_dir, checks):
             c['sky_arrays'] = len(c['sky_arrays'])
             c['block_arrays'] = len(c['block_arrays'])
             result['chunks'].append(c)
+        # Round 128: /locate biome hybrid search (attrs + worldgen) through the live bot.
+        try:
+            run_locate_checks(world, seed, bridge, bot, checks, result)
+        except Exception as exc:  # noqa: BLE001 - reported as a failed check
+            checks.check('locate.run', False, f'exception: {exc!r}')
     finally:
         try:
             if bot is not None:
@@ -1909,7 +2152,9 @@ def main():
         exports_ok = all(hasattr(b.lib, n) for n in (
             'mc_worldgen_height', 'mc_worldgen_biome', 'mc_worldgen_biome_by_key',
             'mc_worldgen_chunk_biomes', 'mc_worldgen_store_chunk_biomes',
-            'mc_worldgen_env_enabled', 'mc_worldgen_default_seed'))
+            'mc_worldgen_env_enabled', 'mc_worldgen_default_seed',
+            'mc_worldgen_locate_biome', 'mc_attrs_load', 'mc_attrs_has_biomes',
+            'mc_attrs_biome', 'mc_attrs_biome_name'))
         checks.check('exports.worldgen_api', exports_ok)
         checks.check('env.default_enabled', b.lib.mc_worldgen_env_enabled() == 1,
                      f'default_seed={b.lib.mc_worldgen_default_seed()}')
@@ -4876,6 +5121,11 @@ def main():
                     b, fixture, tmp, checks)
             except Exception as exc:  # noqa: BLE001 - reported as a failed check
                 checks.check('dimensions.run', False, f'exception: {exc!r}')
+            # Round 128: pure-worldgen /locate biome C ABI vs independent brute force.
+            try:
+                run_locate_cabi_checks(b, noise_seed, checks, result)
+            except Exception as exc:  # noqa: BLE001 - reported as a failed check
+                checks.check('locate_cabi.run', False, f'exception: {exc!r}')
             b.close_stores()
 
             # ============================================================

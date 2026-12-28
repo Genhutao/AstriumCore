@@ -364,6 +364,10 @@ class Probe:
                 time.sleep(0.05)
             last_err = bot.error
             ok = (last_err is None and bot.state == 'play' and bot.entity_id is not None)
+            if ok:
+                break
+            # round 128: 慢机瞬态 — 无明确错误但 timeout 内未到 PLAY（如 pardon 后重连赶上
+            # 一次 tick 卡顿）也关闭重试，而不是立刻失败；明确错误（重名/白名单等）仍立即返回。
             if last_err and '正在启动' in last_err:
                 try:
                     bot.close()
@@ -371,7 +375,20 @@ class Probe:
                     pass
                 time.sleep(0.3)
                 continue
+            if last_err is None:
+                try:
+                    bot.close()
+                except Exception:
+                    pass
+                bot = None
+                time.sleep(0.35)
+                continue
             break
+        if not ok and bot is not None:
+            try:
+                bot.close()
+            except Exception:
+                pass
         return bot, ok, last_err
 
     def wait_list(self, bot, expected: str, timeout: float = 5.0):
@@ -951,14 +968,35 @@ def main() -> int:
         p.expect('tellraw.no player', a, '/tellraw Nobody {"text":"x"}',
                  'No player was found')
 
-        p.expect('help.op lists new commands', a, '/help', 'Available commands (')
-        joined, _ = p.run(a, '/help', 'Available commands (')
+        # round 128: /help 输出分多条 System Chat 到达；固定/提前返回在慢机下会只收到表头。
+        # 轮询直到帮助文本连续 ~0.2s 不再增长（或 3s 超时），再对完整文本做原断言。
+        def _help_text(bot, timeout=3.0):
+            st_h = len(bot.packets)
+            bot.command('/help')
+            end_h = time.monotonic() + timeout
+            joined_h = ''
+            stable = 0
+            while time.monotonic() < end_h:
+                now = texts_since(bot, st_h)
+                if now and now == joined_h:
+                    stable += 1
+                    if stable >= 4:
+                        break
+                else:
+                    stable = 0
+                    joined_h = now
+                time.sleep(0.05)
+            return joined_h
+
+        joined = _help_text(a)
+        p.check('help.op lists new commands', 'Available commands (' in joined, joined[:160])
         p.check('help.op contains setblock/fill/ban/effect/whitelist',
-                all(name in joined for name in ('setblock', 'fill', 'ban', 'effect', 'whitelist')))
+                all(name in joined for name in ('setblock', 'fill', 'ban', 'effect', 'whitelist')),
+                joined[:300])
         p.expect('help.topic setblock', a, '/help setblock',
                  'Usage: /setblock <x> <y> <z> <block>[state] [replace|destroy|keep]')
         p.expect('help.topic fill', a, '/help fill', 'Usage: /fill <x1> <y1> <z1>')
-        joined, _ = p.run(b, '/help', 'Available commands (')
+        joined = _help_text(b)
         p.check('help.nonop hides op commands (setblock/ban/op)',
                 'Available commands (' in joined and 'setblock' not in joined
                 and 'ban' not in joined.split('Available commands')[1], joined[:300])
@@ -1315,6 +1353,18 @@ def main() -> int:
         p.expect('locate.unknown biome', a, '/locate biome notabiome', 'Unknown biome: notabiome')
         p.expect('locate.structure unsupported', a, '/locate structure village',
                  'Locating structures is not supported')
+        # round 128: flat fixture (worldgen disabled) -> loaded-save search within 1024; no
+        # fabricated worldgen hit; absent biome reported honestly.
+        joined, _ = p.run(a, '/locate biome plains', 'The nearest', 4.0)
+        p.check('locate.biome flat loaded-save reply notes worldgen disabled',
+                'The nearest minecraft:plains is at [' in joined
+                and 'worldgen disabled for flat world' in joined
+                and 'searched loaded save chunks within 1024 blocks' in joined, joined[:300])
+        joined, _ = p.run(a, '/locate biome mushroom_fields', 'Could not find biome', 6.0)
+        p.check('locate.biome flat absent biome not found within 1024 (no fabrication)',
+                'Could not find biome minecraft:mushroom_fields within 1024 blocks' in joined
+                and 'worldgen disabled for flat world' in joined
+                and 'loaded save chunks within 1024 blocks' in joined, joined[:320])
         p.expect('nonop.locate', b, '/locate biome plains', 'do not have permission')
 
         # ================= 6i-2. /execute 扩展（if/unless + rotated/facing/anchored/positioned as） =================

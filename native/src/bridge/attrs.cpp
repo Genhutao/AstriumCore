@@ -484,6 +484,12 @@ extern "C" uint32_t mc_attrs_biome(const struct mc_chunk_store* s, int x, int y,
     return cells[cell];
 }
 
+extern "C" int mc_attrs_has_biomes(const struct mc_chunk_store* s, int cx, int cz) {
+    (void)s; // 单 store 限制：side 表对应最近一次 mc_attrs_load。
+    const ChunkAttrs* ca = find_chunk(cx, cz);
+    return (ca != nullptr && ca->has_biomes) ? 1 : 0;
+}
+
 extern "C" const char* mc_attrs_biome_name(std::uint32_t biome_id) {
     if (biome_id == 0 || biome_id >= g_biome_names.size()) {
         return nullptr;

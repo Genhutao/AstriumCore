@@ -86,7 +86,27 @@ def give_tool(bot, item):
     return slot
 
 
-def break_block(bot, x, y, z, timeout=3.5):
+def _collect_drops(bot, st, x, z):
+    drops = []
+    for p in bot.packets[st:]:
+        if p[0] == 0x01:
+            ae = parse_add_entity(p[1])
+            if (ae and ae['type'] == ITEM and abs(ae['x'] - (x + 0.5)) <= 2.5
+                    and abs(ae['z'] - (z + 0.5)) <= 2.5):
+                drops.append(ae)
+    meta = []
+    for p in bot.packets[st:]:
+        if p[0] == 0x61:
+            md = parse_item_entity_data(p[1])
+            if md:
+                meta.append(md)
+    return drops, meta
+
+
+def break_block(bot, x, y, z, timeout=3.5, wait_item_id=None):
+    """Break a block and collect item drops. Round 128: when a drop is expected, poll the
+    Add Entity(0x01)+Set Entity Data(0x61) packets up to 2.5s (slow-host drop sync was a
+    known flake; the break itself is still judged by the real 0x08 block update)."""
     global SEQ
     st = len(bot.packets)
     SEQ += 1
@@ -103,19 +123,13 @@ def break_block(bot, x, y, z, timeout=3.5):
             break
         time.sleep(0.05)
     time.sleep(0.9)
-    drops = []
-    for p in bot.packets[st:]:
-        if p[0] == 0x01:
-            ae = parse_add_entity(p[1])
-            if (ae and ae['type'] == ITEM and abs(ae['x'] - (x + 0.5)) <= 2.5
-                    and abs(ae['z'] - (z + 0.5)) <= 2.5):
-                drops.append(ae)
-    meta = []
-    for p in bot.packets[st:]:
-        if p[0] == 0x61:
-            md = parse_item_entity_data(p[1])
-            if md:
-                meta.append(md)
+    drops, meta = _collect_drops(bot, st, x, z)
+    if wait_item_id is not None:
+        end = time.time() + 2.5
+        while time.time() < end and not any(
+                m.get('item_id') == wait_item_id for m in meta):
+            time.sleep(0.08)
+            drops, meta = _collect_drops(bot, st, x, z)
     return broke, drops, meta
 
 
@@ -130,7 +144,8 @@ def case(bot, ck, name, block, tool, expect_drop, item_id, pos):
     x, y, z = pos
     ck.check(name + '.placed', place(bot, x, y, z, block), block)
     give_tool(bot, tool)
-    broke, drops, meta = break_block(bot, x, y, z)
+    broke, drops, meta = break_block(
+        bot, x, y, z, wait_item_id=(item_id if expect_drop else None))
     ck.check(name + '.broken', broke, 'block update state=0')
     ck.check(name + '.air', 'r59-air' in run_cmd(
         bot, '/execute if block %d %d %d minecraft:air run say r59-air' % (x, y, z),

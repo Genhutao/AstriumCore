@@ -147,6 +147,15 @@ int mc_worldgen_chunk_biomes(std::int64_t seed, int cx, int cz, std::uint8_t* ou
 int mc_worldgen_chunk_biomes_dim(std::int64_t seed, int dimension, int cx, int cz,
                                  std::uint8_t* out_24x64);
 
+// /locate biome 的纯世界生成最近群系搜索：在 origin 周围 radius 格（4×4 cell 网格）内
+// 找最近的 wire_id 群系 cell。代表点 = origin 在该 cell 矩形内的最近点（整数块坐标；
+// 该点必属于目标群系 cell）。比较键 (距离平方, x, z) 确定性取最小。
+// 返回 0=找到（*out_x,*out_z 写代表点）、1=未找到、-1=参数非法（dim 非 0/1/2、wire_id
+// 不在 0..64、radius 不在 1..8192、出参空、坐标越界）。
+int mc_worldgen_locate_biome(std::int64_t seed, int dimension, int wire_id,
+                             int origin_x, int origin_z, int radius,
+                             int* out_x, int* out_z);
+
 // 由 bridge/store.cpp 实现：仅当 (cx,cz) 是该 store 中由 worldgen 生成的区块时，
 // 写 24*64 群系 cells 并返回 1；存档区块/未装载/非生成区块返回 0。
 // chunk_packet.cpp 的 0x2C 群系钩子只在这个返回 1 时生效（fixture/存档字节不变）。

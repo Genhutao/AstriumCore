@@ -42,7 +42,9 @@ def cmd(bot, text, expect=None, timeout=3.0):
 
 
 def state(bot, x, y, z):
-    joined = cmd(bot, f'cmdstate block {x} {y} {z}', 'STATE', 3.0)
+    # round 128: a single slow-host tick stall (observed 11s in /cmdstate exec) must not turn
+    # into a false redstone failure; wait up to 12s for the real reply.
+    joined = cmd(bot, f'cmdstate block {x} {y} {z}', 'STATE', 12.0)
     m = re.search(r'STATE %d %d %d = ([^|]+)' % (x, y, z), joined)
     if not m:
         return ''

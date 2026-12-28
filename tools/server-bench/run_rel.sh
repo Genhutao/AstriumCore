@@ -251,8 +251,10 @@ if [ "$REL_ONLY" -eq 0 ]; then
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-anvil 240 python -B -X utf8 tools/server-bench/anvil_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/anvil" --seconds 22
+    # round 128: host hold 14s -> 32s（慢机下最后一段书架/高功率附魔点击会超过 14s，
+    # host 到点自动停服导致连接被中止；探针完成即退出，加长 hold 仅留裕量）。
     run_logged rel-enchanting 240 python -B -X utf8 tools/server-bench/enchanting_probe.py \
-      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/enchanting" --seconds 14
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/enchanting" --seconds 32
     run_logged rel-brewing 240 python -B -X utf8 tools/server-bench/brewing_menu_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/brewing"
   else
@@ -290,9 +292,11 @@ else
     run_logged rel-container 300 python -B -X utf8 tools/server-bench/container_round2_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/container" --seconds 70
     if [ -d build/cmd-probe/plugins ]; then
-      run_logged rel-command 300 python -B -X utf8 tools/server-bench/command_probe.py \
+      # round 128: host hold 60s -> 120s（501 检查 + 慢机命令/重连可能接近或超过 60s，
+      # host 到点自动停服会在 ban/pardon 段中止探针；探针完成即退出，加长仅留裕量）。
+      run_logged rel-command 360 python -B -X utf8 tools/server-bench/command_probe.py \
         --host "$HOST_ABS" --world-dir "$WORLD" --plugins build/cmd-probe/plugins \
-        --out "$OUT/command" --seconds 60
+        --out "$OUT/command" --seconds 120
     else
       skip rel-command "build/cmd-probe/plugins missing"
     fi

@@ -2087,6 +2087,115 @@ MC_HOST_FORCEINLINE bool host_biomes_ensure(HostWorldData& wd) noexcept {
     return wd.biome_state == 1;
 }
 
+// /locate biome（round 128）：混合最近群系搜索。
+//   - 已载入存档区块（attrs side 表；mc_attrs_has_biomes=1）：用真实存档群系 cell（含全
+//     badlands wire id 0 的区块；y 取 origin_y）。
+//   - 其余区块：仅当 store 启用 worldgen（非 flat）时用世界生成列群系 cell；flat 世界
+//     不生成、不搜索 worldgen。
+// 代表点 = origin 在该 4×4 cell 内的最近点；按 (距离平方, x, z) 取最近。
+// 返回 int[4]{found, x, z, flags}；flags bit0=worldgen 启用、bit1=半径内检查过 attrs
+// 区块。参数非法/无 store 返回 null（Java 侧回退旧 ±64 已载入扫描）。
+jintArray JNICALL mc_jni_worldLocateBiome(JNIEnv* env, jclass, jint wire_id, jint origin_x,
+                                          jint origin_y, jint origin_z, jint radius) {
+    MC_JNI_GUARD_BEGIN
+    if (wire_id < 0 || wire_id > 64 || radius < 16 || radius > 4096 ||
+        origin_y < -64 || origin_y > 319 ||
+        origin_x < -30000000 || origin_x > 30000000 || origin_z < -30000000 ||
+        origin_z > 30000000) {
+        return nullptr;
+    }
+    HostWorldData* const wd = world_data_for_java(env, "worldLocateBiome(...)");
+    if (wd == nullptr || wd->store == nullptr) {
+        return nullptr;
+    }
+    mc_chunk_store* const store = wd->store;
+    int dim = mc_store_dimension(store);
+    if (dim < 0) dim = 0;
+    const std::int64_t seed = mc_store_worldgen_seed(store);
+    const bool wg_enabled = mc_store_worldgen_enabled(store) != 0;
+    const int cx0 = origin_x >> 4;
+    const int cz0 = origin_z >> 4;
+    const int max_ring = (radius + 15) / 16 + 2;
+    const double radius_sq = static_cast<double>(radius) * static_cast<double>(radius);
+    bool found = false;
+    double best_d2 = 0.0;
+    int best_x = 0;
+    int best_z = 0;
+    bool attrs_seen = false;
+    std::uint8_t cells[24 * 64];
+    for (int r = 0; r <= max_ring; ++r) {
+        if (found) {
+            const double ring_min = (r == 0) ? 0.0 : static_cast<double>(r * 16 - 15);
+            if (ring_min * ring_min > best_d2) break;
+        }
+        auto visit_chunk = [&](int cx, int cz) {
+            const int x_lo = cx * 16;
+            const int z_lo = cz * 16;
+            const int dx = origin_x < x_lo ? x_lo - origin_x
+                                           : (origin_x > x_lo + 15 ? origin_x - (x_lo + 15) : 0);
+            const int dz = origin_z < z_lo ? z_lo - origin_z
+                                           : (origin_z > z_lo + 15 ? origin_z - (z_lo + 15) : 0);
+            const double min_d2 = static_cast<double>(dx) * dx + static_cast<double>(dz) * dz;
+            if (min_d2 > radius_sq) return;
+            if (found && min_d2 > best_d2) return;
+            const bool has_attrs = mc_attrs_has_biomes(store, cx, cz) != 0;
+            if (has_attrs) attrs_seen = true;
+            if (!has_attrs && !wg_enabled) return;  // flat 世界：未载入区块不搜索
+            if (!has_attrs) {
+                mc_worldgen_chunk_biomes_dim(seed, dim, cx, cz, cells);
+            }
+            for (int lz = 0; lz < 4; ++lz) {
+                const int z0 = z_lo + lz * 4;
+                const int rz = origin_z < z0 ? z0 : (origin_z > z0 + 3 ? z0 + 3 : origin_z);
+                const double ddz = static_cast<double>(rz - origin_z);
+                for (int lx = 0; lx < 4; ++lx) {
+                    const int x0 = x_lo + lx * 4;
+                    const int rx = origin_x < x0 ? x0 : (origin_x > x0 + 3 ? x0 + 3 : origin_x);
+                    const double ddx = static_cast<double>(rx - origin_x);
+                    const double d2 = ddx * ddx + ddz * ddz;
+                    if (d2 > radius_sq) continue;
+                    if (found && d2 > best_d2) continue;
+                    // attrs 返回 side 表本地群系 id（0=未知/全 badlands 歧义，见 attrs.h）；
+                    // 经群系 key 转成与 worldgen 一致的线缆 biome id 再与目标比较。
+                    int bid;
+                    if (has_attrs) {
+                        const char* const key =
+                            mc_attrs_biome_name(mc_attrs_biome(store, rx, origin_y, rz));
+                        bid = (key != nullptr) ? mc_worldgen_biome_wire_id(key) : -1;
+                    } else {
+                        bid = static_cast<int>(cells[lz * 4 + lx]);
+                    }
+                    if (bid != static_cast<int>(wire_id)) continue;
+                    if (!found || d2 < best_d2 ||
+                        (d2 == best_d2 &&
+                         (rx < best_x || (rx == best_x && rz < best_z)))) {
+                        found = true;
+                        best_d2 = d2;
+                        best_x = rx;
+                        best_z = rz;
+                    }
+                }
+            }
+        };
+        if (r == 0) {
+            visit_chunk(cx0, cz0);
+        } else {
+            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 - r);
+            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 + r);
+            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 - r, cz0 + k);
+            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 + r, cz0 + k);
+        }
+    }
+    jintArray out = env->NewIntArray(4);
+    if (out == nullptr) return nullptr;
+    const jint vals[4] = {found ? 1 : 0, found ? static_cast<jint>(best_x) : 0,
+                          found ? static_cast<jint>(best_z) : 0,
+                          static_cast<jint>((wg_enabled ? 1 : 0) | (attrs_seen ? 2 : 0))};
+    env->SetIntArrayRegion(out, 0, 4, vals);
+    return out;
+    MC_JNI_GUARD_END(env, "mc_jni_worldLocateBiome", nullptr)
+}
+
 jint JNICALL mc_jni_worldBiomeAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
     MC_JNI_GUARD_BEGIN
     HostWorldData* const wd = world_data_for_java(env, "worldBiomeAt(int,int,int)");
@@ -3271,6 +3380,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("sendPlayPluginMessage"), const_cast<char*>("(ILjava/lang/String;[B)V"), to_jni_fn(&mc_jni_sendPlayPluginMessage)},
         // P1-12：世界群系 / 光照（数据源 = store + attrs side 表 + light BFS 引擎）
         {const_cast<char*>("worldBiomeAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBiomeAt)},
+        {const_cast<char*>("worldLocateBiome"), const_cast<char*>("(IIIII)[I"), to_jni_fn(&mc_jni_worldLocateBiome)},
         {const_cast<char*>("requestShutdown"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_requestShutdown)},
         {const_cast<char*>("blockStateString"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_blockStateString)},
         {const_cast<char*>("worldBiomeKey"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBiomeKey)},

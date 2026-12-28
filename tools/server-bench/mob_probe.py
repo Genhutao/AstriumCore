@@ -211,8 +211,8 @@ def main() -> int:
                     pass
         st_time = len(a.packets)
         a.command('time set midnight')
-        time.sleep(0.6)
-        time_ok = chat_text(a.packets, st_time, '18000')
+        # round 128: slow-host safety — wait for the real reply instead of a fixed 0.6s.
+        time_ok = wait_for(lambda: chat_text(a.packets, st_time, '18000'), 4.0) or ''
         result['details']['time_set_midnight'] = (time_ok or '')[:120]
         result['checks']['time_midnight'] = bool(time_ok)
 

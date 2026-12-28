@@ -382,6 +382,14 @@ public final class NativeBridge {
     public static native int worldBiomeAt(int x, int y, int z);
 
     /**
+     * /locate biome 混合最近群系搜索（已载入存档 attrs + 未载入世界生成；flat 世界仅存档）。
+     * 返回 {@code int[4]{found, x, z, flags}}：flags bit0=worldgen 启用、bit1=检查过 attrs
+     * 区块；参数非法/无世界数据返回 null（调用方回退旧 ±64 已载入扫描）。
+     */
+    public static native int[] worldLocateBiome(int wireId, int originX, int originY,
+                                                int originZ, int radius);
+
+    /**
      * {@code (I)Ljava/lang/String;} —— 群系数值 id → 命名空间 key（如
      * {@code "minecraft:plains"}）；未知 id 返回 {@code null}。
      *

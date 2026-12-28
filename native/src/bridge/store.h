@@ -138,6 +138,9 @@ mc_chunk_store* mc_store_current(void);
 // 未设置 TLS 时回退全局当前 store（宿主 tick / Java 桥默认 overworld）。
 void            mc_store_set_thread_current(mc_chunk_store* s);
 int             mc_store_dimension(const mc_chunk_store* s);          // 0/1/2；空或非法 = -1
+// 装载时解析的 worldgen 开关/种子（flat 世界 enabled=0、seed=默认常量）。
+int             mc_store_worldgen_enabled(const mc_chunk_store* s);   // 1/0；空 -> 0
+std::int64_t    mc_store_worldgen_seed(const mc_chunk_store* s);      // 空 -> 默认种子
 void            mc_store_set_dimension(mc_chunk_store* s, int dim);   // 创建后/装载前设置
 void            mc_store_register_dimension(int dim, mc_chunk_store* s);
 mc_chunk_store* mc_store_dimension_store(int dim);
