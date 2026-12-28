@@ -2265,6 +2265,19 @@ jboolean JNICALL mc_jni_worldplaySetRandomTickSpeed(JNIEnv* env, jclass, jint sp
     MC_JNI_GUARD_END(env, "mc_jni_worldplaySetRandomTickSpeed", JNI_FALSE)
 }
 
+// pvp（round 133）：玩家间近战门控 getter/setter（真实 combat_net_tick 拦截）。
+jboolean JNICALL mc_jni_worldPvpEnabled(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return mc_acceptor_pvp() != 0 ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldPvpEnabled", JNI_FALSE)
+}
+
+void JNICALL mc_jni_worldSetPvp(JNIEnv* env, jclass, jboolean enable) {
+    MC_JNI_GUARD_BEGIN
+    mc_acceptor_set_pvp(enable == JNI_TRUE ? 1 : 0);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetPvp")
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3455,6 +3468,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldplaySetDoFireTick"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldplaySetDoFireTick)},
         {const_cast<char*>("worldplayRandomTickSpeed"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldplayRandomTickSpeed)},
         {const_cast<char*>("worldplaySetRandomTickSpeed"), const_cast<char*>("(I)Z"), to_jni_fn(&mc_jni_worldplaySetRandomTickSpeed)},
+        {const_cast<char*>("worldPvpEnabled"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldPvpEnabled)},
+        {const_cast<char*>("worldSetPvp"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldSetPvp)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},

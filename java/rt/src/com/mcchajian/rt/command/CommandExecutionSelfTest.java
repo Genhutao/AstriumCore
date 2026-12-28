@@ -676,6 +676,10 @@ public final class CommandExecutionSelfTest {
                 "/gamerule randomTickSpeed", "No world is available.");
         expectContains(allowed, "gamerule.randomTickSpeed set no world",
                 "/gamerule randomTickSpeed 64", "No world is available.");
+        expectContains(allowed, "gamerule.pvp query no world",
+                "/gamerule pvp", "No world is available.");
+        expectContains(allowed, "gamerule.pvp set no world",
+                "/gamerule pvp false", "No world is available.");
 
         // ---------------- 7d 管理命令：纯 JVM 无 native 的明确报错 / 真实写回 ----------------
         expectContains(allowed, "save-all.bad arg", "/save-all bogus",
@@ -856,6 +860,15 @@ public final class CommandExecutionSelfTest {
                 list("randomTickSpeed").equals(
                         CommandRegistry.tabComplete(allowed, "/gamerule rand", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule rand", null)));
+        check("tab.gamerule rule [pvp]",
+                list("pvp").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule p", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule p", null)));
+        check("tab.gamerule pvp value [true]",
+                list("true").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule pvp t", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed,
+                        "/gamerule pvp t", null)));
         check("tab.gamerule doMobSpawning value [true]",
                 list("true").equals(
                         CommandRegistry.tabComplete(allowed, "/gamerule doMobSpawning t", null)),

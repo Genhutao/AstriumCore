@@ -226,3 +226,11 @@ void play_plugin_messages_drain(PlayPluginMessageHandler handler, void* ctx);
 void play_plugin_messages_stop();
 
 }  // namespace mc::net
+
+// PvP 门控（/gamerule pvp，round 133）：1 = 允许玩家间近战（默认）；0 = 拒绝。
+// 在 combat_net_tick 的"玩家→玩家 Use Entity ATTACK"结算前拦截：不扣血、不发
+// Damage Event(0x19)/Hurt(0x29)/Set Health(0x66)/击退/音效、不入 EV_ENTITY_DAMAGE
+// 事件、不写死亡监视；mob→玩家、/damage 命令、环境/摔落/岩浆等伤害不受影响。
+// 可在 tick 线程/JNI 任意线程调用（原子变量）。
+void mc_acceptor_set_pvp(int enabled);
+int  mc_acceptor_pvp(void);

@@ -455,6 +455,10 @@ public final class NativeBridge {
     public static native int worldplayRandomTickSpeed();
     public static native boolean worldplaySetRandomTickSpeed(int speed);
 
+    /** pvp：是否允许玩家间近战（真实 combat 结算门控；mob→玩家与 /damage 不受影响）。 */
+    public static native boolean worldPvpEnabled();
+    public static native void worldSetPvp(boolean enable);
+
     /**
      * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
      *

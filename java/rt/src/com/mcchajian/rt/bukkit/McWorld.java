@@ -1287,6 +1287,36 @@ public final class McWorld implements org.bukkit.World {
         return "randomtickspeed".equals(lower);
     }
 
+    /** pvp 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
+    private static boolean isPvpRule(String name) {
+        if (name == null) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("minecraft:")) {
+            lower = lower.substring("minecraft:".length());
+        }
+        return "pvp".equals(lower);
+    }
+
+    private static volatile int acceptorNativeState;
+
+    /** 探测 combat PvP JNI 是否已绑定（进程内恒定，只探一次；与 worldtimeNative 同模式）。 */
+    private static boolean acceptorNative() {
+        int state = acceptorNativeState;
+        if (state != 0) {
+            return state == 1;
+        }
+        try {
+            com.mcchajian.rt.NativeBridge.worldPvpEnabled();
+            acceptorNativeState = 1;
+            return true;
+        } catch (final LinkageError | RuntimeException unbound) {
+            acceptorNativeState = 2;
+            return false;
+        }
+    }
+
     private static volatile int worldplayNativeState;
 
     /** 探测 worldplay JNI 是否已绑定（进程内恒定，只探一次；与 worldtimeNative 同模式）。 */
@@ -1399,6 +1429,9 @@ public final class McWorld implements org.bukkit.World {
         if (isRandomTickSpeedRule(p0) && worldplayNative()) {
             return Integer.toString(com.mcchajian.rt.NativeBridge.worldplayRandomTickSpeed());
         }
+        if (isPvpRule(p0) && acceptorNative()) {
+            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldPvpEnabled());
+        }
         if (p0 != null) {
             final String canonical = canonicalGameRuleId(p0);
             final String override = liveGameRuleOverrides.get(canonical);
@@ -1422,6 +1455,9 @@ public final class McWorld implements org.bukkit.World {
             }
             if ("randomtickspeed".equals(canonical) && worldplayNative()) {
                 return Integer.toString(com.mcchajian.rt.NativeBridge.worldplayRandomTickSpeed());
+            }
+            if ("pvp".equals(canonical) && acceptorNative()) {
+                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldPvpEnabled());
             }
         }
         // 真实数据源：level.dat 的 game_rules（布尔规则存 TAG_Byte → "true"/"false"，
@@ -2051,6 +2087,9 @@ public final class McWorld implements org.bukkit.World {
         if (isRandomTickSpeedRule(p0) && worldplayNative()) {
             return true; // randomTickSpeed：宿主 worldplay 在跑即可直接读写（不依赖 level.dat）
         }
+        if (isPvpRule(p0) && acceptorNative()) {
+            return true; // pvp：宿主战斗结算在跑即可直接读写（不依赖 level.dat）
+        }
         // 真实数据源：level.dat 的 game_rules 名单（该名字是否是已知 gamerule）。
         final LevelDat.Snapshot s = LevelDat.require("isGameRule");
         if (s.gameRules.containsKey(LevelDat.gameRuleKey(p0))) {
@@ -2611,6 +2650,16 @@ public final class McWorld implements org.bukkit.World {
                         "Changing randomTickSpeed requires a running host");
             }
             return com.mcchajian.rt.NativeBridge.worldplaySetRandomTickSpeed(parsed);
+        }
+        if (isPvpRule(name)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return false;
+            }
+            if (!acceptorNative()) {
+                throw new UnsupportedOperationException("Changing pvp requires a running host");
+            }
+            com.mcchajian.rt.NativeBridge.worldSetPvp(Boolean.parseBoolean(value));
+            return true;
         }
         final String canonical = canonicalGameRuleId(name);
         if ("max_block_modifications".equals(canonical)) {

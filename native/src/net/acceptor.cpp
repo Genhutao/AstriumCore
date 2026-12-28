@@ -6713,6 +6713,8 @@ std::atomic<std::uint64_t> g_combat_attack_received{0};
 std::atomic<std::uint64_t> g_combat_attack_settled{0};
 std::atomic<std::uint64_t> g_combat_attack_rejected{0};
 std::atomic<std::uint64_t> g_combat_attack_overflow{0};
+// round 133：/gamerule pvp 门控（玩家→玩家 Use Entity ATTACK）；默认允许。
+std::atomic<bool> g_pvp_enabled{true};
 
 /** 连接线程入口：把一次真实攻击排队给 tick 线程（不阻塞、不结算）。 */
 void enqueue_player_attack(std::int32_t attacker_entity_id, std::int32_t target_entity_id) {
@@ -7003,6 +7005,14 @@ void combat_net_tick() {
             log_combat_attack_rejected(
                 g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
                 attacker_id, target_id, "target not online");
+            continue;
+        }
+        // PvP 门控（round 133）：玩家互攻在 pvp=false 时直接拒绝，不进入任何结算
+        // （不扣血/不发 0x19/0x29/0x66/击退/音效/事件/死亡监视）。自伤不在此路径。
+        if (attacker_id != target_id && !g_pvp_enabled.load(std::memory_order_relaxed)) {
+            log_combat_attack_rejected(
+                g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
+                attacker_id, target_id, "pvp is disabled (gamerule pvp=false)");
             continue;
         }
         const int attacker_slot = host_player_slot(attacker_id);
@@ -21058,3 +21068,11 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
 }
 
 }  // namespace mc::net
+
+void mc_acceptor_set_pvp(int enabled) {
+    mc::net::g_pvp_enabled.store(enabled != 0, std::memory_order_relaxed);
+}
+
+int mc_acceptor_pvp(void) {
+    return mc::net::g_pvp_enabled.load(std::memory_order_relaxed) ? 1 : 0;
+}

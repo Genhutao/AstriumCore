@@ -1274,6 +1274,42 @@ def main() -> int:
         p.check('teammsg from ProbeA delivered to teammate ProbeB', got_b is not None,
                 texts_since(b, st_b)[:200])
 
+        # ================= 6d-pvp. /gamerule pvp（真实玩家互攻门控） =================
+        # 攻击者 ProbeB（保持 survival，血量 20）→ 受害者 ProbeA（先切回 survival；后续
+        # /damage 只断言 ProbeB 血量，故 ProbeA 掉血不影响后续断言）。
+        p.expect('pvp.gamemode ProbeA survival', a, '/gamemode survival', 'Survival')
+        p.expect('pvp.gamemode ProbeB survival', a, '/gamemode survival ProbeB', 'Survival')
+        time.sleep(0.3)
+        p.expect('pvp.initial', a, '/gamerule pvp',
+                 'Gamerule pvp is currently set to: true')
+        p.expect('pvp.bad value', a, '/gamerule pvp maybe', 'Expected true or false')
+        p.expect('pvp.off', a, '/gamerule pvp false',
+                 'Gamerule pvp is now set to: false')
+        p.expect('pvp.off.query', a, '/gamerule pvp',
+                 'Gamerule pvp is currently set to: false')
+        st_a = len(a.packets)
+        st_b = len(b.packets)
+        b.send(0x19, fp.vi(a.entity_id) + fp.vi(1) + b'\x00')
+        time.sleep(0.9)
+        blocked_a = pids_since(a, st_a)
+        blocked_b = pids_since(b, st_b)
+        p.check('pvp=false: player attack rejected on ProbeA (no 0x19/0x29/0x66/0x61/0x42)',
+                not ({0x19, 0x29, 0x66, 0x61, 0x42} & set(blocked_a)),
+                {'a': blocked_a[:40], 'b': blocked_b[:40]})
+        p.expect('pvp.on', a, '/gamerule pvp true',
+                 'Gamerule pvp is now set to: true')
+        p.expect('pvp.on.query', a, '/gamerule pvp',
+                 'Gamerule pvp is currently set to: true')
+        st_a = len(a.packets)
+        b.send(0x19, fp.vi(a.entity_id) + fp.vi(1) + b'\x00')
+        time.sleep(0.9)
+        hit_a = pids_since(a, st_a)
+        hit_health = decode_set_health(a.packets, st_a)
+        p.check('pvp=true: player attack hits ProbeA (0x19 + 0x29 + 0x66 health drop)',
+                {0x19, 0x29, 0x66}.issubset(set(hit_a))
+                and any(h < 20.0 for h in hit_health),
+                {'pids': hit_a[:50], 'set_health': hit_health[:6]})
+
         # ================= 6e. /damage（真实 entityDamage 池结算 + 0x66 Set Health） =================
         p.expect('damage ProbeB 4', a, '/damage ProbeB 4',
                  'Damaged ProbeB for 4.0 (health 20.0 -> 16.0)')
