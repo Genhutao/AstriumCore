@@ -2085,13 +2085,16 @@ def run_slug(slug: str, args) -> dict:
         # /timings (wall-clock tick sampler), /perf start|stop (JFR + tick report in debug/),
         # /jfr start|stop (real .jfr with FLR magic in debug/).
         diag = {}
-        r_tim = run_cmd(bot, '/timings')
+        r_tim = run_cmd(bot, '/timings', timeout=8.0, retries=2)
         diag['timings'] = {'reply': r_tim['reply'][:320],
                            'report': ('Timings report' in r_tim['reply']
                                       or 'No tick timing samples yet' in r_tim['reply'])}
-        r_perf_start = run_cmd(bot, '/perf start')
+        # round 129: /perf start may take >4s on a slow host (observed 4.59s in decocraft
+        # r190-standalone: JFR init); the old 4s window read an empty reply though the
+        # command executed. Wait up to 15s for the real reply, and 12s for /perf stop.
+        r_perf_start = run_cmd(bot, '/perf start', 'Profiling started', timeout=15.0, retries=1)
         time.sleep(0.35)
-        r_perf_stop = run_cmd(bot, '/perf stop', 'Profiling stopped', timeout=8.0)
+        r_perf_stop = run_cmd(bot, '/perf stop', 'Profiling stopped', timeout=12.0, retries=1)
         diag['perf'] = {'start': r_perf_start['reply'][:240],
                         'stop': r_perf_stop['reply'][:320],
                         'started': 'Profiling started' in r_perf_start['reply'],
@@ -2413,7 +2416,13 @@ def run_slug(slug: str, args) -> dict:
         # 4b-quater. /tick control: freeze pauses the world tick, step advances exactly N,
         # unfreeze resumes, rate changes target period, sprint rushes ticks.
         def tick_query():
-            return run_cmd(bot, '/tick query', timeout=5.0)
+            # round 129: host command channel times out at 1s; a ~2s tick-thread stall made
+            # the initial /tick query fail twice (decocraft r190). Retry only the explicit
+            # "not executed" marker (read-only query; state-changing /tick cmds retry too).
+            return run_cmd(bot, '/tick query', timeout=5.0, retries=4)
+
+        def tick_cmd(cmd, text=None):
+            return run_cmd(bot, cmd, text, timeout=5.0, retries=2)
 
         def tick_number(reply):
             m = re.search(r'current tick (\d+)', reply)
@@ -2421,31 +2430,37 @@ def run_slug(slug: str, args) -> dict:
 
         tk = {}
         q0 = tick_query()
-        tk['query_initial'] = q0['reply'][:360]
         t0 = tick_number(q0['reply'])
-        r_freeze = run_cmd(bot, '/tick freeze', 'Froze the game', timeout=5.0)
+        for _ in range(2):
+            if t0 is not None:
+                break
+            time.sleep(0.4)
+            q0 = tick_query()
+            t0 = tick_number(q0['reply'])
+        tk['query_initial'] = q0['reply'][:360]
+        r_freeze = tick_cmd('/tick freeze', 'Froze the game')
         time.sleep(0.25)
         q1 = tick_query()
         t1 = tick_number(q1['reply'])
         time.sleep(0.7)
         q2 = tick_query()
         t2 = tick_number(q2['reply'])
-        r_step = run_cmd(bot, '/tick step 3', 'Stepping 3 tick', timeout=5.0)
+        r_step = tick_cmd('/tick step 3', 'Stepping 3 tick')
         time.sleep(0.5)
         q3 = tick_query()
         t3 = tick_number(q3['reply'])
         tk['query_frozen'] = q2['reply'][:360]
         tk['query_stepped'] = q3['reply'][:360]
-        r_unfreeze = run_cmd(bot, '/tick unfreeze', 'Unfroze the game', timeout=5.0)
+        r_unfreeze = tick_cmd('/tick unfreeze', 'Unfroze the game')
         time.sleep(0.45)
         q4 = tick_query()
         t4 = tick_number(q4['reply'])
-        r_rate40 = run_cmd(bot, '/tick rate 40', 'Set target tick rate to 40', timeout=5.0)
+        r_rate40 = tick_cmd('/tick rate 40', 'Set target tick rate to 40')
         time.sleep(0.35)
         q5 = tick_query()
         t5 = tick_number(q5['reply'])
-        r_rate20 = run_cmd(bot, '/tick rate 20', 'Set target tick rate to 20', timeout=5.0)
-        r_sprint = run_cmd(bot, '/tick sprint 10t', 'Sprinting for 10 tick', timeout=5.0)
+        r_rate20 = tick_cmd('/tick rate 20', 'Set target tick rate to 20')
+        r_sprint = tick_cmd('/tick sprint 10t', 'Sprinting for 10 tick')
         time.sleep(0.55)
         q6 = tick_query()
         t6 = tick_number(q6['reply'])

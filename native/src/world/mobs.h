@@ -108,6 +108,12 @@ int  mc_mobs_player_attack(struct mc_bridge* bridge, uint32_t target_wire_id,
 // 仅测试/加速验收用：1 = 自然刷怪每 tick 尝试且忽略昼夜（默认 0 = 20 tick/次、夜晚）。
 void mc_mobs_set_spawn_fast(int enabled);
 
+// doMobSpawning 门控：1 = 允许 mc_mobs_tick 的自然刷怪分支（默认；除非启动时
+// MCCHAJIAN_MOBS_DISABLE=1）；0 = 禁止自然刷怪（不影响 /summon 与已有 mob 的 AI/近战，
+// 也不清除已存在 mob）。运行期可反复切换（/gamerule doMobSpawning）。
+void mc_mobs_set_natural_spawning(int enable);
+int  mc_mobs_natural_spawning(void);   // 当前值 1/0
+
 // 玩家攻击战利品上下文（第 33 轮）：下一次 mc_mobs_player_attack 消费（一次性）。
 // looting = 主手抢夺等级；smelts_loot = 主手带 #minecraft:smelts_loot（火焰附加）。
 void mc_mobs_set_attack_loot_context(int looting, int smelts_loot);

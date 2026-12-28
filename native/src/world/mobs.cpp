@@ -851,6 +851,15 @@ void mc_mobs_set_spawn_fast(int enabled) {
     g_spawn_fast_env_read = true;
 }
 
+void mc_mobs_set_natural_spawning(int enable) {
+    g_natural_spawning = enable != 0;
+    g_spawn_fast_env_read = true;  // 显式设置后禁止 init 用 env 覆盖
+}
+
+int mc_mobs_natural_spawning(void) {
+    return g_natural_spawning ? 1 : 0;
+}
+
 // 运行时模组实体类型登记：返回分配的 network entity_type id（>0）；失败 <=0。
 // 幂等：同名已登记返回已有 id。name 必须是带命名空间的完整 id（ns:path）。
 int mc_mobs_register_runtime_type(const char* name, float width, float height,
@@ -1367,15 +1376,28 @@ int mc_mobs_probe_run(struct mc_chunk_store* store) {
     }
     check("player-kill", killed_rc == 2 && dropped, "mob killed by player attack and dropped item entity");
 
-    // 6) 自然刷怪（fast 模式，玩家在 (8.5, surf, 8.5)）
+    // 6) 自然刷怪 + doMobSpawning 门控（fast 模式，玩家在 (8.5, surf, 8.5)）
     (void)mc_mobs_init(store);
     mc_mobs_set_spawn_fast(1);
     player.x = 8.5;
     player.y = static_cast<double>(surf);
     player.z = 8.5;
+    check("natural-spawn-gate-default", mc_mobs_natural_spawning() == 1,
+          "default doMobSpawning = true");
+    mc_mobs_set_natural_spawning(0);
+    check("natural-spawn-gate-off-getter", mc_mobs_natural_spawning() == 0,
+          "setter/getter false");
     int before = mc_mobs_count();
-    for (int t = 0; t < 30 && mc_mobs_count() == before; ++t) {
+    for (int t = 0; t < 30; ++t) {
         mc_mobs_tick(static_cast<std::uint64_t>(1000 + t), store, &player, 1, 18000);
+    }
+    check("natural-spawn-gated-off", mc_mobs_count() == before,
+          "no natural spawn while doMobSpawning=false");
+    mc_mobs_set_natural_spawning(1);
+    check("natural-spawn-gate-on-getter", mc_mobs_natural_spawning() == 1,
+          "setter/getter true");
+    for (int t = 0; t < 30 && mc_mobs_count() == before; ++t) {
+        mc_mobs_tick(static_cast<std::uint64_t>(2000 + t), store, &player, 1, 18000);
     }
     const int after = mc_mobs_count();
     check("natural-spawn", after > before, "spawned at least one mob near player in fast mode");

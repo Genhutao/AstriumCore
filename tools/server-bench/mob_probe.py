@@ -216,6 +216,14 @@ def main() -> int:
         result['details']['time_set_midnight'] = (time_ok or '')[:120]
         result['checks']['time_midnight'] = bool(time_ok)
 
+        # round 129: doMobSpawning=false right at night start — the whole summon/attack phase
+        # must see zero non-summoned hostile entities (natural spawns suppressed before the
+        # hostile cap can fill), then section 5 re-enables it for the positive control.
+        st_off_cmd = len(a.packets)
+        a.command('gamerule doMobSpawning false')
+        off_ack = wait_for(lambda: chat_text(a.packets, st_off_cmd, 'now set to: false'), 4.0)
+        result['details']['mobspawn_off_reply'] = (off_ack or '')[:160]
+
         # ---- 1) /summon zombie 3 blocks east of the player ----
         sx, sy, sz = px + 3.0, py, pz
         st0 = len(a.packets)
@@ -337,26 +345,57 @@ def main() -> int:
         result['checks']['mob_attack_player'] = hit is not None
 
         # ---- 5) Natural hostile spawn at night (world time was set to midnight) ----
-        excluded_ids = set(known_ids)
-        excluded_ids.add(summoned_id)
-        if zombie2:
-            excluded_ids.add(zombie2)
-
-        def natural_spawn():
+        # round 129: doMobSpawning real gate — false suppresses natural spawns for a window,
+        # true resumes (positive control). /summon & existing-mob AI are unaffected.
+        def seen_hostile_ids():
+            ids = set()
             for p in a.packets:
                 if p[0] == 0x01:
                     try:
                         e = parse_add_entity(p[1])
                     except Exception:
                         continue
-                    if e['id'] not in excluded_ids and e['type'] in HOSTILE_ENTITY_TYPES:
-                        return e
-            return None
+                    if e['type'] in HOSTILE_ENTITY_TYPES:
+                        ids.add(e['id'])
+            return ids
 
-        spawned = wait_for(natural_spawn, 16.0)
+        def hostiles_new(start_pkt, excluded):
+            out = []
+            for p in a.packets[start_pkt:]:
+                if p[0] == 0x01:
+                    try:
+                        e = parse_add_entity(p[1])
+                    except Exception:
+                        continue
+                    if e['id'] not in excluded and e['type'] in HOSTILE_ENTITY_TYPES:
+                        out.append(e)
+            return out
+
+        excluded_ids = set(known_ids)
+        excluded_ids.add(summoned_id)
+        if zombie2:
+            excluded_ids.add(zombie2)
+        excluded_off = seen_hostile_ids() | excluded_ids
+
+        st_off_window = len(a.packets)
+        time.sleep(4.5)
+        suppressed_all = hostiles_new(0, excluded_off)
+        suppressed_window = hostiles_new(st_off_window, excluded_off)
+        result['details']['mobspawn_off_window'] = suppressed_window
+        result['details']['mobspawn_off_all'] = suppressed_all
+        result['checks']['natural_spawn_suppressed_when_disabled'] = (
+            bool(off_ack) and not suppressed_all and not suppressed_window)
+
+        st_on_cmd = len(a.packets)
+        a.command('gamerule doMobSpawning true')
+        on_ack = wait_for(lambda: chat_text(a.packets, st_on_cmd, 'now set to: true'), 4.0)
+        st_wait = len(a.packets)
+        spawned = wait_for(
+            lambda: (hostiles_new(st_wait, excluded_off) or [None])[0], 18.0)
+        result['details']['mobspawn_on_reply'] = (on_ack or '')[:160]
         result['details']['natural_spawn'] = spawned
         result['details']['known_ids_before'] = sorted(known_ids)
-        result['checks']['natural_spawn_hostile'] = spawned is not None
+        result['checks']['natural_spawn_hostile'] = spawned is not None and bool(on_ack)
 
         # ---- 6) /summon error paths ----
         st3 = len(a.packets)

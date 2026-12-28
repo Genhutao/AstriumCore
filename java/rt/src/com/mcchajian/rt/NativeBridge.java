@@ -439,6 +439,10 @@ public final class NativeBridge {
     /** 最近一次 worldSummon 失败原因（无错误返回空串，绝不为 null）。 */
     public static native String worldLastError();
 
+    /** doMobSpawning：当前是否允许自然刷怪（真实 mc_mobs 状态机；不影响 /summon）。 */
+    public static native boolean mobsNaturalSpawning();
+    public static native void mobsSetNaturalSpawning(boolean enable);
+
     /**
      * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
      *

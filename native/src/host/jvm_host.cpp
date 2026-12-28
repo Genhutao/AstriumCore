@@ -2209,6 +2209,20 @@ jint JNICALL mc_jni_worldBiomeAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
     MC_JNI_GUARD_END(env, "mc_jni_worldBiomeAt", 0)
 }
 
+// doMobSpawning（round 129）：自然刷怪门控 getter/setter。
+// 只影响 mc_mobs_tick 的自然刷怪分支；/summon 与已有 mob 的 AI/近战不受影响。
+jboolean JNICALL mc_jni_mobsNaturalSpawning(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return mc_mobs_natural_spawning() != 0 ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_mobsNaturalSpawning", JNI_FALSE)
+}
+
+void JNICALL mc_jni_mobsSetNaturalSpawning(JNIEnv* env, jclass, jboolean enable) {
+    MC_JNI_GUARD_BEGIN
+    mc_mobs_set_natural_spawning(enable == JNI_TRUE ? 1 : 0);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_mobsSetNaturalSpawning")
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3391,6 +3405,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldLightVerify"), const_cast<char*>("()J"), to_jni_fn(&mc_jni_worldLightVerify)},
         // /summon → 原生生物子系统（mobs.*）
         {const_cast<char*>("worldSummon"), const_cast<char*>("(Ljava/lang/String;DDD)I"), to_jni_fn(&mc_jni_worldSummon)},
+        {const_cast<char*>("mobsNaturalSpawning"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_mobsNaturalSpawning)},
+        {const_cast<char*>("mobsSetNaturalSpawning"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetNaturalSpawning)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},

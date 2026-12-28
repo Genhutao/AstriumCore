@@ -621,6 +621,20 @@ def main() -> int:
                  'Gamerule doWeatherCycle is currently set to: true')
         p.expect('weather.clear.cleanup', a, '/weather clear', 'Set the weather to clear')
 
+        # doMobSpawning（真实自然刷怪门控；实际抑制/恢复效果由 mob_probe 在同一 host 路径验证）
+        p.expect('gamerule.mobspawn.initial', a, '/gamerule doMobSpawning',
+                 'Gamerule doMobSpawning is currently set to: true')
+        p.expect('gamerule.mobspawn.bad value', a, '/gamerule doMobSpawning maybe',
+                 'Expected true or false')
+        p.expect('gamerule.mobspawn.off', a, '/gamerule doMobSpawning false',
+                 'Gamerule doMobSpawning is now set to: false')
+        p.expect('gamerule.mobspawn.off.query', a, '/gamerule doMobSpawning',
+                 'Gamerule doMobSpawning is currently set to: false')
+        p.expect('gamerule.mobspawn.on', a, '/gamerule doMobSpawning true',
+                 'Gamerule doMobSpawning is now set to: true')
+        p.expect('gamerule.mobspawn.on.query', a, '/gamerule doMobSpawning',
+                 'Gamerule doMobSpawning is currently set to: true')
+
         # ================= 3. setblock（默认 state / 属性 / 模式 / 错误） =================
         joined, st = p.run(a, '/setblock 10 100 10 stone', 'Changed the block at 10, 100, 10')
         time.sleep(0.35)

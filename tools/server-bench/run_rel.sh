@@ -40,7 +40,7 @@
 #       [5] functional_probe --mode op（45）
 #       [6] functional_probe --mode nonop（36）
 #       [7] harvest_probe（44）
-#       [8] mob_probe（14）
+#       [8] mob_probe（15；round 129：+doMobSpawning 自然刷怪门控抑制/恢复）
 #       [9] dimension_probe（14）
 #
 #  用法：
@@ -316,8 +316,10 @@ else
     fi
     run_logged rel-harvest 240 python -B -X utf8 tools/server-bench/harvest_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/harvest" --seconds 30
-    run_logged rel-mob 300 python -B -X utf8 tools/server-bench/mob_probe.py \
-      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/mob" --seconds 45
+    # round 129: mob_probe 增加 doMobSpawning 关闭窗口（4.5s）+ 恢复后自然刷怪等待，
+    # host hold 45s -> 90s，runner 超时 300 -> 360。
+    run_logged rel-mob 360 python -B -X utf8 tools/server-bench/mob_probe.py \
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/mob" --seconds 90
     run_logged rel-dimension 240 python -B -X utf8 tools/server-bench/dimension_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/dimension" --seconds 24
   else
