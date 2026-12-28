@@ -1,6 +1,6 @@
 # 最终差距 / 阻塞清单与结项报告（round 128，2026-12-28）
 
-> 口径：以当前 HEAD（`a158518` B4-104 + B4-105 化石 + **B4-106 `/fillbiome` 群系 tag**，round 104–126）的代码、探针与最新 audits 为准。
+> 口径：以当前 HEAD（`a158518` B4-104 + B4-105 化石 + B4-106 `/fillbiome` 群系 tag + **B4-107 `/gamerule doWeatherCycle`**，round 104–127）的代码、探针与最新 audits 为准。
 > 前序对照：[`2026-12-18-complete-gap-inventory.md`](2026-12-18-complete-gap-inventory.md)（round 42 时代基线）、[`2026-12-28-round123-gap-inventory-v2.md`](2026-12-28-round123-gap-inventory-v2.md)（round 123 版；本文件为其收官更新，新增 round 124 雪屋地下室、round 125 化石，并给出最终逐项结论）。
 > 分类：**已实现（有当前实测证据）** / **部分实现（简化模型）** / **真缺（完全未实现）** / **阻塞/环境限制（缺硬件/客户端/数据源，非代码可短时闭合）** / **验证边界（仅协议/ctypes/影子树，未真机/真客户端）**。
 > 原则：不把“计划”“仅注册”“init-safe”“静态标记方块”写成“完整玩法”；每项给证据位置。
@@ -9,15 +9,15 @@
 
 | 验证面 | 最终结果 | 证据 |
 | --- | --- | --- |
-| 统一回归 `run_rel`（低负载，32 项） | **32/32 PASS**（r181：`13:57:27–14:15:53`，exit 0）：A 21 + B 9 + C 2 | `build/tmp/lead17/r181-evidence/`、`build/rel-r181/` |
+| 统一回归 `run_rel`（低负载，33 项） | **33/33 PASS**（r183：`14:58:02–15:16:41`，exit 0）：A 22 + B 9 + C 2 | `build/tmp/lead17/r183-evidence/`、`build/rel-r183/` |
 | 重型 `--all`（独立运行，13 slug） | **13/13 通过**：r177 **13/13 首跑全绿**；收官 r179 **12/13 首跑 + big-globe 重试 1 次 PASS**（见 §6） | `r177-evidence/join-r177-final.log`、`r179-evidence/join-r179-final.log` |
 | 重型屏幕 `screen-heavy` | 19/19 root-init、95/95 loaded/initialized、failed=0、skipped=15、discovered=110、mixin-targets=469、RSS 672 | `r179-evidence/rel-screen-heavy.log` |
 | 世界生成 `worldgen_probe` | no-bot **122/122**、full **130/130**（含 4 项确定性） | `worldgen-r177/`、`r179-evidence/` |
-| 命令 | 86/86 已知名真实执行器；`CommandExecutionSelfTest` **511/511**；`command_probe` **485**；`/fillbiome` 支持 68 个群系 tag | `r181-evidence/` |
+| 命令 | 86/86 已知名真实执行器；`CommandExecutionSelfTest` **515/515**；`command_probe` **499**；`/fillbiome` 支持 68 个群系 tag；`/gamerule` 5 条真实写规则（含 `doWeatherCycle`） | `r183-evidence/` |
 | 红石 | 26+50+48/31 + 26（**155** 断言）+ animoff 31；moving_piston 动画、火把烧毁、压力板、绊线、阳光、陷阱箱 analog | `rel-redstone`、`cprobe-redstone-*` |
 | 容器/交互 | container **66/66**、crafting 15、anvil 10、enchanting 16、brewing PASS（34 条）、stonecutter PASS、smithing PASS | `r179-evidence/` |
-| 生物/维度/流体/世界模拟/火 | mob 14、dimension 14、end-portal 17、managed-early 9、fluids2 12、worldsim PASS（0 failure）、worldspawn PASS | `r179-evidence/` |
-| 新闭合（round 104–126） | 多维度/下界 5 群系/末地；27 项结构/特征（含雪屋地下室、海底废墟、埋藏宝藏、2 类化石）；附魔/铁砧/酿造 GUI/切石/锻造；重型 95/95 init + 13/13 join；**`/fillbiome` 群系 tag（68 tags，逐 cell 确定性填充 + 持久化）** | 各轮 audits（见 §5） |
+| 生物/维度/流体/世界模拟/火 | mob 14、dimension 14、end-portal 17、managed-early 9、fluids2 12、worldsim PASS（0 failure）、**worldtime 24/24**（`doWeatherCycle` 门控）、worldspawn PASS | `r183-evidence/` |
+| 新闭合（round 104–127） | 多维度/下界 5 群系/末地；27 项结构/特征（含雪屋地下室、海底废墟、埋藏宝藏、2 类化石）；附魔/铁砧/酿造 GUI/切石/锻造；重型 95/95 init + 13/13 join；`/fillbiome` 群系 tag（68 tags，逐 cell 确定性填充 + 持久化）；**`/gamerule doWeatherCycle` 真实天气周期门控** | 各轮 audits（见 §5） |
 
 ## 1. 四条过时陈述（再次确认）
 
@@ -63,10 +63,10 @@
 
 ### 2.5 原版命令
 
-- **已实现**：86/86 真实执行器；selftest 511；command_probe 485；`/place jigsaw|structure`、`/loot give|spawn`、`/data storage+玩家只读`、`/execute` 核心、`/function|return|schedule`、`/recipe`、`/fillbiome`（直接 id + `#tag` 68 个群系 tag）、`/setworldspawn`、`/forceload`、`/tick` 等。
+- **已实现**：86/86 真实执行器；selftest 515；command_probe 499；`/place jigsaw|structure`、`/loot give|spawn`、`/data storage+玩家只读`、`/execute` 核心、`/function|return|schedule`、`/recipe`、`/fillbiome`（直接 id + `#tag` 68 个群系 tag）、`/gamerule` 5 条真实写规则（`advance_time`/`doDaylightCycle`/`doWeatherCycle`/`max_block_modifications`/`commandModificationBlockLimit`）、`/setworldspawn`、`/forceload`、`/tick` 等。
 - **真缺（本轮核对/证据）**：
   1. `/data get block`：`Block-entity NBT access is not implemented by this runtime`（r120 fish host 日志；无 BlockEntity NBT 视图）；
-  2. `/gamerule` 仅 4 条写规则：`advance_time`、`doDaylightCycle`、`max_block_modifications`、`commandModificationBlockLimit`（`BuiltinCommands.java:87-89` 本轮核对；下一轮补 `doWeatherCycle`）；
+  2. `/gamerule` 其余规则仍无真实执行器：`keepInventory`、`pvp`、`doMobSpawning`、`doFireTick`、`randomTickSpeed`、`doImmediateRespawn` 等（写 → `No live executor`；`doWeatherCycle` 已由 round 127 闭合）；
   3. `/place feature` 未实现；`/place structure` 仅 jigsaw `start_pool`（旧基线，未逐项复测）；
   4. `/loot insert` 未实现、`bonus_rolls`/函数/条件缺；`/locate structure` 不支持、`/locate biome` 仅 ±64 已载入扫描；`/debug function` 未实现；`/data` 玩家仅只读子集；`/execute in` 未支持、`if function/items/loaded/predicate` 报错；`/give`/`/item`/`/summon` 不支持组件/NBT；`/function` 宏参数/`with` 未实现；`/spectate`/`/attribute`/`/ride` 仅玩家；`/forceload`/`/datapack` 仅进程内；`/particle` 复杂 options 拒绝；`/advancement` 无自动触发（以上 4–5 为 12-18 旧基线，未逐项复测，标注以免误报）。
 
@@ -117,7 +117,7 @@
 ## 4. 已闭合清单（round 104–125，防误报）
 
 - 世界生成：下界 5 群系/地形/矿/巨型菌/要塞桥；末地外岛/城/船/紫颂/柱/传送门；13 群系；矿/深板岩/岩浆/池塘/南瓜/树/植被；要塞/末地门/试炼密室/远古城市/女巫小屋/丛林神庙/前哨/船难/雪屋(+地下室)/金字塔/村庄/水井/废墟传送门/矿井/紫晶洞/府邸/古迹/海底神殿/海底废墟/埋藏宝藏/沙漠+下界化石；4 项确定性。
-- 命令：86/86 执行器；511 selftest；485 probe；`/place`、`/loot`、`/data`、`/execute`、`/function`、`/recipe`、`/fillbiome`（直接 id + `#tag` 68 个群系 tag；round 126）、`/setworldspawn`、`/forceload` 等。
+- 命令：86/86 执行器；515 selftest；499 probe；`/place`、`/loot`、`/data`、`/execute`、`/function`、`/recipe`、`/fillbiome`（直接 id + `#tag` 68 个群系 tag；round 126）、`/gamerule doWeatherCycle` 真实天气门控（round 127）、`/setworldspawn`、`/forceload` 等。
 - 多维度/末地：3 store、维度测试 14、末地传送门 17、`/setworldspawn` 重启、下界/末地生成 + 确定性。
 - 容器/交互：crafing/container(66)/anvil/enchanting/brewing(34 PASS)/stonecutter/smithing/barrel/shulker/hopper/dispenser/brewing BE。
 - 红石：155 断言 + animoff 31 + managed-early 9；moving_piston 动画、火把烧毁、压力板、绊线、阳光、陷阱箱 analog。
@@ -126,15 +126,15 @@
 
 ## 5. 证据索引
 
-- 审计：`docs/audits/2026-12-28-round123-gap-inventory-v2.md`、`2026-12-28-round124-igloo-basement.md`、`2026-12-28-round125-fossils.md`、`2026-12-28-round126-fillbiome-tags.md`、`2026-12-28-round123-brewing-gap-audit.md`、`2026-12-27-round116-redstone-regression.md`、`2026-12-27-round119-ocean-monument.md`、`2026-12-27-round120-gameplay-probes-regression.md`、`2026-12-28-round121-heavy-hardening-determinism.md`、`2026-12-28-round122-ocean-ruins-buried-treasure.md`、`2026-12-18-complete-gap-inventory.md`（历史）等。
-- 证据目录：`build/tmp/lead17/r181-evidence/`（round 126 runner/世界生成/重型）、`r179-evidence/`、`r177-evidence/`、`r176-evidence/`、`r175-evidence/`、`r173-evidence/`、`r171-evidence/`、`r168-evidence/` 等。
+- 审计：`docs/audits/2026-12-28-round123-gap-inventory-v2.md`、`2026-12-28-round124-igloo-basement.md`、`2026-12-28-round125-fossils.md`、`2026-12-28-round126-fillbiome-tags.md`、`2026-12-28-round127-doWeatherCycle.md`、`2026-12-28-round123-brewing-gap-audit.md`、`2026-12-27-round116-redstone-regression.md`、`2026-12-27-round119-ocean-monument.md`、`2026-12-27-round120-gameplay-probes-regression.md`、`2026-12-28-round121-heavy-hardening-determinism.md`、`2026-12-28-round122-ocean-ruins-buried-treasure.md`、`2026-12-18-complete-gap-inventory.md`（历史）等。
+- 证据目录：`build/tmp/lead17/r183-evidence/`（round 127 runner/世界生成/重型）、`r181-evidence/`、`r179-evidence/`、`r177-evidence/`、`r176-evidence/`、`r175-evidence/`、`r173-evidence/`、`r171-evidence/`、`r168-evidence/` 等。
 - 复现：`bash tools/server-bench/run_rel.sh --with-worldgen --with-screen --out build/rel-final`；`python -B -X utf8 tools/server-bench/worldgen_probe.py --out build/worldgen-final`；`python -B -X utf8 tools/server-bench/heavy_join_probe.py --all --shadow build/fabric-r12z/classes-real-intermediary`（独立运行）；`python -B -X utf8 tools/server-bench/container_round2_probe.py ...` 等。
 
-## 6. 最终回归（r181，round 126 代码）
+## 6. 最终回归（r183，round 127 代码）
 
-- **runner r181**（低负载，32 项，`13:57:27–14:15:53`，exit 0）：**32/32 PASS，0 FAIL / 0 SKIP**（详见 `2026-12-28-round126-fillbiome-tags.md` §5.2 与 `r181-evidence/`）：A 21（红石 155、7 项玩法探针、managed-early 9、brew/enchant/anvil/stonecutter/smithing、end-portal 17）、B 9（selftest **511**、command 485、container 66、crafting 15、func-op 45、func-nonop 36、harvest 44、mob 14、dimension 14）、C 2（worldgen **130/130**、screen **19/19 root、95/95 init、469、RSS 673**）。
-- **heavy `--all`**（独立运行，`14:16:00–14:48:04`，exit 0）：**13/13 首跑全绿**（`failed=[]`，无重试）：cc-tweaked 119.5s、artifacts 127.1s、farmers-delight 119.2s、magic-vibe 112.0s、graveyard 165.0s、streams-reflowing 109.9s（wire_only）、prefab 113.0s、friends-and-foes 132.8s、decocraft 158.5s、roadweaver 113.2s（wire_only）、roguelikedungeons 116.4s（saved-world diff 25,010 y −60..116 36/36）、big-globe 265.6s、fish-of-thieves 269.0s；均 `root_init=true join=true`。全部 slug 的 `server.fillbiome_command` 含新增 tag 6 项断言为真（`unknown_tag/tag_forest_reply/tag_forest_subset/tag_forest_variety/tag_pyramid_reply/tag_pyramid_all_desert`）；有重启检查的 3 slug（big-globe/decocraft/fish）`desert_ok/taiga_ok/forest_ok/pyramid_ok` 全真。
-- **结论**：当前 HEAD（B4-105 + **B4-106 `/fillbiome` 群系 tag**）在 runner 32/32、worldgen 130/130、heavy 13/13 首跑下无回归；`/fillbiome` 直接 id 行为不变、`#tag` 新增闭合。后续轮次继续追加回归。
+- **runner r183**（低负载，33 项，`14:58:02–15:16:41`，exit 0）：**33/33 PASS，0 FAIL / 0 SKIP**（详见 `2026-12-28-round127-doWeatherCycle.md` §4.2 与 `r183-evidence/`）：A 22（新增 cprobe-worldtime **24/24**；红石 155、managed-early 9、brew/enchant/anvil/stonecutter/smithing、end-portal 17）、B 9（selftest **515**、command **499**、container 66、crafting 15、func-op 45、func-nonop 36、harvest 44、mob 14、dimension 14）、C 2（worldgen **130/130**、screen **19/19 root、95/95 init、469、RSS 678**）。
+- **heavy `--all`**（独立运行，`15:17–15:49:31`，exit 0）：**13/13 首跑全绿**（`failed=[]`，无重试）：cc-tweaked 122.5s、artifacts 126.4s、farmers-delight 111.8s、magic-vibe 108.9s、graveyard 167.9s、streams-reflowing 149.8s（wire_only）、prefab 111.9s、friends-and-foes 128.7s、decocraft 157.0s、roadweaver 121.7s（wire_only）、roguelikedungeons 118.4s、big-globe 291.6s、fish-of-thieves 242.1s；均 `root_init=true join=true`。全部 slug 的 `server.fillbiome_command`（含 round 126 tag 6 项）与重启持久化（big-globe/decocraft/fish：`forest_ok/pyramid_ok/desert_ok/taiga_ok`）保持全真。
+- **结论**：当前 HEAD（B4-105 + B4-106 `/fillbiome` 群系 tag + B4-107 `/gamerule doWeatherCycle`）在 runner 33/33、worldgen 130/130、heavy 13/13 首跑下无回归；后续轮次继续追加回归。
 
 ## 7. 结论
 

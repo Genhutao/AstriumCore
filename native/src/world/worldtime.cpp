@@ -71,6 +71,7 @@ void mc_worldtime_init(mc_worldtime* wt, const mc_leveldat* ld) {
     }
     std::memset(wt, 0, sizeof(*wt));
     wt->daylight_cycle = 1;  // 原版默认：推进昼夜
+    wt->weather_cycle = 1;   // 原版默认：doWeatherCycle=true（推进天气倒计时/自然切换）
 
     if (ld == nullptr || ld->valid == 0) {
         // 无数据：不编造天气 —— 默认晴天、天气倒计时关闭（保持晴天）。
@@ -168,6 +169,9 @@ void mc_worldtime_tick(mc_worldtime* wt) {
     if (wt->weather_known == 0) {
         return;  // 无天气数据：保持晴天
     }
+    if (wt->weather_cycle == 0) {
+        return;  // doWeatherCycle=false：冻结天气倒计时与自然切换（vanilla advanceWeatherCycle 门控）
+    }
     if (wt->clear_weather_time > 0) {
         --wt->clear_weather_time;
         // Vanilla sets a one-tick delay for both timers while the sky is clear.
@@ -218,6 +222,10 @@ int32_t mc_worldtime_day_time(const mc_worldtime* wt) {
 
 int32_t mc_worldtime_daylight_cycle(const mc_worldtime* wt) {
     return wt != nullptr ? (wt->daylight_cycle != 0 ? 1 : 0) : 0;
+}
+
+int32_t mc_worldtime_weather_cycle(const mc_worldtime* wt) {
+    return wt != nullptr ? (wt->weather_cycle != 0 ? 1 : 0) : 0;
 }
 
 int32_t mc_worldtime_raining(const mc_worldtime* wt) {
@@ -298,6 +306,17 @@ void mc_worldtime_set_daylight_cycle(mc_worldtime* wt, int enable) {
     const int32_t next = enable != 0 ? 1 : 0;
     if (next != wt->daylight_cycle) {
         wt->daylight_cycle = next;
+        wt->change_seq++;
+    }
+}
+
+void mc_worldtime_set_weather_cycle(mc_worldtime* wt, int enable) {
+    if (wt == nullptr) {
+        return;
+    }
+    const int32_t next = enable != 0 ? 1 : 0;
+    if (next != wt->weather_cycle) {
+        wt->weather_cycle = next;
         wt->change_seq++;
     }
 }

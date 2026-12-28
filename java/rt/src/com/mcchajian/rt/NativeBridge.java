@@ -334,6 +334,10 @@ public final class NativeBridge {
     public static native boolean worldtimeAdvanceTime();
     public static native void worldtimeSetAdvanceTime(boolean advance);
 
+    /** doWeatherCycle：1/0 当前是否推进天气倒计时与自然切换（真实 mc_worldtime 状态机）。 */
+    public static native boolean worldtimeWeatherCycle();
+    public static native void worldtimeSetWeatherCycle(boolean enable);
+
     /** Weather command modes: 0 clear, 1 rain, 2 thunder. */
     public static native void worldtimeCommandWeather(int mode, int durationTicks);
 

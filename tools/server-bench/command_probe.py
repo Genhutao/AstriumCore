@@ -550,6 +550,60 @@ def main() -> int:
         p.expect('gamerule.unknown set', a, '/gamerule bogusRule true',
                  'Unknown game rule: bogusRule')
 
+        # doWeatherCycle（真实 gate：false 冻结天气倒计时，true 恢复）。
+        # 客户端天气由 0x26 Game Event 驱动：RAIN_LEVEL_CHANGE(7) 每 tick ±0.01 斜坡，
+        # START/STOP_RAINING(1/2) 在雨量跨越 0.2 阈值时发出；用斜坡方向判定真实效果：
+        # cycle on → 8t 后自动放晴（升后回 0）；cycle off → 雨量只升不降（雨持续）；
+        # 重新 true → 剩余倒计时耗尽后雨量开始下降。
+        def _rain_levels(bot, start):
+            out = []
+            for pid, body, _rid in bot.packets[start:]:
+                if pid == 0x26 and len(body) >= 5 and body[0] == 7:
+                    out.append(struct.unpack('>f', body[1:5])[0])
+            return out
+
+        p.expect('gamerule.weather.initial', a, '/gamerule doWeatherCycle',
+                 'Gamerule doWeatherCycle is currently set to: true')
+        p.expect('gamerule.weather.bad value', a, '/gamerule doWeatherCycle maybe',
+                 'Expected true or false')
+        p.expect('weather.clear.baseline', a, '/weather clear', 'Set the weather to clear')
+        time.sleep(0.6)
+        st_wx = len(a.packets)
+        p.expect('weather.rain.8t cycle on', a, '/weather rain 8t', 'Set the weather to rain')
+        time.sleep(1.4)
+        lv_on = _rain_levels(a, st_wx)
+        p.check('gamerule.weather.cycle on: 8t rain ramps then auto-clears to 0.0',
+                bool(lv_on) and max(lv_on) >= 0.05 and abs(lv_on[-1]) < 1e-6,
+                {'n': len(lv_on), 'first': lv_on[:3], 'peak': max(lv_on) if lv_on else None,
+                 'last': lv_on[-3:]})
+        p.expect('gamerule.weather.off', a, '/gamerule doWeatherCycle false',
+                 'Gamerule doWeatherCycle is now set to: false')
+        p.expect('gamerule.weather.off.query', a, '/gamerule doWeatherCycle',
+                 'Gamerule doWeatherCycle is currently set to: false')
+        p.expect('weather.clear.before off test', a, '/weather clear', 'Set the weather to clear')
+        time.sleep(0.6)
+        st_wx2 = len(a.packets)
+        p.expect('weather.rain.8t cycle off', a, '/weather rain 8t', 'Set the weather to rain')
+        time.sleep(1.4)
+        lv_off = _rain_levels(a, st_wx2)
+        p.check('gamerule.weather.cycle off: rain frozen (level ramps up, never clears)',
+                bool(lv_off) and min(lv_off) > 0.0 and max(lv_off) >= 0.1
+                and lv_off[-1] > 0.05 and lv_off[-1] >= lv_off[0],
+                {'n': len(lv_off), 'first': lv_off[:3], 'peak': max(lv_off) if lv_off else None,
+                 'last': lv_off[-3:]})
+        p.expect('gamerule.weather.on', a, '/gamerule doWeatherCycle true',
+                 'Gamerule doWeatherCycle is now set to: true')
+        time.sleep(1.6)
+        lv_resume = _rain_levels(a, st_wx2)
+        p.check('gamerule.weather.cycle resumed: timer expires -> rain ramps back down',
+                bool(lv_resume) and max(lv_resume) >= 0.2
+                and lv_resume[-1] < max(lv_resume) - 0.05,
+                {'n': len(lv_resume), 'peak': max(lv_resume) if lv_resume else None,
+                 'last': lv_resume[-4:]})
+        p.expect('gamerule.weather.on.query', a, '/gamerule doWeatherCycle',
+                 'Gamerule doWeatherCycle is currently set to: true')
+        p.expect('weather.clear.cleanup', a, '/weather clear', 'Set the weather to clear')
+
         # ================= 3. setblock（默认 state / 属性 / 模式 / 错误） =================
         joined, st = p.run(a, '/setblock 10 100 10 stone', 'Changed the block at 10, 100, 10')
         time.sleep(0.35)

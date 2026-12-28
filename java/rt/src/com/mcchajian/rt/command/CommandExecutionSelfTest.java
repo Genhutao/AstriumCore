@@ -656,6 +656,10 @@ public final class CommandExecutionSelfTest {
                 "Usage: /gamerule <rule> [value]");
         expectContains(allowed, "gamerule.no world", "/gamerule keepInventory true",
                 "No world is available.");
+        expectContains(allowed, "gamerule.doWeatherCycle query no world",
+                "/gamerule doWeatherCycle", "No world is available.");
+        expectContains(allowed, "gamerule.doWeatherCycle set no world",
+                "/gamerule doWeatherCycle false", "No world is available.");
 
         // ---------------- 7d 管理命令：纯 JVM 无 native 的明确报错 / 真实写回 ----------------
         expectContains(allowed, "save-all.bad arg", "/save-all bogus",
@@ -805,6 +809,15 @@ public final class CommandExecutionSelfTest {
                         CommandRegistry.tabComplete(allowed, "/gamerule advance_time t", null)),
                 String.valueOf(CommandRegistry.tabComplete(allowed,
                         "/gamerule advance_time t", null)));
+        check("tab.gamerule rule [doWeatherCycle]",
+                list("doWeatherCycle").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule doW", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/gamerule doW", null)));
+        check("tab.gamerule doWeatherCycle value [true]",
+                list("true").equals(
+                        CommandRegistry.tabComplete(allowed, "/gamerule doWeatherCycle t", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed,
+                        "/gamerule doWeatherCycle t", null)));
         check("tab.experience action [add]",
                 list("add").equals(
                         CommandRegistry.tabComplete(allowed, "/experience a", null)),

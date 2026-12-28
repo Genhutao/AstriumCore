@@ -81,11 +81,12 @@ typedef struct mc_worldtime {
 
     int64_t  ticks;                // 本状态机累计 tick 次数（同步节奏用）
     uint64_t change_seq;           // 不连续变化计数（同步触发用，见 should_sync）
+    int32_t  weather_cycle;        // 1 = 推进天气倒计时/自然切换（doWeatherCycle）；0 = 冻结
 } mc_worldtime;
 
 // ------------------------------------------------------------------ 生命周期
 // 用 level.dat 解析结果初始化；ld 为 nullptr 或 ld->valid=0 时按"默认晴天 +
-// doDaylightCycle=true + time/dayTime=0"初始化（即无数据也不编造天气）。
+// doDaylightCycle=true + weather_cycle=true + time/dayTime=0"初始化（即无数据也不编造天气）。
 // 字段缺失时的默认：dayTime 由 Time 推导（若有），否则 0；天气全 0（晴天）。
 // 不会失败（wt 为空则安全返回）。
 void mc_worldtime_init(mc_worldtime* wt, const mc_leveldat* ld);
@@ -111,6 +112,7 @@ int64_t mc_worldtime_full_time(const mc_worldtime* wt);
 int64_t mc_worldtime_game_time(const mc_worldtime* wt);
 int32_t mc_worldtime_day_time(const mc_worldtime* wt);      // day_time_total mod 24000；空 -> 0
 int32_t mc_worldtime_daylight_cycle(const mc_worldtime* wt);  // 1/0；空 -> 0
+int32_t mc_worldtime_weather_cycle(const mc_worldtime* wt);   // doWeatherCycle：1/0；空 -> 0
 int32_t mc_worldtime_raining(const mc_worldtime* wt);       // 1/0；空 -> 0
 int32_t mc_worldtime_thundering(const mc_worldtime* wt);    // 1/0；空 -> 0
 int32_t mc_worldtime_weather_known(const mc_worldtime* wt); // 1/0；空 -> 0
@@ -130,6 +132,8 @@ void mc_worldtime_set_day_time(mc_worldtime* wt, int64_t day_time);
 void mc_worldtime_set_full_time(mc_worldtime* wt, int64_t full_time);
 // 开关昼夜推进。
 void mc_worldtime_set_daylight_cycle(mc_worldtime* wt, int enable);
+// doWeatherCycle：开关天气倒计时/自然切换推进（0=冻结当前天气与倒计时；默认 1）。
+void mc_worldtime_set_weather_cycle(mc_worldtime* wt, int enable);
 // 直接设置天气（weather_known 置 1）。thundering 隐含 raining；倒计时 <=0 表示
 // "不定时"（保持当前天气）。变化时 change_seq +1。
 void mc_worldtime_set_weather(mc_worldtime* wt, int raining, int thundering, int64_t rain_time,

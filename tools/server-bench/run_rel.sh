@@ -22,7 +22,9 @@
 #         缺失时由 ensure_cmdstate_plugin.sh 从源码构建）
 #       - 世界模拟/容器扩展回归（round 120 入库；历史已实现但未进统一 runner）：
 #         cprobe-worldsim（native worldplay：流体/重力/随机刻/火/树叶/作物/观察者广播）、
-#         cprobe-fluids2（12：岩浆-水反应/玄武岩/草褪色）、rel-worldspawn（/setworldspawn 重启）、
+#         cprobe-fluids2（12：岩浆-水反应/玄武岩/草褪色）、
+#         cprobe-worldtime（round 127：doWeatherCycle 天气周期门控——冻结/恢复雨雷晴倒计时）、
+#         rel-worldspawn（/setworldspawn 重启）、
 #         rel-anvil（铁砧改名/附魔合并/冲突/XP）、rel-enchanting（附魔台 offers/按钮/扣级）、
 #         rel-brewing（round 123 入库：酿造台 GUI 协议 0x39/0x37/0x11/0x12/0x13 + 药水组件 49；
 #         真实 host+协议 bot：放置/水+地狱疣+烈焰粉酿造/时间与燃料同步/过时 state 拒绝/重启持久化/
@@ -231,9 +233,12 @@ if [ "$REL_ONLY" -eq 0 ]; then
       "$BRIDGE_ABS" "$WORLD/region"
     run_logged cprobe-fluids2 180 python -B -X utf8 tools/server-bench/fluids_round2_probe.py \
       --dll "$BRIDGE_ABS"
+    run_logged cprobe-worldtime 90 python -B -X utf8 tools/server-bench/worldtime_probe.py \
+      --dll "$BRIDGE_ABS"
   else
     skip cprobe-worldsim "bridge/fixture region missing"
     skip cprobe-fluids2 "bridge/fixture region missing"
+    skip cprobe-worldtime "bridge missing"
   fi
 
   if [ -f "$HOST_ABS" ] && [ -d "$FIXTURES_WORLD/region" ]; then

@@ -1177,6 +1177,21 @@ void JNICALL mc_jni_worldtimeSetAdvanceTime(JNIEnv* env, jclass, jboolean advanc
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeSetAdvanceTime")
 }
 
+jboolean JNICALL mc_jni_worldtimeWeatherCycle(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    const auto* wt = worldtime_for_java(env, "worldtimeWeatherCycle()");
+    return wt != nullptr && mc_worldtime_weather_cycle(wt) != 0 ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldtimeWeatherCycle", JNI_FALSE)
+}
+
+void JNICALL mc_jni_worldtimeSetWeatherCycle(JNIEnv* env, jclass, jboolean enable) {
+    MC_JNI_GUARD_BEGIN
+    if (auto* wt = worldtime_for_java(env, "worldtimeSetWeatherCycle(...)")) {
+        mc_worldtime_set_weather_cycle(wt, enable == JNI_TRUE ? 1 : 0);
+    }
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldtimeSetWeatherCycle")
+}
+
 void JNICALL mc_jni_worldtimeCommandWeather(JNIEnv* env, jclass, jint mode, jint duration) {
     MC_JNI_GUARD_BEGIN
     if (auto* wt = worldtime_for_java(env, "worldtimeCommandWeather(...)")) {
@@ -3243,6 +3258,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldtimeSetWeather"), const_cast<char*>("(ZZJJ)V"), to_jni_fn(&mc_jni_worldtimeSetWeather)},
         {const_cast<char*>("worldtimeAdvanceTime"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldtimeAdvanceTime)},
         {const_cast<char*>("worldtimeSetAdvanceTime"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldtimeSetAdvanceTime)},
+        {const_cast<char*>("worldtimeWeatherCycle"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldtimeWeatherCycle)},
+        {const_cast<char*>("worldtimeSetWeatherCycle"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldtimeSetWeatherCycle)},
         {const_cast<char*>("worldtimeCommandWeather"), const_cast<char*>("(II)V"), to_jni_fn(&mc_jni_worldtimeCommandWeather)},
         {const_cast<char*>("worldDifficulty"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldDifficulty)},
         {const_cast<char*>("worldSetDifficulty"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_worldSetDifficulty)},

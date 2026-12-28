@@ -86,8 +86,8 @@ public final class BuiltinCommands {
 
     /** 已实现写行为的 gamerule 名（完整规则表来自 level.dat，由执行器现场枚举）。 */
     private static final List<String> GAMERULE_IMPLEMENTED =
-            immutable("advance_time", "doDaylightCycle", "max_block_modifications",
-                    "commandModificationBlockLimit");
+            immutable("advance_time", "doDaylightCycle", "doWeatherCycle",
+                    "max_block_modifications", "commandModificationBlockLimit");
 
     private BuiltinCommands() {
     }
@@ -199,8 +199,10 @@ public final class BuiltinCommands {
             }
             if ("gamerule".equals(cmd)
                     && ("advance_time".equals(first) || "dodaylightcycle".equals(first)
+                            || "doweathercycle".equals(first)
                             || "minecraft:advance_time".equals(first)
-                            || "minecraft:dodaylightcycle".equals(first))) {
+                            || "minecraft:dodaylightcycle".equals(first)
+                            || "minecraft:doweathercycle".equals(first))) {
                 return immutable("true", "false");
             }
         }

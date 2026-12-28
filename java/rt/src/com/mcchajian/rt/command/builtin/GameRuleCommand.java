@@ -21,11 +21,14 @@ import org.bukkit.command.CommandSender;
  *   <li>{@code advance_time} / {@code doDaylightCycle}：写入宿主 {@code mc_worldtime}
  *       状态机（{@link World#setGameRuleValue}，真实推进/停止昼夜，停服时由宿主写回
  *       level.dat）；</li>
+ *   <li>{@code doWeatherCycle}：写入宿主 {@code mc_worldtime} 状态机的天气周期门控，
+ *       真实冻结/恢复雨、雷、晴倒计时与自然切换（{@link World#setGameRuleValue}）；
+ *       运行期生效，不写 level.dat（重启恢复存档/默认 true —— 诚实边界）；</li>
  *   <li>{@code max_block_modifications} / {@code commandModificationBlockLimit}：
  *       写入 {@code McWorld} 的运行期覆盖，{@code /fill} 立即按新上限校验（整数 ≥ 1；
  *       不写 level.dat，重启恢复存档值 —— 诚实边界）；</li>
  *   <li>其余已知规则：本运行时没有对应行为落地（如 keepInventory 无死亡掉落模型、
- *       pvp 无战斗开关、doWeatherCycle 无自动天气推进），<b>写入</b>保持明确的
+ *       pvp 无战斗开关），<b>写入</b>保持明确的
  *       {@code No live executor for game rule <rule>}，不伪造成功。</li>
  * </ul>
  *
@@ -62,7 +65,7 @@ public final class GameRuleCommand implements BuiltinCommand {
 
     private static boolean query(final CommandSender sender, final World world,
                                  final String rule, final String normalized) {
-        if (isAdvanceTime(normalized) || isBlockLimit(normalized)) {
+        if (isAdvanceTime(normalized) || isBlockLimit(normalized) || isWeatherCycle(normalized)) {
             try {
                 final String value = world.getGameRuleValue(rule);
                 if (value == null) {
@@ -102,6 +105,21 @@ public final class GameRuleCommand implements BuiltinCommand {
     private static boolean set(final CommandSender sender, final World world, final String rule,
                                final String normalized, final String value) {
         if (isAdvanceTime(normalized)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return CommandSupport.error(sender, "Expected true or false");
+            }
+            try {
+                if (!world.setGameRuleValue(rule, value)) {
+                    return CommandSupport.error(sender, "Gamerule " + rule + " could not be changed");
+                }
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
+            }
+            CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
+            return true;
+        }
+        if (isWeatherCycle(normalized)) {
             if (!"true".equals(value) && !"false".equals(value)) {
                 return CommandSupport.error(sender, "Expected true or false");
             }
@@ -166,6 +184,10 @@ public final class GameRuleCommand implements BuiltinCommand {
         return "advance_time".equals(normalized) || "dodaylightcycle".equals(normalized);
     }
 
+    private static boolean isWeatherCycle(final String normalized) {
+        return "doweathercycle".equals(normalized) || "minecraft:doweathercycle".equals(normalized);
+    }
+
     private static boolean isBlockLimit(final String normalized) {
         return "max_block_modifications".equals(normalized)
                 || "commandmodificationblocklimit".equals(normalized);
@@ -178,6 +200,7 @@ public final class GameRuleCommand implements BuiltinCommand {
             names.add("advance_time");
             names.add(ADVANCE_TIME);
             names.add("doDaylightCycle");
+            names.add("doWeatherCycle");
             names.add(MAX_BLOCK_MODIFICATIONS);
             names.add(COMMAND_MODIFICATION_LIMIT);
             final World world = CommandSupport.world(sender);
@@ -201,7 +224,7 @@ public final class GameRuleCommand implements BuiltinCommand {
         }
         if (args.length == 2) {
             final String normalized = normalize(args[0]);
-            if (isAdvanceTime(normalized)) {
+            if (isAdvanceTime(normalized) || isWeatherCycle(normalized)) {
                 return List.of("true", "false");
             }
         }

@@ -1239,6 +1239,18 @@ public final class McWorld implements org.bukkit.World {
                 || "minecraft:doDaylightCycle".equals(name);
     }
 
+    /** doWeatherCycle 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
+    private static boolean isWeatherCycleRule(String name) {
+        if (name == null) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("minecraft:")) {
+            lower = lower.substring("minecraft:".length());
+        }
+        return "doweathercycle".equals(lower);
+    }
+
     /**
      * 规则名 → 规范规则 ID（小写；1.21.11 的 snake_case 别名归一，如
      * {@code doDaylightCycle → advance_time}、{@code commandModificationBlockLimit →
@@ -1288,6 +1300,9 @@ public final class McWorld implements org.bukkit.World {
         if (isAdvanceTimeRule(p0) && worldtimeNative()) {
             return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeAdvanceTime());
         }
+        if (isWeatherCycleRule(p0) && worldtimeNative()) {
+            return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeWeatherCycle());
+        }
         if (p0 != null) {
             final String canonical = canonicalGameRuleId(p0);
             final String override = liveGameRuleOverrides.get(canonical);
@@ -1296,6 +1311,9 @@ public final class McWorld implements org.bukkit.World {
             }
             if ("advance_time".equals(canonical) && worldtimeNative()) {
                 return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeAdvanceTime());
+            }
+            if ("doweathercycle".equals(canonical) && worldtimeNative()) {
+                return Boolean.toString(com.mcchajian.rt.NativeBridge.worldtimeWeatherCycle());
             }
         }
         // 真实数据源：level.dat 的 game_rules（布尔规则存 TAG_Byte → "true"/"false"，
@@ -1910,6 +1928,9 @@ public final class McWorld implements org.bukkit.World {
         throw new UnsupportedOperationException("not implemented: isFixedTime（缺服务器配置源：time / fixed-time 未维护，未解析 server.properties）");
     }
     @Override public boolean isGameRule(java.lang.String p0) {
+        if (isWeatherCycleRule(p0) && worldtimeNative()) {
+            return true; // doWeatherCycle：宿主天气状态机在跑即可直接读写（不依赖 level.dat）
+        }
         // 真实数据源：level.dat 的 game_rules 名单（该名字是否是已知 gamerule）。
         final LevelDat.Snapshot s = LevelDat.require("isGameRule");
         if (s.gameRules.containsKey(LevelDat.gameRuleKey(p0))) {
@@ -2413,6 +2434,16 @@ public final class McWorld implements org.bukkit.World {
                 throw new UnsupportedOperationException("Changing advance_time requires a running host");
             }
             com.mcchajian.rt.NativeBridge.worldtimeSetAdvanceTime(Boolean.parseBoolean(value));
+            return true;
+        }
+        if (isWeatherCycleRule(name)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return false;
+            }
+            if (!worldtimeNative()) {
+                throw new UnsupportedOperationException("Changing doWeatherCycle requires a running host");
+            }
+            com.mcchajian.rt.NativeBridge.worldtimeSetWeatherCycle(Boolean.parseBoolean(value));
             return true;
         }
         final String canonical = canonicalGameRuleId(name);
