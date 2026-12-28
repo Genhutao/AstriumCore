@@ -443,6 +443,10 @@ public final class NativeBridge {
     public static native boolean mobsNaturalSpawning();
     public static native void mobsSetNaturalSpawning(boolean enable);
 
+    /** doMobLoot：玩家击杀 mob 是否生成掉落物（真实 mc_mobs 掉落路径；不影响击杀/移除）。 */
+    public static native boolean mobsLootEnabled();
+    public static native void mobsSetLootEnabled(boolean enable);
+
     /**
      * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
      *

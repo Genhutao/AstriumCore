@@ -40,7 +40,7 @@
 #       [5] functional_probe --mode op（45）
 #       [6] functional_probe --mode nonop（36）
 #       [7] harvest_probe（44）
-#       [8] mob_probe（15；round 129：+doMobSpawning 自然刷怪门控抑制/恢复）
+#       [8] mob_probe（16；round 129 +doMobSpawning 抑制/恢复；round 130 +doMobLoot 击杀掉落正反对照）
 #       [9] dimension_probe（14）
 #
 #  用法：

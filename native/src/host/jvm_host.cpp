@@ -2223,6 +2223,20 @@ void JNICALL mc_jni_mobsSetNaturalSpawning(JNIEnv* env, jclass, jboolean enable)
     MC_JNI_GUARD_END_VOID(env, "mc_jni_mobsSetNaturalSpawning")
 }
 
+// doMobLoot（round 130）：玩家击杀 mob 掉落门控 getter/setter。
+// 只影响 spawn_drops_for；击杀/伤害/移除/击退/已有掉落物不变。
+jboolean JNICALL mc_jni_mobsLootEnabled(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return mc_mobs_loot_enabled() != 0 ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_mobsLootEnabled", JNI_FALSE)
+}
+
+void JNICALL mc_jni_mobsSetLootEnabled(JNIEnv* env, jclass, jboolean enable) {
+    MC_JNI_GUARD_BEGIN
+    mc_mobs_set_loot_enabled(enable == JNI_TRUE ? 1 : 0);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_mobsSetLootEnabled")
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3407,6 +3421,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldSummon"), const_cast<char*>("(Ljava/lang/String;DDD)I"), to_jni_fn(&mc_jni_worldSummon)},
         {const_cast<char*>("mobsNaturalSpawning"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_mobsNaturalSpawning)},
         {const_cast<char*>("mobsSetNaturalSpawning"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetNaturalSpawning)},
+        {const_cast<char*>("mobsLootEnabled"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_mobsLootEnabled)},
+        {const_cast<char*>("mobsSetLootEnabled"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetLootEnabled)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},

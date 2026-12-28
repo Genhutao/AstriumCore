@@ -114,6 +114,12 @@ void mc_mobs_set_spawn_fast(int enabled);
 void mc_mobs_set_natural_spawning(int enable);
 int  mc_mobs_natural_spawning(void);   // 当前值 1/0
 
+// doMobLoot 门控：1 = 玩家击杀 mob 时按战利品表/内置掉落生成掉落物（默认）；
+// 0 = 不生成任何击杀掉落物（击杀/移除/伤害/击退/战利品表求值均照常，仅
+// spawn_drops_for 提前返回；不影响方块掉落、已有掉落物与 /summon）。运行期可切换。
+void mc_mobs_set_loot_enabled(int enable);
+int  mc_mobs_loot_enabled(void);       // 当前值 1/0
+
 // 玩家攻击战利品上下文（第 33 轮）：下一次 mc_mobs_player_attack 消费（一次性）。
 // looting = 主手抢夺等级；smelts_loot = 主手带 #minecraft:smelts_loot（火焰附加）。
 void mc_mobs_set_attack_loot_context(int looting, int smelts_loot);

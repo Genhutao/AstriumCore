@@ -286,6 +286,15 @@ def main() -> int:
         # guaranteed drop), so a zombie kill may legitimately produce no item entity. The
         # drop path is proven deterministically with a pig (porkchop 1-3 -> always drops).
         result['details']['zombie_drop_entity'] = drop_seen
+        # round 130: doMobLoot real gate — pig1 killed with doMobLoot=false must be removed
+        # without a porkchop drop (porkchop 1-3 is a guaranteed drop when enabled);
+        # pig2 killed after re-enabling must drop the guaranteed porkchop.
+        st_loot_off = len(a.packets)
+        a.command('gamerule doMobLoot false')
+        loot_off_ack = wait_for(
+            lambda: chat_text(a.packets, st_loot_off, 'now set to: false'), 4.0)
+        result['details']['mobloot_off_reply'] = (loot_off_ack or '')[:160]
+
         st_pig = len(a.packets)
         a.command('summon pig %.2f %.2f %.2f' % (mob['x'], mob['y'], mob['z']))
         pig_text = wait_for(lambda: chat_text(a.packets, st_pig, 'Summoned new'), 4.0)
@@ -302,13 +311,44 @@ def main() -> int:
                         pig_removed = True
                 if pig_removed:
                     break
-        pig_drop = wait_for(lambda: next(
+        time.sleep(1.2)
+        pig_drop_off = next(
             (parse_add_entity(p[1]) for p in a.packets[st_pig:]
              if p[0] == 0x01 and parse_add_entity(p[1])['type'] == 71
-             and abs(parse_add_entity(p[1])['x'] - mob['x']) < 3.0), None), 3.0) if pig_id else None
+             and abs(parse_add_entity(p[1])['x'] - mob['x']) < 3.0), None)
+        result['details']['pig_drop_when_disabled'] = pig_drop_off
+        result['checks']['mob_loot_suppressed_when_disabled'] = (
+            bool(loot_off_ack) and pig_removed and pig_drop_off is None)
+
+        st_loot_on = len(a.packets)
+        a.command('gamerule doMobLoot true')
+        loot_on_ack = wait_for(
+            lambda: chat_text(a.packets, st_loot_on, 'now set to: true'), 4.0)
+        result['details']['mobloot_on_reply'] = (loot_on_ack or '')[:160]
+
+        st_pig2 = len(a.packets)
+        a.command('summon pig %.2f %.2f %.2f' % (mob['x'], mob['y'], mob['z']))
+        pig2_text = wait_for(lambda: chat_text(a.packets, st_pig2, 'Summoned new'), 4.0)
+        mp2 = re.search(r'network entity id (\d+)', pig2_text or '')
+        pig2_id = int(mp2.group(1)) if mp2 else None
+        result['details']['summoned_pig2_id'] = pig2_id
+        pig2_removed = False
+        if pig2_id is not None:
+            for hit in range(6):
+                a.send(0x19, vi(pig2_id) + vi(1) + b'\x00')
+                time.sleep(0.62)
+                for p in a.packets[st_pig2:]:
+                    if p[0] == 0x4B and pig2_id in parse_remove(p[1]):
+                        pig2_removed = True
+                if pig2_removed:
+                    break
+        pig_drop = wait_for(lambda: next(
+            (parse_add_entity(p[1]) for p in a.packets[st_pig2:]
+             if p[0] == 0x01 and parse_add_entity(p[1])['type'] == 71
+             and abs(parse_add_entity(p[1])['x'] - mob['x']) < 3.0), None), 3.0) if pig2_id else None
         result['details']['pig_drop_entity'] = pig_drop
-        result['checks']['pig_kill_remove'] = pig_removed
-        result['checks']['mob_drop_item_entity'] = pig_drop is not None
+        result['checks']['pig_kill_remove'] = pig_removed and pig2_removed
+        result['checks']['mob_drop_item_entity'] = pig_drop is not None and bool(loot_on_ack)
         pids_hurt = sorted({p[0] for p in a.packets[st_hurt:]})
         result['details']['attack_pids'] = pids_hurt
 

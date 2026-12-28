@@ -85,6 +85,7 @@ char g_last_error[256] = {0};
 bool g_spawn_fast = false;
 bool g_spawn_fast_env_read = false;
 bool g_natural_spawning = true;
+bool g_mob_loot = true;  // doMobLoot：玩家击杀 mob 是否生成掉落物（默认 true）
 std::vector<mc_mob_attack_event> g_attacks;
 
 // ---- 运行时模组实体类型表（Java content 注册时经 JNI 登记） --------------------------
@@ -420,6 +421,11 @@ constexpr DropDef kDrops[] = {
 
 void spawn_drops_for(Mob& m, int looting, int smelts_loot) {
     if (g_store == nullptr || m.def == nullptr) return;
+    if (!g_mob_loot) {
+        // round 130: doMobLoot=false — 击杀照常结算（伤害/死亡/移除/击退），仅不生成击杀掉落物。
+        log_mob("mob loot suppressed (doMobLoot=false) mob=%s", m.def->name);
+        return;
+    }
     // 第 31 轮：先按真实实体战利品表（数据包 + 模组 jar）求值；表不存在/含不支持字段时
     // 回退内置 kDrops（原版生物）或明确不掉落（模组生物）。
     // 第 33 轮：带入玩家主手抢夺等级 / smelts_loot（火焰附加）上下文。
@@ -858,6 +864,14 @@ void mc_mobs_set_natural_spawning(int enable) {
 
 int mc_mobs_natural_spawning(void) {
     return g_natural_spawning ? 1 : 0;
+}
+
+void mc_mobs_set_loot_enabled(int enable) {
+    g_mob_loot = enable != 0;
+}
+
+int mc_mobs_loot_enabled(void) {
+    return g_mob_loot ? 1 : 0;
 }
 
 // 运行时模组实体类型登记：返回分配的 network entity_type id（>0）；失败 <=0。

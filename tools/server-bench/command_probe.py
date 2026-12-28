@@ -635,6 +635,20 @@ def main() -> int:
         p.expect('gamerule.mobspawn.on.query', a, '/gamerule doMobSpawning',
                  'Gamerule doMobSpawning is currently set to: true')
 
+        # doMobLoot（真实击杀掉落门控；实际抑制/恢复效果由 mob_probe 用必掉猪排验证）
+        p.expect('gamerule.mobloot.initial', a, '/gamerule doMobLoot',
+                 'Gamerule doMobLoot is currently set to: true')
+        p.expect('gamerule.mobloot.bad value', a, '/gamerule doMobLoot maybe',
+                 'Expected true or false')
+        p.expect('gamerule.mobloot.off', a, '/gamerule doMobLoot false',
+                 'Gamerule doMobLoot is now set to: false')
+        p.expect('gamerule.mobloot.off.query', a, '/gamerule doMobLoot',
+                 'Gamerule doMobLoot is currently set to: false')
+        p.expect('gamerule.mobloot.on', a, '/gamerule doMobLoot true',
+                 'Gamerule doMobLoot is now set to: true')
+        p.expect('gamerule.mobloot.on.query', a, '/gamerule doMobLoot',
+                 'Gamerule doMobLoot is currently set to: true')
+
         # ================= 3. setblock（默认 state / 属性 / 模式 / 错误） =================
         joined, st = p.run(a, '/setblock 10 100 10 stone', 'Changed the block at 10, 100, 10')
         time.sleep(0.35)
