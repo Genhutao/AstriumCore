@@ -5269,6 +5269,56 @@ def run_slug(slug: str, args) -> dict:
                         k_meta.append(md)
                 if pkt[0] in (0x14, 0x12, 0x6A):
                     k_sync += decode_inventory_sync([pkt])
+            # round 132: graveyard:ghoul loot is genuinely random — ghoul.json pool 1 rolls 1
+            # of {rotten_flesh 1-2, graveyard:corruption 0-1}; corruption with set_count=0
+            # yields no stack, so ~25% of kills legitimately drop nothing and 3 kills are
+            # all-empty ~1.56% (observed once in r198: host log 3x "[loot] entity
+            # graveyard:ghoul -> empty (table evaluated to no drops)"). Only when all
+            # initial kills are empty, re-kill up to 2 extra batches of 3 ghouls so the
+            # table/drop-sync path is actually exercised (P(all 9 empty) ~ 3.8e-6).
+            if slug == 'the-graveyard-fabric' and not k_drops:
+                loot_retry = []
+                for attempt in range(2):
+                    st_r = len(bot.packets)
+                    rs = []
+                    for gx, gz in spawns:
+                        st_s = len(bot.packets)
+                        r_s = run_cmd(bot, '/summon %s %.1f -59 %.1f' % (mob_type, gx, gz),
+                                      'Summoned new', timeout=6.0)
+                        mm = re.search(r'network entity id (\d+)', r_s['reply'])
+                        nid = int(mm.group(1)) if mm else None
+                        ae = wait_summon_add_entity(bot, st_s, nid, timeout=2.5)
+                        rs.append({'net_id': nid, 'add': ae is not None})
+                        time.sleep(0.2)
+                    time.sleep(1.2)
+                    for g in rs:
+                        nid = g['net_id']
+                        if nid is None:
+                            continue
+                        for _hit in range(12):
+                            bot.send(0x19, fp.vi(nid) + fp.vi(1) + b'\x00')
+                            time.sleep(0.62)
+                            if any(p[0] == 0x4B and nid in decode_remove_entities(p[1])
+                                   for p in bot.packets[st_r:]):
+                                break
+                    time.sleep(1.8)
+                    for pkt in bot.packets[st_r:]:
+                        if pkt[0] == 0x01:
+                            ae = parse_add_entity(pkt[1])
+                            if ae and ae['type'] == 71:
+                                k_drops.append(ae)
+                        if pkt[0] == 0x61:
+                            md = parse_item_entity_data(pkt[1])
+                            if md:
+                                k_meta.append(md)
+                        if pkt[0] in (0x14, 0x12, 0x6A):
+                            k_sync += decode_inventory_sync([pkt])
+                    loot_retry.append({'round': attempt + 1,
+                                       'mobs': [g['net_id'] for g in rs],
+                                       'drops_after': len(k_drops)})
+                    if k_drops:
+                        break
+                kk['loot_retry'] = loot_retry
             dropped_ids = sorted({m['item_id'] for m in k_meta})
             picked = sorted({w['item_id'] for w in k_sync
                              if w['item_id'] in allowed and w['count'] > 0})

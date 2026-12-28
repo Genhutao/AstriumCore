@@ -249,6 +249,7 @@ struct Worldplay {
     bool fast = false;
     bool watch_enabled = false;  // watch 热点表仅在 FAST / 探针加速模式开启
     bool do_fire_tick = true;    // doFireTick（round 131）：false 时抑制火方块刻
+    int random_tick_speed = 3;   // randomTickSpeed（round 132）：每段每 tick 均匀采样数（0=停随机刻）
     mc_chunk_store* store = nullptr;
     int sample_per_section = 3;  // 生产默认每段 3 个均匀采样；FAST=8；SAMPLE 可覆盖
 
@@ -1726,7 +1727,8 @@ int mc_worldplay_init(struct mc_chunk_store* store) {
     if (mc_world_updates_ready() == 0) return -1;
 
     std::memset(&g, 0, sizeof(g));
-    g.do_fire_tick = true;  // doFireTick 默认 true（memset 清零后必须显式恢复）
+    g.do_fire_tick = true;      // doFireTick 默认 true（memset 清零后必须显式恢复）
+    g.random_tick_speed = 3;    // randomTickSpeed 默认 3（vanilla 默认；= 生产 sample_per_section）
     g.store = store;
 
     if (!find_block("water", &g.water_block)) return -1;
@@ -1894,7 +1896,8 @@ void mc_worldplay_tick(uint64_t tick_index, struct mc_chunk_store* store) {
     pending_prune(static_cast<int64_t>(tick_index));
 
     // 1) watch 热点表（仅 FAST/探针加速）：每个条目每 tick 做一次随机刻尝试。
-    if (g.watch_enabled && g.watch_count > 0) {
+    // randomTickSpeed=0 时完全停随机刻（watch + 均匀采样都跳过）。
+    if (g.random_tick_speed > 0 && g.watch_enabled && g.watch_count > 0) {
         const int n = g.watch_count;
         for (int i = 0; i < n; ++i) {
             const WatchEntry e = g.watch[i];
@@ -1939,6 +1942,17 @@ void mc_worldplay_set_do_fire_tick(int enable) {
 
 int mc_worldplay_do_fire_tick(void) {
     return g.do_fire_tick ? 1 : 0;
+}
+
+int mc_worldplay_set_random_tick_speed(int speed) {
+    if (speed < 0 || speed > 4096) return -1;
+    g.random_tick_speed = speed;
+    g.sample_per_section = speed;  // 均匀采样直接按 gamerule 值（0 = 0 次）
+    return 0;
+}
+
+int mc_worldplay_random_tick_speed(void) {
+    return g.random_tick_speed;
 }
 
 // ===========================================================================
@@ -2602,6 +2616,53 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store) {
         probe_report("fire.dofiretick_true_resumes",
                      on_delta > 0 && (on_burned || on_spread || on_planks_changed), detail);
         g.do_fire_tick = probe_old_gate;
+    }
+
+    // ---- 断言 22/23：randomTickSpeed 门控（0 停随机刻 / 64 恢复草蔓延；round 132） ----
+    {
+        const int probe_old_rt = g.random_tick_speed;
+        const int probe_old_sps2 = g.sample_per_section;
+        const int rx = bx + 6, ry = 270, rz = bz + 6;
+        probe_set(store, rx, ry - 1, rz, stone_state);
+        probe_set(store, rx + 1, ry - 1, rz, stone_state);
+        probe_set(store, rx, ry, rz, g.grass_default_state);
+        probe_set(store, rx + 1, ry, rz, g.dirt_default_state);
+        const int rc0 = mc_worldplay_set_random_tick_speed(0);
+        const int got0 = mc_worldplay_random_tick_speed();
+        probe_notify(rx, ry, rz, g.grass_default_state);
+        probe_notify(rx + 1, ry, rz, g.dirt_default_state);
+        for (uint64_t t = 520; t <= 550; ++t) {
+            probe_engine_tick(t, store);
+            mc_worldplay_tick(t, store);
+        }
+        const bool zero_grass_ok = mc_store_get(store, rx, ry, rz) == g.grass_default_state;
+        const bool zero_dirt_ok = mc_store_get(store, rx + 1, ry, rz) == g.dirt_default_state;
+        std::snprintf(detail, sizeof(detail),
+                      "speed=%d setter_rc=%d grass=%s dirt=%s (expect grass+dirt unchanged)",
+                      got0, rc0,
+                      zero_grass_ok ? "grass" : "changed",
+                      zero_dirt_ok ? "dirt" : "changed");
+        probe_report("randomtickspeed.zero_suppresses",
+                     rc0 == 0 && got0 == 0 && zero_grass_ok && zero_dirt_ok, detail);
+
+        const int rc1 = mc_worldplay_set_random_tick_speed(64);
+        const int got1 = mc_worldplay_random_tick_speed();
+        probe_notify(rx, ry, rz, g.grass_default_state);
+        probe_notify(rx + 1, ry, rz, g.dirt_default_state);
+        bool spread = false;
+        for (uint64_t t = 560; t <= 620 && !spread; ++t) {
+            probe_engine_tick(t, store);
+            mc_worldplay_tick(t, store);
+            if (mc_store_get(store, rx + 1, ry, rz) == g.grass_default_state) spread = true;
+        }
+        std::snprintf(detail, sizeof(detail),
+                      "speed=%d setter_rc=%d dirt->%s (expect grass; 61 ticks at 64 samples/section)",
+                      got1, rc1,
+                      spread ? "grass" : "still_dirt");
+        probe_report("randomtickspeed.nonzero_resumes",
+                     rc1 == 0 && got1 == 64 && spread, detail);
+        g.random_tick_speed = probe_old_rt;
+        g.sample_per_section = probe_old_sps2;
     }
 
     // ---- 断言 18/19：移除水源后水流干涸；移除原木后树叶 distance 升至 7 腐烂 ----

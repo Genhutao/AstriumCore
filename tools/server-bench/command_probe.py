@@ -663,6 +663,24 @@ def main() -> int:
         p.expect('gamerule.firetick.on.query', a, '/gamerule doFireTick',
                  'Gamerule doFireTick is currently set to: true')
 
+        # randomTickSpeed（真实随机刻采样门控；实际抑制/恢复由 worldsim_probe 的 worldplay 场景验证）
+        p.expect('gamerule.rts.initial', a, '/gamerule randomTickSpeed',
+                 'Gamerule randomTickSpeed is currently set to: 3')
+        p.expect('gamerule.rts.bad', a, '/gamerule randomTickSpeed abc',
+                 'Invalid value for gamerule randomTickSpeed: abc (expected an integer between 0 and 4096)')
+        p.expect('gamerule.rts.range', a, '/gamerule randomTickSpeed 5000',
+                 'expected an integer between 0 and 4096')
+        p.expect('gamerule.rts.zero', a, '/gamerule randomTickSpeed 0',
+                 'Gamerule randomTickSpeed is now set to: 0')
+        p.expect('gamerule.rts.zero.query', a, '/gamerule randomTickSpeed',
+                 'Gamerule randomTickSpeed is currently set to: 0')
+        p.expect('gamerule.rts.high', a, '/gamerule randomTickSpeed 64',
+                 'Gamerule randomTickSpeed is now set to: 64')
+        p.expect('gamerule.rts.high.query', a, '/gamerule randomTickSpeed',
+                 'Gamerule randomTickSpeed is currently set to: 64')
+        p.expect('gamerule.rts.restore', a, '/gamerule randomTickSpeed 3',
+                 'Gamerule randomTickSpeed is now set to: 3')
+
         # ================= 3. setblock（默认 state / 属性 / 模式 / 错误） =================
         joined, st = p.run(a, '/setblock 10 100 10 stone', 'Changed the block at 10, 100, 10')
         time.sleep(0.35)

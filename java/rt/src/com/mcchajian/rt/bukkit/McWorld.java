@@ -1275,6 +1275,18 @@ public final class McWorld implements org.bukkit.World {
         return "dofiretick".equals(lower);
     }
 
+    /** randomTickSpeed 规则名（1.21.11 规则 ID；兼容 minecraft: 前缀与大小写）。 */
+    private static boolean isRandomTickSpeedRule(String name) {
+        if (name == null) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("minecraft:")) {
+            lower = lower.substring("minecraft:".length());
+        }
+        return "randomtickspeed".equals(lower);
+    }
+
     private static volatile int worldplayNativeState;
 
     /** 探测 worldplay JNI 是否已绑定（进程内恒定，只探一次；与 worldtimeNative 同模式）。 */
@@ -1384,6 +1396,9 @@ public final class McWorld implements org.bukkit.World {
         if (isFireTickRule(p0) && worldplayNative()) {
             return Boolean.toString(com.mcchajian.rt.NativeBridge.worldplayDoFireTick());
         }
+        if (isRandomTickSpeedRule(p0) && worldplayNative()) {
+            return Integer.toString(com.mcchajian.rt.NativeBridge.worldplayRandomTickSpeed());
+        }
         if (p0 != null) {
             final String canonical = canonicalGameRuleId(p0);
             final String override = liveGameRuleOverrides.get(canonical);
@@ -1404,6 +1419,9 @@ public final class McWorld implements org.bukkit.World {
             }
             if ("dofiretick".equals(canonical) && worldplayNative()) {
                 return Boolean.toString(com.mcchajian.rt.NativeBridge.worldplayDoFireTick());
+            }
+            if ("randomtickspeed".equals(canonical) && worldplayNative()) {
+                return Integer.toString(com.mcchajian.rt.NativeBridge.worldplayRandomTickSpeed());
             }
         }
         // 真实数据源：level.dat 的 game_rules（布尔规则存 TAG_Byte → "true"/"false"，
@@ -2030,6 +2048,9 @@ public final class McWorld implements org.bukkit.World {
         if (isFireTickRule(p0) && worldplayNative()) {
             return true; // doFireTick：宿主 worldplay 在跑即可直接读写（不依赖 level.dat）
         }
+        if (isRandomTickSpeedRule(p0) && worldplayNative()) {
+            return true; // randomTickSpeed：宿主 worldplay 在跑即可直接读写（不依赖 level.dat）
+        }
         // 真实数据源：level.dat 的 game_rules 名单（该名字是否是已知 gamerule）。
         final LevelDat.Snapshot s = LevelDat.require("isGameRule");
         if (s.gameRules.containsKey(LevelDat.gameRuleKey(p0))) {
@@ -2574,6 +2595,22 @@ public final class McWorld implements org.bukkit.World {
             }
             com.mcchajian.rt.NativeBridge.worldplaySetDoFireTick(Boolean.parseBoolean(value));
             return true;
+        }
+        if (isRandomTickSpeedRule(name)) {
+            final int parsed;
+            try {
+                parsed = Integer.parseInt(value == null ? "" : value.trim());
+            } catch (final NumberFormatException notAnInt) {
+                return false;
+            }
+            if (parsed < 0 || parsed > 4096) {
+                return false;
+            }
+            if (!worldplayNative()) {
+                throw new UnsupportedOperationException(
+                        "Changing randomTickSpeed requires a running host");
+            }
+            return com.mcchajian.rt.NativeBridge.worldplaySetRandomTickSpeed(parsed);
         }
         final String canonical = canonicalGameRuleId(name);
         if ("max_block_modifications".equals(canonical)) {

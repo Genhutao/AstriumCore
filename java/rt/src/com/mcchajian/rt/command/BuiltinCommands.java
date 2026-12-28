@@ -87,8 +87,8 @@ public final class BuiltinCommands {
     /** 已实现写行为的 gamerule 名（完整规则表来自 level.dat，由执行器现场枚举）。 */
     private static final List<String> GAMERULE_IMPLEMENTED =
             immutable("advance_time", "doDaylightCycle", "doWeatherCycle", "doFireTick",
-                    "doMobLoot", "doMobSpawning", "max_block_modifications",
-                    "commandModificationBlockLimit");
+                    "doMobLoot", "doMobSpawning", "randomTickSpeed",
+                    "max_block_modifications", "commandModificationBlockLimit");
 
     private BuiltinCommands() {
     }

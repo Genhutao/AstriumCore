@@ -58,6 +58,17 @@ int mc_worldplay_probe_run(struct mc_chunk_store* store);
 void mc_worldplay_set_do_fire_tick(int enable);
 int  mc_worldplay_do_fire_tick(void);   // 当前值 1/0
 
+// randomTickSpeed 门控（round 132）：随机刻每段每 tick 均匀采样数，范围 0..4096，
+// 默认 3（与生产默认 sample_per_section=3 及 vanilla 默认一致）。
+//   - 0：完全关闭随机刻（watch 热点表 + 均匀采样都不执行；草蔓延/树叶腐烂/作物生长/
+//     树苗生长等全部停止）；水/重力/火方块刻（kind=106）等排程刻不受影响；
+//   - N>0：均匀采样每段 N 个，并恢复 watch（若 FAST/探针模式启用）；
+//   - 返回 0 成功；-1 范围非法（<0 或 >4096）。
+// 说明：环境变量 MCCHAJIAN_WORLDSIM_FAST / MCCHAJIAN_WORLDSIM_SAMPLE 仍用于探针加速，
+// 显式调用 set 后以 set 值为准（getter 返回 gamerule 值）。仅 tick 线程调用。
+int  mc_worldplay_set_random_tick_speed(int speed);
+int  mc_worldplay_random_tick_speed(void);   // 当前 gamerule 值（默认 3）
+
 #ifdef __cplusplus
 }
 

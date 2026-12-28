@@ -451,6 +451,10 @@ public final class NativeBridge {
     public static native boolean worldplayDoFireTick();
     public static native void worldplaySetDoFireTick(boolean enable);
 
+    /** randomTickSpeed：worldplay 随机刻每段每 tick 采样数（0=停随机刻；默认 3）。 */
+    public static native int worldplayRandomTickSpeed();
+    public static native boolean worldplaySetRandomTickSpeed(int speed);
+
     /**
      * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
      *

@@ -2250,6 +2250,21 @@ void JNICALL mc_jni_worldplaySetDoFireTick(JNIEnv* env, jclass, jboolean enable)
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldplaySetDoFireTick")
 }
 
+// randomTickSpeed（round 132）：worldplay 随机刻每段采样数 getter/setter。
+jint JNICALL mc_jni_worldplayRandomTickSpeed(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return static_cast<jint>(mc_worldplay_random_tick_speed());
+    MC_JNI_GUARD_END(env, "mc_jni_worldplayRandomTickSpeed", -1)
+}
+
+jboolean JNICALL mc_jni_worldplaySetRandomTickSpeed(JNIEnv* env, jclass, jint speed) {
+    MC_JNI_GUARD_BEGIN
+    return mc_worldplay_set_random_tick_speed(static_cast<int>(speed)) == 0
+               ? JNI_TRUE
+               : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldplaySetRandomTickSpeed", JNI_FALSE)
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3438,6 +3453,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("mobsSetLootEnabled"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_mobsSetLootEnabled)},
         {const_cast<char*>("worldplayDoFireTick"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldplayDoFireTick)},
         {const_cast<char*>("worldplaySetDoFireTick"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldplaySetDoFireTick)},
+        {const_cast<char*>("worldplayRandomTickSpeed"), const_cast<char*>("()I"), to_jni_fn(&mc_jni_worldplayRandomTickSpeed)},
+        {const_cast<char*>("worldplaySetRandomTickSpeed"), const_cast<char*>("(I)Z"), to_jni_fn(&mc_jni_worldplaySetRandomTickSpeed)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},
