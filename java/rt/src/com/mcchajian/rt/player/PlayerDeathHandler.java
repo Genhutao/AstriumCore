@@ -56,6 +56,9 @@ public final class PlayerDeathHandler {
     /** 运行期 {@code keepInventory}（默认 false，vanilla 默认）。 */
     private static volatile boolean keepInventory = false;
 
+    /** 运行期 {@code doImmediateRespawn}（1.21.11 ID {@code immediate_respawn}，默认 false）。 */
+    private static volatile boolean immediateRespawn = false;
+
     /** 本"命"已处理死亡的 (entityId → UUID)；同一 id 换新 UUID 不沿用。仅 tick 线程读写。 */
     private static final Map<Integer, UUID> HANDLED = new HashMap<>();
     /** 至少被观察到一次 health > 0 的 entityId（避免进服瞬间池值 0 误判死亡）。 */
@@ -72,6 +75,16 @@ public final class PlayerDeathHandler {
     /** 设置运行期 {@code keepInventory}（不写 level.dat；重启回默认 false）。 */
     public static void setKeepInventory(final boolean enabled) {
         keepInventory = enabled;
+    }
+
+    /** 当前运行期 {@code doImmediateRespawn} 值（默认 false）。 */
+    public static boolean immediateRespawn() {
+        return immediateRespawn;
+    }
+
+    /** 设置运行期 {@code doImmediateRespawn}（不写 level.dat；重启回默认 false）。 */
+    public static void setImmediateRespawn(final boolean enabled) {
+        immediateRespawn = enabled;
     }
 
     /** 重生成功后清除该玩家的死亡处理标记（由 {@code networkPlayerRespawn} 调用）。 */
@@ -212,9 +225,25 @@ public final class PlayerDeathHandler {
             System.out.printf("[death] player=%s tick=%d failed to clear potion effects: %s%n",
                     name, tick, ex);
         }
+        // round 144：doImmediateRespawn —— 死亡处理（掉落/清背包/清 XP/清效果）全部完成后
+        // 才请求 native 自动重生；native 保证 0x42 死亡事件先写出，再发 0x50 等重生帧。
+        boolean autoRespawnRequested = false;
+        if (immediateRespawn) {
+            try {
+                final int entityId = player.getEntityId();
+                if (entityId > 0) {
+                    com.mcchajian.rt.NativeBridge.requestImmediateRespawn(entityId);
+                    autoRespawnRequested = true;
+                }
+            } catch (final RuntimeException | LinkageError unavailable) {
+                System.out.printf("[death] player=%s tick=%d doImmediateRespawn request"
+                        + " failed: %s%n", name, tick, unavailable);
+            }
+        }
         System.out.printf("[death] player=%s tick=%d keepInventory=%s -> dropped %d stack(s)"
-                + " / %d item(s); inventoryCleared=%s xpReset=%s effectsCleared=%s%n",
+                + " / %d item(s); inventoryCleared=%s xpReset=%s effectsCleared=%s"
+                + " autoRespawnRequested=%s%n",
                 name, tick, keep, droppedStacks, droppedItems, inventoryCleared, xpReset,
-                effectsCleared);
+                effectsCleared, autoRespawnRequested);
     }
 }

@@ -1939,6 +1939,140 @@ def main() -> int:
         p.expect('death.cleanup.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
         p.expect('death.cleanup.clear_b', a, '/clear ProbeB', 'Cleared the inventory of ProbeB')
 
+        # ================= 6g-9. doImmediateRespawn（round 144：死亡后自动重生） =================
+        p.expect('imm.default.query', a, '/gamerule doImmediateRespawn',
+                 'Gamerule doImmediateRespawn is currently set to: false')
+        p.expect('imm.alias.query', a, '/gamerule immediate_respawn',
+                 'Gamerule immediate_respawn is currently set to: false')
+        p.expect('imm.bad_value', a, '/gamerule doImmediateRespawn maybe',
+                 'Expected true or false')
+        p.expect('imm.set_true', a, '/gamerule immediate_respawn true',
+                 'Gamerule immediate_respawn is now set to: true')
+        p.expect('imm.query_true', a, '/gamerule doImmediateRespawn',
+                 'Gamerule doImmediateRespawn is currently set to: true')
+        # keepInventory=false + doImmediateRespawn=true：6,-59,6 死亡（掉落留原地），
+        # 无需客户端 0x0B 自动重生回出生点；掉落/清背包/清 XP/清效果照常。
+        p.expect('imm.off.tp_away', a, '/tp ProbeA 6 -59 6',
+                 'Teleported ProbeA to 6, -59, 6')
+        time.sleep(0.6)
+        p.expect('imm.off.spawn_glass', a, '/setblock 0 -58 0 minecraft:glass',
+                 'Changed the block at 0, -58, 0')
+        p.expect('imm.off.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
+        p.expect('imm.off.effect_set', a, '/effect give ProbeA speed 30 0',
+                 'Applied effect speed to ProbeA')
+        p.expect('imm.off.mainhand_apple', a,
+                 '/item replace entity ProbeA mainhand with apple 5',
+                 'Replaced mainhand of ProbeA with 5 apple')
+        p.expect('imm.off.offhand_shield', a,
+                 '/item replace entity ProbeA offhand with shield',
+                 'Replaced offhand of ProbeA with 1 shield')
+        p.expect('imm.off.xp_set', a, '/xp set ProbeA 5 levels',
+                 'Set 5 experience levels on ProbeA')
+        st_b = len(b.packets)
+        st_a = len(a.packets)
+        p.expect('imm.off.kill', a, '/kill ProbeA', 'Killed ProbeA')
+        time.sleep(1.6)
+        pids = pids_since(a, st_a)
+        p.check('imm.off.death_event', 0x42 in pids, 'pids=%s' % (pids[:40],))
+        p.check('imm.off.auto_respawn_no_client_0x0b', 0x50 in pids, 'pids=%s' % (pids[:40],))
+        p.check('imm.off.death_then_respawn_order',
+                0x42 in pids and 0x50 in pids and pids.index(0x42) < pids.index(0x50),
+                'pids=%s' % (pids[:40],))
+        p.check('imm.off.dropped_two_stacks', item_spawns_since(b, st_b) == 2,
+                'item spawns=%d pids=%s' % (item_spawns_since(b, st_b),
+                                           pids_since(b, st_b)[:40]))
+        p.check('imm.off.health_restored_20',
+                any(abs(h - 20.0) < 1e-6 for h in decode_set_health(a.packets, st_a)),
+                'set_health=%s' % (decode_set_health(a.packets, st_a)[:8],))
+        p.expect('imm.off.respawned_at_spawn', a,
+                 '/execute as ProbeA at @s if block ~ ~1 ~ minecraft:glass run say r144-at-spawn',
+                 'r144-at-spawn')
+        p.expect('imm.off.inventory_empty_mainhand', a,
+                 '/execute unless items entity ProbeA mainhand * run say r144-empty-main',
+                 'r144-empty-main')
+        p.expect('imm.off.inventory_empty_offhand', a,
+                 '/execute unless items entity ProbeA offhand * run say r144-empty-off',
+                 'r144-empty-off')
+        p.expect('imm.off.xp_zero', a, '/xp query ProbeA levels',
+                 'ProbeA has 0 experience levels')
+        eff = p.state('imm.off.effect_after', a, '/cmdstate effect ProbeA speed',
+                      'EFFECT ProbeA speed')
+        p.check('imm.off.effects_cleared', eff.strip() == 'absent', eff)
+        p.expect('imm.off.drops_not_picked_by_b', a,
+                 '/execute unless items entity ProbeB mainhand * run say r144-b-empty',
+                 'r144-b-empty')
+        # 第二次死亡同样自动重生（重生标记已清除、可重复）。
+        p.expect('imm.repeat.tp_away', a, '/tp ProbeA 6 -59 6',
+                 'Teleported ProbeA to 6, -59, 6')
+        time.sleep(0.6)
+        p.expect('imm.repeat.xp_set', a, '/xp set ProbeA 3 levels',
+                 'Set 3 experience levels on ProbeA')
+        st_a2 = len(a.packets)
+        p.expect('imm.repeat.kill', a, '/kill ProbeA', 'Killed ProbeA')
+        time.sleep(1.5)
+        pids2 = pids_since(a, st_a2)
+        p.check('imm.repeat.death_event', 0x42 in pids2, 'pids=%s' % (pids2[:40],))
+        p.check('imm.repeat.auto_respawn_again', 0x50 in pids2, 'pids=%s' % (pids2[:40],))
+        p.expect('imm.repeat.xp_zero', a, '/xp query ProbeA levels',
+                 'ProbeA has 0 experience levels')
+        # keepInventory=true + doImmediateRespawn=true：自动重生且背包/XP 保留、无掉落。
+        p.expect('imm.on.keepinv_true', a, '/gamerule keepInventory true',
+                 'Gamerule keepInventory is now set to: true')
+        p.expect('imm.on.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
+        p.expect('imm.on.effect_set', a, '/effect give ProbeA speed 30 0',
+                 'Applied effect speed to ProbeA')
+        p.expect('imm.on.mainhand_apple', a,
+                 '/item replace entity ProbeA mainhand with apple 4',
+                 'Replaced mainhand of ProbeA with 4 apple')
+        p.expect('imm.on.offhand_shield', a,
+                 '/item replace entity ProbeA offhand with shield',
+                 'Replaced offhand of ProbeA with 1 shield')
+        p.expect('imm.on.xp_set', a, '/xp set ProbeA 7 levels',
+                 'Set 7 experience levels on ProbeA')
+        st_b3 = len(b.packets)
+        st_a3 = len(a.packets)
+        p.expect('imm.on.kill', a, '/kill ProbeA', 'Killed ProbeA')
+        time.sleep(1.5)
+        pids3 = pids_since(a, st_a3)
+        p.check('imm.on.death_event', 0x42 in pids3, 'pids=%s' % (pids3[:40],))
+        p.check('imm.on.auto_respawn', 0x50 in pids3, 'pids=%s' % (pids3[:40],))
+        p.check('imm.on.no_drops', item_spawns_since(b, st_b3) == 0,
+                'item spawns=%d pids=%s' % (item_spawns_since(b, st_b3),
+                                           pids_since(b, st_b3)[:40]))
+        p.expect('imm.on.inventory_kept_mainhand', a,
+                 '/execute if items entity ProbeA mainhand minecraft:apple run say r144-kept-main',
+                 'r144-kept-main')
+        p.expect('imm.on.inventory_kept_offhand', a,
+                 '/execute if items entity ProbeA offhand minecraft:shield run say r144-kept-off',
+                 'r144-kept-off')
+        p.expect('imm.on.xp_kept', a, '/xp query ProbeA levels',
+                 'ProbeA has 7 experience levels')
+        eff = p.state('imm.on.effect_after', a, '/cmdstate effect ProbeA speed',
+                      'EFFECT ProbeA speed')
+        p.check('imm.on.effects_cleared', eff.strip() == 'absent', eff)
+        p.expect('imm.on.keepinv_false', a, '/gamerule keepInventory false',
+                 'Gamerule keepInventory is now set to: false')
+        # 关闭 doImmediateRespawn：不再自动 0x50；客户端显式 0x0B 仍可手动重生。
+        p.expect('imm.off_flag.set_false', a, '/gamerule doImmediateRespawn false',
+                 'Gamerule doImmediateRespawn is now set to: false')
+        p.expect('imm.off_flag.query_false', a, '/gamerule doImmediateRespawn',
+                 'Gamerule doImmediateRespawn is currently set to: false')
+        p.expect('imm.off_flag.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
+        st_a4 = len(a.packets)
+        p.expect('imm.off_flag.kill', a, '/kill ProbeA', 'Killed ProbeA')
+        time.sleep(1.3)
+        pids4 = pids_since(a, st_a4)
+        p.check('imm.off_flag.death_event', 0x42 in pids4, 'pids=%s' % (pids4[:40],))
+        p.check('imm.off_flag.no_auto_respawn', 0x50 not in pids4, 'pids=%s' % (pids4[:40],))
+        a.send(0x0B, b'\x00')  # 客户端手动点重生（正常路径仍生效）
+        got_manual = wait_until(lambda: any(pkt[0] == 0x50 for pkt in a.packets[st_a4:]), 3.0)
+        p.check('imm.off_flag.manual_respawn_works', bool(got_manual),
+                pids_since(a, st_a4)[:40])
+        time.sleep(0.8)
+        p.expect('imm.cleanup.spawn_glass_air', a, '/setblock 0 -58 0 minecraft:air',
+                 'Changed the block at 0, -58, 0')
+        p.expect('imm.cleanup.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
+
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)
         m = re.search(r'Random value is (-?\d+) \(range 1\.\.6\)', joined)

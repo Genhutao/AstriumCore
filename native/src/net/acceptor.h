@@ -249,3 +249,12 @@ int  mc_acceptor_do_tile_drops(void);
 // 只在"客户端大跳移动包"才拉取 pending → 静态客户端 /tp 被 itemdrop 池同步回滚的问题。
 void mc_acceptor_note_server_teleport(int entity_id, double x, double y, double z,
                                       double yaw, double pitch);
+
+// doImmediateRespawn（round 144）：Java 死亡处理完成后请求自动重生。native 置位该玩家
+// 连接槽的 auto_respawn_pending；连接线程在确认本命 0x42 死亡事件已写出后合成
+// PERFORM_RESPAWN 走既有重生帧（0x50/0x46/0x66/0x65/0x3E），无需客户端发 0x0B。
+// 任意线程可调（内部持锁查槽并原子置位）。
+namespace mc::net {
+void request_immediate_respawn(std::int32_t entity_id);
+}
+void mc_acceptor_request_immediate_respawn(int entity_id);

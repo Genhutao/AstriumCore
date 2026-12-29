@@ -2292,6 +2292,13 @@ void JNICALL mc_jni_worldSetDoTileDrops(JNIEnv* env, jclass, jboolean enable) {
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetDoTileDrops")
 }
 
+// doImmediateRespawn（round 144）：Java 死亡处理完成后请求自动重生。
+void JNICALL mc_jni_requestImmediateRespawn(JNIEnv* env, jclass, jint entity_id) {
+    MC_JNI_GUARD_BEGIN
+    mc_acceptor_request_immediate_respawn(static_cast<int>(entity_id));
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_requestImmediateRespawn")
+}
+
 // /tp 服务端位置持久化（round 143）：Java noteServerTeleport 主动推送坐标到 native
 // 待采纳队列（tick_world 开头采纳进 PlaySlot::position + 连接线程同步 PlayRuntime）。
 void JNICALL mc_jni_serverTeleport(JNIEnv* env, jclass, jint entity_id, jdouble x,
@@ -3607,6 +3614,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("playerDimension"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_playerDimension)},
         // round 143：/tp 服务端位置持久化（Java → native 待采纳队列）
         {const_cast<char*>("serverTeleport"), const_cast<char*>("(IDDDDD)V"), to_jni_fn(&mc_jni_serverTeleport)},
+        // round 144：doImmediateRespawn（Java 死亡处理后请求自动重生）
+        {const_cast<char*>("requestImmediateRespawn"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_requestImmediateRespawn)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

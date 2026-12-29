@@ -1323,6 +1323,19 @@ public final class McWorld implements org.bukkit.World {
         return "keepinventory".equals(lower) || "keep_inventory".equals(lower);
     }
 
+    /** doImmediateRespawn 规则名（1.21.11 规则 ID：旧名 doImmediateRespawn / 新名 immediate_respawn；兼容前缀与大小写）。 */
+    private static boolean isImmediateRespawnRule(String name) {
+        if (name == null) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("minecraft:")) {
+            lower = lower.substring("minecraft:".length());
+        }
+        return "doimmediaterespawn".equals(lower) || "immediate_respawn".equals(lower)
+                || "immediaterespawn".equals(lower);
+    }
+
     private static volatile int acceptorNativeState;
 
     /** 探测 combat PvP JNI 是否已绑定（进程内恒定，只探一次；与 worldtimeNative 同模式）。 */
@@ -1462,6 +1475,10 @@ public final class McWorld implements org.bukkit.World {
         if (isKeepInventoryRule(p0)) {
             return Boolean.toString(com.mcchajian.rt.player.PlayerDeathHandler.keepInventory());
         }
+        if (isImmediateRespawnRule(p0)) {
+            return Boolean.toString(
+                    com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn());
+        }
         if (p0 != null) {
             final String canonical = canonicalGameRuleId(p0);
             final String override = liveGameRuleOverrides.get(canonical);
@@ -1496,6 +1513,12 @@ public final class McWorld implements org.bukkit.World {
             if ("keepinventory".equals(canonical) || "keep_inventory".equals(canonical)) {
                 return Boolean.toString(
                         com.mcchajian.rt.player.PlayerDeathHandler.keepInventory());
+            }
+            if ("doimmediaterespawn".equals(canonical)
+                    || "immediate_respawn".equals(canonical)
+                    || "immediaterespawn".equals(canonical)) {
+                return Boolean.toString(
+                        com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn());
             }
         }
         // 真实数据源：level.dat 的 game_rules（布尔规则存 TAG_Byte → "true"/"false"，
@@ -2134,6 +2157,9 @@ public final class McWorld implements org.bukkit.World {
         if (isKeepInventoryRule(p0)) {
             return true; // keepInventory：Java 死亡处理运行期标志（不依赖 level.dat）
         }
+        if (isImmediateRespawnRule(p0)) {
+            return true; // doImmediateRespawn：Java 死亡处理运行期标志（不依赖 level.dat）
+        }
         // 真实数据源：level.dat 的 game_rules 名单（该名字是否是已知 gamerule）。
         final LevelDat.Snapshot s = LevelDat.require("isGameRule");
         if (s.gameRules.containsKey(LevelDat.gameRuleKey(p0))) {
@@ -2720,6 +2746,14 @@ public final class McWorld implements org.bukkit.World {
                 return false;
             }
             com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(
+                    Boolean.parseBoolean(value));
+            return true;
+        }
+        if (isImmediateRespawnRule(name)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return false;
+            }
+            com.mcchajian.rt.player.PlayerDeathHandler.setImmediateRespawn(
                     Boolean.parseBoolean(value));
             return true;
         }

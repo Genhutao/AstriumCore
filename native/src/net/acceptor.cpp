@@ -811,6 +811,10 @@ struct PlaySlot {
     std::atomic<std::int64_t> last_action_ms{0};
     // /fillbiome：群系覆盖变更后置位 → 连接线程重发本连接已发送的全部区块。
     std::atomic<bool> chunk_resync_requested{false};
+    // round 144：doImmediateRespawn —— Java 死亡处理完成后置位；连接线程消费并合成
+    // PERFORM_RESPAWN。death_event_reported：本命 0x42 是否已写出（保证 0x42 先于 0x50）。
+    std::atomic<bool> auto_respawn_pending{false};
+    std::atomic<bool> death_event_reported{false};
     // ---- B2：维度与传送门（0=overworld / 1=the_nether / 2=the_end）----
     // dimension 由连接线程写（进服/切维度），tick 线程读（生存/传送门/追踪过滤）。
     std::atomic<std::int32_t> dimension{0};
@@ -7214,6 +7218,7 @@ void player_death_watch_tick() {
                 watch.death_reported = false;
                 watch.last_attacker_id = 0;
             }
+            slot->death_event_reported.store(false, std::memory_order_release);
             continue;
         }
         if (watch.death_reported) {
@@ -7237,6 +7242,9 @@ void player_death_watch_tick() {
         mc::net::WriteBuffer frame;
         mc::net::append_play_death_combat_event(frame, entity_id, message);
         const bool sent = play_slot_send_frame(slot, frame);
+        // round 144：0x42 已写出（成功）后置 death_event_reported，连接线程据此保证
+        // 自动重生 0x50 一定排在本命 0x42 之后。
+        slot->death_event_reported.store(sent, std::memory_order_release);
         log_net_hot("play death watch: player_id=%d killer_id=%d message=\"%s\" -> "
                     "Death Combat Event(0x42) %s (only the dying player)",
                     entity_id, watch.last_attacker_id, message.c_str(),
@@ -10615,6 +10623,7 @@ struct PlayRuntime {
     std::int64_t java_gamemode_version = 0;
     std::int32_t java_gamemode = -1;       // 最近一次采纳的 Java 模式（-1 = 未拉取）
     std::uint64_t server_teleports = 0;    // 已采纳的 Java /tp 次数
+    bool auto_respawn_in_progress = false; // round 144：doImmediateRespawn 合成重生中（仅日志 trigger）
     std::uint64_t server_teleport_misses = 0;  // 大跳但 Java 没有待采纳位置（诊断）
     mc::net::PlayPosition position;        // 连接局部权威位置（服务端视角）
     mc::net::PlayChunkView chunk_view;     // 动态区块增量集合（已发区块）
@@ -12540,15 +12549,17 @@ bool handle_play_client_command(std::uint64_t conn_index,
         }
     }
 
+    const char* respawn_trigger = runtime.auto_respawn_in_progress
+            ? "doImmediateRespawn" : "client-0x0B";
     log_net("play conn=%llu Client Command(0x%X) PERFORM_RESPAWN health_before=%.2f "
-            "-> RESPAWN applied: health=%.2f food=%d sat=%.2f source=%s "
+            "trigger=%s -> RESPAWN applied: health=%.2f food=%d sat=%.2f source=%s "
             "pos=(%.2f,%.2f,%.2f) yaw=%.1f | Respawn(0x%X) + Sync Position(0x%X) "
             "teleportId=%d + Set Health(0x%X) + Player Abilities(0x%X) flags=0x%02X "
             "-> self; Teleport Entity(0x%X) -> %llu other player(s)%s "
             "[respawns=%llu]",
             static_cast<unsigned long long>(conn_index),
             static_cast<unsigned>(mc::net::kPlayServerboundClientCommand),
-            health_before, static_cast<double>(stats.health), stats.food,
+            health_before, respawn_trigger, static_cast<double>(stats.health), stats.food,
             static_cast<double>(stats.saturation), stats_source.c_str(), spawn_x,
             spawn_y, spawn_z, static_cast<double>(spawn_yaw),
             static_cast<unsigned>(mc::net::kPlayClientboundRespawn),
@@ -19275,6 +19286,21 @@ extern "C" int mc_play_request_dimension_tp(int entity_id, int dimension, double
     return 1;
 }
 
+// round 144：doImmediateRespawn —— Java 死亡处理完成后请求自动重生（tick/JNI 线程调用）。
+// 置位连接槽 pending；连接线程在确认本命 0x42 已写出后合成 Client Command(0x0B)
+// PERFORM_RESPAWN，走既有重生帧路径（不等待客户端点死亡屏）。
+// 定义放在 mc::net 非匿名作用域（外部链接），供文件尾 C API mc_acceptor_request_immediate_respawn 调用。
+void request_immediate_respawn(std::int32_t entity_id) {
+    if (entity_id <= 0) {
+        return;
+    }
+    const PlaySlotPtr slot = play_slot_by_entity(entity_id);
+    if (!slot) {
+        return;
+    }
+    slot->auto_respawn_pending.store(true, std::memory_order_release);
+}
+
 void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
@@ -19869,6 +19895,37 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                             static_cast<unsigned long long>(index), sw_err.c_str());
                     break;
                 }
+            }
+            // round 144：doImmediateRespawn —— Java 死亡处理完成后请求自动重生：连接线程
+            // 每 ≤200ms 循环一次；仅当本命 0x42 死亡事件已写出（death_event_reported）后
+            // 才合成 Client Command(0x0B) PERFORM_RESPAWN 走既有重生路径（0x50 → 0x46 →
+            // 0x66 → 0x65 → 0x3E），客户端收到 0x50 即关闭死亡屏，无需客户端发 0x0B。
+            if (play_runtime.slot &&
+                play_runtime.slot->auto_respawn_pending.load(std::memory_order_acquire) &&
+                play_runtime.slot->death_event_reported.load(std::memory_order_acquire) &&
+                play_runtime.slot->auto_respawn_pending.exchange(false,
+                                                                 std::memory_order_acq_rel)) {
+                static const std::uint8_t kAutoRespawnPayload[1] = {0x00};
+                mc::net::PacketView auto_respawn;
+                auto_respawn.id = mc::net::kPlayServerboundClientCommand;
+                auto_respawn.payload = kAutoRespawnPayload;
+                auto_respawn.length = 1;
+                play_runtime.auto_respawn_in_progress = true;
+                std::string auto_why;
+                const bool auto_ok = handle_play_client_command(
+                    index, auto_respawn, play_runtime, auto_why);
+                play_runtime.auto_respawn_in_progress = false;
+                if (!auto_ok) {
+                    close_reason = "auto respawn failed: " + auto_why;
+                    log_net("play conn=%llu doImmediateRespawn auto respawn failed: %s"
+                            " -> closing connection",
+                            static_cast<unsigned long long>(index), auto_why.c_str());
+                    break;
+                }
+                log_net("play conn=%llu doImmediateRespawn triggered (death_event_reported=1)"
+                        " -> synthetic PERFORM_RESPAWN handled; Respawn(0x%X) sent",
+                        static_cast<unsigned long long>(index),
+                        static_cast<unsigned>(mc::net::kPlayClientboundRespawn));
             }
             // /fillbiome：群系覆盖变更后重发本连接已发送的全部区块（Level Chunk With
             // Light 0x2C + Chunk Batch）；客户端据此替换群系调色板。
@@ -21250,6 +21307,11 @@ int mc_acceptor_do_tile_drops(void) {
 
 // round 143：Java /tp 主动推送入口（NativeBridge.serverTeleport）。任意线程可调；
 // 最近一次覆盖旧值；tick_world 开头采纳（见 adopt_java_server_teleports_tick）。
+// round 144：doImmediateRespawn 请求入口（NativeBridge.requestImmediateRespawn）。
+void mc_acceptor_request_immediate_respawn(int entity_id) {
+    mc::net::request_immediate_respawn(static_cast<std::int32_t>(entity_id));
+}
+
 void mc_acceptor_note_server_teleport(int entity_id, double x, double y, double z,
                                       double yaw, double pitch) {
     if (entity_id <= 0 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||

@@ -634,6 +634,14 @@ public final class NativeBridge {
     public static native void serverTeleport(int entityId, double x, double y, double z,
                                              double yaw, double pitch);
 
+    /**
+     * {@code doImmediateRespawn}（round 144）：Java 死亡处理（掉落/清背包/清 XP/清效果）
+     * 完成后请求自动重生。native 置位连接槽的待处理标志；连接线程在确认本命 0x42
+     * 死亡事件已写出后，合成 PERFORM_RESPAWN 走既有重生帧（0x50/0x46/0x66/0x65/0x3E），
+     * 不等待客户端点死亡屏/发 0x0B。
+     */
+    public static native void requestImmediateRespawn(int entityId);
+
     // ==================================================================
     // 0-JNI 快路径（Unsafe 直读直写桥内存）
     // ==================================================================

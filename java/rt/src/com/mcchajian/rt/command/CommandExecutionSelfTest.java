@@ -815,6 +815,18 @@ public final class CommandExecutionSelfTest {
         com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(false);
         check("death.keepInventory setter roundtrip false",
                 !com.mcchajian.rt.player.PlayerDeathHandler.keepInventory(), "false");
+        expectContains(allowed, "gamerule.doImmediateRespawn query no world",
+                "/gamerule doImmediateRespawn", "No world is available.");
+        expectContains(allowed, "gamerule.doImmediateRespawn set no world",
+                "/gamerule doImmediateRespawn true", "No world is available.");
+        check("death.doImmediateRespawn default false (pure JVM)",
+                !com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn(), "default");
+        com.mcchajian.rt.player.PlayerDeathHandler.setImmediateRespawn(true);
+        check("death.doImmediateRespawn setter roundtrip true",
+                com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn(), "true");
+        com.mcchajian.rt.player.PlayerDeathHandler.setImmediateRespawn(false);
+        check("death.doImmediateRespawn setter roundtrip false",
+                !com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn(), "false");
         // round 143：/tp 主动推送在纯 JVM 下走 Java 待采纳回退（native 未接线不报错）。
         final double[] tpOut = new double[5];
         com.mcchajian.rt.Bootstrap.noteServerTeleport(4242, 1.5, 2.5, 3.5, 10.0f, 20.0f);

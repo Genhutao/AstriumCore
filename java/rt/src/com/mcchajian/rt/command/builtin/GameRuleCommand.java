@@ -52,6 +52,12 @@ import org.bukkit.command.CommandSender;
  *       掉落物实体掉落、清空背包、XP 归零；{@code true} 时背包与 XP 全部保留；两种模式均
  *       清除药水效果；重生由既有流程重置生命/饥饿/位置。运行期生效，不写 level.dat；
  *       不派发 PlayerDeathEvent、XP 不生成经验球（诚实边界，详见 PlayerDeathHandler）；</li>
+ *   <li>{@code doImmediateRespawn}（1.21.11 别名 {@code immediate_respawn}）：写入 Java 玩家
+ *       死亡处理运行期标志；{@code false}（默认）时死亡后等客户端点重生/发 0x0B；{@code true}
+ *       时在死亡处理（掉落/清背包/清 XP/清效果）完成后由连接线程自动发送重生帧
+ *       （0x50 → 0x46 → 0x66 → 0x65 → 0x3E；0x42 死亡事件先写出），无需客户端 0x0B，
+ *       客户端收到 0x50 即关闭死亡屏；与 keepInventory 独立组合。运行期生效，不写 level.dat
+ *       （诚实边界）；</li>
  *   <li>{@code max_block_modifications} / {@code commandModificationBlockLimit}：
  *       写入 {@code McWorld} 的运行期覆盖，{@code /fill} 立即按新上限校验（整数 ≥ 1；
  *       不写 level.dat，重启恢复存档值 —— 诚实边界）；</li>
@@ -97,7 +103,7 @@ public final class GameRuleCommand implements BuiltinCommand {
                 || isMobSpawning(normalized) || isMobLoot(normalized)
                 || isFireTick(normalized) || isRandomTickSpeed(normalized)
                 || isPvp(normalized) || isTileDrops(normalized)
-                || isKeepInventory(normalized)) {
+                || isKeepInventory(normalized) || isImmediateRespawn(normalized)) {
             try {
                 final String value = world.getGameRuleValue(rule);
                 if (value == null) {
@@ -279,6 +285,21 @@ public final class GameRuleCommand implements BuiltinCommand {
             CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
             return true;
         }
+        if (isImmediateRespawn(normalized)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return CommandSupport.error(sender, "Expected true or false");
+            }
+            try {
+                if (!world.setGameRuleValue(rule, value)) {
+                    return CommandSupport.error(sender, "Gamerule " + rule + " could not be changed");
+                }
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
+            }
+            CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
+            return true;
+        }
         if (isBlockLimit(normalized)) {
             final int parsed;
             try {
@@ -365,6 +386,15 @@ public final class GameRuleCommand implements BuiltinCommand {
                 || "minecraft:keep_inventory".equals(normalized);
     }
 
+    private static boolean isImmediateRespawn(final String normalized) {
+        return "doimmediaterespawn".equals(normalized)
+                || "minecraft:doimmediaterespawn".equals(normalized)
+                || "immediate_respawn".equals(normalized)
+                || "minecraft:immediate_respawn".equals(normalized)
+                || "immediaterespawn".equals(normalized)
+                || "minecraft:immediaterespawn".equals(normalized);
+    }
+
     private static boolean isBlockLimit(final String normalized) {
         return "max_block_modifications".equals(normalized)
                 || "commandmodificationblocklimit".equals(normalized);
@@ -387,6 +417,8 @@ public final class GameRuleCommand implements BuiltinCommand {
             names.add("block_drops");
             names.add("keepInventory");
             names.add("keep_inventory");
+            names.add("doImmediateRespawn");
+            names.add("immediate_respawn");
             names.add(MAX_BLOCK_MODIFICATIONS);
             names.add(COMMAND_MODIFICATION_LIMIT);
             final World world = CommandSupport.world(sender);
@@ -413,7 +445,8 @@ public final class GameRuleCommand implements BuiltinCommand {
             if (isAdvanceTime(normalized) || isWeatherCycle(normalized)
                     || isMobSpawning(normalized) || isMobLoot(normalized)
                     || isFireTick(normalized) || isPvp(normalized)
-                    || isTileDrops(normalized) || isKeepInventory(normalized)) {
+                    || isTileDrops(normalized) || isKeepInventory(normalized)
+                    || isImmediateRespawn(normalized)) {
                 return List.of("true", "false");
             }
         }
