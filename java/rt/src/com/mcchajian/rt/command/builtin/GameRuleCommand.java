@@ -41,6 +41,12 @@ import org.bukkit.command.CommandSender;
  *       {@code Use Entity ATTACK} 被拒绝（不扣血/无伤害事件/无击退/无音效/无死亡），
  *       {@code true} 恢复；mob→玩家、{@code /damage} 与环境伤害不受影响；运行期生效，
  *       不写 level.dat；</li>
+ *   <li>{@code doTileDrops}（1.21.11 别名 {@code block_drops}）：写入宿主玩家破坏方块
+ *       掉落门控，{@code false} 时生存玩家破坏方块仍正常破坏/掉耐久，但方块本体
+ *       （战利品表/默认掉落）不生成掉落物；容器内容物走独立路径仍照常掉落（与 vanilla
+ *       “containers still drop their contents, but not themselves”一致）；{@code true}
+ *       恢复。运行期生效，不写 level.dat；/setblock destroy、/fill destroy 等命令/环境
+ *       破坏路径不由此门控（诚实边界）；</li>
  *   <li>{@code max_block_modifications} / {@code commandModificationBlockLimit}：
  *       写入 {@code McWorld} 的运行期覆盖，{@code /fill} 立即按新上限校验（整数 ≥ 1；
  *       不写 level.dat，重启恢复存档值 —— 诚实边界）；</li>
@@ -85,7 +91,7 @@ public final class GameRuleCommand implements BuiltinCommand {
         if (isAdvanceTime(normalized) || isBlockLimit(normalized) || isWeatherCycle(normalized)
                 || isMobSpawning(normalized) || isMobLoot(normalized)
                 || isFireTick(normalized) || isRandomTickSpeed(normalized)
-                || isPvp(normalized)) {
+                || isPvp(normalized) || isTileDrops(normalized)) {
             try {
                 final String value = world.getGameRuleValue(rule);
                 if (value == null) {
@@ -237,6 +243,21 @@ public final class GameRuleCommand implements BuiltinCommand {
             CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
             return true;
         }
+        if (isTileDrops(normalized)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return CommandSupport.error(sender, "Expected true or false");
+            }
+            try {
+                if (!world.setGameRuleValue(rule, value)) {
+                    return CommandSupport.error(sender, "Gamerule " + rule + " could not be changed");
+                }
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
+            }
+            CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
+            return true;
+        }
         if (isBlockLimit(normalized)) {
             final int parsed;
             try {
@@ -312,6 +333,11 @@ public final class GameRuleCommand implements BuiltinCommand {
         return "pvp".equals(normalized) || "minecraft:pvp".equals(normalized);
     }
 
+    private static boolean isTileDrops(final String normalized) {
+        return "dotiledrops".equals(normalized) || "minecraft:dotiledrops".equals(normalized)
+                || "block_drops".equals(normalized) || "minecraft:block_drops".equals(normalized);
+    }
+
     private static boolean isBlockLimit(final String normalized) {
         return "max_block_modifications".equals(normalized)
                 || "commandmodificationblocklimit".equals(normalized);
@@ -330,6 +356,8 @@ public final class GameRuleCommand implements BuiltinCommand {
             names.add("doMobSpawning");
             names.add("randomTickSpeed");
             names.add("pvp");
+            names.add("doTileDrops");
+            names.add("block_drops");
             names.add(MAX_BLOCK_MODIFICATIONS);
             names.add(COMMAND_MODIFICATION_LIMIT);
             final World world = CommandSupport.world(sender);
@@ -355,7 +383,8 @@ public final class GameRuleCommand implements BuiltinCommand {
             final String normalized = normalize(args[0]);
             if (isAdvanceTime(normalized) || isWeatherCycle(normalized)
                     || isMobSpawning(normalized) || isMobLoot(normalized)
-                    || isFireTick(normalized) || isPvp(normalized)) {
+                    || isFireTick(normalized) || isPvp(normalized)
+                    || isTileDrops(normalized)) {
                 return List.of("true", "false");
             }
         }

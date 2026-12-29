@@ -192,7 +192,7 @@ def run(host, region, out, args, ck):
         run_cmd(bot, '/kill @e[type=minecraft:item]', None)
         time.sleep(0.3)
         ids = {}
-        for item in ('cobblestone', 'diamond', 'obsidian', 'dirt', 'oak_log'):
+        for item in ('cobblestone', 'diamond', 'obsidian', 'dirt', 'oak_log', 'chest'):
             ids[item] = learn_item(bot, item)
         ck.check('ids.learned', all(v is not None for v in ids.values()), ids)
 
@@ -217,6 +217,39 @@ def run(host, region, out, args, ck):
         case(bot, ck, 'dirt.hand', 'dirt', None, True, ids['dirt'], (3, -59, 4))
         # H: oak_log by hand -> oak_log
         case(bot, ck, 'oak_log.hand', 'oak_log', None, True, ids['oak_log'], (4, -59, 4))
+
+        # I: /gamerule doTileDrops (round 140): false -> survival block break still breaks
+        # the block and consumes tool durability, but its own drop (loot table/default) is
+        # suppressed; container contents still drop while the container block itself does
+        # not; true restores the block drop.
+        r = run_cmd(bot, '/gamerule doTileDrops false', 'is now set to: false', timeout=5.0)
+        ck.check('tiledrops.set_false',
+                 'Gamerule doTileDrops is now set to: false' in r, r[:200])
+        r = run_cmd(bot, '/gamerule doTileDrops', 'is currently set to: false', timeout=5.0)
+        ck.check('tiledrops.query_false',
+                 'Gamerule doTileDrops is currently set to: false' in r, r[:200])
+        case(bot, ck, 'tiledrops.off', 'dirt', None, False, ids['dirt'], (3, -59, 4))
+        # container: contents still drop, container block item itself does not
+        ck.check('tiledrops.container.placed', place(bot, 4, -59, 4, 'chest'), 'chest')
+        r = run_cmd(bot, '/data merge block 4 -59 4 '
+                    '{Items:[{Slot:0b,id:"minecraft:dirt",count:2}]}',
+                    'Modified block data', timeout=5.0)
+        ck.check('tiledrops.container.filled',
+                 'Modified block data of 4, -59, 4' in r, r[:200])
+        time.sleep(0.25)
+        give_tool(bot, None)
+        broke, drops, meta = break_block(bot, 4, -59, 4, timeout=6.5, wait_item_id=ids['dirt'])
+        ck.check('tiledrops.container.broken', broke, 'block update state=0')
+        ck.check('tiledrops.container.contents_dropped',
+                 any(m.get('item_id') == ids['dirt'] and m.get('count', 0) >= 2 for m in meta),
+                 'meta=%s' % (meta[:4],))
+        ck.check('tiledrops.container.self_not_dropped',
+                 not any(m.get('item_id') == ids['chest'] for m in meta),
+                 'meta=%s' % (meta[:4],))
+        r = run_cmd(bot, '/gamerule doTileDrops true', 'is now set to: true', timeout=5.0)
+        ck.check('tiledrops.set_true',
+                 'Gamerule doTileDrops is now set to: true' in r, r[:200])
+        case(bot, ck, 'tiledrops.on', 'dirt', None, True, ids['dirt'], (5, -59, 2))
 
         # I: real hardness/tool formula in dig START diagnostics
         log_text = (out / 'host.log').read_text(encoding='utf-8', errors='replace')

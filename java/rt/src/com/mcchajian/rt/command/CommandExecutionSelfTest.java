@@ -711,6 +711,10 @@ public final class CommandExecutionSelfTest {
                 "/gamerule pvp", "No world is available.");
         expectContains(allowed, "gamerule.pvp set no world",
                 "/gamerule pvp false", "No world is available.");
+        expectContains(allowed, "gamerule.doTileDrops query no world",
+                "/gamerule doTileDrops", "No world is available.");
+        expectContains(allowed, "gamerule.doTileDrops set no world",
+                "/gamerule doTileDrops false", "No world is available.");
 
         // ---------------- 7d 管理命令：纯 JVM 无 native 的明确报错 / 真实写回 ----------------
         expectContains(allowed, "save-all.bad arg", "/save-all bogus",

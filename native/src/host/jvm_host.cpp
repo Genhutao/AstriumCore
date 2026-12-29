@@ -2279,6 +2279,19 @@ void JNICALL mc_jni_worldSetPvp(JNIEnv* env, jclass, jboolean enable) {
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetPvp")
 }
 
+// doTileDrops（round 140）：玩家破坏方块的方块本体掉落门控 getter/setter。
+jboolean JNICALL mc_jni_worldDoTileDrops(JNIEnv* env, jclass) {
+    MC_JNI_GUARD_BEGIN
+    return mc_acceptor_do_tile_drops() != 0 ? JNI_TRUE : JNI_FALSE;
+    MC_JNI_GUARD_END(env, "mc_jni_worldDoTileDrops", JNI_FALSE)
+}
+
+void JNICALL mc_jni_worldSetDoTileDrops(JNIEnv* env, jclass, jboolean enable) {
+    MC_JNI_GUARD_BEGIN
+    mc_acceptor_set_do_tile_drops(enable == JNI_TRUE ? 1 : 0);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetDoTileDrops")
+}
+
 // /data get block（round 134）：容器 BE 只读 NBT 视图（SNBT）。
 // 返回 "OK:<snbt>" / "NOT_BE" / "UNSUPPORTED:<id>" / "ERROR:<msg>"。
 jstring JNICALL mc_jni_worldBlockData(JNIEnv* env, jclass, jint x, jint y, jint z) {
@@ -3556,6 +3569,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldplaySetRandomTickSpeed"), const_cast<char*>("(I)Z"), to_jni_fn(&mc_jni_worldplaySetRandomTickSpeed)},
         {const_cast<char*>("worldPvpEnabled"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldPvpEnabled)},
         {const_cast<char*>("worldSetPvp"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldSetPvp)},
+        {const_cast<char*>("worldDoTileDrops"), const_cast<char*>("()Z"), to_jni_fn(&mc_jni_worldDoTileDrops)},
+        {const_cast<char*>("worldSetDoTileDrops"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldSetDoTileDrops)},
         {const_cast<char*>("worldBlockData"), const_cast<char*>("(III)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBlockData)},
         {const_cast<char*>("worldChunkLoaded"), const_cast<char*>("(II)Z"), to_jni_fn(&mc_jni_worldChunkLoaded)},
         {const_cast<char*>("worldContainerSetSlot"), const_cast<char*>("(IIIILjava/lang/String;I)I"), to_jni_fn(&mc_jni_worldContainerSetSlot)},

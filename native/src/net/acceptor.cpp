@@ -6715,6 +6715,9 @@ std::atomic<std::uint64_t> g_combat_attack_rejected{0};
 std::atomic<std::uint64_t> g_combat_attack_overflow{0};
 // round 133：/gamerule pvp 门控（玩家→玩家 Use Entity ATTACK）；默认允许。
 std::atomic<bool> g_pvp_enabled{true};
+// round 140：/gamerule doTileDrops 门控（玩家破坏方块的方块本体掉落）；默认 true。
+// false 时方块照常破坏、方块本体/战利品表不生成掉落物；容器内容物走独立路径仍掉落。
+std::atomic<bool> g_do_tile_drops{true};
 
 /** 连接线程入口：把一次真实攻击排队给 tick 线程（不阻塞、不结算）。 */
 void enqueue_player_attack(std::int32_t attacker_entity_id, std::int32_t target_entity_id) {
@@ -8844,7 +8847,17 @@ std::size_t sweep_block_rollback_watches() {
                 // P0：BlockBreakEvent#setDropItems(false) —— 方块照破坏但**不产生掉落物**
                 // （Paper ServerPlayerGameMode：dropItems=false 时不 spawn item entity）。
                 // Java 在事件派发后经通知环登记；这里消费登记项，命中则不 spawn。
-                if (mc::net::play_break_drop_suppressed(entry.x, entry.y, entry.z)) {
+                if (!mc::net::g_do_tile_drops.load(std::memory_order_relaxed)) {
+                    // round 140：doTileDrops=false —— 仅抑制方块本体（及战利品表）掉落；
+                    // 方块照常破坏；容器内容物走下方独立 container_drops 路径仍会掉落
+                    // （vanilla：containers still drop their contents, but not themselves）。
+                    log_net_hot("play Block Break drop SUPPRESSED by doTileDrops=false: "
+                            "pos=(%d,%d,%d) state=%u (%s) -> NO block item entity spawned "
+                            "(block is still broken; container contents still drop)",
+                            entry.x, entry.y, entry.z, entry.restore_state,
+                            inventory_material_name(static_cast<int>(entry.restore_state))
+                                    .c_str());
+                } else if (mc::net::play_break_drop_suppressed(entry.x, entry.y, entry.z)) {
                     log_net_hot("play Block Break drop SUPPRESSED by "
                             "BlockBreakEvent#setDropItems(false): pos=(%d,%d,%d) state=%u "
                             "(%s) -> NO item entity spawned (plugin requested no drops; "
@@ -8853,7 +8866,7 @@ std::size_t sweep_block_rollback_watches() {
                             inventory_material_name(static_cast<int>(entry.restore_state))
                                     .c_str());
                     continue;
-                }
+                } else {
                 const int drop_state = static_cast<int>(entry.restore_state);
                 const std::string drop_name = inventory_material_name(drop_state);
                 // 第 31 轮：先走真实方块战利品表（数据包 + 模组 jar；/setblock destroy 同源）。
@@ -8905,6 +8918,7 @@ std::size_t sweep_block_rollback_watches() {
                             "spawned (不伪造掉落物)",
                             entry.x, entry.y, entry.z, entry.restore_state,
                             drop_name.empty() ? "?" : drop_name.c_str(), item_id);
+                }
                 }
                 }
                 // task-193：容器内容物（hopper/dispenser/brewing 等）在破坏确认后同样
@@ -17559,10 +17573,18 @@ static bool apply_managed_break(const ManagedPlacement& request, int decision,
     if (decision == 2) {
         std::array<mc_itemdrop_batch_entry, 2 * mc::containers::kMaxSlots + 1> entries;
         std::uint32_t size = 0;
-        if (!request.creative) {
+        // round 140：doTileDrops=false —— managed 容器破坏路径同样只抑制容器本体掉落；
+        // 下方容器内容物条目照常加入（vanilla：containers still drop contents, not themselves）。
+        const bool tile_drops =
+            mc::net::g_do_tile_drops.load(std::memory_order_relaxed);
+        if (!request.creative && tile_drops) {
             const auto block_item = inventory_network_item_id_of_state(static_cast<int>(request.before));
             if (block_item <= 0) return false;
             entries[size++] = {block_item, 1, nullptr, 0};
+        } else if (!request.creative) {
+            log_net_hot("managed break: block item drop SUPPRESSED by doTileDrops=false "
+                        "pos=(%d,%d,%d) state=%u (container contents still drop)",
+                        x, y, z, static_cast<unsigned>(request.before));
         }
         // Reserve the *actual* component patches ahead of the block CAS. If a stack
         // cannot be represented in the drop pool, leave the block and its NBT intact.
@@ -21075,4 +21097,12 @@ void mc_acceptor_set_pvp(int enabled) {
 
 int mc_acceptor_pvp(void) {
     return mc::net::g_pvp_enabled.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+void mc_acceptor_set_do_tile_drops(int enabled) {
+    mc::net::g_do_tile_drops.store(enabled != 0, std::memory_order_relaxed);
+}
+
+int mc_acceptor_do_tile_drops(void) {
+    return mc::net::g_do_tile_drops.load(std::memory_order_relaxed) ? 1 : 0;
 }

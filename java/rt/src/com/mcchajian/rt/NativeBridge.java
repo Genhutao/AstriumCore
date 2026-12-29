@@ -459,6 +459,10 @@ public final class NativeBridge {
     public static native boolean worldPvpEnabled();
     public static native void worldSetPvp(boolean enable);
 
+    /** doTileDrops：玩家破坏方块时是否产生方块本体掉落（容器内容物不受影响；默认 true）。 */
+    public static native boolean worldDoTileDrops();
+    public static native void worldSetDoTileDrops(boolean enable);
+
     /**
      * /data get block（round 134）：容器方块实体的只读 NBT 视图。
      * 返回 {@code "OK:<SNBT>"} / {@code "NOT_BE"} / {@code "UNSUPPORTED:<id>"} /

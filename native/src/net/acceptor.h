@@ -234,3 +234,10 @@ void play_plugin_messages_stop();
 // 可在 tick 线程/JNI 任意线程调用（原子变量）。
 void mc_acceptor_set_pvp(int enabled);
 int  mc_acceptor_pvp(void);
+
+// doTileDrops 门控（/gamerule doTileDrops，round 140）：1 = 玩家破坏方块按方块战利品表/
+// 默认掉落生成掉落物实体（默认）；0 = 仅抑制方块本体掉落（方块照常破坏、容器内容物仍
+// 掉落，与 vanilla 一致）。仅作用于玩家生存破坏确认路径（break_drop）；/setblock destroy、
+// /fill destroy 等命令/环境破坏路径不经过此处。可在任意线程调用（原子变量）。
+void mc_acceptor_set_do_tile_drops(int enabled);
+int  mc_acceptor_do_tile_drops(void);
