@@ -2267,8 +2267,20 @@ public final class CommandExecutionSelfTest {
                     "/data get block a 100 0", "Invalid coordinate: a");
             expectContains(allowed, "data.block get invalid path explicit",
                     "/data get block 0 100 0 bad[", "Invalid NBT path:");
-            expectContains(allowed, "data.block merge explicit unsupported",
-                    "/data merge block 0 100 0 {a:1}", "Block-entity NBT writes are not implemented");
+            expectContains(allowed, "data.block merge no-host explicit",
+                    "/data merge block 0 100 0 {a:1}",
+                    "Block-entity NBT data source unavailable");
+            expectContains(allowed, "data.block remove no-host explicit",
+                    "/data remove block 0 100 0 Items",
+                    "Block-entity NBT data source unavailable");
+            expectContains(allowed, "data.block modify no-host explicit",
+                    "/data modify block 0 100 0 Items set value []",
+                    "Block-entity NBT data source unavailable");
+            expectContains(allowed, "data.block modify from-block no-host explicit",
+                    "/data modify block 0 100 0 Items set from block 0 100 1 Items",
+                    "Block-entity NBT data source unavailable");
+            expectContains(allowed, "data.block modify invalid path explicit",
+                    "/data modify block 0 100 0 bad[ set value []", "Invalid NBT path:");
             expectContains(allowed, "data.storage empty query",
                     "/data get storage probe:test",
                     "Storage probe:test has the following contents: {}");

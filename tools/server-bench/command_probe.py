@@ -1414,8 +1414,9 @@ def main() -> int:
                  'The target block is not a block entity')
         p.expect('data.block.sign.unsupported', a, '/data get block 20 100 21',
                  'Block entity minecraft:oak_sign at 20, 100, 21 has no NBT view in this runtime')
-        p.expect('data.block.write read-only', a, '/data merge block 20 100 20 {a:1}',
-                 'Block-entity NBT writes are not implemented')
+        p.expect('data.block.write.other_field_chest_rejected', a,
+                 '/data merge block 20 100 20 {a:1}',
+                 'Block-entity NBT writes other than Items are not supported')
 
         # ================= 6g-3. /execute if data（真实 block/entity/storage 条件） =================
         p.expect('execute.if.data.block.hit', a,
@@ -1571,6 +1572,101 @@ def main() -> int:
                  '/loot insert x 0 0 minecraft:blocks/conduit',
                  'Invalid coordinates: expected integer x y z.')
         p.expect('loot.insert.usage', a, '/loot insert 1 2 3', 'Usage: /loot')
+
+        # ================= 6g-6. /data merge|modify|remove block（容器 Items 写回） =================
+        p.expect('data.block.write.place chest', a, '/setblock 20 100 30 chest',
+                 'Changed the block at 20, 100, 30')
+        p.expect('data.block.write.merge', a,
+                 '/data merge block 20 100 30 {Items:[{Slot:0b,id:"minecraft:stone",count:5},'
+                 '{Slot:2b,id:"minecraft:oak_log",count:3}]}',
+                 'Modified block data of 20, 100, 30')
+        p.expect('data.block.write.merge_readback', a, '/data get block 20 100 30 Items',
+                 '20, 100, 30 has the following block data: '
+                 '[{Slot:0b,id:"minecraft:stone",count:5},'
+                 '{Slot:2b,id:"minecraft:oak_log",count:3}]')
+        p.expect('data.block.write.modify_count', a,
+                 '/data modify block 20 100 30 Items[0].count set value 7',
+                 'Modified block data of 20, 100, 30')
+        p.expect('data.block.write.modify_count_readback', a,
+                 '/data get block 20 100 30 Items[0]',
+                 '{Slot:0b,id:"minecraft:stone",count:7}')
+        p.expect('data.block.write.modify_append', a,
+                 '/data modify block 20 100 30 Items append value'
+                 ' {Slot:4b,id:"minecraft:bread",count:2}',
+                 'Modified block data of 20, 100, 30')
+        p.expect('data.block.write.modify_append_readback', a,
+                 '/data get block 20 100 30 Items[2]',
+                 '{Slot:4b,id:"minecraft:bread",count:2}')
+        p.expect('data.block.write.modify_id', a,
+                 '/data modify block 20 100 30 Items[0].id set value "minecraft:dirt"',
+                 'Modified block data of 20, 100, 30')
+        p.expect('data.block.write.modify_id_readback', a,
+                 '/data get block 20 100 30 Items[0]',
+                 '{Slot:0b,id:"minecraft:dirt",count:7}')
+        p.expect('data.block.write.modify_from_block', a,
+                 '/data modify block 20 100 30 Items set from block 20 100 24 Items',
+                 'Modified block data of 20, 100, 30')
+        p.expect('data.block.write.modify_from_block_readback', a,
+                 '/data get block 20 100 30 Items',
+                 '20, 100, 30 has the following block data: '
+                 '[{Slot:0b,id:"minecraft:conduit",count:1},'
+                 '{Slot:1b,id:"minecraft:pumpkin_seeds",count:4}]')
+        p.expect('data.block.write.remove_index', a,
+                 '/data remove block 20 100 30 Items[1]',
+                 'Modified block data of 20, 100, 30')
+        p.expect('data.block.write.remove_index_readback', a,
+                 '/data get block 20 100 30 Items',
+                 '20, 100, 30 has the following block data: '
+                 '[{Slot:0b,id:"minecraft:conduit",count:1}]')
+        p.expect('data.block.write.remove_all', a,
+                 '/data remove block 20 100 30 Items',
+                 'Modified block data of 20, 100, 30')
+        p.expect('data.block.write.remove_all_readback', a,
+                 '/data get block 20 100 30',
+                 '20, 100, 30 has the following block data: '
+                 '{id:"minecraft:chest",x:20,y:100,z:30,Items:[]}')
+        p.expect('data.block.write.other_field_rejected', a,
+                 '/data merge block 20 100 30 {CustomName:"x"}',
+                 'Block-entity NBT writes other than Items are not supported')
+        p.expect('data.block.write.coord_field_rejected', a,
+                 '/data modify block 20 100 30 x set value 99',
+                 "Block-entity NBT writes other than Items are not supported by this runtime"
+                 " (cannot change 'x'")
+        p.expect('data.block.write.missing_count_rejected', a,
+                 '/data merge block 20 100 30 {Items:[{Slot:0b,id:"minecraft:stone"}]}',
+                 'Block-entity Items entries must contain exactly Slot, id, and count')
+        p.expect('data.block.write.extra_tag_rejected', a,
+                 '/data merge block 20 100 30'
+                 ' {Items:[{Slot:0b,id:"minecraft:stone",count:1,tag:{}}]}',
+                 'Block-entity Items entries must contain exactly Slot, id, and count')
+        p.expect('data.block.write.bad_slot_rejected', a,
+                 '/data merge block 20 100 30 {Items:[{Slot:99b,id:"minecraft:stone",count:1}]}',
+                 'Invalid slot in block Items: 99b')
+        p.expect('data.block.write.dup_slot_rejected', a,
+                 '/data merge block 20 100 30 {Items:[{Slot:0b,id:"minecraft:stone",count:1},'
+                 '{Slot:0b,id:"minecraft:dirt",count:1}]}',
+                 'Duplicate slot in block Items: 0')
+        p.expect('data.block.write.items_not_list_rejected', a,
+                 '/data merge block 20 100 30 {Items:5}',
+                 'Block-entity Items must be a list of {Slot,id,count} compounds')
+        p.expect('data.block.write.non_be_rejected', a,
+                 '/data merge block 20 100 28 {Items:[]}',
+                 'The target block is not a block entity')
+        p.expect('data.block.write.sign_no_view_rejected', a,
+                 '/data merge block 20 100 21 {Items:[]}',
+                 'Block entity minecraft:oak_sign at 20, 100, 21 has no NBT view')
+        p.expect('data.block.write.furnace_place', a, '/setblock 20 100 31 furnace',
+                 'Changed the block at 20, 100, 31')
+        p.expect('data.block.write.furnace_merge', a,
+                 '/data merge block 20 100 31 {Items:[{Slot:1b,id:"minecraft:coal",count:2}]}',
+                 'Modified block data of 20, 100, 31')
+        p.expect('data.block.write.furnace_readback', a, '/data get block 20 100 31 Items',
+                 '20, 100, 31 has the following block data: '
+                 '[{Slot:1b,id:"minecraft:coal",count:2}]')
+        p.expect('data.block.write.timer_rejected', a,
+                 '/data merge block 20 100 31 {BurnTime:100}',
+                 "Block-entity NBT writes other than Items are not supported by this runtime"
+                 " (cannot change 'BurnTime'")
 
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)

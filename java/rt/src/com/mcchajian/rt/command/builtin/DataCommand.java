@@ -1,9 +1,15 @@
 package com.mcchajian.rt.command.builtin;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 import org.bukkit.Location;
 import org.bukkit.command.CommandSender;
@@ -32,14 +38,18 @@ import com.mcchajian.rt.inventory.Nbt;
  *       对玩家报 {@code Unable to modify player data}。</li>
  * </ul>
  *
- * <p><b>block 只读视图（round 134）</b>：{@code /data get block <x> <y> <z> [path] [scale]}
- * 读取容器方块实体（箱子/陷阱箱/木桶/潜影盒/熔炉族/漏斗/发射器/投掷器/酿造台）的权威
- * native 快照，SNBT 形如 {@code {id:"minecraft:chest",x:..,y:..,z:..,Items:[{Slot:0b,
- * id:"minecraft:stone",count:6},...]}}，并附容器计时字段（hopper TransferCooldown/
- * dispenser Triggered/熔炉 BurnTime+CookTime+CookTimeTotal/酿造台 BrewTime+Fuel）；
- * 物品只输出 Slot/id/count（药水等额外 NBT 载荷暂不输出 —— 诚实边界）。
- * 非容器方块实体（告示牌等）与普通方块分别明确报错；{@code merge/modify/remove block}
- * 仍为只读外不支持（明确报错，不伪造写入）。</li>
+ * <p><b>block 视图与写入（round 134 / 139）</b>：{@code /data get block <x> <y> <z> [path]
+ * [scale]} 读取容器方块实体（箱子/陷阱箱/木桶/潜影盒/熔炉族/漏斗/发射器/投掷器/酿造台）
+ * 的权威 native 快照，SNBT 形如 {@code {id:"minecraft:chest",x:..,y:..,z:..,Items:[
+ * {Slot:0b,id:"minecraft:stone",count:6},...]}}，并附容器计时字段（hopper
+ * TransferCooldown/dispenser Triggered/熔炉 BurnTime+CookTime+CookTimeTotal/酿造台
+ * BrewTime+Fuel）；物品只输出 Slot/id/count。
+ * {@code merge/modify/remove block} 可写容器 {@code Items}（读-改-写：快照 → 现有
+ * Snbt 操作 → 校验 → native 槽位写回；回复 {@code Modified block data of x, y, z}），
+ * 也支持 {@code modify ... from block <x> <y> <z> [path]} 作为读源；只允许改 {@code Items}，
+ * 其它字段（id/x/y/z/计时等）任何变更都明确拒绝且不写任何槽；Items 条目必须恰为
+ * {@code {Slot,id,count}}（slot 在容器范围内且不重复、id 合法、count 1..64；组件/额外 tag
+ * 不支持）；非容器方块实体（告示牌等）与普通方块分别明确报错。</li>
  * </ul>
  *
  * <p><b>明确不支持（如实报错，不伪造）</b>：
@@ -54,9 +64,10 @@ import com.mcchajian.rt.inventory.Nbt;
  */
 public final class DataCommand implements BuiltinCommand {
 
-    private static final String BLOCK_UNSUPPORTED =
-            "Block-entity NBT writes are not implemented by this runtime (only the read-only"
-                    + " /data get block container view is available); nothing was modified.";
+    private static final Pattern ITEM_ID_PATTERN =
+            Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
+    private static final String BLOCK_WRITE_FIELD_UNSUPPORTED =
+            "Block-entity NBT writes other than Items are not supported by this runtime";
     private static final String PLAYER_READONLY = "Unable to modify player data";
 
     public DataCommand() {
@@ -328,6 +339,250 @@ public final class DataCommand implements BuiltinCommand {
         return blockNbtAt(t.blockX, t.blockY, t.blockZ, err);
     }
 
+    // ==================================================================
+    //  block 写入（round 139）：仅容器 Items，读-改-写
+    // ==================================================================
+
+    private static final class BlockSnapshot {
+        String err;
+        int slotCount;
+        final Map<String, String> nonItems = new LinkedHashMap<String, String>();
+        String[] ids;
+        int[] counts;
+    }
+
+    private static int containerSlotCount(final String kindId) {
+        if (kindId == null) {
+            return -1;
+        }
+        if ("minecraft:hopper".equals(kindId)) {
+            return 5;
+        }
+        if ("minecraft:dispenser".equals(kindId) || "minecraft:dropper".equals(kindId)) {
+            return 9;
+        }
+        if ("minecraft:furnace".equals(kindId) || "minecraft:blast_furnace".equals(kindId)
+                || "minecraft:smoker".equals(kindId)) {
+            return 3;
+        }
+        if ("minecraft:brewing_stand".equals(kindId)) {
+            return 4;
+        }
+        if ("minecraft:chest".equals(kindId) || "minecraft:trapped_chest".equals(kindId)
+                || "minecraft:barrel".equals(kindId) || "minecraft:shulker_box".equals(kindId)
+                || kindId.endsWith("_shulker_box")) {
+            return 27;
+        }
+        return -1;
+    }
+
+    private static Integer intTagValue(final Nbt.Tag tag) {
+        if (tag instanceof Nbt.ByteTag) {
+            return Integer.valueOf(((Nbt.ByteTag) tag).value());
+        }
+        if (tag instanceof Nbt.ShortTag) {
+            return Integer.valueOf(((Nbt.ShortTag) tag).value());
+        }
+        if (tag instanceof Nbt.IntTag) {
+            return Integer.valueOf(((Nbt.IntTag) tag).value());
+        }
+        if (tag instanceof Nbt.LongTag) {
+            final long v = ((Nbt.LongTag) tag).value();
+            return (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE)
+                    ? null : Integer.valueOf((int) v);
+        }
+        return null;
+    }
+
+    private static String normalizeItemId(final String raw) {
+        final String t = raw.toLowerCase(Locale.ROOT);
+        return t.indexOf(':') >= 0 ? t : "minecraft:" + t;
+    }
+
+    /** 校验并解析 Items 列表到按槽位索引的数组；空槽为 null/0。失败返回错误文本。 */
+    private static String parseItemsInto(final Nbt.Tag itemsTag, final int slotCount,
+                                         final String[] ids, final int[] counts) {
+        if (itemsTag == null) {
+            return null;
+        }
+        if (!(itemsTag instanceof Nbt.ListTag)) {
+            return "Block-entity Items must be a list of {Slot,id,count} compounds";
+        }
+        final Set<Integer> seen = new HashSet<Integer>();
+        for (final Nbt.Tag raw : ((Nbt.ListTag) itemsTag).values()) {
+            if (!(raw instanceof Nbt.CompoundTag)) {
+                return "Block-entity Items must be a list of {Slot,id,count} compounds";
+            }
+            final Nbt.CompoundTag entry = (Nbt.CompoundTag) raw;
+            if (entry.entries().size() != 3 || entry.get("Slot") == null
+                    || entry.get("id") == null || entry.get("count") == null) {
+                return "Block-entity Items entries must contain exactly Slot, id, and count"
+                        + " (item components/extra tags are not supported)";
+            }
+            final Integer slot = intTagValue(entry.get("Slot"));
+            if (slot == null || slot.intValue() < 0 || slot.intValue() >= slotCount) {
+                return "Invalid slot in block Items: " + Snbt.stringify(entry.get("Slot"))
+                        + " (container has " + slotCount + " slots)";
+            }
+            if (!seen.add(slot)) {
+                return "Duplicate slot in block Items: " + slot;
+            }
+            if (!(entry.get("id") instanceof Nbt.StringTag)) {
+                return "Block-entity Items entry id must be a string";
+            }
+            final String rawId = ((Nbt.StringTag) entry.get("id")).value();
+            final String id = normalizeItemId(rawId);
+            if (!ITEM_ID_PATTERN.matcher(id).matches()) {
+                return "Invalid item id in block Items: " + rawId;
+            }
+            final Integer count = intTagValue(entry.get("count"));
+            if (count == null || count.intValue() < 1 || count.intValue() > 64) {
+                return "Invalid count in block Items: " + Snbt.stringify(entry.get("count"))
+                        + " (expected 1..64; omit empty slots)";
+            }
+            ids[slot.intValue()] = id;
+            counts[slot.intValue()] = count.intValue();
+        }
+        return null;
+    }
+
+    /** 读快照：容器类型/槽数、非 Items 字段指纹、当前槽位内容。 */
+    private static BlockSnapshot snapshotBlock(final Nbt.CompoundTag root) {
+        final BlockSnapshot snap = new BlockSnapshot();
+        final String kindId = root.get("id") instanceof Nbt.StringTag
+                ? ((Nbt.StringTag) root.get("id")).value() : "";
+        snap.slotCount = containerSlotCount(kindId);
+        if (snap.slotCount < 0) {
+            snap.err = "Block entity " + kindId + " has no writable container Items in this"
+                    + " runtime";
+            return snap;
+        }
+        for (final Map.Entry<String, Nbt.Tag> e : root.entries().entrySet()) {
+            if (!"Items".equals(e.getKey())) {
+                snap.nonItems.put(e.getKey(), Snbt.stringify(e.getValue()));
+            }
+        }
+        snap.ids = new String[snap.slotCount];
+        snap.counts = new int[snap.slotCount];
+        final String perr = parseItemsInto(root.get("Items"), snap.slotCount, snap.ids,
+                snap.counts);
+        if (perr != null) {
+            snap.err = "Current block Items are not writable: " + perr;
+        }
+        return snap;
+    }
+
+    /** 把修改后的 Items 写回容器槽位；成功返回 null；校验失败时不写任何槽。 */
+    private static String applyBlockItems(final Target t, final Nbt.CompoundTag root,
+                                          final BlockSnapshot snap) {
+        final Map<String, String> after = new LinkedHashMap<String, String>();
+        for (final Map.Entry<String, Nbt.Tag> e : root.entries().entrySet()) {
+            if (!"Items".equals(e.getKey())) {
+                after.put(e.getKey(), Snbt.stringify(e.getValue()));
+            }
+        }
+        if (!after.equals(snap.nonItems)) {
+            String changedKey = null;
+            for (final String key : snap.nonItems.keySet()) {
+                if (!Objects.equals(snap.nonItems.get(key), after.get(key))) {
+                    changedKey = key;
+                    break;
+                }
+            }
+            if (changedKey == null) {
+                for (final String key : after.keySet()) {
+                    if (!snap.nonItems.containsKey(key)) {
+                        changedKey = key;
+                        break;
+                    }
+                }
+            }
+            return BLOCK_WRITE_FIELD_UNSUPPORTED + " (cannot change '" + changedKey
+                    + "'; nothing was modified)";
+        }
+        final String[] ids = new String[snap.slotCount];
+        final int[] counts = new int[snap.slotCount];
+        final String perr = parseItemsInto(root.get("Items"), snap.slotCount, ids, counts);
+        if (perr != null) {
+            return perr + "; nothing was modified";
+        }
+        int written = 0;
+        for (int slot = 0; slot < snap.slotCount; slot++) {
+            if (Objects.equals(snap.ids[slot], ids[slot])
+                    && snap.counts[slot] == counts[slot]) {
+                continue;
+            }
+            final int count = counts[slot];
+            int rc;
+            try {
+                rc = com.mcchajian.rt.NativeBridge.worldContainerSetSlot(
+                        t.blockX, t.blockY, t.blockZ, slot, count > 0 ? ids[slot] : "", count);
+            } catch (final LinkageError | RuntimeException unbound) {
+                rc = -1;
+            }
+            if (rc != 0) {
+                return "Failed to write container slot " + slot + " (native rc=" + rc + "); "
+                        + written + " slot(s) were already written";
+            }
+            written++;
+        }
+        return null;
+    }
+
+    private boolean mergeBlock(final CommandSender sender, final Target t,
+                               final Nbt.CompoundTag value) {
+        final String[] berr = new String[1];
+        final Nbt.CompoundTag root = readBlockNbt(t.blockX, t.blockY, t.blockZ, berr);
+        if (root == null) {
+            return CommandSupport.error(sender, berr[0]);
+        }
+        final BlockSnapshot snap = snapshotBlock(root);
+        if (snap.err != null) {
+            return CommandSupport.error(sender, snap.err);
+        }
+        if (!mergeCompound(root, value)) {
+            return CommandSupport.error(sender,
+                    "Nothing changed. The specified properties already have these values");
+        }
+        final String werr = applyBlockItems(t, root, snap);
+        if (werr != null) {
+            return CommandSupport.error(sender, werr);
+        }
+        CommandSupport.send(sender, "Modified block data of " + t.blockX + ", " + t.blockY
+                + ", " + t.blockZ);
+        return true;
+    }
+
+    private boolean removeBlock(final CommandSender sender, final Target t,
+                                final String pathRaw, final List<Snbt.PathNode> path) {
+        final String[] berr = new String[1];
+        final Nbt.CompoundTag root = readBlockNbt(t.blockX, t.blockY, t.blockZ, berr);
+        if (root == null) {
+            return CommandSupport.error(sender, berr[0]);
+        }
+        final BlockSnapshot snap = snapshotBlock(root);
+        if (snap.err != null) {
+            return CommandSupport.error(sender, snap.err);
+        }
+        int removed;
+        try {
+            removed = Snbt.remove(root, path);
+        } catch (final IllegalArgumentException ex) {
+            return CommandSupport.error(sender, ex.getMessage());
+        }
+        if (removed == 0) {
+            return CommandSupport.error(sender, "Can't get " + pathRaw
+                    + "; tag doesn't exist");
+        }
+        final String werr = applyBlockItems(t, root, snap);
+        if (werr != null) {
+            return CommandSupport.error(sender, werr);
+        }
+        CommandSupport.send(sender, "Modified block data of " + t.blockX + ", " + t.blockY
+                + ", " + t.blockZ);
+        return true;
+    }
+
     /** 读取容器方块实体的真实 NBT 视图（native 快照 SNBT → Nbt；失败写 err[0]）。 */
     private static Nbt.CompoundTag blockNbtAt(final int x, final int y, final int z,
                                               final String[] err) {
@@ -425,7 +680,7 @@ public final class DataCommand implements BuiltinCommand {
             return CommandSupport.error(sender, "Invalid NBT: " + ex.getMessage());
         }
         if ("block".equals(t.kind)) {
-            return CommandSupport.error(sender, BLOCK_UNSUPPORTED);
+            return mergeBlock(sender, t, value);
         }
         if ("entity".equals(t.kind)) {
             return CommandSupport.error(sender, PLAYER_READONLY);
@@ -467,7 +722,7 @@ public final class DataCommand implements BuiltinCommand {
             return CommandSupport.error(sender, "Invalid NBT path: " + ex.getMessage());
         }
         if ("block".equals(t.kind)) {
-            return CommandSupport.error(sender, BLOCK_UNSUPPORTED);
+            return removeBlock(sender, t, pathRaw, path);
         }
         if ("entity".equals(t.kind)) {
             return CommandSupport.error(sender, PLAYER_READONLY);
@@ -555,11 +810,25 @@ public final class DataCommand implements BuiltinCommand {
                 return CommandSupport.usage(sender, this);
             }
             final String fromKind = CommandSupport.lower(args[idx++]);
-            if ("block".equals(fromKind)) {
-                return CommandSupport.error(sender, BLOCK_UNSUPPORTED);
-            }
             final Nbt.CompoundTag fromRoot;
-            if ("entity".equals(fromKind)) {
+            if ("block".equals(fromKind)) {
+                if (idx + 2 >= args.length) {
+                    return CommandSupport.error(sender,
+                            "Invalid block coordinates: expected integer x y z.");
+                }
+                final Integer fx = CommandSupport.parseInt(args[idx++]);
+                final Integer fy = CommandSupport.parseInt(args[idx++]);
+                final Integer fz = CommandSupport.parseInt(args[idx++]);
+                if (fx == null || fy == null || fz == null) {
+                    return CommandSupport.error(sender,
+                            "Invalid block coordinates: expected integer x y z.");
+                }
+                final String[] fberr = new String[1];
+                fromRoot = readBlockNbt(fx.intValue(), fy.intValue(), fz.intValue(), fberr);
+                if (fromRoot == null) {
+                    return CommandSupport.error(sender, fberr[0]);
+                }
+            } else if ("entity".equals(fromKind)) {
                 final String token = args[idx++];
                 final List<Player> found;
                 try {
@@ -625,15 +894,27 @@ public final class DataCommand implements BuiltinCommand {
                     + " (expected value, from, or string)");
         }
 
-        // 目标可写性：block 无 NBT 视图；玩家只读（原版）；只有 storage 可写。
-        if ("block".equals(t.kind)) {
-            return CommandSupport.error(sender, BLOCK_UNSUPPORTED);
-        }
+        // 目标可写性：block 仅容器 Items；玩家只读（原版）；storage 全可写。
         if ("entity".equals(t.kind)) {
             return CommandSupport.error(sender, PLAYER_READONLY);
         }
         try {
-            final Nbt.CompoundTag root = storageRoot(t.storageId, true);
+            final boolean blockTarget = "block".equals(t.kind);
+            final Nbt.CompoundTag root;
+            BlockSnapshot blockSnap = null;
+            if (blockTarget) {
+                final String[] berr = new String[1];
+                root = readBlockNbt(t.blockX, t.blockY, t.blockZ, berr);
+                if (root == null) {
+                    return CommandSupport.error(sender, berr[0]);
+                }
+                blockSnap = snapshotBlock(root);
+                if (blockSnap.err != null) {
+                    return CommandSupport.error(sender, blockSnap.err);
+                }
+            } else {
+                root = storageRoot(t.storageId, true);
+            }
             switch (op) {
                 case "set": {
                     if (sourceTags.size() != 1) {
@@ -719,6 +1000,15 @@ public final class DataCommand implements BuiltinCommand {
                 }
                 default:
                     return CommandSupport.error(sender, "Unknown modify operation: " + op);
+            }
+            if (blockTarget) {
+                final String werr = applyBlockItems(t, root, blockSnap);
+                if (werr != null) {
+                    return CommandSupport.error(sender, werr);
+                }
+                CommandSupport.send(sender, "Modified block data of " + t.blockX + ", "
+                        + t.blockY + ", " + t.blockZ);
+                return true;
             }
             CommandStorage.save(t.storageId);
         } catch (final IllegalArgumentException ex) {

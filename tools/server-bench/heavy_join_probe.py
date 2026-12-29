@@ -1498,11 +1498,14 @@ def wait_play_settled(bot, timeout: float = 8.0) -> bool:
     return False
 
 
-def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0, retries: int = 1):
-    # Round 62: under host CPU contention the bridge occasionally reports
-    # "命令未执行（命令通道失败）... tick 线程未运行/超时/队列满" -- the command never ran.
-    # Retry once only on that transient marker (an executed command with a real reply is
-    # never retried), and record the attempt count in the evidence.
+def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0, retries: int = 2):
+    # Round 62/139: under CPU contention or heavy mod tick stalls (big-globe/decocraft
+    # worldgen) the bridge occasionally reports the command was not executed:
+    # "命令未执行（命令通道失败）..." or "NOT EXECUTED: Java executeFromNetwork 返回 null
+    # （tick 线程未运行/超时/队列满）". A short probe timeout can also return an empty
+    # reply before that 7-10s bridge timeout marker arrives. Retry (up to 3 attempts)
+    # only on these transient markers or an expected-text command with an empty reply;
+    # an executed command with any real reply is never retried. Attempts are recorded.
     attempts = 0
     for attempt in range(retries + 1):
         attempts = attempt + 1
@@ -1510,9 +1513,11 @@ def run_cmd(bot, cmd: str, text: str | None = None, timeout: float = 4.0, retrie
         t0 = time.monotonic()
         bot.command(cmd)
         reply = wait_text(bot, start, text=text, timeout=timeout)
-        if '命令未执行（命令通道失败）' not in reply or attempt >= retries:
+        transient = ('NOT EXECUTED' in reply or '命令未执行' in reply
+                     or (text is not None and reply == ''))
+        if not transient or attempt >= retries:
             break
-        time.sleep(0.35)
+        time.sleep(1.2 if reply == '' else 0.6)
     newpkts = bot.packets[start:]
     return {
         'cmd': cmd,
@@ -2978,14 +2983,38 @@ def run_slug(slug: str, args) -> dict:
         check('server.fillbiome_command', all(fb['checks'].values()), fb)
 
         # 4b-quaterdecies. /data: command storage (SNBT + NBT paths + persistence),
-        # player entity NBT subset, and the round-134 read-only container /data get block
-        # view (writes remain explicit unsupported; non-BE/non-container blocks reject).
+        # player entity NBT subset, round-134 container /data get block view and
+        # round-139 /data merge|modify|remove block container Items writes (real chest
+        # at 4,100,4: merge -> readback -> modify count -> reject non-Items -> remove).
         da = {'attempted': True}
         r_da_usage = run_cmd(bot, '/data')
         r_da_badact = run_cmd(bot, '/data bogus storage x')
         r_da_badtgt = run_cmd(bot, '/data get bogus x')
         r_da_block = run_cmd(bot, '/data get block 0 100 0')
         r_da_block_m = run_cmd(bot, '/data merge block 0 100 0 {a:1}')
+        # round 139: real container Items write/readback in the modded heavy world.
+        r_da_bw_set = run_cmd(bot, '/setblock 4 100 4 chest',
+                              'Changed the block at 4, 100, 4', timeout=5.0)
+        r_da_bw_merge = run_cmd(
+            bot, '/data merge block 4 100 4 {Items:[{Slot:0b,id:"minecraft:diamond",count:3},'
+                 '{Slot:2b,id:"minecraft:emerald",count:2}]}',
+            'Modified block data of 4, 100, 4', timeout=5.0)
+        r_da_bw_get1 = run_cmd(
+            bot, '/data get block 4 100 4 Items',
+            '4, 100, 4 has the following block data: '
+            '[{Slot:0b,id:"minecraft:diamond",count:3},{Slot:2b,id:"minecraft:emerald",count:2}]',
+            timeout=5.0)
+        r_da_bw_mod = run_cmd(bot, '/data modify block 4 100 4 Items[0].count set value 5',
+                              'Modified block data of 4, 100, 4', timeout=5.0)
+        r_da_bw_get2 = run_cmd(bot, '/data get block 4 100 4 Items[0]',
+                               '4, 100, 4 has the following block data: '
+                               '{Slot:0b,id:"minecraft:diamond",count:5}', timeout=5.0)
+        r_da_bw_rej = run_cmd(bot, '/data merge block 4 100 4 {CustomName:"x"}')
+        r_da_bw_rem = run_cmd(bot, '/data remove block 4 100 4 Items',
+                              'Modified block data of 4, 100, 4', timeout=5.0)
+        r_da_bw_get3 = run_cmd(bot, '/data get block 4 100 4',
+                               '4, 100, 4 has the following block data: '
+                               '{id:"minecraft:chest",x:4,y:100,z:4,Items:[]}', timeout=5.0)
         r_da_empty = run_cmd(bot, '/data get storage probe:test',
                              'Storage probe:test has the following contents: {}', timeout=5.0)
         r_da_merge = run_cmd(bot,
@@ -3076,6 +3105,14 @@ def run_slug(slug: str, args) -> dict:
             'usage': r_da_usage['reply'][:120], 'bad_action': r_da_badact['reply'][:120],
             'bad_target': r_da_badtgt['reply'][:120], 'block': r_da_block['reply'][:160],
             'block_merge': r_da_block_m['reply'][:160],
+            'block_write_set': r_da_bw_set['reply'][:160],
+            'block_write_merge': r_da_bw_merge['reply'][:160],
+            'block_write_get1': r_da_bw_get1['reply'][:240],
+            'block_write_mod': r_da_bw_mod['reply'][:160],
+            'block_write_get2': r_da_bw_get2['reply'][:200],
+            'block_write_rej': r_da_bw_rej['reply'][:200],
+            'block_write_rem': r_da_bw_rem['reply'][:160],
+            'block_write_get3': r_da_bw_get3['reply'][:240],
             'empty': r_da_empty['reply'][:160], 'merge': r_da_merge['reply'][:120],
             'all': r_da_all['reply'][:240], 'a': r_da_a['reply'][:160],
             'a_scale': r_da_a10['reply'][:160], 'b': r_da_b['reply'][:160],
@@ -3105,14 +3142,33 @@ def run_slug(slug: str, args) -> dict:
             'usage': 'Usage: /data' in r_da_usage['reply'],
             'unknown_action': 'Unknown data action: bogus' in r_da_badact['reply'],
             'unknown_target': 'Unknown data target: bogus' in r_da_badtgt['reply'],
-            # round 134: /data get block now reads container block entities (SNBT) and
-            # explicitly distinguishes non-BE blocks / non-container BEs; writes stay
-            # unsupported. Accept any honest outcome for whatever block is at (0,100,0).
+            # round 134/139: /data get block reads container block entities (SNBT),
+            # /data merge/modify/remove block write container Items only. Accept any
+            # honest outcome for whatever block is at (0,100,0) (air in this world);
+            # the real write/readback path is exercised on the chest at 4,100,4.
             'block_get_readonly': ('The target block is not a block entity' in r_da_block['reply']
                                    or 'has the following block data: {' in r_da_block['reply']
                                    or 'has no NBT view in this runtime' in r_da_block['reply']
                                    or 'Failed to read block entity data' in r_da_block['reply']),
-            'block_merge_readonly': 'Block-entity NBT writes are not implemented' in r_da_block_m['reply'],
+            'block_merge_non_container_honest': (
+                'The target block is not a block entity' in r_da_block_m['reply']
+                or 'Block-entity NBT writes other than Items are not supported' in r_da_block_m['reply']
+                or 'has no NBT view in this runtime' in r_da_block_m['reply']
+                or 'Failed to read block entity data' in r_da_block_m['reply']),
+            'block_write_set': 'Changed the block at 4, 100, 4' in r_da_bw_set['reply'],
+            'block_write_merge': 'Modified block data of 4, 100, 4' in r_da_bw_merge['reply'],
+            'block_write_get_after_merge': ('Slot:0b,id:"minecraft:diamond",count:3'
+                                            in r_da_bw_get1['reply']
+                                            and 'Slot:2b,id:"minecraft:emerald",count:2'
+                                            in r_da_bw_get1['reply']),
+            'block_write_modify_count': 'Modified block data of 4, 100, 4' in r_da_bw_mod['reply'],
+            'block_write_get_after_modify': ('Slot:0b,id:"minecraft:diamond",count:5'
+                                             in r_da_bw_get2['reply']),
+            'block_write_other_field_rejected': (
+                'Block-entity NBT writes other than Items are not supported'
+                in r_da_bw_rej['reply']),
+            'block_write_remove_items': 'Modified block data of 4, 100, 4' in r_da_bw_rem['reply'],
+            'block_write_get_after_remove': 'Items:[]' in r_da_bw_get3['reply'],
             'empty_storage': 'Storage probe:test has the following contents: {}' in r_da_empty['reply'],
             'merge_reply': 'Modified storage probe:test' in r_da_merge['reply'],
             'get_all_snbt': ('Storage probe:test has the following contents:'
