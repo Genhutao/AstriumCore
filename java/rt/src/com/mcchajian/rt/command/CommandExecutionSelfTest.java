@@ -815,6 +815,16 @@ public final class CommandExecutionSelfTest {
         com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(false);
         check("death.keepInventory setter roundtrip false",
                 !com.mcchajian.rt.player.PlayerDeathHandler.keepInventory(), "false");
+        // round 143：/tp 主动推送在纯 JVM 下走 Java 待采纳回退（native 未接线不报错）。
+        final double[] tpOut = new double[5];
+        com.mcchajian.rt.Bootstrap.noteServerTeleport(4242, 1.5, 2.5, 3.5, 10.0f, 20.0f);
+        check("serverTeleport pending stored (pure JVM fallback)",
+                com.mcchajian.rt.Bootstrap.takeServerTeleport(4242, tpOut)
+                        && tpOut[0] == 1.5 && tpOut[1] == 2.5 && tpOut[2] == 3.5
+                        && tpOut[3] == 10.0 && tpOut[4] == 20.0,
+                java.util.Arrays.toString(tpOut));
+        check("serverTeleport pending consumed once",
+                !com.mcchajian.rt.Bootstrap.takeServerTeleport(4242, tpOut), "second pull false");
 
         // ---------------- 7d 管理命令：纯 JVM 无 native 的明确报错 / 真实写回 ----------------
         expectContains(allowed, "save-all.bad arg", "/save-all bogus",

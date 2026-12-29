@@ -241,3 +241,11 @@ int  mc_acceptor_pvp(void);
 // /fill destroy 等命令/环境破坏路径不经过此处。可在任意线程调用（原子变量）。
 void mc_acceptor_set_do_tile_drops(int enabled);
 int  mc_acceptor_do_tile_drops(void);
+
+// Java /tp 服务端位置持久化（round 143）：Java 在 McPlayer.teleport() 发 0x46 后主动
+// 推送权威坐标（NativeBridge.serverTeleport → 本函数，任意线程可调，最近一次覆盖）。
+// 宿主 tick 线程在 tick_world 开头采纳进 PlaySlot::position（实体池/掉落物/追踪/红石
+// 坐标立即使用新位置），连接线程在下个包处理前同步 PlayRuntime::position。解决此前
+// 只在"客户端大跳移动包"才拉取 pending → 静态客户端 /tp 被 itemdrop 池同步回滚的问题。
+void mc_acceptor_note_server_teleport(int entity_id, double x, double y, double z,
+                                      double yaw, double pitch);

@@ -138,6 +138,25 @@ void prune_break_drop_guards_locked(std::chrono::steady_clock::time_point now) {
         g_break_drop_guards.pop_front();
     }
 }
+
+// round 143：Java /tp 主动推送（NativeBridge.serverTeleport）→ 原生待采纳队列。
+// 之前 native 只在 handle_play_move 里"大跳"时才向 Java 拉取 pending teleport，
+// 静态客户端/机器人不发移动包 → 永不采纳；itemdrop_net_sync_players 每 tick 用旧
+// PlaySlot::position 回写玩家池 → /tp 被回滚。现在 Java 在 noteServerTeleport 里主动
+// 推送到 g_java_tp_pending；tick_world 开头采纳进 PlaySlot::position，并经
+// g_adopted_tp 转交连接线程同步 PlayRuntime::position。
+struct AcceptorJavaServerTeleport {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double yaw = 0.0;
+    double pitch = 0.0;
+};
+std::mutex g_java_tp_mutex;
+std::unordered_map<std::int32_t, AcceptorJavaServerTeleport> g_java_tp_pending;
+std::mutex g_adopted_tp_mutex;
+std::unordered_map<std::int32_t, AcceptorJavaServerTeleport> g_adopted_tp;
+std::atomic<int> g_adopted_tp_count{0};
 }  // namespace
 
 namespace mc::net {
@@ -10783,6 +10802,120 @@ struct PlayRuntime {
 };
 
 // ---------------------------------------------------------------------------
+//  round 143：/tp 服务端位置持久化
+// ---------------------------------------------------------------------------
+/** 丢弃 native 待采纳项（移动包兜底路径已采纳同一位置时避免重复采纳）。 */
+void discard_pending_java_server_teleport(std::int32_t entity_id) {
+    std::lock_guard<std::mutex> guard(g_java_tp_mutex);
+    g_java_tp_pending.erase(entity_id);
+}
+
+/**
+ * 宿主 tick 线程调用（tick_world 开头）：把 Java 推送的 /tp 位置采纳进
+ * PlaySlot::position（实体池/掉落物同步/实体追踪/红石实体坐标的权威来源），并登记
+ * 到 adopted 表，由该连接线程在下一个包处理前刷进 PlayRuntime::position。
+ * 无待采纳项时：一次加锁 + empty 检查即返回（零 JNI、零遍历）。
+ */
+bool adopt_java_server_teleports_tick() {
+    bool has_pending = false;
+    {
+        std::lock_guard<std::mutex> guard(g_java_tp_mutex);
+        has_pending = !g_java_tp_pending.empty();
+    }
+    if (!has_pending) {
+        return false;
+    }
+    const std::vector<PlaySlotPtr> slots = play_slots_snapshot_all();
+    std::vector<std::pair<std::int32_t, AcceptorJavaServerTeleport>> pending;
+    {
+        std::lock_guard<std::mutex> guard(g_java_tp_mutex);
+        for (auto it = g_java_tp_pending.begin(); it != g_java_tp_pending.end();) {
+            bool online = false;
+            for (const PlaySlotPtr& slot : slots) {
+                if (slot && slot->entity_id == it->first) {
+                    online = true;
+                    break;
+                }
+            }
+            if (!online) {
+                it = g_java_tp_pending.erase(it);  // 玩家已离线：不保留过期位置
+                continue;
+            }
+            pending.emplace_back(it->first, it->second);
+            it = g_java_tp_pending.erase(it);
+        }
+    }
+    bool adopted_any = false;
+    for (const auto& entry : pending) {
+        const PlaySlotPtr slot = play_slot_by_entity(entry.first);
+        if (!slot) {
+            continue;
+        }
+        mc::net::PlayPosition position = play_slot_position(slot);
+        position.x = entry.second.x;
+        position.y = entry.second.y;
+        position.z = entry.second.z;
+        position.yaw = static_cast<float>(entry.second.yaw);
+        position.pitch = static_cast<float>(entry.second.pitch);
+        play_slot_set_position(slot, position);
+        {
+            std::lock_guard<std::mutex> guard(g_adopted_tp_mutex);
+            g_adopted_tp[entry.first] = entry.second;
+            g_adopted_tp_count.store(static_cast<int>(g_adopted_tp.size()),
+                                     std::memory_order_release);
+        }
+        adopted_any = true;
+        log_net("play conn=%llu Java /tp adopted: server position -> "
+                "(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f [on tick: entity_id=%d; "
+                "PlaySlot::position updated; entity pool/itemdrop/tracking now read "
+                "the new position]",
+                static_cast<unsigned long long>(slot->conn_index),
+                entry.second.x, entry.second.y, entry.second.z, entry.second.yaw,
+                entry.second.pitch, entry.first);
+    }
+    return adopted_any;
+}
+
+/**
+ * 连接线程调用（handle_play_packet 开头，每个包一次）：把 tick 线程已采纳的 /tp
+ * 位置刷进连接局部 PlayRuntime::position（移动包相对/绝对位移、交互、区块视图、
+ * 位置广播都以它为基准）。无待同步项：一次 atomic 读即返回。
+ */
+void apply_adopted_server_teleport(PlayRuntime& runtime) {
+    if (!runtime.slot) {
+        return;
+    }
+    if (g_adopted_tp_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    AcceptorJavaServerTeleport teleport;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> guard(g_adopted_tp_mutex);
+        auto it = g_adopted_tp.find(runtime.slot->entity_id);
+        if (it != g_adopted_tp.end()) {
+            teleport = it->second;
+            g_adopted_tp.erase(it);
+            g_adopted_tp_count.store(static_cast<int>(g_adopted_tp.size()),
+                                     std::memory_order_release);
+            found = true;
+        }
+    }
+    if (!found) {
+        return;
+    }
+    runtime.position.x = teleport.x;
+    runtime.position.y = teleport.y;
+    runtime.position.z = teleport.z;
+    runtime.position.yaw = static_cast<float>(teleport.yaw);
+    runtime.position.pitch = static_cast<float>(teleport.pitch);
+    log_net("play conn=%llu Java /tp synced to PlayRuntime: position=(%.2f,%.2f,%.2f) "
+            "yaw=%.1f pitch=%.1f (next move/interaction uses the new position)",
+            static_cast<unsigned long long>(runtime.slot->conn_index), teleport.x,
+            teleport.y, teleport.z, teleport.yaw, teleport.pitch);
+}
+
+// ---------------------------------------------------------------------------
 //  fix-recv-more（判据 3）：玩家姿态广播（Set Entity Data 0x61 → 其他观察者）
 //
 //  真实客户端从**别人**视角看到的"潜行/疾跑/鞘翅"全是实体元数据；只更新服务端
@@ -10997,6 +11130,8 @@ bool handle_play_move(std::uint64_t conn_index, const mc::net::PacketView& packe
                 runtime.position.pitch = static_cast<float>(teleport[4]);
                 // PlaySlot::position 是宿主 tick 线程（实体池同步/拾取坐标）读的权威值。
                 play_slot_set_position(runtime.slot, runtime.position);
+                // round 143：移动包先于 tick 采纳时，丢弃 native 待采纳项避免重复采纳。
+                discard_pending_java_server_teleport(runtime.slot->entity_id);
                 ++runtime.server_teleports;
                 log_net("play conn=%llu Java /tp adopted: server position -> "
                         "(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f (client already got "
@@ -16960,6 +17095,9 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
             "TEST INJECTION MCCHAJIAN_TEST_INJECT_CPP_EXCEPTION=1: forced C++ exception "
             "in play packet handler (move packet)");
     }
+    // round 143：tick 线程已采纳的 Java /tp 位置 → 先同步连接局部权威位置，
+    // 再做本包处理（移动包位移/交互/区块视图均基于新位置）。
+    apply_adopted_server_teleport(runtime);
     // /setidletimeout：记录"玩家动作"包的最后时间。排除后台/保活类包（与原版
     // resetLastActionTime 只覆盖移动/交互/聊天/命令/容器等动作的语义一致），否则空闲玩家
     // 会因 keepalive 回复而永不被踢。
@@ -19141,6 +19279,9 @@ void Acceptor::tick_world(const struct mc_worldtime* world_time) {
     if (world_time == nullptr) {
         return;
     }
+    // round 143：先采纳 Java /tp 位置 → 本 tick 的实体池同步/掉落物/追踪/红石坐标
+    // 与玩家可见位置全部使用新坐标（修复静态客户端 /tp 被池同步回滚）。
+    adopt_java_server_teleports_tick();
     // round2 红石输入：世界时间（阳光传感器）+ 在线玩家坐标（压力板）。
     // 下一 tick 的 host_blockupdates_tick → mc_redstone_tick_pump 消费这些值。
     {
@@ -21105,4 +21246,22 @@ void mc_acceptor_set_do_tile_drops(int enabled) {
 
 int mc_acceptor_do_tile_drops(void) {
     return mc::net::g_do_tile_drops.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+// round 143：Java /tp 主动推送入口（NativeBridge.serverTeleport）。任意线程可调；
+// 最近一次覆盖旧值；tick_world 开头采纳（见 adopt_java_server_teleports_tick）。
+void mc_acceptor_note_server_teleport(int entity_id, double x, double y, double z,
+                                      double yaw, double pitch) {
+    if (entity_id <= 0 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(yaw) || !std::isfinite(pitch)) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(g_java_tp_mutex);
+    AcceptorJavaServerTeleport entry;
+    entry.x = x;
+    entry.y = y;
+    entry.z = z;
+    entry.yaw = yaw;
+    entry.pitch = pitch;
+    g_java_tp_pending[static_cast<std::int32_t>(entity_id)] = entry;
 }

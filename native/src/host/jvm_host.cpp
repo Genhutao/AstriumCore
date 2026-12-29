@@ -2292,6 +2292,17 @@ void JNICALL mc_jni_worldSetDoTileDrops(JNIEnv* env, jclass, jboolean enable) {
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetDoTileDrops")
 }
 
+// /tp 服务端位置持久化（round 143）：Java noteServerTeleport 主动推送坐标到 native
+// 待采纳队列（tick_world 开头采纳进 PlaySlot::position + 连接线程同步 PlayRuntime）。
+void JNICALL mc_jni_serverTeleport(JNIEnv* env, jclass, jint entity_id, jdouble x,
+                                   jdouble y, jdouble z, jdouble yaw, jdouble pitch) {
+    MC_JNI_GUARD_BEGIN
+    mc_acceptor_note_server_teleport(static_cast<int>(entity_id), static_cast<double>(x),
+                                     static_cast<double>(y), static_cast<double>(z),
+                                     static_cast<double>(yaw), static_cast<double>(pitch));
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_serverTeleport")
+}
+
 // /data get block（round 134）：容器 BE 只读 NBT 视图（SNBT）。
 // 返回 "OK:<snbt>" / "NOT_BE" / "UNSUPPORTED:<id>" / "ERROR:<msg>"。
 jstring JNICALL mc_jni_worldBlockData(JNIEnv* env, jclass, jint x, jint y, jint z) {
@@ -3594,6 +3605,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         // B2：/execute in <dimension> run tp → 跨维度传送
         {const_cast<char*>("dimensionTeleport"), const_cast<char*>("(IIDDD)Z"), to_jni_fn(&mc_jni_dimensionTeleport)},
         {const_cast<char*>("playerDimension"), const_cast<char*>("(I)I"), to_jni_fn(&mc_jni_playerDimension)},
+        // round 143：/tp 服务端位置持久化（Java → native 待采纳队列）
+        {const_cast<char*>("serverTeleport"), const_cast<char*>("(IDDDDD)V"), to_jni_fn(&mc_jni_serverTeleport)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

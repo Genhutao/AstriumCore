@@ -2346,6 +2346,45 @@ def main() -> int:
         p.check('spreadplayers both bots got 0x46',
                 any(pkt[0] == 0x46 for pkt in a.packets[st_a:])
                 and any(pkt[0] == 0x46 for pkt in b.packets[st_b:]))
+        # round 143：/spreadplayers 的服务端位置同样持久（静态客户端不发移动包，旧实现
+        # 被 itemdrop_net_sync_players 每 tick 用旧 PlaySlot::position 回滚）。
+        sp_x = int(math.floor(pos_a[0]))
+        sp_y = int(math.floor(pos_a[1])) + 1
+        sp_z = int(math.floor(pos_a[2]))
+        p.expect('spreadplayers.persist.setup_glass', a,
+                 '/setblock %d %d %d minecraft:glass' % (sp_x, sp_y, sp_z),
+                 'Changed the block at %d, %d, %d' % (sp_x, sp_y, sp_z))
+        time.sleep(0.9)
+        p.expect('spreadplayers.persist.server_pos', a,
+                 '/execute as ProbeA at @s if block ~ ~1 ~ minecraft:glass'
+                 ' run say r143-spread-persist',
+                 'r143-spread-persist')
+        p.expect('spreadplayers.persist.cleanup_glass', a,
+                 '/setblock %d %d %d minecraft:air' % (sp_x, sp_y, sp_z),
+                 'Changed the block at %d, %d, %d' % (sp_x, sp_y, sp_z))
+        # round 143：/tp 服务端位置持久化（连续两次、跨多 tick 不回滚）。
+        p.expect('tp.persist.setup_glass_6', a, '/setblock 6 -58 6 minecraft:glass',
+                 'Changed the block at 6, -58, 6')
+        p.expect('tp.persist.cmd_6', a, '/tp ProbeA 6 -59 6',
+                 'Teleported ProbeA to 6, -59, 6')
+        time.sleep(1.0)
+        p.expect('tp.persist.server_pos_6', a,
+                 '/execute as ProbeA at @s if block ~ ~1 ~ minecraft:glass'
+                 ' run say r143-tp-persist',
+                 'r143-tp-persist')
+        p.expect('tp.persist.setup_glass_7', a, '/setblock 7 -58 7 minecraft:glass',
+                 'Changed the block at 7, -58, 7')
+        p.expect('tp.persist.cmd_7', a, '/tp ProbeA 7 -59 7',
+                 'Teleported ProbeA to 7, -59, 7')
+        time.sleep(1.0)
+        p.expect('tp.persist.server_pos_7', a,
+                 '/execute as ProbeA at @s if block ~ ~1 ~ minecraft:glass'
+                 ' run say r143-tp-persist-2',
+                 'r143-tp-persist-2')
+        p.expect('tp.persist.cleanup_glass_6', a, '/setblock 6 -58 6 minecraft:air',
+                 'Changed the block at 6, -58, 6')
+        p.expect('tp.persist.cleanup_glass_7', a, '/setblock 7 -58 7 minecraft:air',
+                 'Changed the block at 7, -58, 7')
         joined, _ = p.run(a, '/spreadplayers 20 20 0 5 false @a', 'Spread 2 player(s)', 3.0)
         p.check('spreadplayers respectTeams=false reply has no team suffix',
                 'Spread 2 player(s) around 20, 20' in joined

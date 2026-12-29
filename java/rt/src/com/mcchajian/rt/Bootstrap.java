@@ -674,6 +674,15 @@ public final class Bootstrap {
         PENDING_TELEPORT.put(Integer.valueOf(entityId),
                 new double[] {x, y, z, (double) yaw, (double) pitch,
                         (double) System.nanoTime()});
+        // round 143：主动推送到 native 待采纳队列（tick_world 开头采纳进
+        // PlaySlot::position，修复静态客户端 /tp 被 itemdrop 池同步回滚）。
+        // 纯 JVM 自检无 native 库时忽略：PENDING_TELEPORT 仍供移动包兜底路径。
+        try {
+            com.mcchajian.rt.NativeBridge.serverTeleport(entityId, x, y, z,
+                    (double) yaw, (double) pitch);
+        } catch (final RuntimeException | LinkageError unavailable) {
+            // 原生未接线（纯 JVM/测试桩）：静默回退到移动包采纳路径。
+        }
     }
 
     /**
