@@ -249,6 +249,7 @@ class Bridge:
             'mc_worldgen_chunk_biomes': (I, [I64, I, I, P]),
             'mc_worldgen_chunk_biomes_dim': (I, [I64, I, I, I, P]),
             'mc_worldgen_locate_biome': (I, [I64, I, I, I, I, I, ct.POINTER(I), ct.POINTER(I)]),
+            'mc_worldgen_locate_structure': (I, [I64, I, I, I, I, I, ct.POINTER(I), ct.POINTER(I)]),
             'mc_attrs_load': (I, [P, S, P]),
             'mc_attrs_has_biomes': (I, [P, I, I]),
             'mc_attrs_biome': (U, [P, I, I, I]),
@@ -1072,6 +1073,155 @@ def run_locate_cabi_checks(bridge, seed, checks, result):
 
 
 # ---------------------------------------------------------------------------
+#  Round 147: /locate structure（纯世界生成结构选址 C ABI + 生成标记一致性）。
+#  13 类 overworld 地表/固定站点结构；锚点按 fixture 种子（2357701890557313181）
+#  由 origin (0,0) 半径 1024 实测，并用真实生成区块的结构标记逐项验证（见
+#  run_locate_structure_marker_checks）。
+# ---------------------------------------------------------------------------
+STRUCTURE_NAMES = [
+    'village_plains', 'desert_pyramid', 'swamp_hut', 'jungle_temple',
+    'pillager_outpost', 'shipwreck_beached', 'igloo', 'woodland_mansion',
+    'trail_ruins', 'ruined_portal', 'ocean_monument', 'ocean_ruin_cold',
+    'buried_treasure',
+]
+STRUCTURE_ANCHORS = [
+    (7, -9), (184, -40), (36, -88), (-104, 104), (101, 54), (219, -37),
+    (7, 167), (166, 182), (20, 260), (36, -28), (-264, -424), (284, 51),
+    (296, -8),
+]
+# 生成区块后校验结构标记：kind -> (local x0,x1, z0,z1, ylo,yhi, {blocks})
+STRUCTURE_MARKERS = {
+    0: (2, 13, 2, 13, 60, 104, {'torch'}),
+    1: (4, 12, 4, 12, 60, 96, {'orange_terracotta'}),
+    2: (1, 7, 5, 11, 70, 101, {'cauldron'}),
+    3: (4, 12, 4, 12, 60, 106, {'chiseled_stone_bricks'}),
+    4: (1, 10, 1, 11, 60, 111, {'white_wool'}),
+    5: (7, 15, 7, 15, 60, 111, {'white_wool'}),
+    6: (4, 10, 4, 10, 60, 111, {'snow_block'}),
+    7: (0, 12, 0, 12, 60, 121, {'bookshelf'}),
+    8: (0, 8, 0, 8, 60, 96, {'mud_bricks'}),
+    9: (2, 12, 2, 12, 60, 100, {'netherrack', 'crying_obsidian'}),
+    10: (1, 15, 1, 15, 50, 63, {'sea_lantern'}),
+    11: (9, 15, 0, 6, 60, 76, {'mossy_stone_bricks'}),
+}
+
+
+def run_locate_structure_cabi_checks(bridge, seed, checks, result):
+    """Round 147: mc_worldgen_locate_structure C ABI（锚点/半径/维度/非法参数）。"""
+    out_x = ct.c_int(0)
+    out_z = ct.c_int(0)
+    fn = bridge.lib.mc_worldgen_locate_structure
+
+    def call(seed_, dim, kind, ox, oz, radius):
+        out_x.value, out_z.value = 0, 0
+        rc = int(fn(seed_, dim, kind, ox, oz, radius, ct.byref(out_x), ct.byref(out_z)))
+        return rc, out_x.value, out_z.value
+
+    anchors = {}
+    for k, name in enumerate(STRUCTURE_NAMES):
+        rc, x, z = call(seed, 0, k, 0, 0, 1024)
+        anchors[name] = [x, z]
+        exp = STRUCTURE_ANCHORS[k]
+        checks.check('locate_struct_cabi.%s_anchor' % name,
+                     rc == 0 and (x, z) == exp,
+                     'got=(%d,%d) rc=%d expected=%s' % (x, z, rc, exp))
+    rc_a, xa, za = call(seed, 0, 0, 0, 0, 1024)
+    rc_b, xb, zb = call(seed, 0, 0, 0, 0, 1024)
+    checks.check('locate_struct_cabi.deterministic_repeat',
+                 rc_a == rc_b == 0 and (xa, za) == (xb, zb),
+                 '(%d,%d) vs (%d,%d)' % (xa, za, xb, zb))
+    # radius = anchor horizontal distance; village (7,-9) d=11.40 -> absent 8, found 12
+    r8, _, _ = call(seed, 0, 0, 0, 0, 8)
+    r12, x12, z12 = call(seed, 0, 0, 0, 0, 12)
+    checks.check('locate_struct_cabi.radius_boundary_village_8_vs_12',
+                 r8 == 1 and r12 == 0 and (x12, z12) == (7, -9),
+                 'r8=%d r12=%d coords=(%d,%d)' % (r8, r12, x12, z12))
+    # hut (36,-88) d=95.06 -> absent 90, found 100
+    r90, _, _ = call(seed, 0, 2, 0, 0, 90)
+    r100, x100, z100 = call(seed, 0, 2, 0, 0, 100)
+    checks.check('locate_struct_cabi.radius_boundary_hut_90_vs_100',
+                 r90 == 1 and r100 == 0 and (x100, z100) == (36, -88),
+                 'r90=%d r100=%d coords=(%d,%d)' % (r90, r100, x100, z100))
+    # radius 128: only village(11.4), hut(95.1), outpost(114.6), portal(45.6) in radius
+    in128 = {0, 2, 4, 9}
+    got128 = set()
+    for k in range(len(STRUCTURE_NAMES)):
+        rc, _, _ = call(seed, 0, k, 0, 0, 128)
+        if rc == 0:
+            got128.add(k)
+    checks.check('locate_struct_cabi.radius_128_site_set',
+                 got128 == in128, 'got=%s expected=%s' % (sorted(got128), sorted(in128)))
+    # nether/end: overworld-only index -> not found (1)
+    nether_rc = [call(seed, 1, k, 0, 0, 1024)[0] for k in range(len(STRUCTURE_NAMES))]
+    end_rc = [call(seed, 2, k, 0, 0, 1024)[0] for k in range(len(STRUCTURE_NAMES))]
+    checks.check('locate_struct_cabi.nether_end_not_indexed',
+                 all(r == 1 for r in nether_rc) and all(r == 1 for r in end_rc),
+                 'nether=%s end=%s' % (nether_rc, end_rc))
+    # far origin (1,000,000; 1,000,000) radius 1: no anchor within 1 block (13 kinds)
+    far_rcs = [call(seed, 0, k, 1000000, 1000000, 1)[0] for k in range(len(STRUCTURE_NAMES))]
+    checks.check('locate_struct_cabi.far_origin_not_found',
+                 all(r == 1 for r in far_rcs), 'rcs=%s' % far_rcs)
+    # invalid params -> -1
+    bad = [call(seed, 0, -1, 0, 0, 128)[0],
+           call(seed, 0, 13, 0, 0, 128)[0],
+           call(seed, 0, 0, 0, 0, 0)[0],
+           call(seed, 3, 0, 0, 0, 128)[0]]
+    checks.check('locate_struct_cabi.invalid_params_rejected',
+                 all(b == -1 for b in bad), str(bad))
+    result['locate_struct_cabi'] = {'anchors': anchors, 'radius128': sorted(got128)}
+
+
+def run_locate_structure_marker_checks(bridge, fixture, tmp, seed, checks, result):
+    """Round 147: 对 locate 返回的每个锚点生成其区块，断言真实结构标记在足迹内存在
+    （选址规划器与 generate_chunk 实际生成的一致性；13 类逐项）。"""
+    out = (Path(tmp) / 'locstruct').resolve()
+    world = stage_world(out / 'world', fixture, region_files=set(), patch_noise=True)
+    store = bridge.new_store(world / 'region')
+    try:
+        out_x = ct.c_int(0)
+        out_z = ct.c_int(0)
+        fn = bridge.lib.mc_worldgen_locate_structure
+        marks = {}
+        for k, name in enumerate(STRUCTURE_NAMES):
+            rc = int(fn(seed, 0, k, 0, 0, 1024, ct.byref(out_x), ct.byref(out_z)))
+            ax, az = out_x.value, out_z.value
+            cx, cz = ax // 16, az // 16
+            lrc, lerr = bridge.load_chunk(store, cx, cz)
+            ok = False
+            if rc == 0 and lrc == 0:
+                if k == 12:
+                    # 埋藏宝藏：本地 (8,8) 沙滩下 4 格箱子
+                    for y in range(55, 70):
+                        if bridge.block_name(bridge.get(store, cx * 16 + 8, y,
+                                                        cz * 16 + 8)) in (
+                                'chest', 'trapped_chest'):
+                            ok = True
+                            break
+                else:
+                    x0, x1, z0, z1, ylo, yhi, blocks = STRUCTURE_MARKERS[k]
+                    for zz in range(max(0, z0), min(15, z1) + 1):
+                        if ok:
+                            break
+                        for xx in range(max(0, x0), min(15, x1) + 1):
+                            if ok:
+                                break
+                            for y in range(ylo, yhi + 1):
+                                if bridge.block_name(bridge.get(
+                                        store, cx * 16 + xx, y, cz * 16 + zz)) in blocks:
+                                    ok = True
+                                    break
+            marks[name] = {'anchor': [ax, az], 'chunk': [cx, cz],
+                           'load_rc': lrc, 'marker': ok, 'err': lerr}
+            checks.check('locate_struct_cabi.%s_generated_marker' % name,
+                         rc == 0 and lrc == 0 and ok,
+                         'anchor=(%d,%d) chunk=(%d,%d) load_rc=%d marker=%s %s'
+                         % (ax, az, cx, cz, lrc, ok, lerr[:80]))
+        result['locate_struct_markers'] = marks
+    finally:
+        bridge.close_stores()
+
+
+# ---------------------------------------------------------------------------
 #  Round 128: /locate biome hybrid expected model + live-bot command checks.
 # ---------------------------------------------------------------------------
 def locate_hybrid_expected(bridge, seed, world, origin_x, origin_y, origin_z, radius,
@@ -1195,6 +1345,75 @@ def run_locate_checks(world, seed, bridge, bot, checks, result):
     checks.check('locate.deterministic_repeat_same_reply',
                  joined2 == loc['replies'].get('swamp'),
                  '%r vs %r' % (joined2[:160], (loc['replies'].get('swamp') or '')[:160]))
+    # ---- round 147: /locate structure（真实 host worldgen + 协议 bot；13 类） ----
+    out_x = ct.c_int(0)
+    out_z = ct.c_int(0)
+    sfn = bridge.lib.mc_worldgen_locate_structure
+    s_expected = {}
+    for k, name in enumerate(STRUCTURE_NAMES):
+        rc = int(sfn(seed, 0, k, origin_x, origin_z, 1024,
+                     ct.byref(out_x), ct.byref(out_z)))
+        s_expected[name] = (out_x.value, out_z.value) if rc == 0 else None
+    struct_replies = {}
+    s_re = re.compile(
+        r'The nearest minecraft:([a-z0-9_]+) is at \[(-?\d+), ~, (-?\d+)\] '
+        r'\((\d+) blocks? away\)')
+    for k, name in enumerate(STRUCTURE_NAMES):
+        joined = run_cmd('/locate structure minecraft:' + name,
+                         'The nearest minecraft:' + name, 10.0)
+        struct_replies[name] = joined[:260]
+        m = s_re.search(joined)
+        exp = s_expected[name]
+        exp_dist = int(round(math.hypot(exp[0] - origin_x, exp[1] - origin_z))) if exp else None
+        checks.check('locate.structure_%s_reply' % name,
+                     m is not None and m.group(1) == name and exp is not None
+                     and (int(m.group(2)), int(m.group(3))) == exp
+                     and int(m.group(4)) == exp_dist,
+                     'expected=%s dist=%s got=%r' % (exp, exp_dist, joined[:220]))
+        if m is not None:
+            checks.check('locate.structure_%s_vanilla_format_no_scope' % name,
+                         'searched' not in joined and '[%d, ~, %d]' % exp in joined,
+                         joined[:200])
+    rep_village = run_cmd('/locate structure minecraft:village_plains', 'The nearest', 8.0)
+    checks.check('locate.structure_deterministic_repeat',
+                 rep_village == struct_replies.get('village_plains'),
+                 '%r vs %r' % (rep_village[:160],
+                               (struct_replies.get('village_plains') or '')[:160]))
+    tag_reply = run_cmd('/locate structure #minecraft:village', 'The nearest', 8.0)
+    checks.check('locate.structure_village_tag_alias_same_coords',
+                 ('[%d, ~, %d]' % s_expected['village_plains']) in tag_reply
+                 and 'minecraft:village_plains' in tag_reply,
+                 tag_reply[:220])
+    unidx = run_cmd('/locate structure minecraft:stronghold', 'not indexed', 5.0)
+    checks.check('locate.structure_known_unindexed_explicit',
+                 'Structure minecraft:stronghold is known but not indexed' in unidx
+                 and 'minecraft:village_plains' in unidx, unidx[:260])
+    unk = run_cmd('/locate structure minecraft:notastructure', 'Unknown structure', 5.0)
+    checks.check('locate.structure_unknown_id_explicit',
+                 'Unknown structure: minecraft:notastructure' in unk, unk[:200])
+    tagbad = run_cmd('/locate structure #mineshaft', 'Structure tags are not supported', 5.0)
+    checks.check('locate.structure_tag_unsupported_explicit',
+                 'Structure tags are not supported' in tagbad, tagbad[:200])
+    usage = run_cmd('/locate structure', 'Usage: /locate', 5.0)
+    checks.check('locate.structure_missing_arg_usage',
+                 'Usage: /locate' in usage and 'structure' in usage, usage[:200])
+    # /execute store result ... run locate structure -> 取整水平距离（round 147）
+    add_obj = run_cmd('scoreboard objectives add locstruct dummy', 'Added', 5.0)
+    exe = run_cmd('/execute store result score ProbeA locstruct run '
+                  'locate structure minecraft:desert_pyramid', 'The nearest', 10.0)
+    exp_pyr = s_expected.get('desert_pyramid')
+    exp_pyr_dist = (int(round(math.hypot(exp_pyr[0] - origin_x, exp_pyr[1] - origin_z)))
+                    if exp_pyr else None)
+    got_score = run_cmd('scoreboard players get ProbeA locstruct', 'has ', 5.0)
+    checks.check('locate.structure_execute_store_distance',
+                 'Added' in add_obj and 'The nearest minecraft:desert_pyramid' in exe
+                 and exp_pyr_dist is not None
+                 and ('is %d' % exp_pyr_dist) in got_score,
+                 'expected=%s add=%r exe=%r score=%r'
+                 % (exp_pyr_dist, add_obj[:60], exe[:120], got_score[:120]))
+    loc['structures'] = {'expected': {k: list(v) if v else None
+                                      for k, v in s_expected.items()},
+                         'replies': struct_replies}
     result['locate'] = loc
 
 
@@ -2117,7 +2336,7 @@ def main():
     ap.add_argument('--region', default=None, help='fixture world dir (contains region/ + level.dat)')
     ap.add_argument('--out', default=str(ROOT / 'build' / 'worldgen-probe'))
     ap.add_argument('--no-bot', action='store_true', help='skip the real host + bot join section')
-    ap.add_argument('--bot-hold', type=int, default=8, help='host --hold-seconds for bot test')
+    ap.add_argument('--bot-hold', type=int, default=24, help='host --hold-seconds for bot test (round 147: +locate structure 13 kinds)')
     args = ap.parse_args()
 
     dll = Path(args.dll)
@@ -5126,6 +5345,16 @@ def main():
                 run_locate_cabi_checks(b, noise_seed, checks, result)
             except Exception as exc:  # noqa: BLE001 - reported as a failed check
                 checks.check('locate_cabi.run', False, f'exception: {exc!r}')
+            # Round 147: /locate structure C ABI + 生成区块标记一致性（13 类）。
+            try:
+                run_locate_structure_cabi_checks(b, noise_seed, checks, result)
+            except Exception as exc:  # noqa: BLE001 - reported as a failed check
+                checks.check('locate_struct_cabi.run', False, f'exception: {exc!r}')
+            try:
+                run_locate_structure_marker_checks(b, fixture, Path(out_dir), noise_seed,
+                                                   checks, result)
+            except Exception as exc:  # noqa: BLE001 - reported as a failed check
+                checks.check('locate_struct_markers.run', False, f'exception: {exc!r}')
             b.close_stores()
 
             # ============================================================

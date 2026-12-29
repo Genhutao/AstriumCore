@@ -428,8 +428,13 @@ public final class CommandExecutionSelfTest {
 
         expectContains(allowed, "locate.unknown biome", "/locate biome notabiome",
                 "Unknown biome: notabiome");
-        expectContains(allowed, "locate.structure unsupported", "/locate structure village",
-                "Locating structures is not supported");
+        expectContains(allowed, "locate.structure unknown", "/locate structure village",
+                "Unknown structure: village");
+        expectContains(allowed, "locate.structure known unindexed",
+                "/locate structure minecraft:stronghold",
+                "Structure minecraft:stronghold is known but not indexed");
+        expectContains(allowed, "locate.structure tag unsupported",
+                "/locate structure #mineshaft", "Structure tags are not supported");
         expectContains(allowed, "locate.usage", "/locate", "Usage: /locate");
 
         expectContains(allowed, "spreadplayers.invalid respectTeams",
@@ -2287,20 +2292,41 @@ public final class CommandExecutionSelfTest {
                         && allowed.last().contains("not bound"),
                 String.valueOf(allowed.last()));
 
-        // ---------------- 13h-2 群系定位：/locate（结构/未知群系/无世界明确报错 + tab） ----------------
-        expectContains(allowed, "locate.structure unsupported explicit",
-                "/locate structure minecraft:village_plains",
-                "Locating structures is not supported");
+        // ---------------- 13h-2 群系/结构定位：/locate（round 147：structure 真实命令面） ----------------
+        expectContains(allowed, "locate.structure known no world",
+                "/locate structure minecraft:village_plains", "No world is available.");
+        expectContains(allowed, "locate.structure tag village alias no world",
+                "/locate structure #village", "No world is available.");
+        expectContains(allowed, "locate.structure legacy bare village unknown",
+                "/locate structure village", "Unknown structure: village");
+        expectContains(allowed, "locate.structure ocean monument known no world",
+                "/locate structure ocean_monument", "No world is available.");
         expectContains(allowed, "locate.unknown biome explicit", "/locate biome notabiome",
                 "Unknown biome: notabiome");
         expectContains(allowed, "locate.no world", "/locate biome plains",
                 "No world is available.");
-        check("tab.locate action [biome]",
-                list("biome").equals(CommandRegistry.tabComplete(allowed, "/locate b", null)),
-                String.valueOf(CommandRegistry.tabComplete(allowed, "/locate b", null)));
+        check("tab.locate actions [biome, structure]",
+                list("biome", "structure").equals(
+                        CommandRegistry.tabComplete(allowed, "/locate ", null)),
+                String.valueOf(CommandRegistry.tabComplete(allowed, "/locate ", null)));
         check("tab.locate biome names include plains",
                 CommandRegistry.tabComplete(allowed, "/locate biome pla", null).contains("plains"),
                 String.valueOf(CommandRegistry.tabComplete(allowed, "/locate biome pla", null)));
+        final java.util.List<String> locStructures =
+                CommandRegistry.tabComplete(allowed, "/locate structure ", null);
+        check("tab.locate structure ids (13 supported, namespaced)",
+                locStructures.size() == 13
+                        && locStructures.contains("minecraft:village_plains")
+                        && locStructures.contains("minecraft:desert_pyramid")
+                        && locStructures.contains("minecraft:ocean_monument")
+                        && locStructures.contains("minecraft:buried_treasure"),
+                String.valueOf(locStructures));
+        check("tab.locate structure prefix minecraft:des",
+                list("minecraft:desert_pyramid").equals(
+                        CommandRegistry.tabComplete(allowed, "/locate structure minecraft:des",
+                                null)),
+                String.valueOf(CommandRegistry.tabComplete(
+                        allowed, "/locate structure minecraft:des", null)));
 
         // ---------------- 13i 群系填充：/fillbiome（静态量化 + 错误路径；独立 JVM 无 native 明确报不可用） ----------------
         clear(allowed);

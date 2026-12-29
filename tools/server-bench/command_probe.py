@@ -2128,8 +2128,23 @@ def main() -> int:
             p.check('locate.biome deterministic repeat same coords',
                     ('[%d, %d, %d]' % (lx, ly, lz)) in joined2, joined2[:200])
         p.expect('locate.unknown biome', a, '/locate biome notabiome', 'Unknown biome: notabiome')
-        p.expect('locate.structure unsupported', a, '/locate structure village',
-                 'Locating structures is not supported')
+        # round 147: /locate structure（本 host 世界无 worldgen 结构 -> 如实报 flat/未找到）
+        flat_struct, _ = p.run(a, '/locate structure minecraft:village_plains',
+                               'Could not find structure', 3.0)
+        p.check('locate.structure flat worldgen disabled honest',
+                'Could not find structure minecraft:village_plains within 1024 blocks' in flat_struct
+                and 'worldgen disabled for flat world' in flat_struct,
+                flat_struct[:260])
+        p.expect('locate.structure unknown id', a, '/locate structure notastructure',
+                 'Unknown structure: notastructure')
+        p.expect('locate.structure known unindexed', a, '/locate structure minecraft:stronghold',
+                 'Structure minecraft:stronghold is known but not indexed')
+        p.expect('locate.structure tag unsupported', a, '/locate structure #mineshaft',
+                 'Structure tags are not supported')
+        p.expect('locate.structure village tag alias flat', a, '/locate structure #village',
+                 'Could not find structure minecraft:village_plains within 1024 blocks')
+        p.expect('locate.structure missing arg usage', a, '/locate structure',
+                 'Usage: /locate')
         # round 128: flat fixture (worldgen disabled) -> loaded-save search within 1024; no
         # fabricated worldgen hit; absent biome reported honestly.
         joined, _ = p.run(a, '/locate biome plains', 'The nearest', 4.0)
@@ -2143,6 +2158,8 @@ def main() -> int:
                 and 'worldgen disabled for flat world' in joined
                 and 'loaded save chunks within 1024 blocks' in joined, joined[:320])
         p.expect('nonop.locate', b, '/locate biome plains', 'do not have permission')
+        p.expect('nonop.locate.structure', b, '/locate structure minecraft:village_plains',
+                 'do not have permission')
 
         # ================= 6i-2. /execute 扩展（if/unless + rotated/facing/anchored/positioned as） =================
         p.expect('execute.if block true', a, '/execute if block 10 100 10 stone run tps', 'TPS')

@@ -2197,6 +2197,52 @@ jintArray JNICALL mc_jni_worldLocateBiome(JNIEnv* env, jclass, jint wire_id, jin
     MC_JNI_GUARD_END(env, "mc_jni_worldLocateBiome", nullptr)
 }
 
+// /locate structure（round 147）：纯世界生成结构选址；返回
+// [found, x, z, flags]（flags bit0 = worldgen 启用，bit1 = 当前维度被索引=overworld）。
+// 非 overworld / flat 世界返回 found=0 且 flags 说明原因（命令层如实报告，不编造坐标）。
+jintArray JNICALL mc_jni_worldLocateStructure(JNIEnv* env, jclass, jint kind,
+                                              jint origin_x, jint origin_z,
+                                              jint radius, jint dimension) {
+    MC_JNI_GUARD_BEGIN
+    if (kind < 0 || kind > 12 || radius < 16 || radius > 4096 ||
+        origin_x < -30000000 || origin_x > 30000000 || origin_z < -30000000 ||
+        origin_z > 30000000) {
+        return nullptr;
+    }
+    HostWorldData* const wd = world_data_for_java(env, "worldLocateStructure(...)");
+    if (wd == nullptr || wd->store == nullptr) {
+        return nullptr;
+    }
+    mc_chunk_store* const store = wd->store;
+    int dim = mc_store_dimension(store);
+    if (dim < 0) dim = 0;
+    const std::int64_t seed = mc_store_worldgen_seed(store);
+    const bool wg_enabled = mc_store_worldgen_enabled(store) != 0;
+    // round 147：维度取玩家真实维度（Java 经 NativeBridge.playerDimension 传入；
+    // <=2 之外按 0 兜底），不依赖当前 store 的维度（初始维度/主世界 store 语义）。
+    (void)dim;
+    const int player_dim = (dimension >= 0 && dimension <= 2)
+            ? static_cast<int>(dimension) : 0;
+    const bool dim_indexed = (player_dim == 0);
+    int fx = 0;
+    int fz = 0;
+    bool found = false;
+    if (wg_enabled && dim_indexed) {
+        found = mc_worldgen_locate_structure(seed, player_dim, static_cast<int>(kind),
+                                             static_cast<int>(origin_x),
+                                             static_cast<int>(origin_z),
+                                             static_cast<int>(radius), &fx, &fz) == 0;
+    }
+    jintArray out = env->NewIntArray(4);
+    if (out == nullptr) return nullptr;
+    const jint vals[4] = {found ? 1 : 0, found ? static_cast<jint>(fx) : 0,
+                          found ? static_cast<jint>(fz) : 0,
+                          static_cast<jint>((wg_enabled ? 1 : 0) | (dim_indexed ? 2 : 0))};
+    env->SetIntArrayRegion(out, 0, 4, vals);
+    return out;
+    MC_JNI_GUARD_END(env, "mc_jni_worldLocateStructure", nullptr)
+}
+
 jint JNICALL mc_jni_worldBiomeAt(JNIEnv* env, jclass, jint x, jint y, jint z) {
     MC_JNI_GUARD_BEGIN
     HostWorldData* const wd = world_data_for_java(env, "worldBiomeAt(int,int,int)");
@@ -3583,6 +3629,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         // P1-12：世界群系 / 光照（数据源 = store + attrs side 表 + light BFS 引擎）
         {const_cast<char*>("worldBiomeAt"), const_cast<char*>("(III)I"), to_jni_fn(&mc_jni_worldBiomeAt)},
         {const_cast<char*>("worldLocateBiome"), const_cast<char*>("(IIIII)[I"), to_jni_fn(&mc_jni_worldLocateBiome)},
+        // round 147：/locate structure（kind, originX, originZ, radius）-> [found,x,z,flags]
+        {const_cast<char*>("worldLocateStructure"), const_cast<char*>("(IIIII)[I"), to_jni_fn(&mc_jni_worldLocateStructure)},
         {const_cast<char*>("requestShutdown"), const_cast<char*>("()V"), to_jni_fn(&mc_jni_requestShutdown)},
         {const_cast<char*>("blockStateString"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_blockStateString)},
         {const_cast<char*>("worldBiomeKey"), const_cast<char*>("(I)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBiomeKey)},

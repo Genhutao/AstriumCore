@@ -156,6 +156,15 @@ int mc_worldgen_locate_biome(std::int64_t seed, int dimension, int wire_id,
                              int origin_x, int origin_z, int radius,
                              int* out_x, int* out_z);
 
+// /locate structure（round 147）：纯世界生成结构选址（overworld 地表 10 类 +
+// 固定站点 3 类；kind 表见 worldgen.cpp 内 locate_structure_impl 注释）。
+// 条件镜像 generate_chunk() 的结构选址（hash/群系/足迹/互斥），返回锚点块坐标
+// （村庄中心/金字塔中心等，见注释）。dimension != 0、未索引 kind 或半径内无站点
+// -> 1（未找到）；参数非法 -> -1；找到 -> 0。
+int mc_worldgen_locate_structure(std::int64_t seed, int dimension, int kind,
+                                 int origin_x, int origin_z, int radius,
+                                 int* out_x, int* out_z);
+
 // 由 bridge/store.cpp 实现：仅当 (cx,cz) 是该 store 中由 worldgen 生成的区块时，
 // 写 24*64 群系 cells 并返回 1；存档区块/未装载/非生成区块返回 0。
 // chunk_packet.cpp 的 0x2C 群系钩子只在这个返回 1 时生效（fixture/存档字节不变）。

@@ -390,6 +390,15 @@ public final class NativeBridge {
                                                 int originZ, int radius);
 
     /**
+     * 结构选址（round 147）：overworld 地表/固定站点结构（kind 表见 LocateCommand）的
+     * 最近站点锚点。返回 {@code [found, x, z, flags]}：flags bit0=worldgen 启用、
+     * bit1=当前维度被索引（overworld）；非 overworld / flat 世界 found=0 且 flags 说明
+     * 原因；数组为空/长度不足表示原生不可用。
+     */
+    public static native int[] worldLocateStructure(int kind, int originX, int originZ,
+                                                    int radius, int dimension);
+
+    /**
      * {@code (I)Ljava/lang/String;} —— 群系数值 id → 命名空间 key（如
      * {@code "minecraft:plains"}）；未知 id 返回 {@code null}。
      *

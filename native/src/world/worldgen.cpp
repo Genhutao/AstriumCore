@@ -4306,6 +4306,634 @@ bool locate_biome_impl(std::int64_t seed, int dimension, int wire_id, int origin
     return true;
 }
 
+// ===========================================================================
+//  /locate structure（round 147）：worldgen 结构选址（overworld 地表 10 类 +
+//  固定站点 3 类）。选址条件逐项镜像 generate_chunk() 内各结构规划块（salt/模数、
+//  群系/高度、足迹、互斥顺序、ponds）；**修改生成选址条件时必须同步此处**。
+//
+//  kind 表（与 Java LocateCommand / NativeBridge 常量一致）：
+//    0 village_plains      锚点 = 村庄中心 (clx, clz)
+//    1 desert_pyramid      锚点 = (8, 8)
+//    2 swamp_hut           锚点 = (4, 8)
+//    3 jungle_temple       锚点 = (8, 8)
+//    4 pillager_outpost    锚点 = 足迹中心 (5, 6)
+//    5 shipwreck_beached   锚点 = (11, 11)
+//    6 igloo               锚点 = (7, 7)
+//    7 woodland_mansion    锚点 = (6, 6)
+//    8 trail_ruins         锚点 = (4, 4)
+//    9 ruined_portal       锚点 = (clx, clz)
+//   10 ocean_monument      固定区块 (-17,-27)，锚点 = (8, 8)
+//   11 ocean_ruin_cold     固定区块 (17, 3)，锚点 = (12, 3)（足迹 x9..15,z0..6 中心）
+//   12 buried_treasure     固定区块 (18,-1)，锚点 = (8, 8)（箱位）
+//  其余结构（地下/下界/末地/变体）不索引 -> 未找到；命令层给出真实原因。
+//  只读、无副作用；比较键 (d2, x, z)，radius 按锚点到 origin 的水平距离（块）。
+// ===========================================================================
+namespace {
+
+struct StructTerrain {
+    std::uint64_t s;
+    int base_x;
+    int base_z;
+    short h[16][16];
+    signed char b[16][16];
+    bool ponds_ready;
+    bool ponds[16][16];
+
+    StructTerrain(std::uint64_t seed, int cx, int cz)
+        : s(seed), base_x(cx * 16), base_z(cz * 16), ponds_ready(false) {
+        for (int z = 0; z < 16; ++z) {
+            for (int x = 0; x < 16; ++x) {
+                h[z][x] = -1;
+                b[z][x] = -1;
+                ponds[z][x] = false;
+            }
+        }
+    }
+
+    int height(int lx, int lz) {
+        short& v = h[lz][lx];
+        if (v < 0) {
+            v = static_cast<short>(height_from_seed(s, base_x + lx, base_z + lz));
+        }
+        return static_cast<int>(v);
+    }
+
+    Biome biome(int lx, int lz) {
+        signed char& v = b[lz][lx];
+        if (v < 0) {
+            v = static_cast<signed char>(
+                    static_cast<int>(biome_from_height(s, base_x + lx, base_z + lz,
+                                                       height(lx, lz))));
+        }
+        return static_cast<Biome>(static_cast<int>(v));
+    }
+
+    bool pond(int lx, int lz) {
+        if (!ponds_ready) {
+            ponds_ready = true;
+            for (int z = 0; z < 16; ++z) {
+                for (int x = 0; x < 16; ++x) {
+                    const int wx = base_x + x;
+                    const int wz = base_z + z;
+                    const int hh = height(x, z);
+                    const Biome bb = biome(x, z);
+                    const bool ok = hh >= 66 && hh < 88
+                            && (bb == Biome::Plains || bb == Biome::Forest
+                                || bb == Biome::Swamp || bb == Biome::Savanna
+                                || bb == Biome::Jungle);
+                    double chance = 0.0;
+                    if (bb == Biome::Swamp) {
+                        chance = 0.10;
+                    } else if (bb == Biome::Jungle) {
+                        chance = 0.05;
+                    } else if (bb == Biome::Plains || bb == Biome::Forest
+                               || bb == Biome::Savanna) {
+                        chance = 0.04;
+                    }
+                    ponds[z][x] = ok && chance > 0.0
+                            && unit01(hash3(s, wx, 8, wz, 61)) < chance;
+                }
+            }
+        }
+        return ponds[lz][lx];
+    }
+};
+
+struct SurfaceLocPlan {
+    bool portal = false;
+    int portal_clx = 0;
+    int portal_clz = 0;
+    bool village = false;
+    int village_clx = 0;
+    int village_clz = 0;
+    bool pyramid = false;
+    bool hut = false;
+    bool temple = false;
+    bool outpost = false;
+    bool ship = false;
+    bool igloo = false;
+    bool mansion = false;
+    bool trail = false;
+};
+
+// 与 generate_chunk() 内地表结构规划顺序/条件逐项一致（见各区块注释）。
+void plan_surface_structures(StructTerrain& t, int cx, int cz, SurfaceLocPlan& o) {
+    const std::uint64_t s = t.s;
+    const bool well_chunk = (hash3(s, cx, 900, cz, 430) % 9u) == 0;
+
+    // 废弃传送门（第 122 轮；5x5 基座，本地 2..12，含水塘/海洋/沙滩/高度约束）
+    {
+        const std::uint64_t ph = hash3(s, cx, 910, cz, 431);
+        if (!well_chunk && (ph % 24u) == 0) {
+            const int clx = 4 + static_cast<int>((ph >> 8) % 5u);
+            const int clz = 4 + static_cast<int>((ph >> 12) % 5u);
+            const int ch = t.height(clx, clz);
+            const Biome cb = t.biome(clx, clz);
+            bool bad = (cb == Biome::Ocean || cb == Biome::DeepOcean || cb == Biome::Beach);
+            int base_y = ch;
+            for (int dz = -2; dz <= 2 && !bad; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int px = clx + dx;
+                    const int pz = clz + dz;
+                    if (px < 2 || px > 12 || pz < 2 || pz > 12) {
+                        bad = true;
+                        break;
+                    }
+                    if (t.pond(px, pz)) {
+                        bad = true;
+                        break;
+                    }
+                    const int hh = t.height(px, pz);
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (!bad && base_y >= 66 && base_y <= 92) {
+                o.portal = true;
+                o.portal_clx = clx;
+                o.portal_clz = clz;
+            }
+        }
+    }
+
+    // 村庄（第 126/131 轮；9x9 足迹，clx/clz 6..8，避开 well/portal_chunk）
+    const bool portal_chunk = !well_chunk && (hash3(s, cx, 910, cz, 431) % 24u) == 0;
+    {
+        const std::uint64_t vh = hash3(s, cx, 920, cz, 432);
+        if (!well_chunk && !portal_chunk && (vh % 4u) == 0) {
+            const int clx = 6 + static_cast<int>((vh >> 8) % 3u);
+            const int clz = 6 + static_cast<int>((vh >> 12) % 3u);
+            bool ok = true;
+            int base_y = 0;
+            for (int dz = -4; dz <= 4 && ok; ++dz) {
+                for (int dx = -4; dx <= 4; ++dx) {
+                    const int lx = clx + dx;
+                    const int lz = clz + dz;
+                    if (lx < 2 || lx > 13 || lz < 2 || lz > 13) {
+                        ok = false;
+                        break;
+                    }
+                    const int hh = t.height(lx, lz);
+                    if (hh < kSeaLevel || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    const Biome bb = t.biome(lx, lz);
+                    if (bb == Biome::Ocean || bb == Biome::DeepOcean || bb == Biome::Beach) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                o.village = true;
+                o.village_clx = clx;
+                o.village_clz = clz;
+            }
+        }
+    }
+
+    // 沙漠金字塔（第 129 轮；9x9 足迹 4..12，避开 village_attempt）
+    {
+        const std::uint64_t ph = hash3(s, cx, 950, cz, 438);
+        const bool village_attempt = !well_chunk && !portal_chunk
+                && (hash3(s, cx, 920, cz, 432) % 4u) == 0;
+        if (!well_chunk && !portal_chunk && !village_attempt && (ph % 4u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int dz = -4; dz <= 4 && ok; ++dz) {
+                for (int dx = -4; dx <= 4; ++dx) {
+                    const int lx = 8 + dx;
+                    const int lz = 8 + dz;
+                    const int hh = t.height(lx, lz);
+                    if (hh < kSeaLevel || hh > 86) {
+                        ok = false;
+                        break;
+                    }
+                    if (t.biome(lx, lz) != Biome::Desert) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 84) {
+                o.pyramid = true;
+            }
+        }
+    }
+
+    // 女巫小屋（第 143 轮；x1..7,z5..11，避开 village/pyramid）
+    {
+        const std::uint64_t hh_hash = hash3(s, cx, 980, cz, 449);
+        if (!well_chunk && !portal_chunk && !o.village && !o.pyramid
+                && (hh_hash % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 5; lz <= 11 && ok; ++lz) {
+                for (int lx = 1; lx <= 7; ++lx) {
+                    const int hh = t.height(lx, lz);
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (t.biome(lx, lz) != Biome::Swamp) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                o.hut = true;
+            }
+        }
+    }
+
+    // 丛林神庙（第 149 轮；x4..12,z4..12，避开 village/pyramid/hut）
+    {
+        const std::uint64_t th = hash3(s, cx, 1000, cz, 453);
+        if (!well_chunk && !portal_chunk && !o.village && !o.pyramid && !o.hut
+                && (th % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 4; lz <= 12 && ok; ++lz) {
+                for (int lx = 4; lx <= 12; ++lx) {
+                    const int hh = t.height(lx, lz);
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (t.biome(lx, lz) != Biome::Jungle) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                o.temple = true;
+            }
+        }
+    }
+
+    // 掠夺者前哨（第 151 轮；x1..10,z1..11，避开 village/pyramid/hut/temple）
+    {
+        const std::uint64_t oh = hash3(s, cx, 1010, cz, 457);
+        if (!well_chunk && !portal_chunk && !o.village && !o.pyramid && !o.hut
+                && !o.temple && (oh % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 1; lz <= 11 && ok; ++lz) {
+                for (int lx = 1; lx <= 10; ++lx) {
+                    const int hh = t.height(lx, lz);
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (t.biome(lx, lz) != Biome::Savanna) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                o.outpost = true;
+            }
+        }
+    }
+
+    // 船难（第 153 轮；x7..15,z7..15，避开 portal/village/pyramid/hut/temple/outpost）
+    {
+        const std::uint64_t sh = hash3(s, cx, 1020, cz, 458);
+        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
+                && !o.temple && !o.outpost && (sh % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 7; lz <= 15 && ok; ++lz) {
+                for (int lx = 7; lx <= 15; ++lx) {
+                    const int hh = t.height(lx, lz);
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (t.biome(lx, lz) != Biome::Beach) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 63 && base_y <= 100) {
+                o.ship = true;
+            }
+        }
+    }
+
+    // 雪屋（第 155 轮；x4..10,z4..10，避开 portal/village/pyramid/hut/temple/outpost/ship）
+    {
+        const std::uint64_t ih = hash3(s, cx, 1030, cz, 461);
+        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
+                && !o.temple && !o.outpost && !o.ship && (ih % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 4; lz <= 10 && ok; ++lz) {
+                for (int lx = 4; lx <= 10; ++lx) {
+                    const int hh = t.height(lx, lz);
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (t.biome(lx, lz) != Biome::SnowyPlains) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 100) {
+                o.igloo = true;
+            }
+        }
+    }
+
+    // 林地府邸（第 159 轮；x0..12,z0..12；base_y∈[66,74]）
+    {
+        const std::uint64_t mh = hash3(s, cx, 1040, cz, 462);
+        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
+                && !o.temple && !o.outpost && !o.ship && !o.igloo && (mh % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 0; lz <= 12 && ok; ++lz) {
+                for (int lx = 0; lx <= 12; ++lx) {
+                    const int hh = t.height(lx, lz);
+                    if (hh < 63 || hh > 100) {
+                        ok = false;
+                        break;
+                    }
+                    if (t.biome(lx, lz) != Biome::Forest) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 66 && base_y <= 74) {
+                o.mansion = true;
+            }
+        }
+    }
+
+    // 古迹废墟（第 164 轮；x0..8,z0..8；base_y∈[68,80]）
+    {
+        const std::uint64_t th = hash3(s, cx, 1050, cz, 464);
+        if (!well_chunk && !o.portal && !o.village && !o.pyramid && !o.hut
+                && !o.temple && !o.outpost && !o.ship && !o.igloo && !o.mansion
+                && (th % 2u) == 0) {
+            bool ok = true;
+            int base_y = 0;
+            for (int lz = 0; lz <= 8 && ok; ++lz) {
+                for (int lx = 0; lx <= 8; ++lx) {
+                    const int hh = t.height(lx, lz);
+                    if (hh < 63 || hh > 100 || t.biome(lx, lz) != Biome::Taiga) {
+                        ok = false;
+                        break;
+                    }
+                    if (hh > base_y) {
+                        base_y = hh;
+                    }
+                }
+            }
+            if (ok && base_y >= 68 && base_y <= 80) {
+                o.trail = true;
+            }
+        }
+    }
+}
+
+// 把 SurfaceLocPlan 映射到 kind 的锚点（块坐标）；不存在返回 false。
+bool surface_anchor(int kind, int cx, int cz, const SurfaceLocPlan& o, int* ax, int* az) {
+    int lx = 0;
+    int lz = 0;
+    switch (kind) {
+        case 0:
+            if (!o.village) return false;
+            lx = o.village_clx;
+            lz = o.village_clz;
+            break;
+        case 1:
+            if (!o.pyramid) return false;
+            lx = 8;
+            lz = 8;
+            break;
+        case 2:
+            if (!o.hut) return false;
+            lx = 4;
+            lz = 8;
+            break;
+        case 3:
+            if (!o.temple) return false;
+            lx = 8;
+            lz = 8;
+            break;
+        case 4:
+            if (!o.outpost) return false;
+            lx = 5;
+            lz = 6;
+            break;
+        case 5:
+            if (!o.ship) return false;
+            lx = 11;
+            lz = 11;
+            break;
+        case 6:
+            if (!o.igloo) return false;
+            lx = 7;
+            lz = 7;
+            break;
+        case 7:
+            if (!o.mansion) return false;
+            lx = 6;
+            lz = 6;
+            break;
+        case 8:
+            if (!o.trail) return false;
+            lx = 4;
+            lz = 4;
+            break;
+        case 9:
+            if (!o.portal) return false;
+            lx = o.portal_clx;
+            lz = o.portal_clz;
+            break;
+        default:
+            return false;
+    }
+    *ax = cx * 16 + lx;
+    *az = cz * 16 + lz;
+    return true;
+}
+
+bool ocean_monument_ok(StructTerrain& t) {
+    for (int lz = 1; lz <= 15; ++lz) {
+        for (int lx = 1; lx <= 15; ++lx) {
+            const int hh = t.height(lx, lz);
+            const Biome bb = t.biome(lx, lz);
+            if ((bb != Biome::Ocean && bb != Biome::DeepOcean) || hh < 28 || hh > 50) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ocean_ruin_ok(StructTerrain& t) {
+    for (int lz = 0; lz <= 6; ++lz) {
+        for (int lx = 9; lx <= 15; ++lx) {
+            if (t.biome(lx, lz) != Biome::Beach) {
+                return false;
+            }
+            const int hh = t.height(lx, lz);
+            if (hh < 62 || hh > 72) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool buried_treasure_ok(StructTerrain& t) {
+    if (t.biome(8, 8) != Biome::Beach) {
+        return false;
+    }
+    const int th = t.height(8, 8);
+    return th >= 62 && th <= 70 && th - 4 >= 1;
+}
+
+}  // namespace
+
+bool locate_structure_impl(std::int64_t seed, int dimension, int kind, int origin_x,
+                           int origin_z, int radius, int* out_x, int* out_z) {
+    if (out_x == nullptr || out_z == nullptr) return false;
+    if (dimension != 0) return false;  // 仅 overworld 结构被索引
+    if (kind < 0 || kind > 12) return false;
+    if (radius < 1) return false;
+    const std::uint64_t s = static_cast<std::uint64_t>(seed);
+    const double radius_sq = static_cast<double>(radius) * static_cast<double>(radius);
+
+    // 固定站点（3 类）
+    if (kind >= 10) {
+        int cx = 0;
+        int cz = 0;
+        int ax = 0;
+        int az = 0;
+        if (kind == 10) {
+            cx = -17;
+            cz = -27;
+            ax = -264;
+            az = -424;
+            StructTerrain t(s, cx, cz);
+            if (!ocean_monument_ok(t)) return false;
+        } else if (kind == 11) {
+            cx = 17;
+            cz = 3;
+            ax = 284;
+            az = 51;
+            StructTerrain t(s, cx, cz);
+            if (!ocean_ruin_ok(t)) return false;
+        } else if (kind == 12) {
+            cx = 18;
+            cz = -1;
+            ax = 296;
+            az = -8;
+            StructTerrain t(s, cx, cz);
+            if (!buried_treasure_ok(t)) return false;
+        } else {
+            return false;
+        }
+        const double dx = static_cast<double>(ax - origin_x);
+        const double dz = static_cast<double>(az - origin_z);
+        if (dx * dx + dz * dz > radius_sq) return false;
+        *out_x = ax;
+        *out_z = az;
+        return true;
+    }
+
+    // 地表 hash/足迹结构：环形区块扫描（最近环优先；锚点距离 = 水平块距）
+    const int cx0 = origin_x >> 4;
+    const int cz0 = origin_z >> 4;
+    const int max_ring = (radius + 15) / 16 + 2;
+    bool found = false;
+    double best_d2 = 0.0;
+    int best_x = 0;
+    int best_z = 0;
+    for (int r = 0; r <= max_ring; ++r) {
+        if (found) {
+            const double ring_min = (r == 0) ? 0.0 : static_cast<double>(r * 16 - 15);
+            if (ring_min * ring_min > best_d2) break;
+        }
+        auto visit_chunk = [&](int cx, int cz) {
+            const int x_lo = cx * 16;
+            const int z_lo = cz * 16;
+            const int dx = origin_x < x_lo ? x_lo - origin_x
+                                           : (origin_x > x_lo + 15 ? origin_x - (x_lo + 15) : 0);
+            const int dz = origin_z < z_lo ? z_lo - origin_z
+                                           : (origin_z > z_lo + 15 ? origin_z - (z_lo + 15) : 0);
+            const double min_d2 = static_cast<double>(dx) * dx + static_cast<double>(dz) * dz;
+            if (min_d2 > radius_sq) return;
+            if (found && min_d2 > best_d2) return;
+            StructTerrain t(s, cx, cz);
+            SurfaceLocPlan o;
+            plan_surface_structures(t, cx, cz, o);
+            int ax = 0;
+            int az = 0;
+            if (!surface_anchor(kind, cx, cz, o, &ax, &az)) return;
+            const double ddx = static_cast<double>(ax - origin_x);
+            const double ddz = static_cast<double>(az - origin_z);
+            const double d2 = ddx * ddx + ddz * ddz;
+            if (d2 > radius_sq) return;
+            if (!found || d2 < best_d2 ||
+                (d2 == best_d2 && (ax < best_x || (ax == best_x && az < best_z)))) {
+                found = true;
+                best_d2 = d2;
+                best_x = ax;
+                best_z = az;
+            }
+        };
+        if (r == 0) {
+            visit_chunk(cx0, cz0);
+        } else {
+            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 - r);
+            for (int k = -r; k <= r; ++k) visit_chunk(cx0 + k, cz0 + r);
+            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 - r, cz0 + k);
+            for (int k = -r + 1; k <= r - 1; ++k) visit_chunk(cx0 + r, cz0 + k);
+        }
+    }
+    if (!found) return false;
+    *out_x = best_x;
+    *out_z = best_z;
+    return true;
+}
+
 } // namespace mc::worldgen
 
 // ============================================================================
@@ -4371,6 +4999,23 @@ int mc_worldgen_locate_biome(std::int64_t seed, int dimension, int wire_id,
     }
     return mc::worldgen::locate_biome_impl(seed, dimension, wire_id, origin_x, origin_z,
                                            radius, out_x, out_z)
+               ? 0
+               : 1;
+}
+
+int mc_worldgen_locate_structure(std::int64_t seed, int dimension, int kind,
+                                 int origin_x, int origin_z, int radius,
+                                 int* out_x, int* out_z) {
+    if (out_x == nullptr || out_z == nullptr) return -1;
+    if (dimension < 0 || dimension > 2) return -1;
+    if (kind < 0 || kind > 12) return -1;
+    if (radius < 1 || radius > 8192) return -1;
+    if (origin_x < -30000000 || origin_x > 30000000 || origin_z < -30000000 ||
+        origin_z > 30000000) {
+        return -1;
+    }
+    return mc::worldgen::locate_structure_impl(seed, dimension, kind, origin_x, origin_z,
+                                               radius, out_x, out_z)
                ? 0
                : 1;
 }

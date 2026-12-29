@@ -390,6 +390,14 @@ def run(host, region, out, args, ck):
                      '(maximum 8, but specified 9)' in fill_big and
                      'Successfully filled 4 block(s)' in fill_ok,
                      f'big={fill_big[:110]!r} ok={fill_ok[:110]!r}')
+            # round 147：/locate structure 仅索引 overworld；在 nether 明确报告原因。
+            nether_locate = run_cmd(bot2, '/locate structure minecraft:village_plains',
+                                    'only minecraft:overworld structures are indexed', 3.0)
+            ck.check('locate.structure_nether_overworld_only',
+                     'Could not find structure minecraft:village_plains within 1024 blocks'
+                     in nether_locate
+                     and 'only minecraft:overworld structures are indexed' in nether_locate,
+                     nether_locate[:220])
             ck.check('gr.persist.host_log_loaded_from_leveldat',
                      '[gamerules] loaded from level.dat:' in log2_t and
                      'pvp=0' in log2_t and 'block_drops=0' in log2_t and
