@@ -239,9 +239,22 @@ public final class ItemCommand implements BuiltinCommand {
     /**
      * 槽位解析：返回 -1 表示主手（EquipmentSlot.HAND，动态选中热键槽）；其余返回 0..40 本地槽号。
      */
-    private static Integer parseSlot(final String token) {
+    static Integer parseSlot(final String token) {
         final String t = CommandSupport.lower(token);
         switch (t) {
+            // 第 137 轮（if items）：兼容 vanilla SlotArgument 名称。
+            case "weapon.mainhand":
+                return Integer.valueOf(-1);
+            case "weapon.offhand":
+                return Integer.valueOf(40);
+            case "armor.head":
+                return Integer.valueOf(39);
+            case "armor.chest":
+                return Integer.valueOf(38);
+            case "armor.legs":
+                return Integer.valueOf(37);
+            case "armor.feet":
+                return Integer.valueOf(36);
             case "mainhand":
             case "hand":
                 return Integer.valueOf(-1);
@@ -271,6 +284,10 @@ public final class ItemCommand implements BuiltinCommand {
             return (n == null || n.intValue() < 0 || n.intValue() > 26)
                     ? null : Integer.valueOf(9 + n.intValue());
         }
+        if (t.startsWith("container.")) {
+            final Integer n = CommandSupport.parseInt(t.substring("container.".length()));
+            return (n == null || n.intValue() < 0 || n.intValue() > 35) ? null : n;
+        }
         final Integer raw = CommandSupport.parseInt(t);
         if (raw == null || raw.intValue() < 0 || raw.intValue() > 40) {
             return null;
@@ -278,7 +295,7 @@ public final class ItemCommand implements BuiltinCommand {
         return raw;
     }
 
-    private static ItemStack getSlot(final Player player, final int slot) {
+    static ItemStack getSlot(final Player player, final int slot) {
         final PlayerInventory inv = player.getInventory();
         if (slot < 0) {
             return inv.getItemInMainHand();

@@ -1628,6 +1628,31 @@ public final class CommandExecutionSelfTest {
                     "/execute if loaded 0 100 0 run tps", "requires a position source");
             expectContains(allowed, "execute.if loaded usage",
                     "/execute if loaded 0 100", "Usage: if|unless loaded <x> <y> <z>");
+            expectContains(allowed, "execute.if items entity empty target -> condition failed",
+                    "/execute if items entity Nobody weapon.mainhand minecraft:stone run tps",
+                    "Condition failed: if items entity Nobody weapon.mainhand minecraft:stone");
+            expectContains(allowed, "execute.if items entity usage",
+                    "/execute if items entity Nobody",
+                    "Usage: if|unless items entity <targets> <slot> <item_predicate>");
+            expectContains(allowed, "execute.if items entity unknown slot",
+                    "/execute if items entity Nobody bogus minecraft:stone run tps",
+                    "Unknown item slot: bogus (expected mainhand/offhand/head/chest/legs/feet");
+            expectContains(allowed, "execute.if items entity unknown item",
+                    "/execute if items entity Nobody weapon.mainhand notaitem run tps",
+                    "Unknown item: notaitem");
+            expectContains(allowed, "execute.if items components unsupported",
+                    "/execute if items entity Nobody weapon.mainhand minecraft:stone[count=1]"
+                            + " run tps",
+                    "item predicate components/count are not supported");
+            expectContains(allowed, "execute.if items block needs position",
+                    "/execute if items block 0 100 0 container.0 minecraft:stone run tps",
+                    "requires a position source");
+            expectContains(allowed, "execute.if items block usage",
+                    "/execute if items block 0 100 0",
+                    "Usage: if|unless items block <x> <y> <z> <slot> <item_predicate>");
+            expectContains(allowed, "execute.if items unknown source",
+                    "/execute if items bogus x run tps",
+                    "Unsupported execute items source: bogus (supported: block, entity)");
             expectContains(allowed, "function.unknown explicit",
                     "/function r19test:nope", "Unknown function: r19test:nope");
             expectContains(allowed, "function.macro rejected explicitly",

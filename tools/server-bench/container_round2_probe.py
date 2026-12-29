@@ -809,6 +809,23 @@ def run_gui_protocol(host, region, out, args, ck):
                  and 'id:"minecraft:stone"' in hopper_data
                  and 'count:64' in hopper_data,
                  hopper_data[:360])
+        # round 137: /execute if items block on the real hopper snapshot (slot 2 stone,
+        # slot 0 empty).
+        st_data = len(bot.packets)
+        bot.command(f'execute if items block {x} {y} {z} container.2 minecraft:stone'
+                    f' run data get block {x} {y} {z} x')
+        hopper_items_ok = _wait_chat(bot, 'has the following block data', 3.0, st_data)
+        ck.check('if_items.hopper_slot2_stone',
+                 hopper_items_ok != ''
+                 and f'{x}, {y}, {z} has the following block data: {x}' in hopper_items_ok,
+                 hopper_items_ok[:360])
+        st_data = len(bot.packets)
+        bot.command(f'execute if items block {x} {y} {z} container.0 minecraft:stone'
+                    f' run data get block {x} {y} {z} x')
+        hopper_empty_ok = _wait_chat(bot, 'Condition failed: if items block', 3.0, st_data)
+        ck.check('if_items.hopper_empty_slot0_false',
+                 'Condition failed: if items block' in hopper_empty_ok,
+                 hopper_empty_ok[:360])
 
         # swap mode 2: hopper slot 2 <-> hotbar 0 (button 0)
         ci, slots = click_wait(bot, w1['window_id'], 2, 0, 2)
@@ -870,6 +887,15 @@ def run_gui_protocol(host, region, out, args, ck):
                  and 'id:"minecraft:stone"' in chest_data
                  and 'count:6' in chest_data,
                  chest_data[:360])
+        # round 137: /execute if items block on the real chest snapshot (slot 0 stone x6).
+        st_data = len(bot.packets)
+        bot.command(f'execute if items block {x} {y + 1} {z} container.0 minecraft:stone'
+                    f' run data get block {x} {y + 1} {z} x')
+        chest_items_ok = _wait_chat(bot, 'has the following block data', 3.0, st_data)
+        ck.check('if_items.chest_slot0_stone',
+                 chest_items_ok != ''
+                 and f'{x}, {y + 1}, {z} has the following block data: {x}' in chest_items_ok,
+                 chest_items_ok[:360])
 
         # tick -> GUI: open hopper while powered/empty; unpower it with /setblock air
         # and watch the open window resync from the same BE as the hopper pulls.

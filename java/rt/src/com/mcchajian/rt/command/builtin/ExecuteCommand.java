@@ -9,12 +9,14 @@ import java.util.List;
 import java.util.Locale;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.block.Biome;
 import org.bukkit.block.Block;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Score;
 import org.bukkit.scoreboard.Scoreboard;
@@ -41,9 +43,17 @@ import com.mcchajian.rt.inventory.Nbt;
  *   <li>{@code rotated <yaw> <pitch>} / {@code rotated as <targets>}：设置朝向；</li>
  *   <li>{@code facing <x> <y> <z>} / {@code facing entity <targets> [feet|eyes]}：朝目标点；</li>
  *   <li>{@code anchored feet|eyes}：局部坐标/朝向起点锚点（eyes 加真实眼高）；</li>
- *   <li>{@code if|unless block|blocks|score|entity|biome|dimension|loaded|function|data ...}：
+ *   <li>{@code if|unless block|blocks|score|entity|biome|dimension|loaded|function|data|items ...}：
  *       逐上下文求值条件，不满足的上下文被过滤；全部不满足时发 {@code Condition failed: ...}
  *       并返回 false；</li>
+ *   <li>{@code if|unless items entity <targets> <slot> <item_predicate>}：任一目标玩家的该槽位
+ *       物品匹配谓词为真（空槽/无目标为假）；{@code items block <x> <y> <z> <slot>
+ *       <item_predicate>}：容器 BE 该槽位物品匹配为真（非 BE 为假、非容器 BE 明确报错）；
+ *       槽位支持 {@code weapon.mainhand/weapon.offhand/armor.head|chest|legs|feet}、
+ *       {@code mainhand/offhand/head/chest/legs/feet/hotbar.N/inventory.N/0..40}（实体）与
+ *       {@code container.N/0..53}（方块容器）；物品谓词支持 {@code *}（任意非空物品）、
+ *       物品 id、{@code #物品标签}（真实 item tag 表）；组件/数量谓词（{@code [...]}）明确
+ *       不支持；</li>
  *   <li>{@code if|unless loaded <x> <y> <z>}：区块 (x&gt;&gt;4, z&gt;&gt;4) 是否已在权威 store
  *       加载（含 forceload/懒加载，不触发加载）；坐标支持绝对/相对/局部，需位置源；无 store
  *       或 native 未绑定时明确报错；</li>
@@ -60,7 +70,7 @@ import com.mcchajian.rt.inventory.Nbt;
  *
  * <p><b>诚实边界</b>：{@code at/positioned/rotated/facing/anchored} 需要 Player 执行者
  * （控制台用 {@code execute as <player> ...}）；未支持 {@code store/align/in/on/summon/
- * if items/if predicate} 等，遇到明确报
+ * if predicate} 等，遇到明确报
  * "Unsupported execute subcommand/condition"，不静默忽略；{@code if function} 无返回值存储
  * （不支持 {@code store result/success}），函数副作用真实发生、每个上下文各执行一次；条件求值全部读当前真实状态
  * （方块 state、主计分板分数、在线玩家、存档群系、单世界维度=overworld；{@code if data}
@@ -593,6 +603,105 @@ public final class ExecuteCommand implements BuiltinCommand {
 
     // ---------------------------------------------------------------- conditions
 
+    /** if items 物品谓词（round 137）：* / 物品 id / #物品标签；组件/数量谓词明确不支持。 */
+    private static final class ItemPredicateSpec {
+        private final boolean any;
+        private final String exactId;
+        private final String tagId;
+
+        private ItemPredicateSpec(final boolean any, final String exactId, final String tagId) {
+            this.any = any;
+            this.exactId = exactId;
+            this.tagId = tagId;
+        }
+
+        boolean matches(final String normalizedItemId) throws ConditionError {
+            if (any) {
+                return true;
+            }
+            if (exactId != null) {
+                return exactId.equals(normalizedItemId);
+            }
+            try {
+                return com.mcchajian.rt.NativeBridge.itemTagContains(normalizedItemId, tagId) > 0;
+            } catch (final LinkageError | RuntimeException unavailable) {
+                throw new ConditionError("if items: item tag lookup unavailable (requires a"
+                        + " running host with item tag data): "
+                        + (unavailable.getMessage() == null
+                                ? unavailable.toString() : unavailable.getMessage()));
+            }
+        }
+    }
+
+    private static ItemPredicateSpec parseItemPredicate(final String token)
+            throws ConditionError {
+        if ("*".equals(token)) {
+            return new ItemPredicateSpec(true, null, null);
+        }
+        if (token.indexOf('[') >= 0 || token.indexOf(']') >= 0 || token.indexOf('{') >= 0) {
+            throw new ConditionError("if items: item predicate components/count are not supported"
+                    + " by this runtime (use '*', an item id, or '#tag')");
+        }
+        if (token.startsWith("#")) {
+            final String raw = token.substring(1);
+            if (raw.isEmpty()) {
+                throw new ConditionError("Unknown item tag: " + token);
+            }
+            final String tag = raw.indexOf(':') >= 0 ? raw : "minecraft:" + raw;
+            return new ItemPredicateSpec(false, null, tag.toLowerCase(Locale.ROOT));
+        }
+        String lookup = token;
+        if (lookup.regionMatches(true, 0, "minecraft:", 0, 10)) {
+            lookup = lookup.substring(10);
+        }
+        final Material material;
+        try {
+            material = Material.matchMaterial(lookup);
+        } catch (final IllegalArgumentException ex) {
+            throw new ConditionError("Unknown item: " + token);
+        }
+        if (material == null) {
+            throw new ConditionError("Unknown item: " + token);
+        }
+        return new ItemPredicateSpec(false, itemIdOf(material), null);
+    }
+
+    /** 容器槽位（if items block）：container.N 或裸 0..53。 */
+    private static int parseContainerSlot(final String token) throws ConditionError {
+        final String t = CommandSupport.lower(token);
+        String digits = null;
+        if (t.startsWith("container.")) {
+            digits = t.substring("container.".length());
+        } else if (t.matches("[0-9]+")) {
+            digits = t;
+        }
+        final Integer index = digits == null ? null : CommandSupport.parseInt(digits);
+        if (index == null || index.intValue() < 0 || index.intValue() > 53) {
+            throw new ConditionError("Unknown item slot: " + token
+                    + " (expected container.N or 0..53 for if items block)");
+        }
+        return index.intValue();
+    }
+
+    private static String normalizeItemId(final String raw) {
+        final String t = raw.toLowerCase(Locale.ROOT);
+        return t.indexOf(':') >= 0 ? t : "minecraft:" + t;
+    }
+
+    private static String itemIdOf(final Material material) {
+        try {
+            final org.bukkit.NamespacedKey key = material.getKey();
+            if (key != null && key.getKey() != null && !key.getKey().isEmpty()) {
+                final String ns = key.getNamespace();
+                return normalizeItemId((ns == null || ns.isEmpty() ? "minecraft" : ns)
+                        + ":" + key.getKey());
+            }
+        } catch (final RuntimeException ignored) {
+            // 非注册表 Material（如 legacy）回退到枚举名。
+        }
+        return "minecraft:" + material.name().toLowerCase(Locale.ROOT);
+    }
+
     /** 解析 if data 路径；非法路径按命令语法错误明确报出。 */
     private static List<Snbt.PathNode> parseDataPath(final String pathRaw)
             throws ConditionError {
@@ -902,6 +1011,138 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return desc;
                     }
                 }, p + 2);
+            }
+            case "items": {
+                if (p + 2 >= args.length) {
+                    throw new ConditionError("Usage: if|unless items <entity|block> ...");
+                }
+                final String source = CommandSupport.lower(args[p + 1]);
+                switch (source) {
+                    case "block": {
+                        if (p + 6 >= args.length) {
+                            throw new ConditionError("Usage: if|unless items block <x> <y> <z>"
+                                    + " <slot> <item_predicate>");
+                        }
+                        final String xs = args[p + 2];
+                        final String ys = args[p + 3];
+                        final String zs = args[p + 4];
+                        final String slotToken = args[p + 5];
+                        final String predToken = args[p + 6];
+                        final int slot = parseContainerSlot(slotToken);
+                        final ItemPredicateSpec predicate = parseItemPredicate(predToken);
+                        final String desc = "items block " + xs + " " + ys + " " + zs + " "
+                                + slotToken + " " + predToken;
+                        return new ParsedCondition(new Condition() {
+                            @Override
+                            public boolean test(final CommandSender src, final Ctx ctx)
+                                    throws ConditionError {
+                                final Location origin = requireLocation(src, ctx,
+                                        "if items block");
+                                final Location pos = resolvePosition(origin, ctx, eyeHeight(ctx),
+                                        xs, ys, zs);
+                                final String[] berr = new String[1];
+                                final Nbt.CompoundTag root = DataCommand.readBlockNbt(
+                                        pos.getBlockX(), pos.getBlockY(), pos.getBlockZ(), berr);
+                                if (root == null) {
+                                    if ("The target block is not a block entity"
+                                            .equals(berr[0])) {
+                                        return false;
+                                    }
+                                    throw new ConditionError("if items block: " + berr[0]);
+                                }
+                                final Nbt.Tag items = root.get("Items");
+                                if (!(items instanceof Nbt.ListTag)) {
+                                    return false;
+                                }
+                                for (final Nbt.Tag entry : ((Nbt.ListTag) items).values()) {
+                                    if (!(entry instanceof Nbt.CompoundTag)) {
+                                        continue;
+                                    }
+                                    final Nbt.CompoundTag c = (Nbt.CompoundTag) entry;
+                                    final Double slotValue = Snbt.numericValue(c.get("Slot"));
+                                    if (slotValue == null
+                                            || slotValue.intValue() != slot) {
+                                        continue;
+                                    }
+                                    final Nbt.Tag idTag = c.get("id");
+                                    final String id = idTag instanceof Nbt.StringTag
+                                            ? ((Nbt.StringTag) idTag).value() : null;
+                                    if (id == null || id.isEmpty()) {
+                                        continue;
+                                    }
+                                    if (predicate.matches(normalizeItemId(id))) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+
+                            @Override
+                            public String describe() {
+                                return desc;
+                            }
+                        }, p + 7);
+                    }
+                    case "entity": {
+                        if (p + 4 >= args.length) {
+                            throw new ConditionError("Usage: if|unless items entity <targets>"
+                                    + " <slot> <item_predicate>");
+                        }
+                        final String token = args[p + 2];
+                        final String slotToken = args[p + 3];
+                        final String predToken = args[p + 4];
+                        final Integer slot = ItemCommand.parseSlot(slotToken);
+                        if (slot == null) {
+                            throw new ConditionError("Unknown item slot: " + slotToken
+                                    + " (expected mainhand/offhand/head/chest/legs/feet/hotbar.N/"
+                                    + "inventory.N/0..40/weapon.mainhand/weapon.offhand/armor.*/"
+                                    + "container.0..35)");
+                        }
+                        final ItemPredicateSpec predicate = parseItemPredicate(predToken);
+                        final int slotIndex = slot.intValue();
+                        final String desc = "items entity " + token + " " + slotToken + " "
+                                + predToken;
+                        return new ParsedCondition(new Condition() {
+                            @Override
+                            public boolean test(final CommandSender src, final Ctx ctx)
+                                    throws ConditionError {
+                                final CommandSender resolver = (ctx != null && ctx.base != null)
+                                        ? ctx.base : src;
+                                final List<Player> found;
+                                try {
+                                    found = CommandSupport.playerTargets(resolver, token);
+                                } catch (IllegalArgumentException ex) {
+                                    throw new ConditionError(ex.getMessage());
+                                }
+                                for (final Player target : found) {
+                                    final ItemStack stack;
+                                    try {
+                                        stack = ItemCommand.getSlot(target, slotIndex);
+                                    } catch (RuntimeException ex) {
+                                        throw new ConditionError("if items entity: inventory"
+                                                + " unavailable for " + target.getName() + ": "
+                                                + ex.getMessage());
+                                    }
+                                    if (stack == null || stack.getType() == Material.AIR) {
+                                        continue;
+                                    }
+                                    if (predicate.matches(itemIdOf(stack.getType()))) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+
+                            @Override
+                            public String describe() {
+                                return desc;
+                            }
+                        }, p + 5);
+                    }
+                    default:
+                        throw new ConditionError("Unsupported execute items source: "
+                                + args[p + 1] + " (supported: block, entity)");
+                }
             }
             case "data": {
                 if (p + 2 >= args.length) {
@@ -1580,10 +1821,13 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
         if ("if".equals(previous) || "unless".equals(previous)) {
             return List.of("block", "blocks", "score", "entity", "biome", "dimension",
-                    "loaded", "function", "data");
+                    "loaded", "function", "data", "items");
         }
         if ("data".equals(previous)) {
             return List.of("block", "entity", "storage");
+        }
+        if ("items".equals(previous)) {
+            return List.of("block", "entity");
         }
         if ("function".equals(previous)) {
             return CommandFunctions.listDatapackFunctions(args[args.length - 1]);

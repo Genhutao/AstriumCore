@@ -1961,6 +1961,65 @@ def main() -> int:
         p.expect('item.missing player', a, '/item give Nobody stone', 'Player not found: Nobody')
         p.expect('nonop.item', b, '/item give ProbeA stone', 'do not have permission')
 
+        # ================= 6k-2. /execute if items（真实背包槽位 + 物品标签） =================
+        p.expect('items.if.setup mainhand oak_log', a,
+                 '/item replace entity ProbeA mainhand with oak_log 2',
+                 'Replaced mainhand of ProbeA with 2 oak_log')
+        p.expect('execute.if.items.mainhand_exact', a,
+                 '/execute if items entity ProbeA weapon.mainhand minecraft:oak_log'
+                 ' run data get entity ProbeA Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('execute.if.items.mainhand_logs_tag', a,
+                 '/execute if items entity ProbeA weapon.mainhand #minecraft:logs'
+                 ' run data get entity ProbeA Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('execute.if.items.mainhand_any', a,
+                 '/execute if items entity ProbeA weapon.mainhand *'
+                 ' run data get entity ProbeA Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('execute.if.items.mainhand_wrong_item', a,
+                 '/execute if items entity ProbeA weapon.mainhand minecraft:stone'
+                 ' run data get entity ProbeA Dimension',
+                 'Condition failed: if items entity ProbeA weapon.mainhand minecraft:stone')
+        p.expect('execute.if.items.mainhand_wrong_tag', a,
+                 '/execute if items entity ProbeA weapon.mainhand #minecraft:planks'
+                 ' run data get entity ProbeA Dimension',
+                 'Condition failed: if items entity ProbeA weapon.mainhand'
+                 ' #minecraft:planks')
+        p.expect('execute.if.items.multi_target_any', a,
+                 '/execute if items entity @a weapon.mainhand minecraft:oak_log'
+                 ' run data get entity ProbeA Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('items.if.setup offhand bread', a,
+                 '/item replace entity ProbeA offhand with bread 3',
+                 'Replaced offhand of ProbeA with 3 bread')
+        p.expect('execute.if.items.offhand_hit', a,
+                 '/execute if items entity ProbeA weapon.offhand minecraft:bread'
+                 ' run data get entity ProbeA Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('items.if.clear mainhand', a, '/item clear ProbeA mainhand',
+                 'Cleared mainhand of ProbeA')
+        p.expect('execute.if.items.empty_any_false', a,
+                 '/execute if items entity ProbeA weapon.mainhand * run tps',
+                 'Condition failed: if items entity ProbeA weapon.mainhand *')
+        p.expect('execute.unless.items.empty_any_true', a,
+                 '/execute unless items entity ProbeA weapon.mainhand *'
+                 ' run data get entity ProbeA Dimension',
+                 'ProbeA has the following entity data: "minecraft:overworld"')
+        p.expect('execute.if.items.no_target_false', a,
+                 '/execute if items entity Nobody weapon.mainhand * run tps',
+                 'Condition failed: if items entity Nobody weapon.mainhand *')
+        p.expect('execute.if.items.unknown_slot', a,
+                 '/execute if items entity ProbeA bogus minecraft:stone run tps',
+                 'Unknown item slot: bogus')
+        p.expect('execute.if.items.unknown_item', a,
+                 '/execute if items entity ProbeA weapon.mainhand notaitem run tps',
+                 'Unknown item: notaitem')
+        p.expect('execute.if.items.components_unsupported', a,
+                 '/execute if items entity ProbeA weapon.mainhand'
+                 ' minecraft:bread[count=1] run tps',
+                 'item predicate components/count are not supported')
+
         # ================= 7. kick（真实 Disconnect 0x20 + /list 更新 + 重连） =================
         st_b = len(b.packets)
         p.expect('kick ProbeB with reason', a, '/kick ProbeB probe-kick-reason',
