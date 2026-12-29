@@ -650,6 +650,12 @@ public final class NativeBridge {
     public static native void mirrorDeathRules(boolean keepInventory,
                                                boolean immediateRespawn);
 
+    /**
+     * 运行期 gamerules 持久化（round 146）：把 Java 侧 {@code max_block_modifications}
+     * 覆盖值镜像到 native（关停写 level.dat 用）。下限 1；纯 JVM 无 native 库时调用方忽略异常。
+     */
+    public static native void mirrorMaxBlockModifications(int limit);
+
     // ==================================================================
     // 0-JNI 快路径（Unsafe 直读直写桥内存）
     // ==================================================================

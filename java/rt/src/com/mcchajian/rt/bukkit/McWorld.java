@@ -81,8 +81,10 @@ public final class McWorld implements org.bukkit.World {
      *
      * <p>目前只有 {@code max_block_modifications}（{@code /fill} 的方块上限）：写入后
      * 立即作用于 {@link #maxBlockModifications()}，/gamerule 查询同源返回该值。
-     * <b>诚实边界</b>：这是进程内覆盖，不写回 level.dat（宿主 worldsave 补丁只持久化
-     * advance_time）；重启后恢复存档里的值。没有真实行为的规则不在此表。
+     * <b>round 146</b>：写入同时经 {@code NativeBridge.mirrorMaxBlockModifications} 镜像到
+     * native 并在关停时写回 level.dat（{@code minecraft:max_block_modifications}），
+     * 重启后由存档值恢复（覆盖表为空时直接读 level.dat）。纯 JVM/无原生库时仍仅进程内生效。
+     * 没有真实行为的规则不在此表。
      */
     private final java.util.Map<String, String> liveGameRuleOverrides =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -1423,9 +1425,22 @@ public final class McWorld implements org.bukkit.World {
     }
 
     /**
+     * 把运行期 {@code max_block_modifications} 镜像到 native（关停写 level.dat；round 146）。
+     * 纯 JVM/无 native 库时忽略异常：覆盖值仍在本进程生效（仅不持久化）。
+     */
+    private static void mirrorMaxBlockModificationsToNative(final int limit) {
+        try {
+            com.mcchajian.rt.NativeBridge.mirrorMaxBlockModifications(limit);
+        } catch (final RuntimeException | LinkageError unavailable) {
+            // 纯 JVM/无原生库：覆盖值照常生效（不持久化）。
+        }
+    }
+
+    /**
      * {@code /fill} 当前生效的方块修改上限（gamerule {@code max_block_modifications}；
      * vanilla 注册默认值 32768）。数据源：运行期覆盖（{@link #setGameRuleValue}）→
      * level.dat 的 {@code max_block_modifications} / 别名 → 32768 默认。
+     * 关停时写入 level.dat（round 146），重启后 level.dat 值恢复为生效上限。
      */
     public int maxBlockModifications() {
         String raw = null;
@@ -2769,6 +2784,7 @@ public final class McWorld implements org.bukkit.World {
                 return false; // vanilla GameRule 下限 = 1
             }
             liveGameRuleOverrides.put(canonical, Integer.toString(parsed));
+            mirrorMaxBlockModificationsToNative(parsed);
             return true;
         }
         throw new UnsupportedOperationException("No live executor for game rule " + name);

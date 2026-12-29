@@ -125,6 +125,9 @@ typedef struct mc_leveldat {
     int32_t has_do_fire_tick;     int32_t do_fire_tick;
     int32_t has_keep_inventory;   int32_t keep_inventory;
     int32_t has_immediate_respawn; int32_t immediate_respawn;
+    // round 146：minecraft:max_block_modifications(Int) / 旧式 commandModificationBlockLimit；
+    // 仅接受 >=1 的值（无效值视为缺失，保持默认 32768）。
+    int32_t has_max_block_modifications; int32_t max_block_modifications;
 } mc_leveldat;
 
 // 解析 path 指向的 level.dat（gzip NBT）。

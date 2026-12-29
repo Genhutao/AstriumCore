@@ -559,6 +559,15 @@ int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitc
     out->has_immediate_respawn =
         read_bool_rule(data, "doImmediateRespawn", "immediate_respawn",
                        &out->immediate_respawn) ? 1 : 0;
+    {
+        std::int32_t limit = 0;
+        if (read_int_rule(data, "commandModificationBlockLimit", "max_block_modifications",
+                          &limit) &&
+            limit >= 1) {
+            out->has_max_block_modifications = 1;
+            out->max_block_modifications = limit;
+        }
+    }
 
     // ---- 出生点 ----
     out->has_spawn_pos = read_spawn(data, &out->spawn_x, &out->spawn_y, &out->spawn_z) ? 1 : 0;

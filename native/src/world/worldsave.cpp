@@ -2666,6 +2666,14 @@ bool ld_patch_gamerules(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch,
                      patch.gr_immediate_respawn != 0 ? 1 : 0, tags_added)) {
         return false;
     }
+    std::int64_t max_blocks = patch.gr_max_block_modifications;
+    if (max_blocks < 1) {
+        max_blocks = 1;
+    }
+    if (!ld_set_rule(data, "minecraft:max_block_modifications", true, max_blocks,
+                     tags_added)) {
+        return false;
+    }
     return true;
 }
 
@@ -2703,7 +2711,14 @@ bool ld_gamerules_ok(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch) {
     if (!get("minecraft:fire_spread_radius_around_player", &v)) {
         return false;
     }
-    return patch.gr_do_fire_tick != 0 ? (v > 0) : (v == 0);
+    if (!(patch.gr_do_fire_tick != 0 ? (v > 0) : (v == 0))) {
+        return false;
+    }
+    std::int32_t max_blocks = patch.gr_max_block_modifications;
+    if (max_blocks < 1) {
+        max_blocks = 1;
+    }
+    return get("minecraft:max_block_modifications", &v) && v == max_blocks;
 }
 
 bool ld_patch_values_ok(mc_nbt_tag* data, const LdFieldDesc* fields, std::size_t n) {

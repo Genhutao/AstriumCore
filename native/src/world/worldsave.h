@@ -251,6 +251,7 @@ typedef struct mc_ws_leveldat_patch {
     int32_t gr_do_fire_tick;        // Int   fire_spread_radius_around_player (>0 true; 0 false)
     int32_t gr_keep_inventory;      // Byte  minecraft:keep_inventory
     int32_t gr_immediate_respawn;   // Byte  minecraft:immediate_respawn
+    int32_t gr_max_block_modifications; // Int minecraft:max_block_modifications (>=1)
 } mc_ws_leveldat_patch;
 
 // Separate argument: existing callers pass exactly sizeof(mc_ws_leveldat_patch).

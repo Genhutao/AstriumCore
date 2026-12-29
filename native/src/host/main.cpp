@@ -1453,6 +1453,9 @@ static void apply_level_gamerules(const mc_leveldat& ld, mc_worldtime* wt) {
     if (ld.has_immediate_respawn) {
         mc_acceptor_set_immediate_respawn(ld.immediate_respawn);
     }
+    if (ld.has_max_block_modifications) {
+        mc_acceptor_set_max_block_modifications(ld.max_block_modifications);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -2613,13 +2616,14 @@ int main(int argc, char** argv) {
                 std::printf("[gamerules] loaded from level.dat: pvp=%d block_drops=%d "
                             "mob_drops=%d spawn_mobs=%d random_tick_speed=%d "
                             "advance_weather=%d fire_tick=%d keep_inventory=%d "
-                            "immediate_respawn=%d\n",
+                            "immediate_respawn=%d max_block_modifications=%d\n",
                             mc_acceptor_pvp(), mc_acceptor_do_tile_drops(),
                             mc_mobs_loot_enabled(), mc_mobs_natural_spawning(),
                             mc_worldplay_random_tick_speed(),
                             mc_worldtime_weather_cycle(&world_time),
                             mc_worldplay_do_fire_tick(), mc_acceptor_keep_inventory(),
-                            mc_acceptor_immediate_respawn());
+                            mc_acceptor_immediate_respawn(),
+                            mc_acceptor_max_block_modifications());
             }
             g_net->set_world_state(&world_time);
         }
@@ -3134,6 +3138,7 @@ int main(int argc, char** argv) {
         ld_patch.gr_do_fire_tick = mc_worldplay_do_fire_tick();
         ld_patch.gr_keep_inventory = mc_acceptor_keep_inventory();
         ld_patch.gr_immediate_respawn = mc_acceptor_immediate_respawn();
+        ld_patch.gr_max_block_modifications = mc_acceptor_max_block_modifications();
         const auto difficulty_state = mc::net::play_difficulty_state();
         ld_patch.set_difficulty = 1;
         ld_patch.difficulty = difficulty_state.difficulty;

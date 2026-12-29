@@ -826,6 +826,17 @@ public final class CommandExecutionSelfTest {
                 !com.mcchajian.rt.player.PlayerDeathHandler.keepInventory(), "false");
         check("gamerules.init immediateRespawn from level.dat fixture (0 -> false)",
                 !com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn(), "false");
+        // round 146：max_block_modifications 运行期覆盖 + 纯 JVM 下 native 镜像异常被吞。
+        // 用独立 McWorld 实例（不依赖 _testserver fixture）：覆盖值优先于 level.dat 缺失。
+        final McWorld grWorld = new McWorld();
+        final boolean maxSet = grWorld.setGameRuleValue("max_block_modifications", "8");
+        check("gamerules.max_block_modifications live override 8",
+                maxSet && grWorld.maxBlockModifications() == 8,
+                "set=" + maxSet + " max=" + grWorld.maxBlockModifications());
+        grWorld.setGameRuleValue("max_block_modifications", "32768");
+        check("gamerules.max_block_modifications restore 32768",
+                grWorld.maxBlockModifications() == 32768,
+                "max=" + grWorld.maxBlockModifications());
         check("death.doImmediateRespawn default false (pure JVM)",
                 !com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn(), "default");
         com.mcchajian.rt.player.PlayerDeathHandler.setImmediateRespawn(true);

@@ -56,11 +56,12 @@ import org.bukkit.command.CommandSender;
  *       死亡处理运行期标志；{@code false}（默认）时死亡后等客户端点重生/发 0x0B；{@code true}
  *       时在死亡处理（掉落/清背包/清 XP/清效果）完成后由连接线程自动发送重生帧
  *       （0x50 → 0x46 → 0x66 → 0x65 → 0x3E；0x42 死亡事件先写出），无需客户端 0x0B，
- *       客户端收到 0x50 即关闭死亡屏；与 keepInventory 独立组合。运行期生效，不写 level.dat
- *       （诚实边界）；</li>
+ *       客户端收到 0x50 即关闭死亡屏；与 keepInventory 独立组合。round 145 起关停写回
+ *       level.dat 的 {@code minecraft:immediate_respawn}，重启恢复；纯 JVM/无存档默认 false；</li>
  *   <li>{@code max_block_modifications} / {@code commandModificationBlockLimit}：
- *       写入 {@code McWorld} 的运行期覆盖，{@code /fill} 立即按新上限校验（整数 ≥ 1；
- *       不写 level.dat，重启恢复存档值 —— 诚实边界）；</li>
+ *       写入 {@code McWorld} 的运行期覆盖并镜像 native，{@code /fill} 立即按新上限校验
+ *       （整数 ≥ 1）；round 146 起关停写回 level.dat 的
+ *       {@code minecraft:max_block_modifications}，重启后由存档值恢复；</li>
  *   <li>其余已知规则：本运行时没有对应行为落地（如 keepInventory 无死亡掉落模型、
  *       pvp 无战斗开关），<b>写入</b>保持明确的
  *       {@code No live executor for game rule <rule>}，不伪造成功。</li>

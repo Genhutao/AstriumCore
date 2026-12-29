@@ -301,6 +301,7 @@ def run(host, region, out, args, ck):
             ('doWeatherCycle', 'false'),
             ('keepInventory', 'true'),
             ('doImmediateRespawn', 'true'),
+            ('max_block_modifications', '8'),
         ]
         gr_set_results = {}
         for rule, val in gr_sets:
@@ -355,13 +356,14 @@ def run(host, region, out, args, ck):
                      bool(join_ok and 'Join Game(0x30)' in log2_t and
                           'dim=minecraft:the_nether (type=3)' in log2_t),
                      f'join_dim={join_dim} log={"dim=minecraft:the_nether (type=3)" in log2_t}')
-            # round 145：重启后运行期 gamerules 从 level.dat 读回（7 条 native 规则 +
-            # 2 条 Java 死亡规则；host2.log 含 [gamerules] loaded from level.dat 行）。
+            # round 145/146：重启后运行期 gamerules 从 level.dat 读回（7 条 native 规则 +
+            # 2 条 Java 死亡规则 + max_block_modifications；host2.log 含 [gamerules] 加载行）。
             gr_queries = [
                 ('pvp', 'false'), ('doTileDrops', 'false'), ('doMobLoot', 'false'),
                 ('doMobSpawning', 'false'), ('randomTickSpeed', '7'),
                 ('doFireTick', 'false'), ('doWeatherCycle', 'false'),
                 ('keepInventory', 'true'), ('doImmediateRespawn', 'true'),
+                ('max_block_modifications', '8'),
             ]
             gr_after = {}
             for rule, val in gr_queries:
@@ -373,15 +375,29 @@ def run(host, region, out, args, ck):
                      {r: gr_after[r][:70] for r, _ in gr_queries[:7]})
             ck.check('gr.persist.java_rules_reloaded_after_restart',
                      all(('Gamerule %s is currently set to: %s' % (r, v)) in gr_after[r]
-                         for r, v in gr_queries[7:]),
-                     {r: gr_after[r][:70] for r, _ in gr_queries[7:]})
+                         for r, v in gr_queries[7:9]),
+                     {r: gr_after[r][:70] for r, _ in gr_queries[7:9]})
+            # round 146：max_block_modifications 重启后 = 8 且真实约束 /fill（9 格被拒、4 格成功）。
+            fill_big = run_cmd(bot2, '/fill 0 100 0 2 100 2 minecraft:stone',
+                               '(maximum 8, but specified 9)', 3.0)
+            fill_ok = run_cmd(bot2, '/fill 0 100 0 1 100 1 minecraft:stone',
+                              'Successfully filled 4 block(s)', 3.0)
+            ck.check('gr.persist.max_block_modifications_reloaded_after_restart',
+                     ('Gamerule max_block_modifications is currently set to: 8')
+                     in gr_after['max_block_modifications'],
+                     gr_after['max_block_modifications'][:100])
+            ck.check('gr.persist.max_block_modifications_fill_limit_after_restart',
+                     '(maximum 8, but specified 9)' in fill_big and
+                     'Successfully filled 4 block(s)' in fill_ok,
+                     f'big={fill_big[:110]!r} ok={fill_ok[:110]!r}')
             ck.check('gr.persist.host_log_loaded_from_leveldat',
                      '[gamerules] loaded from level.dat:' in log2_t and
                      'pvp=0' in log2_t and 'block_drops=0' in log2_t and
                      'mob_drops=0' in log2_t and 'spawn_mobs=0' in log2_t and
                      'random_tick_speed=7' in log2_t and 'advance_weather=0' in log2_t and
                      'fire_tick=0' in log2_t and 'keep_inventory=1' in log2_t and
-                     'immediate_respawn=1' in log2_t,
+                     'immediate_respawn=1' in log2_t and
+                     'max_block_modifications=8' in log2_t,
                      [ln for ln in log2_t.splitlines() if '[gamerules]' in ln][-2:])
             bot2.close()
             bot2 = None

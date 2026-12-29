@@ -6746,6 +6746,9 @@ std::atomic<bool> g_do_tile_drops{true};
 // 启动时 native 从 level.dat 读取并设置；Java Bootstrap.start 亦从 level.dat 初始化。
 std::atomic<bool> g_keep_inventory{false};
 std::atomic<bool> g_immediate_respawn{false};
+// round 146：Java 侧 max_block_modifications 运行期覆盖的 native 镜像（默认 32768；
+// 仅用于关停写入 level.dat；查询/校验权威在 Java McWorld；启动时从 level.dat 读入）。
+std::atomic<int> g_max_block_modifications{32768};
 
 /** 连接线程入口：把一次真实攻击排队给 tick 线程（不阻塞、不结算）。 */
 void enqueue_player_attack(std::int32_t attacker_entity_id, std::int32_t target_entity_id) {
@@ -21330,6 +21333,16 @@ int mc_acceptor_immediate_respawn(void) {
 void mc_acceptor_set_death_rules(int keep_inventory, int immediate_respawn) {
     mc::net::g_keep_inventory.store(keep_inventory != 0, std::memory_order_relaxed);
     mc::net::g_immediate_respawn.store(immediate_respawn != 0, std::memory_order_relaxed);
+}
+
+// round 146：max_block_modifications 镜像 / 关停持久化读取（level.dat game_rules）。
+void mc_acceptor_set_max_block_modifications(int limit) {
+    mc::net::g_max_block_modifications.store(limit < 1 ? 1 : limit,
+                                             std::memory_order_relaxed);
+}
+
+int mc_acceptor_max_block_modifications(void) {
+    return mc::net::g_max_block_modifications.load(std::memory_order_relaxed);
 }
 
 // round 143：Java /tp 主动推送入口（NativeBridge.serverTeleport）。任意线程可调；
