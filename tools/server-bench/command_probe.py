@@ -1486,6 +1486,92 @@ def main() -> int:
         p.expect('execute.if.loaded.usage', a, '/execute if loaded 1 2',
                  'Usage: if|unless loaded <x> <y> <z>')
 
+        # ================= 6g-5. /loot insert（确定性战利品表 → 真实容器槽位） =================
+        p.expect('loot.insert.place chest', a, '/setblock 20 100 24 chest',
+                 'Changed the block at 20, 100, 24')
+        p.expect('loot.insert.chest.conduit', a,
+                 '/loot insert 20 100 24 minecraft:blocks/conduit',
+                 'Inserted 1 item stack(s) (1 item(s)) from loot table minecraft:blocks/conduit'
+                 ' into 20, 100, 24')
+        p.expect('loot.insert.chest.snbt_after_first', a, '/data get block 20 100 24',
+                 '20, 100, 24 has the following block data: '
+                 '{id:"minecraft:chest",x:20,y:100,z:24,Items:[{Slot:0b,id:"minecraft:conduit",'
+                 'count:1}]}')
+        p.expect('loot.insert.chest.pumpkin_seeds', a,
+                 '/loot insert 20 100 24 minecraft:carve/pumpkin',
+                 'Inserted 1 item stack(s) (4 item(s)) from loot table minecraft:carve/pumpkin'
+                 ' into 20, 100, 24')
+        p.expect('loot.insert.chest.items_after_second', a,
+                 '/data get block 20 100 24 Items',
+                 '20, 100, 24 has the following block data: '
+                 '[{Slot:0b,id:"minecraft:conduit",count:1},'
+                 '{Slot:1b,id:"minecraft:pumpkin_seeds",count:4}]')
+        p.expect('loot.insert.place hopper', a, '/setblock 20 100 25 hopper',
+                 'Changed the block at 20, 100, 25')
+        for _i in range(5):
+            p.expect('loot.insert.hopper.fill_%d' % _i, a,
+                     '/loot insert 20 100 25 minecraft:blocks/conduit',
+                     'Inserted 1 item stack(s) (1 item(s)) from loot table'
+                     ' minecraft:blocks/conduit into 20, 100, 25')
+        # 5-item SNBT list spans more than one System Chat chunk: wait for the tail.
+        joined, _ = p.run(a, '/data get block 20 100 25 Items',
+                          'Slot:4b,id:"minecraft:conduit",count:1}]', 2.5)
+        hopper_text = joined.split(' | ')[0]
+        p.check('loot.insert.hopper.full_5_slots',
+                'Slot:4b' in hopper_text and 'Slot:5b' not in hopper_text
+                and hopper_text.count('id:"minecraft:conduit"') == 5
+                and hopper_text.count('count:1') == 5,
+                hopper_text[:400])
+        # Overflow uses a dispenser (9 slots, no item-entity pickup; a full hopper would
+        # really suck the dropped overflow entity back up and merge it, see audit).
+        p.expect('loot.insert.place dispenser', a, '/setblock 20 100 29 dispenser',
+                 'Changed the block at 20, 100, 29')
+        for _i in range(9):
+            p.expect('loot.insert.dispenser.fill_%d' % _i, a,
+                     '/loot insert 20 100 29 minecraft:blocks/conduit',
+                     'Inserted 1 item stack(s) (1 item(s)) from loot table'
+                     ' minecraft:blocks/conduit into 20, 100, 29')
+        p.expect('loot.insert.dispenser.overflow', a,
+                 '/loot insert 20 100 29 minecraft:blocks/conduit',
+                 'Inserted 0 item stack(s) (0 item(s)) from loot table minecraft:blocks/conduit'
+                 ' into 20, 100, 29; dropped 1 overflow stack(s) (1 item(s)) at container position')
+        joined, _ = p.run(a, '/data get block 20 100 29 Items',
+                          'Slot:8b,id:"minecraft:conduit",count:1}]', 2.5)
+        dispenser_text = joined.split(' | ')[0]
+        p.check('loot.insert.dispenser.full_9_slots',
+                'Slot:8b' in dispenser_text and 'Slot:9b' not in dispenser_text
+                and dispenser_text.count('id:"minecraft:conduit"') == 9
+                and dispenser_text.count('count:1') == 9,
+                dispenser_text[:500])
+        p.expect('loot.insert.place barrel', a, '/setblock 20 100 26 barrel',
+                 'Changed the block at 20, 100, 26')
+        p.expect('loot.insert.barrel.pumpkin', a,
+                 '/loot insert 20 100 26 minecraft:carve/pumpkin',
+                 'Inserted 1 item stack(s) (4 item(s)) from loot table minecraft:carve/pumpkin'
+                 ' into 20, 100, 26')
+        p.expect('loot.insert.barrel.items', a, '/data get block 20 100 26 Items',
+                 '[{Slot:0b,id:"minecraft:pumpkin_seeds",count:4}]')
+        p.expect('loot.insert.place furnace', a, '/setblock 20 100 27 furnace',
+                 'Changed the block at 20, 100, 27')
+        p.expect('loot.insert.unsupported_furnace', a,
+                 '/loot insert 20 100 27 minecraft:blocks/conduit',
+                 'Loot insert is not supported for container minecraft:furnace at 20, 100, 27')
+        p.expect('loot.insert.place stone', a, '/setblock 20 100 28 stone',
+                 'Changed the block at 20, 100, 28')
+        p.expect('loot.insert.not_container', a,
+                 '/loot insert 20 100 28 minecraft:blocks/conduit',
+                 'Loot insert target at 20, 100, 28 is not a container')
+        p.expect('loot.insert.unloaded', a,
+                 '/loot insert 1000000 64 1000000 minecraft:blocks/conduit',
+                 'That position is not loaded')
+        p.expect('loot.insert.unknown_table', a,
+                 '/loot insert 20 100 24 minecraft:nope',
+                 'Unknown loot table: minecraft:nope')
+        p.expect('loot.insert.bad_coords', a,
+                 '/loot insert x 0 0 minecraft:blocks/conduit',
+                 'Invalid coordinates: expected integer x y z.')
+        p.expect('loot.insert.usage', a, '/loot insert 1 2 3', 'Usage: /loot')
+
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)
         m = re.search(r'Random value is (-?\d+) \(range 1\.\.6\)', joined)

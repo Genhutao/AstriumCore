@@ -2571,7 +2571,8 @@ def run_slug(slug: str, args) -> dict:
             mod_entities.append(r)
 
         # 4b-sexies. /loot: real loot-table evaluation -> give (vanilla + mod item) / spawn
-        # (item entity via World.dropItemNaturally) / insert honest-unsupported / unknown table.
+        # (item entity via World.dropItemNaturally) / insert (round 138: real container slots
+        # + /data get block readback) / unknown table.
         lt = {}
         dia_id = fp.item_id('DIAMOND')
         st_loot = len(bot.packets)
@@ -2604,8 +2605,15 @@ def run_slug(slug: str, args) -> dict:
                 if ae:
                     sp_adds.append(ae)
         lt['spawn'] = {'reply': r_sp['reply'][:280], 'add_entities': sp_adds[:4]}
-        r_ins = run_cmd(bot, '/loot insert 2 -59 1 r19probe:loot_test')
-        lt['insert'] = r_ins['reply'][:220]
+        r_setc = run_cmd(bot, '/setblock 2 -59 1 chest',
+                         'Changed the block at 2, -59, 1', timeout=5.0)
+        r_ins = run_cmd(bot, '/loot insert 2 -59 1 r19probe:loot_test',
+                        'Inserted 1 item stack(s) (2 item(s)) from loot table'
+                        ' r19probe:loot_test into 2, -59, 1', timeout=5.0)
+        r_ins_get = run_cmd(bot, '/data get block 2 -59 1 Items',
+                            'has the following block data:', timeout=5.0)
+        lt['insert'] = r_ins['reply'][:260]
+        lt['insert_container'] = r_ins_get['reply'][:260]
         r_unk = run_cmd(bot, '/loot give %s r19probe:nope' % BOT_NAME)
         lt['unknown'] = r_unk['reply'][:200]
         lt['checks'] = {
@@ -2616,7 +2624,12 @@ def run_slug(slug: str, args) -> dict:
             'give_mod_item_merged': (not mod_first) or bool(lmod_wire),
             'spawn_reply': 'Dropped 1 item stack(s) from loot table r19probe:loot_test' in r_sp['reply'],
             'spawn_item_entity': bool(sp_adds),
-            'insert_unsupported': 'Loot insert is not implemented' in r_ins['reply'],
+            'insert_set_chest': 'Changed the block at 2, -59, 1' in r_setc['reply'],
+            'insert_reply': ('Inserted 1 item stack(s) (2 item(s)) from loot table'
+                             ' r19probe:loot_test into 2, -59, 1') in r_ins['reply'],
+            'insert_container': ('Slot:0b' in r_ins_get['reply']
+                                 and 'id:"minecraft:diamond"' in r_ins_get['reply']
+                                 and 'count:2' in r_ins_get['reply']),
             'unknown_rejected': 'Unknown loot table: r19probe:nope' in r_unk['reply'],
         }
         result['evidence']['server_loot'] = lt

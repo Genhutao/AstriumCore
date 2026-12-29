@@ -473,6 +473,14 @@ public final class NativeBridge {
     public static native boolean worldChunkLoaded(int cx, int cz);
 
     /**
+     * 向容器方块实体槽位写入物品（round 138；{@code /loot insert}）：真实走
+     * {@code mc_container_set_slot}（repository commit + 脏区块）；返回 0 成功 / 负值失败。
+     * tick 线程调用（无 store / 非 tick 线程抛 RuntimeException）。
+     */
+    public static native int worldContainerSetSlot(int x, int y, int z, int slot,
+                                                   String itemId, int count);
+
+    /**
      * {@code (Ljava/lang/String;FFFI)I} —— 把一个模组实体类型登记进原生生物子系统的运行时类型表。
      *
      * <p>返回分配的 network {@code entity_type} id（原版 157 个类型之后，从 157 起）；{@code <=0}

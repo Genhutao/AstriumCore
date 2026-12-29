@@ -1959,8 +1959,14 @@ public final class CommandExecutionSelfTest {
                     "Invalid coordinates: expected integer x y z.");
             expectContains(allowed, "loot.spawn no world explicit",
                     "/loot spawn 0 0 0 r19test:test", "No world is available.");
-            expectContains(allowed, "loot.insert honest unsupported",
-                    "/loot insert 0 0 0 r19test:test", "Loot insert is not implemented");
+            expectContains(allowed, "loot.insert no world explicit",
+                    "/loot insert 0 0 0 r19test:test", "No world is available.");
+            expectContains(allowed, "loot.insert invalid coords explicit",
+                    "/loot insert x 0 0 r19test:test",
+                    "Invalid coordinates: expected integer x y z.");
+            expectContains(allowed, "loot.insert unknown table explicit",
+                    "/loot insert 0 0 0 r19test:nope", "Unknown loot table: r19test:nope");
+            expectContains(allowed, "loot.insert usage", "/loot insert 0 0 0", "Usage: /loot");
           } catch (final java.io.IOException ioEx) {
             check("function.io-exception", false, String.valueOf(ioEx));
           }

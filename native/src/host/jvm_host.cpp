@@ -2340,6 +2340,30 @@ jboolean JNICALL mc_jni_worldChunkLoaded(JNIEnv* env, jclass, jint cx, jint cz) 
     MC_JNI_GUARD_END(env, "mc_jni_worldChunkLoaded", JNI_FALSE)
 }
 
+// /loot insert（round 138）：向容器 BE 槽位写入物品（真实 repository commit）。
+// tick 线程经 world_data_for_java 取 store；返回 0 成功 / -1 失败。
+jint JNICALL mc_jni_worldContainerSetSlot(JNIEnv* env, jclass, jint x, jint y, jint z,
+                                          jint slot, jstring item, jint count) {
+    MC_JNI_GUARD_BEGIN
+    if (slot < 0 || count < 0 || count > 64 || item == nullptr) {
+        return -1;
+    }
+    HostWorldData* const wd = world_data_for_java(env, "worldContainerSetSlot(...)");
+    if (wd == nullptr || wd->store == nullptr) {
+        return -1;
+    }
+    const char* id = env->GetStringUTFChars(item, nullptr);
+    if (id == nullptr) {
+        return -1;
+    }
+    const int rc = mc_container_set_slot(wd->store, static_cast<int>(x), static_cast<int>(y),
+                                         static_cast<int>(z), static_cast<int>(slot), id,
+                                         static_cast<int>(count));
+    env->ReleaseStringUTFChars(item, id);
+    return static_cast<jint>(rc);
+    MC_JNI_GUARD_END(env, "mc_jni_worldContainerSetSlot", -1)
+}
+
 void JNICALL mc_jni_requestShutdown(JNIEnv*, jclass) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -3534,6 +3558,7 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("worldSetPvp"), const_cast<char*>("(Z)V"), to_jni_fn(&mc_jni_worldSetPvp)},
         {const_cast<char*>("worldBlockData"), const_cast<char*>("(III)Ljava/lang/String;"), to_jni_fn(&mc_jni_worldBlockData)},
         {const_cast<char*>("worldChunkLoaded"), const_cast<char*>("(II)Z"), to_jni_fn(&mc_jni_worldChunkLoaded)},
+        {const_cast<char*>("worldContainerSetSlot"), const_cast<char*>("(IIIILjava/lang/String;I)I"), to_jni_fn(&mc_jni_worldContainerSetSlot)},
         {const_cast<char*>("worldLastError"), const_cast<char*>("()Ljava/lang/String;"), to_jni_fn(&mc_jni_worldLastError)},
         {const_cast<char*>("regRegisterRuntimeMobType"), const_cast<char*>("(Ljava/lang/String;FFFI)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobType)},
         {const_cast<char*>("regRegisterRuntimeMobAttributes"), const_cast<char*>("(Ljava/lang/String;FF)I"), to_jni_fn(&mc_jni_regRegisterRuntimeMobAttributes)},
