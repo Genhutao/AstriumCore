@@ -47,6 +47,11 @@ import org.bukkit.command.CommandSender;
  *       “containers still drop their contents, but not themselves”一致）；{@code true}
  *       恢复。运行期生效，不写 level.dat；/setblock destroy、/fill destroy 等命令/环境
  *       破坏路径不由此门控（诚实边界）；</li>
+ *   <li>{@code keepInventory}（1.21.11 别名 {@code keep_inventory}）：写入 Java 玩家死亡
+ *       处理运行期标志；{@code false}（默认）时玩家死亡把背包各非空堆叠在死亡位置以真实
+ *       掉落物实体掉落、清空背包、XP 归零；{@code true} 时背包与 XP 全部保留；两种模式均
+ *       清除药水效果；重生由既有流程重置生命/饥饿/位置。运行期生效，不写 level.dat；
+ *       不派发 PlayerDeathEvent、XP 不生成经验球（诚实边界，详见 PlayerDeathHandler）；</li>
  *   <li>{@code max_block_modifications} / {@code commandModificationBlockLimit}：
  *       写入 {@code McWorld} 的运行期覆盖，{@code /fill} 立即按新上限校验（整数 ≥ 1；
  *       不写 level.dat，重启恢复存档值 —— 诚实边界）；</li>
@@ -91,7 +96,8 @@ public final class GameRuleCommand implements BuiltinCommand {
         if (isAdvanceTime(normalized) || isBlockLimit(normalized) || isWeatherCycle(normalized)
                 || isMobSpawning(normalized) || isMobLoot(normalized)
                 || isFireTick(normalized) || isRandomTickSpeed(normalized)
-                || isPvp(normalized) || isTileDrops(normalized)) {
+                || isPvp(normalized) || isTileDrops(normalized)
+                || isKeepInventory(normalized)) {
             try {
                 final String value = world.getGameRuleValue(rule);
                 if (value == null) {
@@ -258,6 +264,21 @@ public final class GameRuleCommand implements BuiltinCommand {
             CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
             return true;
         }
+        if (isKeepInventory(normalized)) {
+            if (!"true".equals(value) && !"false".equals(value)) {
+                return CommandSupport.error(sender, "Expected true or false");
+            }
+            try {
+                if (!world.setGameRuleValue(rule, value)) {
+                    return CommandSupport.error(sender, "Gamerule " + rule + " could not be changed");
+                }
+            } catch (UnsupportedOperationException ex) {
+                return CommandSupport.error(sender, "No live executor for game rule " + rule
+                        + " (" + ex.getMessage() + ")");
+            }
+            CommandSupport.send(sender, "Gamerule " + rule + " is now set to: " + value);
+            return true;
+        }
         if (isBlockLimit(normalized)) {
             final int parsed;
             try {
@@ -338,6 +359,12 @@ public final class GameRuleCommand implements BuiltinCommand {
                 || "block_drops".equals(normalized) || "minecraft:block_drops".equals(normalized);
     }
 
+    private static boolean isKeepInventory(final String normalized) {
+        return "keepinventory".equals(normalized) || "minecraft:keepinventory".equals(normalized)
+                || "keep_inventory".equals(normalized)
+                || "minecraft:keep_inventory".equals(normalized);
+    }
+
     private static boolean isBlockLimit(final String normalized) {
         return "max_block_modifications".equals(normalized)
                 || "commandmodificationblocklimit".equals(normalized);
@@ -358,6 +385,8 @@ public final class GameRuleCommand implements BuiltinCommand {
             names.add("pvp");
             names.add("doTileDrops");
             names.add("block_drops");
+            names.add("keepInventory");
+            names.add("keep_inventory");
             names.add(MAX_BLOCK_MODIFICATIONS);
             names.add(COMMAND_MODIFICATION_LIMIT);
             final World world = CommandSupport.world(sender);
@@ -384,7 +413,7 @@ public final class GameRuleCommand implements BuiltinCommand {
             if (isAdvanceTime(normalized) || isWeatherCycle(normalized)
                     || isMobSpawning(normalized) || isMobLoot(normalized)
                     || isFireTick(normalized) || isPvp(normalized)
-                    || isTileDrops(normalized)) {
+                    || isTileDrops(normalized) || isKeepInventory(normalized)) {
                 return List.of("true", "false");
             }
         }

@@ -706,7 +706,7 @@ def main() -> int:
                 ('gamerule_advance_time', 'gamerule advance_time true',
                  'Gamerule advance_time is now set to: true'),
                 ('gamerule_keepinventory', 'gamerule keepInventory true',
-                 'No live executor'),
+                 'Gamerule keepInventory is now set to: true'),
                 ('worldborder_get', 'worldborder get', 'The world border is currently'),
                 ('give_b', 'give ProbeB stone 1', 'Gave 1 stone to ProbeB'),
                 ('clear_b', 'clear ProbeB', 'Cleared the inventory of ProbeB'),

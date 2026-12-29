@@ -1123,6 +1123,8 @@ public final class Bootstrap {
         // /debug start|stop：激活期间逐 tick 采样墙钟间隔（真实 tick 分析器）。
         com.mcchajian.rt.command.DebugProfiler.onTick(tick);
         tickCount++;
+        // round 142：玩家死亡掉落 / keepInventory —— 扫描真实在线玩家池血量归零。
+        com.mcchajian.rt.player.PlayerDeathHandler.onTick(tick);
 
         // P16/R29：readTicks A/B 校准改在【首个 tick>0】做一次（tick 0 之前 native/unsafe
         // 恒为 0，"0==0" 使校验名存实亡）。1 次 JNI / 运行。
@@ -2491,6 +2493,8 @@ public final class Bootstrap {
             player.setFoodLevel(20);
             player.setSaturation(5.0f);
             player.applyNetworkPosition(x, y, z, yaw, pitch);
+            // round 142：真实重生成功 → 清除本命死亡处理标记，下一次死亡重新触发。
+            com.mcchajian.rt.player.PlayerDeathHandler.onRespawn(entityId);
             final String stats = networkPlayerStats(entityId);
             if (stats == null) {
                 return null;

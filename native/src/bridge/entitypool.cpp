@@ -147,9 +147,9 @@ void mc_entity_set_health(int slot, double health) {
         health = 0.0;
     }
     s->health = health;
-    if (health <= 0.0) {
-        s->dead = 1;
-    }
+    // round 142：dead 必须镜像当前 health —— 重生 setHealth(20) 要把 dead 清回 0，
+    // 否则第二次死亡时 player_death_watch_tick 仍视作"已报告"，不再发 0x42 死亡事件。
+    s->dead = (health > 0.0) ? 0u : 1u;
 }
 
 double mc_entity_health(int slot) {

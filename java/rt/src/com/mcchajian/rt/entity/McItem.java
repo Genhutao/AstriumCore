@@ -1304,6 +1304,20 @@ public class McItem implements Item {
             if (itemId <= 0 || count <= 0) {
                 return 0;
             }
+            // round 142：死亡玩家不拾取（health <= 0）。返回 0 = 未放入，native 保留物品；
+            // 重生后若仍在拾取范围内再正常拾取。此前死亡玩家站在掉落物上会立刻捡回，
+            // 使 keepInventory=false 的死亡掉落形同虚设（且 0x14/0x12 回写背包）。
+            final com.mcchajian.rt.bukkit.McPlayer picker =
+                    com.mcchajian.rt.player.PlayerRegistry.get(playerEntityId);
+            if (picker != null) {
+                try {
+                    if (picker.getHealth() <= 0.0d) {
+                        return 0;
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                    // 实体池不可用（纯 JVM 自检）：不拦截
+                }
+            }
             if (com.mcchajian.rt.inventory.ModItemRegistry.isRuntimeId(itemId)) {
                 // 模组物品拾取：按运行时 item id 重建模组物品栈（无组件；组件 patch 忽略）。
                 final String modId = com.mcchajian.rt.inventory.ModItemRegistry.nameOf(itemId);

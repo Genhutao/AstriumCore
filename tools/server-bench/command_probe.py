@@ -124,6 +124,24 @@ def pids_since(bot, start: int):
     return [p[0] for p in bot.packets[start:]]
 
 
+def item_spawns_since(bot, start: int):
+    """Count Add Entity(0x01, type=71 item) packets since start (round 142 death drops)."""
+    count = 0
+    for p in bot.packets[start:]:
+        if p[0] != 0x01:
+            continue
+        body = p[1]
+        try:
+            _, off = fp.read_vi(body, 0)   # entity id
+            off += 16                       # UUID
+            typ, off = fp.read_vi(body, off)
+            if typ == 71:
+                count += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return count
+
+
 def read_mcstr(data: bytes, off: int = 0):
     n, off = fp.read_vi(data, off)
     return data[off:off + n].decode('utf8', 'replace'), off + n
@@ -556,12 +574,10 @@ def main() -> int:
                  'Gamerule doDaylightCycle is now set to: true')
         p.expect('gamerule.advance.restored', a, '/gamerule advance_time',
                  'Gamerule advance_time is currently set to: true')
-        joined, _ = p.run(a, '/gamerule keepInventory', 'Gamerule keepInventory')
-        p.check('gamerule.keepInventory query reads level.dat',
-                'Gamerule keepInventory is currently set to: true' in joined
-                or 'Gamerule keepInventory is currently set to: false' in joined, joined[:240])
-        p.expect('gamerule.keepInventory set -> no live executor',
-                 a, '/gamerule keepInventory true', 'No live executor for game rule keepInventory')
+        p.expect('gamerule.keepInventory query live default false', a,
+                 '/gamerule keepInventory', 'Gamerule keepInventory is currently set to: false')
+        p.expect('gamerule.keepInventory set false live', a,
+                 '/gamerule keepInventory false', 'Gamerule keepInventory is now set to: false')
         p.expect('gamerule.unknown query', a, '/gamerule bogusRule',
                  'Unknown game rule: bogusRule')
         p.expect('gamerule.unknown set', a, '/gamerule bogusRule true',
@@ -1825,6 +1841,103 @@ def main() -> int:
                  '/scoreboard objectives remove storeres', "Removed objective 'storeres'")
         p.expect('execute.store.bossbar.cleanup', a,
                  '/bossbar remove r140:bar', "Removed bossbar 'r140:bar'")
+
+        # ================= 6g-8. 玩家死亡掉落 + keepInventory（round 142） =================
+        p.expect('death.keepinv.query.default', a, '/gamerule keepInventory',
+                 'Gamerule keepInventory is currently set to: false')
+        p.expect('death.setup.gamemode_a', a, '/gamemode survival', 'Survival')
+        p.expect('death.setup.gamemode_b', a, '/gamemode survival ProbeB', 'Survival')
+        p.expect('death.off.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
+        p.expect('death.off.effect_set', a, '/effect give ProbeA speed 30 0',
+                 'Applied effect speed to ProbeA')
+        p.expect('death.off.mainhand_apple', a,
+                 '/item replace entity ProbeA mainhand with apple 5',
+                 'Replaced mainhand of ProbeA with 5 apple')
+        p.expect('death.off.offhand_shield', a,
+                 '/item replace entity ProbeA offhand with shield',
+                 'Replaced offhand of ProbeA with 1 shield')
+        p.expect('death.off.xp_set', a, '/xp set ProbeA 5 levels',
+                 'Set 5 experience levels on ProbeA')
+        p.expect('death.off.xp_before', a, '/xp query ProbeA levels',
+                 'ProbeA has 5 experience levels')
+        st_d = len(b.packets)
+        st_ka = len(a.packets)
+        p.expect('death.off.kill', a, '/kill ProbeA', 'Killed ProbeA')
+        time.sleep(1.5)
+        dropped = item_spawns_since(b, st_d)
+        p.check('death.off.dropped_two_stacks', dropped == 2,
+                'item spawns=%d pids=%s' % (dropped, pids_since(b, st_d)[:40]))
+        p.check('death.off.death_event', 0x42 in pids_since(a, st_ka),
+                'pids=%s' % (pids_since(a, st_ka)[:40],))
+        # 死亡状态下（尸体不拾取）：背包确实已清空、物品停在地上。
+        p.expect('death.off.inventory_empty_mainhand', a,
+                 '/execute unless items entity ProbeA mainhand * run say r142-empty-main',
+                 'r142-empty-main')
+        p.expect('death.off.inventory_empty_offhand', a,
+                 '/execute unless items entity ProbeA offhand * run say r142-empty-off',
+                 'r142-empty-off')
+        st_r = len(a.packets)
+        a.send(0x0B, b'\x00')  # Client Command PERFORM_RESPAWN
+        got_respawn = wait_until(lambda: any(pkt[0] == 0x50 for pkt in a.packets[st_r:]), 3.0)
+        p.check('death.off.respawn_packet', bool(got_respawn), pids_since(a, st_r)[:30])
+        time.sleep(0.9)
+        # 掉落物被在场存活玩家 ProbeB 真实拾走（尸体不拾取；改为 ProbeB 主手苹果）。
+        p.expect('death.off.picked_by_living_player', a,
+                 '/execute if items entity ProbeB mainhand minecraft:apple run say r142-b-picked',
+                 'r142-b-picked')
+        p.expect('death.off.inventory_empty_after_respawn', a,
+                 '/execute unless items entity ProbeA mainhand * run say r142-still-empty',
+                 'r142-still-empty')
+        p.expect('death.off.xp_zero_after', a, '/xp query ProbeA levels',
+                 'ProbeA has 0 experience levels')
+        eff = p.state('death.off.effect_after', a, '/cmdstate effect ProbeA speed',
+                      'EFFECT ProbeA speed')
+        p.check('death.off.effects_cleared', eff.strip() == 'absent', eff)
+        # keepInventory=true：背包与 XP 保留，无掉落物
+        p.expect('death.keepinv.set_true', a, '/gamerule keepInventory true',
+                 'Gamerule keepInventory is now set to: true')
+        p.expect('death.keepinv.query_true', a, '/gamerule keepInventory',
+                 'Gamerule keepInventory is currently set to: true')
+        p.expect('death.on.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
+        p.expect('death.on.effect_set', a, '/effect give ProbeA speed 30 0',
+                 'Applied effect speed to ProbeA')
+        p.expect('death.on.mainhand_apple', a,
+                 '/item replace entity ProbeA mainhand with apple 4',
+                 'Replaced mainhand of ProbeA with 4 apple')
+        p.expect('death.on.offhand_shield', a,
+                 '/item replace entity ProbeA offhand with shield',
+                 'Replaced offhand of ProbeA with 1 shield')
+        p.expect('death.on.xp_set', a, '/xp set ProbeA 7 levels',
+                 'Set 7 experience levels on ProbeA')
+        st_d2 = len(b.packets)
+        st_ka2 = len(a.packets)
+        p.expect('death.on.kill', a, '/kill ProbeA', 'Killed ProbeA')
+        time.sleep(1.5)
+        dropped2 = item_spawns_since(b, st_d2)
+        p.check('death.on.no_block_item_drops', dropped2 == 0,
+                'item spawns=%d pids=%s' % (dropped2, pids_since(b, st_d2)[:40]))
+        p.check('death.on.death_event', 0x42 in pids_since(a, st_ka2),
+                'pids=%s' % (pids_since(a, st_ka2)[:40],))
+        st_r2 = len(a.packets)
+        a.send(0x0B, b'\x00')
+        got_respawn2 = wait_until(lambda: any(pkt[0] == 0x50 for pkt in a.packets[st_r2:]), 3.0)
+        p.check('death.on.respawn_packet', bool(got_respawn2), pids_since(a, st_r2)[:30])
+        time.sleep(0.9)
+        p.expect('death.on.inventory_kept_mainhand', a,
+                 '/execute if items entity ProbeA mainhand minecraft:apple run say r142-kept-main',
+                 'r142-kept-main')
+        p.expect('death.on.inventory_kept_offhand', a,
+                 '/execute if items entity ProbeA offhand minecraft:shield run say r142-kept-off',
+                 'r142-kept-off')
+        p.expect('death.on.xp_kept', a, '/xp query ProbeA levels',
+                 'ProbeA has 7 experience levels')
+        eff = p.state('death.on.effect_after', a, '/cmdstate effect ProbeA speed',
+                      'EFFECT ProbeA speed')
+        p.check('death.on.effects_cleared', eff.strip() == 'absent', eff)
+        p.expect('death.cleanup.gamerule_false', a, '/gamerule keepInventory false',
+                 'Gamerule keepInventory is now set to: false')
+        p.expect('death.cleanup.clear', a, '/clear ProbeA', 'Cleared the inventory of ProbeA')
+        p.expect('death.cleanup.clear_b', a, '/clear ProbeB', 'Cleared the inventory of ProbeB')
 
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)

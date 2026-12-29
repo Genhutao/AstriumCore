@@ -803,6 +803,18 @@ public final class CommandExecutionSelfTest {
                 "/gamerule doTileDrops", "No world is available.");
         expectContains(allowed, "gamerule.doTileDrops set no world",
                 "/gamerule doTileDrops false", "No world is available.");
+        expectContains(allowed, "gamerule.keepInventory query no world",
+                "/gamerule keepInventory", "No world is available.");
+        expectContains(allowed, "gamerule.keepInventory set no world",
+                "/gamerule keepInventory true", "No world is available.");
+        check("death.keepInventory default false (pure JVM)",
+                !com.mcchajian.rt.player.PlayerDeathHandler.keepInventory(), "default");
+        com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(true);
+        check("death.keepInventory setter roundtrip true",
+                com.mcchajian.rt.player.PlayerDeathHandler.keepInventory(), "true");
+        com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(false);
+        check("death.keepInventory setter roundtrip false",
+                !com.mcchajian.rt.player.PlayerDeathHandler.keepInventory(), "false");
 
         // ---------------- 7d 管理命令：纯 JVM 无 native 的明确报错 / 真实写回 ----------------
         expectContains(allowed, "save-all.bad arg", "/save-all bogus",
