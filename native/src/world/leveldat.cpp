@@ -212,6 +212,67 @@ bool read_daylight_cycle(mc_nbt_tag* data, int32_t* out) {
     return false;
 }
 
+// round 145：运行期 gamerule 读取。新式 game_rules（命名空间键 minecraft:<id>，
+// Byte/Int/Long）；旧式 GameRules 字符串（"true"/"false" / 十进制整数）。两套都存在时
+// 旧式（显式规范名）优先，与 daylight_cycle 读取顺序一致。
+bool new_game_rule_num(mc_nbt_tag* data, const char* key, std::int64_t* out) {
+    mc_nbt_tag* rules = mc_nbt_find(data, "game_rules");
+    if (rules == nullptr || mc_nbt_type(rules) != MC_NBT_COMPOUND) return false;
+    std::string namespaced = std::string("minecraft:") + key;
+    if (num_i64(rules, namespaced.c_str(), out)) return true;
+    return num_i64(rules, key, out);
+}
+
+bool legacy_game_rule_str(mc_nbt_tag* data, const char* key, const char** out) {
+    if (key == nullptr) return false;
+    mc_nbt_tag* rules = mc_nbt_find(data, "GameRules");
+    if (rules == nullptr || mc_nbt_type(rules) != MC_NBT_COMPOUND) return false;
+    const char* s = mc_nbt_get_string(mc_nbt_find(rules, key));
+    if (s == nullptr) return false;
+    *out = s;
+    return true;
+}
+
+bool read_bool_rule(mc_nbt_tag* data, const char* legacy_key, const char* new_key,
+                    int32_t* out) {
+    const char* s = nullptr;
+    if (legacy_game_rule_str(data, legacy_key, &s)) {
+        if (std::strcmp(s, "true") == 0) {
+            *out = 1;
+            return true;
+        }
+        if (std::strcmp(s, "false") == 0) {
+            *out = 0;
+            return true;
+        }
+    }
+    std::int64_t v = 0;
+    if (new_game_rule_num(data, new_key, &v)) {
+        *out = (v != 0) ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
+bool read_int_rule(mc_nbt_tag* data, const char* legacy_key, const char* new_key,
+                   int32_t* out) {
+    const char* s = nullptr;
+    if (legacy_game_rule_str(data, legacy_key, &s)) {
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end != s && end != nullptr && *end == '\0') {
+            *out = static_cast<int32_t>(v);
+            return true;
+        }
+    }
+    std::int64_t v = 0;
+    if (new_game_rule_num(data, new_key, &v)) {
+        *out = static_cast<int32_t>(v);
+        return true;
+    }
+    return false;
+}
+
 // 种子：经典 RandomSeed 优先，其次新式 WorldGenSettings.seed。
 bool read_seed(mc_nbt_tag* data, std::int64_t* out) {
     if (num_i64(data, "RandomSeed", out)) {
@@ -465,6 +526,39 @@ int mc_leveldat_load_with_pitch(const char* path, mc_leveldat* out, double* pitc
         out->difficulty = static_cast<std::int32_t>(difficulty);
     }
     out->has_difficulty_locked = bool_field(data, "DifficultyLocked", &out->difficulty_locked) ? 1 : 0;
+
+    // ---- 运行期 gamerules（round 145）----
+    out->has_pvp = read_bool_rule(data, nullptr, "pvp", &out->pvp) ? 1 : 0;
+    out->has_do_tile_drops =
+        read_bool_rule(data, "doTileDrops", "block_drops", &out->do_tile_drops) ? 1 : 0;
+    out->has_do_mob_loot =
+        read_bool_rule(data, "doMobLoot", "mob_drops", &out->do_mob_loot) ? 1 : 0;
+    out->has_do_mob_spawning =
+        read_bool_rule(data, "doMobSpawning", "spawn_mobs", &out->do_mob_spawning) ? 1 : 0;
+    out->has_random_tick_speed = read_int_rule(data, "randomTickSpeed", "random_tick_speed",
+                                               &out->random_tick_speed) ? 1 : 0;
+    out->has_do_weather_cycle =
+        read_bool_rule(data, "doWeatherCycle", "advance_weather", &out->do_weather_cycle) ? 1 : 0;
+    {
+        const char* legacy_fire = nullptr;
+        if (legacy_game_rule_str(data, "doFireTick", &legacy_fire)) {
+            if (std::strcmp(legacy_fire, "true") == 0 || std::strcmp(legacy_fire, "false") == 0) {
+                out->has_do_fire_tick = 1;
+                out->do_fire_tick = (std::strcmp(legacy_fire, "true") == 0) ? 1 : 0;
+            }
+        }
+        std::int64_t radius = 0;
+        if (out->has_do_fire_tick == 0 &&
+            new_game_rule_num(data, "fire_spread_radius_around_player", &radius)) {
+            out->has_do_fire_tick = 1;
+            out->do_fire_tick = (radius > 0) ? 1 : 0;
+        }
+    }
+    out->has_keep_inventory =
+        read_bool_rule(data, "keepInventory", "keep_inventory", &out->keep_inventory) ? 1 : 0;
+    out->has_immediate_respawn =
+        read_bool_rule(data, "doImmediateRespawn", "immediate_respawn",
+                       &out->immediate_respawn) ? 1 : 0;
 
     // ---- 出生点 ----
     out->has_spawn_pos = read_spawn(data, &out->spawn_x, &out->spawn_y, &out->spawn_z) ? 1 : 0;

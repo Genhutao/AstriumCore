@@ -2590,6 +2590,122 @@ bool ld_advance_time_ok(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch) {
            && got == (patch.advance_time != 0 ? 1 : 0);
 }
 
+// round 145：运行期 gamerules 写回 helper。只写新式 game_rules 复合（缺失时创建）；
+// 已有数值键保持原 NBT 类型（w_set_i64），缺失键按规范类型添加（Byte/Int）。
+bool ld_set_rule(mc_nbt_tag* data, const char* key, bool as_int, std::int64_t value,
+                 std::int32_t& tags_added) {
+    auto* rules = w_find(data, "game_rules");
+    if (rules == nullptr) {
+        TagOwner child(mc_nbt_new_compound("game_rules"));
+        if (child.t == nullptr || !mc_nbt_append(data, child.t)) {
+            return false;
+        }
+        rules = child.release();
+        ++tags_added;
+    } else if (mc_nbt_type(rules) != MC_NBT_COMPOUND) {
+        return false;
+    }
+    auto* existing = w_find(rules, key);
+    if (existing != nullptr) {
+        const int type = mc_nbt_type(existing);
+        if (type != MC_NBT_BYTE && type != MC_NBT_SHORT && type != MC_NBT_INT &&
+            type != MC_NBT_LONG) {
+            return false;
+        }
+        return w_set_i64(existing, value);
+    }
+    TagOwner n(mc_nbt_new_integer(key, as_int ? MC_NBT_INT : MC_NBT_BYTE, value));
+    if (n.t == nullptr || !mc_nbt_set(rules, n.t)) {
+        return false;
+    }
+    (void)n.release();
+    return true;
+}
+
+bool ld_patch_gamerules(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch,
+                        std::int32_t& tags_added) {
+    if (!patch.set_gamerules) {
+        return true;
+    }
+    const auto clamp_i = [](int32_t v) -> std::int64_t {
+        if (v < 0) return 0;
+        if (v > 4096) return 4096;
+        return v;
+    };
+    if (!ld_set_rule(data, "minecraft:pvp", false, patch.gr_pvp != 0 ? 1 : 0, tags_added) ||
+        !ld_set_rule(data, "minecraft:block_drops", false,
+                     patch.gr_do_tile_drops != 0 ? 1 : 0, tags_added) ||
+        !ld_set_rule(data, "minecraft:mob_drops", false,
+                     patch.gr_do_mob_loot != 0 ? 1 : 0, tags_added) ||
+        !ld_set_rule(data, "minecraft:spawn_mobs", false,
+                     patch.gr_do_mob_spawning != 0 ? 1 : 0, tags_added) ||
+        !ld_set_rule(data, "minecraft:random_tick_speed", true,
+                     clamp_i(patch.gr_random_tick_speed), tags_added) ||
+        !ld_set_rule(data, "minecraft:advance_weather", false,
+                     patch.gr_do_weather_cycle != 0 ? 1 : 0, tags_added)) {
+        return false;
+    }
+    // doFireTick：true 保留已有的正整数半径（缺失/<=0 时写默认 128）；false 写 0。
+    std::int64_t existing_radius = 0;
+    bool has_radius = false;
+    if (auto* rules = w_find(data, "game_rules");
+        rules != nullptr && mc_nbt_type(rules) == MC_NBT_COMPOUND) {
+        auto* t = w_find(rules, "minecraft:fire_spread_radius_around_player");
+        if (t != nullptr && w_get_i64(t, existing_radius)) {
+            has_radius = true;
+        }
+    }
+    const std::int64_t radius = (patch.gr_do_fire_tick != 0)
+            ? ((has_radius && existing_radius > 0) ? existing_radius : 128)
+            : 0;
+    if (!ld_set_rule(data, "minecraft:fire_spread_radius_around_player", true, radius,
+                     tags_added) ||
+        !ld_set_rule(data, "minecraft:keep_inventory", false,
+                     patch.gr_keep_inventory != 0 ? 1 : 0, tags_added) ||
+        !ld_set_rule(data, "minecraft:immediate_respawn", false,
+                     patch.gr_immediate_respawn != 0 ? 1 : 0, tags_added)) {
+        return false;
+    }
+    return true;
+}
+
+bool ld_gamerules_ok(mc_nbt_tag* data, const mc_ws_leveldat_patch& patch) {
+    if (!patch.set_gamerules) {
+        return true;
+    }
+    auto get = [&](const char* key, std::int64_t* out) -> bool {
+        auto* rules = w_find(data, "game_rules");
+        if (rules == nullptr || mc_nbt_type(rules) != MC_NBT_COMPOUND) {
+            return false;
+        }
+        auto* t = w_find(rules, key);
+        return t != nullptr && w_get_i64(t, *out);
+    };
+    std::int64_t v = 0;
+    const auto want_bool = [&](const char* key, int32_t expected) -> bool {
+        return get(key, &v) && v == (expected != 0 ? 1 : 0);
+    };
+    if (!want_bool("minecraft:pvp", patch.gr_pvp) ||
+        !want_bool("minecraft:block_drops", patch.gr_do_tile_drops) ||
+        !want_bool("minecraft:mob_drops", patch.gr_do_mob_loot) ||
+        !want_bool("minecraft:spawn_mobs", patch.gr_do_mob_spawning) ||
+        !want_bool("minecraft:advance_weather", patch.gr_do_weather_cycle) ||
+        !want_bool("minecraft:keep_inventory", patch.gr_keep_inventory) ||
+        !want_bool("minecraft:immediate_respawn", patch.gr_immediate_respawn)) {
+        return false;
+    }
+    int32_t speed = patch.gr_random_tick_speed;
+    if (speed < 0) speed = 0;
+    if (speed > 4096) speed = 4096;
+    if (!get("minecraft:random_tick_speed", &v) || v != speed) {
+        return false;
+    }
+    if (!get("minecraft:fire_spread_radius_around_player", &v)) {
+        return false;
+    }
+    return patch.gr_do_fire_tick != 0 ? (v > 0) : (v == 0);
+}
+
 bool ld_patch_values_ok(mc_nbt_tag* data, const LdFieldDesc* fields, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i) {
         if (fields[i].set == 0) {
@@ -2645,7 +2761,8 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
             ++requested;
         }
     }
-    if (requested == 0 && !patch->set_advance_time && !spawn_patch) {
+    if (requested == 0 && !patch->set_advance_time && !spawn_patch &&
+        !patch->set_gamerules) {
         ld_set_error(out, MC_WS_ERR_ARG, "patch specifies no managed field");
         return MC_WS_ERR_ARG;
     }
@@ -2747,6 +2864,13 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
         }
         ++fields_written;
     }
+    if (patch->set_gamerules) {
+        if (!ld_patch_gamerules(data, *patch, tags_added)) {
+            ld_set_error(out, MC_WS_ERR_DATA, "cannot update runtime gamerules");
+            return MC_WS_ERR_DATA;
+        }
+        ++fields_written;
+    }
 
     // 5) 序列化 + 内存内自校验（所有原有标签仍在、受管字段值正确、数量守恒）
     std::vector<std::uint8_t> new_nbt;
@@ -2776,7 +2900,7 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
             return MC_WS_ERR_VERIFY;
         }
         if (!ld_patch_values_ok(cdata, fields, n_fields) || !ld_advance_time_ok(cdata, *patch) ||
-            !ld_spawn_ok(cdata, spawn_patch)) {
+            !ld_gamerules_ok(cdata, *patch) || !ld_spawn_ok(cdata, spawn_patch)) {
             ld_set_error(out, MC_WS_ERR_VERIFY,
                          "patched field value self-check failed");
             return MC_WS_ERR_VERIFY;
@@ -2840,6 +2964,7 @@ extern "C" int mc_world_save_leveldat_with_spawn(const char* level_dat_path,
                             ld_count_preserved(r_data, original_names);
                         const bool values_ok = ld_patch_values_ok(r_data, fields, n_fields)
                                                && ld_advance_time_ok(r_data, *patch)
+                                               && ld_gamerules_ok(r_data, *patch)
                                                && ld_spawn_ok(r_data, spawn_patch);
                         std::int64_t tv = 0;
                         std::int64_t dva = 0;

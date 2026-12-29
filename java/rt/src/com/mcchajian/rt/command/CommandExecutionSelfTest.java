@@ -819,6 +819,13 @@ public final class CommandExecutionSelfTest {
                 "/gamerule doImmediateRespawn", "No world is available.");
         expectContains(allowed, "gamerule.doImmediateRespawn set no world",
                 "/gamerule doImmediateRespawn true", "No world is available.");
+        // round 145：level.dat game_rules 启动加载（仓库 fixture: keep_inventory=0 /
+        // immediate_respawn=0 -> 保持/恢复 false；纯 JVM 无 level.dat 时同样默认 false）。
+        com.mcchajian.rt.bukkit.McWorld.initRuntimeGamerulesFromLevelDat();
+        check("gamerules.init keepInventory from level.dat fixture (0 -> false)",
+                !com.mcchajian.rt.player.PlayerDeathHandler.keepInventory(), "false");
+        check("gamerules.init immediateRespawn from level.dat fixture (0 -> false)",
+                !com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn(), "false");
         check("death.doImmediateRespawn default false (pure JVM)",
                 !com.mcchajian.rt.player.PlayerDeathHandler.immediateRespawn(), "default");
         com.mcchajian.rt.player.PlayerDeathHandler.setImmediateRespawn(true);

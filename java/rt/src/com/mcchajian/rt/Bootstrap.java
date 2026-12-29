@@ -207,6 +207,10 @@ public final class Bootstrap {
         }
         base = baseAddress;
 
+        // round 145：从 level.dat 的 game_rules 恢复 Java 侧运行期规则（keepInventory /
+        // doImmediateRespawn）；纯 JVM/无存档时保持默认 false。native 侧由宿主启动时加载。
+        com.mcchajian.rt.bukkit.McWorld.initRuntimeGamerulesFromLevelDat();
+
         // 额外性能诊断（--probe 才输出 [perf] 行；不改变任何既有输出/行为）
         final long perfT0 = probeExtraEnabled() ? System.nanoTime() : 0L;
         final long[] perf = (perfT0 != 0L) ? new long[12] : null;

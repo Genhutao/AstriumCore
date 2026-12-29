@@ -72,9 +72,10 @@ public final class PlayerDeathHandler {
         return keepInventory;
     }
 
-    /** 设置运行期 {@code keepInventory}（不写 level.dat；重启回默认 false）。 */
+    /** 设置运行期 {@code keepInventory}（启动时从 level.dat 载入；变更镜像到 native 持久化）。 */
     public static void setKeepInventory(final boolean enabled) {
         keepInventory = enabled;
+        mirrorDeathRulesToNative();
     }
 
     /** 当前运行期 {@code doImmediateRespawn} 值（默认 false）。 */
@@ -82,9 +83,22 @@ public final class PlayerDeathHandler {
         return immediateRespawn;
     }
 
-    /** 设置运行期 {@code doImmediateRespawn}（不写 level.dat；重启回默认 false）。 */
+    /** 设置运行期 {@code doImmediateRespawn}（启动时从 level.dat 载入；变更镜像到 native 持久化）。 */
     public static void setImmediateRespawn(final boolean enabled) {
         immediateRespawn = enabled;
+        mirrorDeathRulesToNative();
+    }
+
+    /**
+     * 把两个 Java 侧运行期规则镜像到 native（关停写入 level.dat；round 145）。
+     * 纯 JVM/无 native 库时忽略异常：Java 标志仍生效（自测场景）。
+     */
+    private static void mirrorDeathRulesToNative() {
+        try {
+            com.mcchajian.rt.NativeBridge.mirrorDeathRules(keepInventory, immediateRespawn);
+        } catch (final RuntimeException | LinkageError unavailable) {
+            // 原生未接线（纯 JVM 自检）：无持久化写入，Java 标志照常生效。
+        }
     }
 
     /** 重生成功后清除该玩家的死亡处理标记（由 {@code networkPlayerRespawn} 调用）。 */

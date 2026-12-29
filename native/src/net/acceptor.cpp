@@ -6741,6 +6741,11 @@ std::atomic<bool> g_pvp_enabled{true};
 // round 140：/gamerule doTileDrops 门控（玩家破坏方块的方块本体掉落）；默认 true。
 // false 时方块照常破坏、方块本体/战利品表不生成掉落物；容器内容物走独立路径仍掉落。
 std::atomic<bool> g_do_tile_drops{true};
+// round 145：Java 侧 keepInventory / doImmediateRespawn 运行期标志的 native 镜像。
+// 查询权威仍在 Java（PlayerDeathHandler）；镜像仅用于关停时写入 level.dat。
+// 启动时 native 从 level.dat 读取并设置；Java Bootstrap.start 亦从 level.dat 初始化。
+std::atomic<bool> g_keep_inventory{false};
+std::atomic<bool> g_immediate_respawn{false};
 
 /** 连接线程入口：把一次真实攻击排队给 tick 线程（不阻塞、不结算）。 */
 void enqueue_player_attack(std::int32_t attacker_entity_id, std::int32_t target_entity_id) {
@@ -21303,6 +21308,28 @@ void mc_acceptor_set_do_tile_drops(int enabled) {
 
 int mc_acceptor_do_tile_drops(void) {
     return mc::net::g_do_tile_drops.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+// round 145：Java 侧死亡规则镜像 / 关停持久化读取（level.dat game_rules）。
+void mc_acceptor_set_keep_inventory(int enabled) {
+    mc::net::g_keep_inventory.store(enabled != 0, std::memory_order_relaxed);
+}
+
+int mc_acceptor_keep_inventory(void) {
+    return mc::net::g_keep_inventory.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+void mc_acceptor_set_immediate_respawn(int enabled) {
+    mc::net::g_immediate_respawn.store(enabled != 0, std::memory_order_relaxed);
+}
+
+int mc_acceptor_immediate_respawn(void) {
+    return mc::net::g_immediate_respawn.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+void mc_acceptor_set_death_rules(int keep_inventory, int immediate_respawn) {
+    mc::net::g_keep_inventory.store(keep_inventory != 0, std::memory_order_relaxed);
+    mc::net::g_immediate_respawn.store(immediate_respawn != 0, std::memory_order_relaxed);
 }
 
 // round 143：Java /tp 主动推送入口（NativeBridge.serverTeleport）。任意线程可调；

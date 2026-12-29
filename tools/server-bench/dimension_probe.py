@@ -290,6 +290,27 @@ def run(host, region, out, args, ck):
                  bool(resp_r == (3, 'minecraft:the_nether') and sync_r is not None and
                       'DIMENSION SWITCH: minecraft:overworld -> minecraft:the_nether' in log_t),
                  f'respawn={resp_r} sync={sync_r} chunks={len(chunks_r)}')
+        # ---- round 145：运行期 gamerules 持久化（关停写回 level.dat；下一 host 重启读回）----
+        gr_sets = [
+            ('pvp', 'false'),
+            ('doTileDrops', 'false'),
+            ('doMobLoot', 'false'),
+            ('doMobSpawning', 'false'),
+            ('randomTickSpeed', '7'),
+            ('doFireTick', 'false'),
+            ('doWeatherCycle', 'false'),
+            ('keepInventory', 'true'),
+            ('doImmediateRespawn', 'true'),
+        ]
+        gr_set_results = {}
+        for rule, val in gr_sets:
+            gr_set_results[rule] = run_cmd(
+                bot, '/gamerule %s %s' % (rule, val),
+                'Gamerule %s is now set to: %s' % (rule, val), 2.5)
+        ck.check('gr.persist.set_all_before_shutdown',
+                 all(('Gamerule %s is now set to: %s' % (r, v)) in gr_set_results[r]
+                     for r, v in gr_sets),
+                 {r: gr_set_results[r][:70] for r in gr_set_results})
         # leave in the nether so playerdata Dimension=the_nether and DIM-1 dirty flush runs
         bot.close()
         bot = None
@@ -321,7 +342,7 @@ def run(host, region, out, args, ck):
         # ---- restart on saved world: join directly in the_nether ----
         log2 = out / 'host2.log'
         port2 = free_port()
-        proc2 = start_host(host, out, world, port2, 14, ops, classes, log_name='host2.log')
+        proc2 = start_host(host, out, world, port2, 24, ops, classes, log_name='host2.log')
         bot2 = None
         try:
             bot2 = connect(port2, result)
@@ -334,6 +355,34 @@ def run(host, region, out, args, ck):
                      bool(join_ok and 'Join Game(0x30)' in log2_t and
                           'dim=minecraft:the_nether (type=3)' in log2_t),
                      f'join_dim={join_dim} log={"dim=minecraft:the_nether (type=3)" in log2_t}')
+            # round 145：重启后运行期 gamerules 从 level.dat 读回（7 条 native 规则 +
+            # 2 条 Java 死亡规则；host2.log 含 [gamerules] loaded from level.dat 行）。
+            gr_queries = [
+                ('pvp', 'false'), ('doTileDrops', 'false'), ('doMobLoot', 'false'),
+                ('doMobSpawning', 'false'), ('randomTickSpeed', '7'),
+                ('doFireTick', 'false'), ('doWeatherCycle', 'false'),
+                ('keepInventory', 'true'), ('doImmediateRespawn', 'true'),
+            ]
+            gr_after = {}
+            for rule, val in gr_queries:
+                gr_after[rule] = run_cmd(bot2, '/gamerule %s' % rule,
+                                         'currently set to: %s' % val, 2.5)
+            ck.check('gr.persist.native_rules_reloaded_after_restart',
+                     all(('Gamerule %s is currently set to: %s' % (r, v)) in gr_after[r]
+                         for r, v in gr_queries[:7]),
+                     {r: gr_after[r][:70] for r, _ in gr_queries[:7]})
+            ck.check('gr.persist.java_rules_reloaded_after_restart',
+                     all(('Gamerule %s is currently set to: %s' % (r, v)) in gr_after[r]
+                         for r, v in gr_queries[7:]),
+                     {r: gr_after[r][:70] for r, _ in gr_queries[7:]})
+            ck.check('gr.persist.host_log_loaded_from_leveldat',
+                     '[gamerules] loaded from level.dat:' in log2_t and
+                     'pvp=0' in log2_t and 'block_drops=0' in log2_t and
+                     'mob_drops=0' in log2_t and 'spawn_mobs=0' in log2_t and
+                     'random_tick_speed=7' in log2_t and 'advance_weather=0' in log2_t and
+                     'fire_tick=0' in log2_t and 'keep_inventory=1' in log2_t and
+                     'immediate_respawn=1' in log2_t,
+                     [ln for ln in log2_t.splitlines() if '[gamerules]' in ln][-2:])
             bot2.close()
             bot2 = None
             try:

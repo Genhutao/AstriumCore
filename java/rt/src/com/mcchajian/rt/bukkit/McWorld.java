@@ -3237,6 +3237,48 @@ public final class McWorld implements org.bukkit.World {
     //  注意：这里读到的是磁盘快照（存档最后保存值），不是每 tick 的实时值；
     //  实时值需要宿主把 native mc_worldtime_* 查询接到 JVM（见交付报告"待接线"）。
     // ================================================================
+    /**
+     * 运行期 gamerules 持久化（round 145）：启动时从 level.dat 的 {@code game_rules}
+     * 恢复 Java 侧运行期规则 {@code keepInventory} / {@code doImmediateRespawn}。
+     * 由 {@code Bootstrap.start} 调用；native 侧在宿主启动时同步加载其它规则
+     * （pvp/block_drops/mob_drops/spawn_mobs/random_tick_speed/advance_weather/fire_tick）。
+     *
+     * <p>无 level.dat 路径/读取失败/纯 JVM 时保持默认 {@code false}（不猜）。新式
+     * {@code minecraft:keep_inventory} / {@code minecraft:immediate_respawn} 与旧式
+     * {@code keepInventory} / {@code doImmediateRespawn} 键均识别（由 LevelDat 快照归一化）。
+     */
+    public static void initRuntimeGamerulesFromLevelDat() {
+        try {
+            final LevelDat.Snapshot s = LevelDat.snapshot();
+            if (s == null) {
+                return;
+            }
+            final Boolean keep = boolGameRule(s, "keepinventory", "keep_inventory");
+            if (keep != null) {
+                com.mcchajian.rt.player.PlayerDeathHandler.setKeepInventory(
+                        keep.booleanValue());
+            }
+            final Boolean immediate =
+                    boolGameRule(s, "immediaterespawn", "doimmediaterespawn");
+            if (immediate != null) {
+                com.mcchajian.rt.player.PlayerDeathHandler.setImmediateRespawn(
+                        immediate.booleanValue());
+            }
+        } catch (final RuntimeException | LinkageError unavailable) {
+            // 缺 level.dat/解析失败/纯 JVM：保持默认 false（不伪造已加载值）。
+        }
+    }
+
+    private static Boolean boolGameRule(final LevelDat.Snapshot s, final String... keys) {
+        for (final String key : keys) {
+            final LevelDat.GameRuleVal v = s.gameRules.get(key);
+            if (v != null && v.value instanceof Boolean) {
+                return (Boolean) v.value;
+            }
+        }
+        return null;
+    }
+
     private static final class LevelDat {
 
         private static final long NONE = Long.MIN_VALUE;

@@ -1421,6 +1421,40 @@ static std::string mobs_world_dir_for(const Options& opt, const mc_chunk_store* 
     return region.substr(0, slash);
 }
 
+// round 145：把 level.dat 的 game_rules 应用到运行期子系统（启动加载；缺失项不覆盖）。
+// 幂等：可在 worldtime 初始化后先应用一次（天气循环等），并在 mobs/worldplay 初始化
+// （会重置各自默认值）之后再应用一次。
+static void apply_level_gamerules(const mc_leveldat& ld, mc_worldtime* wt) {
+    if (ld.has_pvp) {
+        mc_acceptor_set_pvp(ld.pvp);
+    }
+    if (ld.has_do_tile_drops) {
+        mc_acceptor_set_do_tile_drops(ld.do_tile_drops);
+    }
+    if (ld.has_do_mob_loot) {
+        mc_mobs_set_loot_enabled(ld.do_mob_loot);
+    }
+    if (ld.has_do_mob_spawning) {
+        mc_mobs_set_natural_spawning(ld.do_mob_spawning);
+    }
+    if (ld.has_random_tick_speed && ld.random_tick_speed >= 0 &&
+        ld.random_tick_speed <= 4096) {
+        (void)mc_worldplay_set_random_tick_speed(ld.random_tick_speed);
+    }
+    if (ld.has_do_fire_tick) {
+        mc_worldplay_set_do_fire_tick(ld.do_fire_tick);
+    }
+    if (ld.has_do_weather_cycle && wt != nullptr) {
+        mc_worldtime_set_weather_cycle(wt, ld.do_weather_cycle);
+    }
+    if (ld.has_keep_inventory) {
+        mc_acceptor_set_keep_inventory(ld.keep_inventory);
+    }
+    if (ld.has_immediate_respawn) {
+        mc_acceptor_set_immediate_respawn(ld.immediate_respawn);
+    }
+}
+
 int main(int argc, char** argv) {
 
     // ---- 品牌横幅（第 17 轮：项目正式命名为 AstriumCore）--------------------
@@ -2558,6 +2592,12 @@ int main(int argc, char** argv) {
     {
         // Spawn, difficulty and time must use the same successful level.dat snapshot.
         mc_worldtime_init(&world_time, have_level ? &ld : nullptr);
+        // round 145：level.dat game_rules → 运行期子系统（重启后恢复上次 /gamerule 值）。
+        // 缺失的规则保持各子系统默认（不覆盖）；worldplay/mobs 初始化会重置各自默认值，
+        // 故在 main 后段（mc_worldplay_init 之后）会再应用一次（幂等）。
+        if (have_level) {
+            apply_level_gamerules(ld, &world_time);
+        }
         if (!have_level) {
             mc_worldtime_set_day_time(&world_time, mc::net::resolve_play_world_time());
         }
@@ -2569,6 +2609,18 @@ int main(int argc, char** argv) {
                         static_cast<int>(mc_worldtime_weather_known(&world_time)),
                         static_cast<int>(mc_worldtime_raining(&world_time)),
                         static_cast<int>(mc_worldtime_thundering(&world_time)));
+            if (have_level) {
+                std::printf("[gamerules] loaded from level.dat: pvp=%d block_drops=%d "
+                            "mob_drops=%d spawn_mobs=%d random_tick_speed=%d "
+                            "advance_weather=%d fire_tick=%d keep_inventory=%d "
+                            "immediate_respawn=%d\n",
+                            mc_acceptor_pvp(), mc_acceptor_do_tile_drops(),
+                            mc_mobs_loot_enabled(), mc_mobs_natural_spawning(),
+                            mc_worldplay_random_tick_speed(),
+                            mc_worldtime_weather_cycle(&world_time),
+                            mc_worldplay_do_fire_tick(), mc_acceptor_keep_inventory(),
+                            mc_acceptor_immediate_respawn());
+            }
             g_net->set_world_state(&world_time);
         }
         // 影子分发表可读世界时间（Level.getDayTime 等）；未绑定时调用会显式报错，不返回假值。
@@ -2723,6 +2775,11 @@ int main(int argc, char** argv) {
             if (host_env_on("MCCHAJIAN_WORLDSIM_PROBE")) {
                 (void)mc_worldplay_probe_run(mc_store_current());
             }
+        }
+        // round 145：mobs_init/worldplay_init 已重置默认值 → 再应用一次 level.dat 规则
+        // （random_tick_speed / do_fire_tick 等必须覆盖 init 后的默认值；幂等）。
+        if (have_level) {
+            apply_level_gamerules(ld, &world_time);
         }
     }
 
@@ -3065,6 +3122,18 @@ int main(int argc, char** argv) {
         ld_patch.day_time = mc_worldtime_full_time(&world_time);
         ld_patch.set_advance_time = 1;
         ld_patch.advance_time = world_time.daylight_cycle;
+        // round 145：运行期 gamerules 写回 level.dat（重启后由上方启动块与 Java
+        // McWorld.initRuntimeGamerulesFromLevelDat 读回）。
+        ld_patch.set_gamerules = 1;
+        ld_patch.gr_pvp = mc_acceptor_pvp();
+        ld_patch.gr_do_tile_drops = mc_acceptor_do_tile_drops();
+        ld_patch.gr_do_mob_loot = mc_mobs_loot_enabled();
+        ld_patch.gr_do_mob_spawning = mc_mobs_natural_spawning();
+        ld_patch.gr_random_tick_speed = mc_worldplay_random_tick_speed();
+        ld_patch.gr_do_weather_cycle = mc_worldtime_weather_cycle(&world_time);
+        ld_patch.gr_do_fire_tick = mc_worldplay_do_fire_tick();
+        ld_patch.gr_keep_inventory = mc_acceptor_keep_inventory();
+        ld_patch.gr_immediate_respawn = mc_acceptor_immediate_respawn();
         const auto difficulty_state = mc::net::play_difficulty_state();
         ld_patch.set_difficulty = 1;
         ld_patch.difficulty = difficulty_state.difficulty;

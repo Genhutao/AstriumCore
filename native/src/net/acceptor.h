@@ -258,3 +258,12 @@ namespace mc::net {
 void request_immediate_respawn(std::int32_t entity_id);
 }
 void mc_acceptor_request_immediate_respawn(int entity_id);
+
+// 运行期 gamerules 持久化（round 145）：Java 侧 keepInventory / doImmediateRespawn 的
+// native 镜像（Java PlayerDeathHandler 在 setter 时经 NativeBridge.mirrorDeathRules 推送；
+// 启动时 native 从 level.dat 读入；关停时写入 level.dat）。任意线程可调（原子变量）。
+void mc_acceptor_set_keep_inventory(int enabled);
+int  mc_acceptor_keep_inventory(void);
+void mc_acceptor_set_immediate_respawn(int enabled);
+int  mc_acceptor_immediate_respawn(void);
+void mc_acceptor_set_death_rules(int keep_inventory, int immediate_respawn);

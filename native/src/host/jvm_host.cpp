@@ -2292,6 +2292,15 @@ void JNICALL mc_jni_worldSetDoTileDrops(JNIEnv* env, jclass, jboolean enable) {
     MC_JNI_GUARD_END_VOID(env, "mc_jni_worldSetDoTileDrops")
 }
 
+// 运行期 gamerules 持久化（round 145）：Java 死亡规则镜像（关停写入 level.dat 用）。
+void JNICALL mc_jni_mirrorDeathRules(JNIEnv* env, jclass, jboolean keep_inventory,
+                                     jboolean immediate_respawn) {
+    MC_JNI_GUARD_BEGIN
+    mc_acceptor_set_death_rules(keep_inventory == JNI_TRUE ? 1 : 0,
+                                immediate_respawn == JNI_TRUE ? 1 : 0);
+    MC_JNI_GUARD_END_VOID(env, "mc_jni_mirrorDeathRules")
+}
+
 // doImmediateRespawn（round 144）：Java 死亡处理完成后请求自动重生。
 void JNICALL mc_jni_requestImmediateRespawn(JNIEnv* env, jclass, jint entity_id) {
     MC_JNI_GUARD_BEGIN
@@ -3616,6 +3625,8 @@ bool JvmHost::bind_bridge(std::string& error) {
         {const_cast<char*>("serverTeleport"), const_cast<char*>("(IDDDDD)V"), to_jni_fn(&mc_jni_serverTeleport)},
         // round 144：doImmediateRespawn（Java 死亡处理后请求自动重生）
         {const_cast<char*>("requestImmediateRespawn"), const_cast<char*>("(I)V"), to_jni_fn(&mc_jni_requestImmediateRespawn)},
+        // round 145：死亡规则镜像（keepInventory / doImmediateRespawn → 关停写 level.dat）
+        {const_cast<char*>("mirrorDeathRules"), const_cast<char*>("(ZZ)V"), to_jni_fn(&mc_jni_mirrorDeathRules)},
     };
 
     jint rc = env_->RegisterNatives(local, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));

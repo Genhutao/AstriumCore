@@ -642,6 +642,14 @@ public final class NativeBridge {
      */
     public static native void requestImmediateRespawn(int entityId);
 
+    /**
+     * 运行期 gamerules 持久化（round 145）：把 Java 侧 {@code keepInventory} /
+     * {@code doImmediateRespawn} 运行期标志镜像到 native（关停写 level.dat 用）。
+     * 查询权威仍在 Java（PlayerDeathHandler）；纯 JVM 无 native 库时调用方忽略异常。
+     */
+    public static native void mirrorDeathRules(boolean keepInventory,
+                                               boolean immediateRespawn);
+
     // ==================================================================
     // 0-JNI 快路径（Unsafe 直读直写桥内存）
     // ==================================================================

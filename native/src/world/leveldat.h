@@ -109,6 +109,22 @@ typedef struct mc_leveldat {
     int32_t difficulty;
     int32_t has_difficulty_locked;
     int32_t difficulty_locked;
+
+    // ---- 运行期 gamerules（round 145：启动加载 / 关停写回）----
+    // 新式 game_rules 键（minecraft:pvp / block_drops / mob_drops / spawn_mobs /
+    // random_tick_speed / advance_weather / fire_spread_radius_around_player /
+    // keep_inventory / immediate_respawn）；旧式 GameRules 字符串亦兼容读取。
+    // has_*=0 表示存档未写该规则 -> 调用方保持运行期默认（不覆盖）。
+    // do_fire_tick：从 fire_spread_radius_around_player(Int) 投影：>0 为 true、0 为 false。
+    int32_t has_pvp;              int32_t pvp;
+    int32_t has_do_tile_drops;    int32_t do_tile_drops;
+    int32_t has_do_mob_loot;      int32_t do_mob_loot;
+    int32_t has_do_mob_spawning;  int32_t do_mob_spawning;
+    int32_t has_random_tick_speed; int32_t random_tick_speed;
+    int32_t has_do_weather_cycle; int32_t do_weather_cycle;
+    int32_t has_do_fire_tick;     int32_t do_fire_tick;
+    int32_t has_keep_inventory;   int32_t keep_inventory;
+    int32_t has_immediate_respawn; int32_t immediate_respawn;
 } mc_leveldat;
 
 // 解析 path 指向的 level.dat（gzip NBT）。

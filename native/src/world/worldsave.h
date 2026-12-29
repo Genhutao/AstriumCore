@@ -238,6 +238,19 @@ typedef struct mc_ws_leveldat_patch {
     int32_t difficulty;
     int32_t set_difficulty_locked;
     int32_t difficulty_locked;
+    // round 145：运行期 gamerules 写回（set_gamerules=1 时写 game_rules 各条；仍在
+    // 现有 game_rules 复合内，缺失则创建；保留其它未受管规则原样）。旧式 GameRules
+    // 字符串不在此写回（新式 game_rules 为权威；读取时兼容旧式）。
+    int32_t set_gamerules;
+    int32_t gr_pvp;                 // Byte  minecraft:pvp
+    int32_t gr_do_tile_drops;       // Byte  minecraft:block_drops
+    int32_t gr_do_mob_loot;         // Byte  minecraft:mob_drops
+    int32_t gr_do_mob_spawning;     // Byte  minecraft:spawn_mobs
+    int32_t gr_random_tick_speed;   // Int   minecraft:random_tick_speed
+    int32_t gr_do_weather_cycle;    // Byte  minecraft:advance_weather
+    int32_t gr_do_fire_tick;        // Int   fire_spread_radius_around_player (>0 true; 0 false)
+    int32_t gr_keep_inventory;      // Byte  minecraft:keep_inventory
+    int32_t gr_immediate_respawn;   // Byte  minecraft:immediate_respawn
 } mc_ws_leveldat_patch;
 
 // Separate argument: existing callers pass exactly sizeof(mc_ws_leveldat_patch).
