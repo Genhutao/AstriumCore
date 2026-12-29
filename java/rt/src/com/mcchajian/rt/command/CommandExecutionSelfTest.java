@@ -527,6 +527,94 @@ public final class CommandExecutionSelfTest {
         expectContains(allowed, "scoreboard cleanup exscores",
                 "/scoreboard objectives remove exscores", "Removed objective 'exscores'");
 
+        // ---------------- round 141: /execute align + store ----------------
+        expectContains(allowed, "execute.align invalid axes", "/execute align xx run tps",
+                "Invalid axes: xx (expected a non-repeating combination of x, y, z)");
+        expectContains(allowed, "execute.align invalid axis char", "/execute align q run tps",
+                "Invalid axes: q");
+        expectContains(allowed, "execute.align missing axes", "/execute align",
+                "align requires <axes>");
+        expectContains(allowed, "execute.align needs player", "/execute align xyz run tps",
+                "execute align requires a player executor");
+        expectContains(allowed, "execute.store unknown mode",
+                "/execute store bogus score Fake exstore run random value 1",
+                "Unknown store mode: bogus");
+        expectContains(allowed, "execute.store unknown target",
+                "/execute store result bogus x run random value 1",
+                "Unknown store target: bogus");
+        expectContains(allowed, "execute.store invalid type",
+                "/execute store result storage r141:store a bogus 1 run random value 1",
+                "Invalid store type: bogus");
+        expectContains(allowed, "execute.store invalid scale",
+                "/execute store result storage r141:store a int abc run random value 1",
+                "Invalid scale: abc");
+        expectContains(allowed, "execute.store block unsupported",
+                "/execute store result block 0 100 0 X int 1 run random value 1",
+                "execute store block is not supported");
+        expectContains(allowed, "execute.store entity unsupported",
+                "/execute store result entity Fake Pos int 1 run random value 1",
+                "Unable to modify player data");
+        expectContains(allowed, "execute.store storage setup",
+                "/data merge storage r141:store {a:1,b:2,c:3,ok:0,nested:{x:1}}",
+                "Modified storage r141:store");
+        expectContains(allowed, "execute.store without run",
+                "/execute store result score Fake exstore",
+                "execute store requires a final run <command> in this runtime");
+        expectContains(allowed, "execute.store score setup",
+                "/scoreboard objectives add exstore dummy", "Added objective 'exstore'");
+        expectContains(allowed, "execute.store result score random 7",
+                "/execute store result score Fake exstore run random value 7",
+                "The random value is 7 (range 7..7)");
+        expectContains(allowed, "execute.store score readback 7",
+                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 7");
+        expectContains(allowed, "execute.store success score random",
+                "/execute store success score Fake exstore run random value 7",
+                "The random value is 7 (range 7..7)");
+        expectContains(allowed, "execute.store score readback 1",
+                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 1");
+        expectContains(allowed, "execute.store result fail command",
+                "/execute store result score Fake exstore run random value",
+                "Usage: /random");
+        expectContains(allowed, "execute.store score readback 0 (failed result)",
+                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 0");
+        expectContains(allowed, "execute.store success fail command",
+                "/execute store success score Fake exstore run random value",
+                "Usage: /random");
+        expectContains(allowed, "execute.store score readback 0 (failed success)",
+                "/scoreboard players get Fake exstore", "Score for Fake on 'exstore' is 0");
+        expectContains(allowed, "execute.store score cleanup",
+                "/scoreboard objectives remove exstore", "Removed objective 'exstore'");
+        expectContains(allowed, "execute.store storage int scale",
+                "/execute store result storage r141:store a int 3 run random value 4",
+                "The random value is 4 (range 4..4)");
+        expectContains(allowed, "execute.store storage readback a",
+                "/data get storage r141:store a",
+                "Storage r141:store has the following contents: 12");
+        expectContains(allowed, "execute.store storage double scale",
+                "/execute store result storage r141:store b double 0.5 run random value 6",
+                "The random value is 6 (range 6..6)");
+        expectContains(allowed, "execute.store storage readback b",
+                "/data get storage r141:store b",
+                "Storage r141:store has the following contents: 3.0d");
+        expectContains(allowed, "execute.store success storage byte",
+                "/execute store success storage r141:store ok byte 1 run random value 1",
+                "The random value is 1 (range 1..1)");
+        expectContains(allowed, "execute.store storage readback ok",
+                "/data get storage r141:store ok",
+                "Storage r141:store has the following contents: 1b");
+        expectContains(allowed, "execute.store storage nested long",
+                "/execute store result storage r141:store nested.x long 2 run random value 3",
+                "The random value is 3 (range 3..3)");
+        expectContains(allowed, "execute.store storage readback nested",
+                "/data get storage r141:store nested",
+                "Storage r141:store has the following contents: {x:6L}");
+        expectContains(allowed, "execute.store storage byte range",
+                "/execute store result storage r141:store a byte 100 run random value 2",
+                "Scaled value 200.0 is out of range for type byte (-128..127)");
+        expectContains(allowed, "execute.store storage invalid path",
+                "/execute store result storage r141:store a[ int 1 run random value 1",
+                "Invalid NBT path:");
+
         expectContains(allowed, "playsound.usage", "/playsound", "Usage: /playsound");
         expectContains(allowed, "playsound.unknown sound", "/playsound not_a_sound block ProbeA",
                 "Unknown sound: not_a_sound");

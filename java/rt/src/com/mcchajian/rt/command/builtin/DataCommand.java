@@ -1022,8 +1022,8 @@ public final class DataCommand implements BuiltinCommand {
     }
 
     /** 写入/替换路径上的值；缺失的中间 compound 自动创建，列表下标必须存在。 */
-    private static void setAt(final Nbt.Tag root, final List<Snbt.PathNode> nodes,
-                              final Nbt.Tag value, final String pathRaw) {
+    static void setAt(final Nbt.Tag root, final List<Snbt.PathNode> nodes,
+                      final Nbt.Tag value, final String pathRaw) {
         Nbt.Tag current = root;
         for (int i = 0; i < nodes.size(); i++) {
             final Snbt.PathNode node = nodes.get(i);

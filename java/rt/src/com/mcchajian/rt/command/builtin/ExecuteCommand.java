@@ -27,6 +27,8 @@ import com.mcchajian.rt.bukkit.McPlayer;
 import com.mcchajian.rt.bukkit.McWorld;
 import com.mcchajian.rt.command.CommandFunctions;
 import com.mcchajian.rt.command.CommandRegistry;
+import com.mcchajian.rt.command.CommandResults;
+import com.mcchajian.rt.command.CommandStorage;
 import com.mcchajian.rt.command.Snbt;
 import com.mcchajian.rt.inventory.Nbt;
 
@@ -65,14 +67,31 @@ import com.mcchajian.rt.inventory.Nbt;
  *       明确报 "has no NBT view"）；{@code data entity <target> <path>}：玩家 NBT 只读子集；
  *       {@code data storage <id> <path>}：命令存储；路径须恰好命中 1 个标签（与
  *       {@code /data get} 单标签语义一致），0 个或多于 1 个 → 条件为 false；</li>
+ *   <li>{@code align <axes>}（round 141）：按当前执行位置对指定轴向下取整（{@code x}/{@code y}/
+ *       {@code z} 的非重复子集，任意顺序；不改锚点/朝向/维度）；</li>
+ *   <li>{@code store (result|success) &lt;target&gt; ...}（round 141）：记录存储位置，分支
+ *       执行完后写入输出值（成功=1/失败=0；result 为命令 result，失败=0）。真实支持
+ *       {@code score <targets> <objective>}（真实主计分板，选择器按分支执行者解析/字面记分
+ *       持有者）、{@code bossbar <id> (value|max)}（真实 KeyedBossBar：value 夹到 0..max，
+ *       max 至少 1）、{@code storage <id> <path> <type> <scale>}（真实 CommandStorage；
+ *       byte/short/int/long 取 floor(result×scale) 并做范围校验，float/double 存
+ *       (float)/(double)(result×scale)；按 Snbt 路径写入/覆盖，storage 不存在则创建）；
+ *       {@code block}/{@code entity} 目标明确报不支持（block 写限 /data 容器 Items；玩家
+ *       NBT 只读）。{@code store} 必须后接最终 {@code run}（store without run 明确不支持）；
+ *       store 在 fork 后逐分支应用（同一位置后执行分支覆盖先前值）；</li>
  *   <li>{@code run <command...>}：剩余文本经 {@link CommandRegistry#dispatch} 递归分发。</li>
  * </ul>
  *
  * <p><b>诚实边界</b>：{@code at/positioned/rotated/facing/anchored} 需要 Player 执行者
- * （控制台用 {@code execute as <player> ...}）；未支持 {@code store/align/in/on/summon/
- * if predicate} 等，遇到明确报
- * "Unsupported execute subcommand/condition"，不静默忽略；{@code if function} 无返回值存储
- * （不支持 {@code store result/success}），函数副作用真实发生、每个上下文各执行一次；条件求值全部读当前真实状态
+ * （控制台用 {@code execute as <player> ...}）；未支持 {@code in/on/summon/if predicate}
+ * 等，遇到明确报 "Unsupported execute subcommand/condition"，不静默忽略；
+ * {@code store ... run <cmd>} 的精确 result 由命令显式报告（{@code /fill}/{@code /clone}
+ * 方块数、{@code /random} 取值、{@code /scoreboard players get} 分数、嵌套
+ * {@code /execute store ... run} 分支和），其余命令按 vanilla {@code SINGLE_SUCCESS}
+ * 约定（成功=1/失败=0）；{@code /function} 的 void/return 输出值未建模（按 1/0）；
+ * {@code store} without {@code run}（以条件结尾的输出存储）不支持；{@code store block}
+ * 与 {@code store entity} 明确不支持；storage 数值转换越界明确报错（不静默回绕），
+ * 与 vanilla 溢出的细节差异是本运行时诚实边界；条件求值全部读当前真实状态
  * （方块 state、主计分板分数、在线玩家、存档群系、单世界维度=overworld；{@code if data}
  * 读容器 BE 快照/玩家 NBT 子集/命令存储，非容器 BE 与无宿主时明确报错，不伪装条件失败）。
  *
@@ -81,7 +100,8 @@ import com.mcchajian.rt.inventory.Nbt;
 public final class ExecuteCommand implements BuiltinCommand {
 
     private static final List<String> KEYWORDS = List.of(
-            "as", "at", "positioned", "rotated", "facing", "anchored", "if", "unless", "run");
+            "as", "at", "positioned", "rotated", "facing", "anchored", "align", "store",
+            "if", "unless", "run");
 
     @Override
     public String name() {
@@ -164,6 +184,7 @@ public final class ExecuteCommand implements BuiltinCommand {
             return CommandSupport.usage(sender, this);
         }
         List<Ctx> contexts = null; // null = 原始 sender
+        final List<StoreSpec> stores = new ArrayList<>();
         int i = 0;
         while (i < args.length) {
             final String sub = CommandSupport.lower(args[i]);
@@ -199,7 +220,62 @@ public final class ExecuteCommand implements BuiltinCommand {
                         return CommandSupport.error(sender,
                                 "Missing command after 'run' in /execute");
                     }
-                    return dispatchAll(sender, contexts, join(args, i + 1));
+                    return dispatchAll(sender, contexts, join(args, i + 1), stores);
+                }
+                case "align": {
+                    if (i + 1 >= args.length) {
+                        return CommandSupport.error(sender,
+                                "align requires <axes> (e.g. xyz, xz, y)");
+                    }
+                    final String axesRaw = CommandSupport.lower(args[i + 1]);
+                    if (!validAlignAxes(axesRaw)) {
+                        return CommandSupport.error(sender, "Invalid axes: " + args[i + 1]
+                                + " (expected a non-repeating combination of x, y, z)");
+                    }
+                    contexts = requirePlayerContexts(sender, contexts, "align");
+                    if (contexts == null) {
+                        return false;
+                    }
+                    final List<Ctx> next = new ArrayList<>();
+                    for (final Ctx ctx : contexts) {
+                        final Location cur = currentLocation(ctx);
+                        if (cur == null) {
+                            CommandSupport.error(sender, "execute align has no position for "
+                                    + (ctx.base == null ? "this context" : ctx.base.getName()));
+                            continue;
+                        }
+                        final Location aligned = cur.clone();
+                        if (axesRaw.indexOf('x') >= 0) {
+                            aligned.setX(Math.floor(aligned.getX()));
+                        }
+                        if (axesRaw.indexOf('y') >= 0) {
+                            aligned.setY(Math.floor(aligned.getY()));
+                        }
+                        if (axesRaw.indexOf('z') >= 0) {
+                            aligned.setZ(Math.floor(aligned.getZ()));
+                        }
+                        next.add(new Ctx(ctx.base, aligned, ctx.anchoredEyes, ctx.dimension));
+                    }
+                    if (next.isEmpty()) {
+                        return false;
+                    }
+                    contexts = next;
+                    i += 2;
+                    break;
+                }
+                case "store": {
+                    final StoreSpec spec;
+                    final int next;
+                    try {
+                        final Object[] parsed = parseStore(args, i + 1);
+                        spec = (StoreSpec) parsed[0];
+                        next = ((Integer) parsed[1]).intValue();
+                    } catch (final IllegalArgumentException ex) {
+                        return CommandSupport.error(sender, ex.getMessage());
+                    }
+                    stores.add(spec);
+                    i = next;
+                    break;
                 }
                 case "as": {
                     if (i + 1 >= args.length) {
@@ -571,6 +647,11 @@ public final class ExecuteCommand implements BuiltinCommand {
                     return CommandSupport.error(sender, "Unsupported execute subcommand: "
                             + args[i] + " (supported: " + String.join(", ", KEYWORDS) + ")");
             }
+        }
+        if (!stores.isEmpty()) {
+            return CommandSupport.error(sender, "execute store requires a final"
+                    + " run <command> in this runtime (store without run is not modeled;"
+                    + " no output value was stored)");
         }
         return CommandSupport.error(sender, "Missing 'run <command>' in /execute");
     }
@@ -1588,18 +1669,36 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
     }
 
-    /** 实际递归分发（每个上下文一次）。 */
+    /** 实际递归分发（每个上下文一次；stores 非空时按分支应用 /execute store）。 */
     private static boolean dispatchAll(final CommandSender sender, final List<Ctx> contexts,
-                                       final String commandLine) {
+                                       final String commandLine, final List<StoreSpec> stores) {
+        final boolean hasStores = stores != null && !stores.isEmpty();
         if (contexts == null) {
+            boolean ok;
             try {
-                return CommandRegistry.dispatch(sender, commandLine);
+                ok = CommandRegistry.dispatch(sender, commandLine);
             } catch (RuntimeException ex) {
-                return CommandSupport.error(sender, "Command failed: " + ex.getMessage());
+                CommandSupport.error(sender, "Command failed: " + ex.getMessage());
+                ok = false;
             }
+            final int result = ok ? Math.max(0, CommandResults.lastOrDefault(true)) : 0;
+            boolean storeOk = true;
+            if (hasStores) {
+                for (final StoreSpec spec : stores) {
+                    final String err = applyStore(sender, spec, ok, result);
+                    if (err != null) {
+                        CommandSupport.error(sender, err);
+                        storeOk = false;
+                    }
+                }
+            }
+            // 输出值：始终报告本分支和（无 store 时供外层 store/嵌套 execute 使用）。
+            CommandResults.report(ok && storeOk ? result : 0);
+            return ok && storeOk;
         }
         boolean handled = false;
         boolean failed = false;
+        int summed = 0;
         for (final Ctx ctx : contexts) {
             if (ctx.base == null) {
                 failed = true;
@@ -1615,21 +1714,311 @@ public final class ExecuteCommand implements BuiltinCommand {
                 // 明确拒绝；`in overworld` 的其它命令仍走既有 Java overworld 世界。
                 if ("tp".equals(firstWord) || "teleport".equals(firstWord) ||
                     !"minecraft:overworld".equals(ctx.dimension)) {
-                    handled |= dispatchInDimension(sender, ctx, commandLine);
+                    final boolean ok = dispatchInDimension(sender, ctx, commandLine);
+                    handled |= ok;
+                    if (!ok) {
+                        failed = true;
+                    }
+                    final int res = ok ? 1 : 0;
+                    summed += res;
+                    if (hasStores) {
+                        for (final StoreSpec spec : stores) {
+                            final String err = applyStore(ctx.base, spec, ok, res);
+                            if (err != null) {
+                                CommandSupport.error(sender, err);
+                                failed = true;
+                            }
+                        }
+                    }
                     continue;
                 }
             }
             final CommandSender effective = (ctx.location == null && !ctx.anchoredEyes)
                     ? ctx.base : positionedPlayer(ctx);
+            boolean ok = false;
             try {
-                handled |= CommandRegistry.dispatch(effective, commandLine);
+                ok = CommandRegistry.dispatch(effective, commandLine);
             } catch (RuntimeException ex) {
                 CommandSupport.error(sender, "Command failed for " + ctx.base.getName() + ": "
                         + ex.getMessage());
                 failed = true;
             }
+            handled |= ok;
+            if (!ok) {
+                failed = true;
+            }
+            final int branchResult = ok ? Math.max(0, CommandResults.lastOrDefault(true)) : 0;
+            summed += branchResult;
+            if (hasStores) {
+                for (final StoreSpec spec : stores) {
+                    final String err = applyStore(ctx.base, spec, ok, branchResult);
+                    if (err != null) {
+                        CommandSupport.error(sender, err);
+                        failed = true;
+                    }
+                }
+            }
         }
+        // 输出值：分支 result 之和（任何分支/store 失败则 result=0）。
+        CommandResults.report(failed ? 0 : summed);
         return handled && !failed;
+    }
+
+    // ---------------------------------------------------------------- align / store（round 141）
+
+    private static final class StoreSpec {
+        boolean success;
+        String kind;
+        String targets;
+        String objective;
+        boolean bossbarMax;
+        String pathRaw;
+        List<Snbt.PathNode> pathNodes;
+        String type;
+        double scale = 1.0d;
+        int bx;
+        int by;
+        int bz;
+    }
+
+    private static boolean validAlignAxes(final String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > 3) {
+            return false;
+        }
+        boolean seenX = false;
+        boolean seenY = false;
+        boolean seenZ = false;
+        for (int k = 0; k < raw.length(); k++) {
+            final char c = raw.charAt(k);
+            if (c == 'x') {
+                if (seenX) {
+                    return false;
+                }
+                seenX = true;
+            } else if (c == 'y') {
+                if (seenY) {
+                    return false;
+                }
+                seenY = true;
+            } else if (c == 'z') {
+                if (seenZ) {
+                    return false;
+                }
+                seenZ = true;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String parseStoreType(final String raw) {
+        final String t = CommandSupport.lower(raw);
+        if ("byte".equals(t) || "short".equals(t) || "int".equals(t) || "long".equals(t)
+                || "float".equals(t) || "double".equals(t)) {
+            return t;
+        }
+        throw new IllegalArgumentException("Invalid store type: " + raw
+                + " (expected byte, short, int, long, float, or double)");
+    }
+
+    private static double parseStoreScale(final String raw) {
+        final Double v = CommandSupport.parseDouble(raw);
+        if (v == null) {
+            throw new IllegalArgumentException("Invalid scale: " + raw + " (expected a number)");
+        }
+        return v.doubleValue();
+    }
+
+    private static List<Snbt.PathNode> parseStorePath(final String raw) {
+        try {
+            return Snbt.parsePath(raw);
+        } catch (final IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Invalid NBT path: " + ex.getMessage());
+        }
+    }
+
+    /** 解析 store 子命令；返回 {StoreSpec, nextIndex}；语法/参数错误抛 IllegalArgumentException。 */
+    private static Object[] parseStore(final String[] args, int idx) {
+        if (idx + 1 >= args.length) {
+            throw new IllegalArgumentException("store requires (result|success) <target> ...");
+        }
+        final StoreSpec spec = new StoreSpec();
+        final String mode = CommandSupport.lower(args[idx++]);
+        if ("result".equals(mode)) {
+            spec.success = false;
+        } else if ("success".equals(mode)) {
+            spec.success = true;
+        } else {
+            throw new IllegalArgumentException("Unknown store mode: " + args[idx - 1]
+                    + " (expected result or success)");
+        }
+        if (idx >= args.length) {
+            throw new IllegalArgumentException("store requires (result|success) <target> ...");
+        }
+        final String kind = CommandSupport.lower(args[idx++]);
+        spec.kind = kind;
+        switch (kind) {
+            case "score":
+                if (idx + 1 >= args.length) {
+                    throw new IllegalArgumentException(
+                            "store score requires <targets> <objective>");
+                }
+                spec.targets = args[idx++];
+                spec.objective = args[idx++];
+                break;
+            case "bossbar":
+                if (idx + 1 >= args.length) {
+                    throw new IllegalArgumentException(
+                            "store bossbar requires <id> (value|max)");
+                }
+                spec.targets = args[idx++];
+                final String prop = CommandSupport.lower(args[idx++]);
+                if ("value".equals(prop)) {
+                    spec.bossbarMax = false;
+                } else if ("max".equals(prop)) {
+                    spec.bossbarMax = true;
+                } else {
+                    throw new IllegalArgumentException("Invalid bossbar store target: "
+                            + args[idx - 1] + " (expected value or max)");
+                }
+                break;
+            case "storage":
+                if (idx + 3 >= args.length) {
+                    throw new IllegalArgumentException("store storage requires <id> <path>"
+                            + " <type> <scale>");
+                }
+                spec.targets = args[idx++];
+                spec.pathRaw = args[idx++];
+                spec.pathNodes = parseStorePath(spec.pathRaw);
+                spec.type = parseStoreType(args[idx++]);
+                spec.scale = parseStoreScale(args[idx++]);
+                break;
+            case "block":
+                if (idx + 5 >= args.length) {
+                    throw new IllegalArgumentException("store block requires <x> <y> <z>"
+                            + " <path> <type> <scale>");
+                }
+                final Integer bx = CommandSupport.parseInt(args[idx++]);
+                final Integer by = CommandSupport.parseInt(args[idx++]);
+                final Integer bz = CommandSupport.parseInt(args[idx++]);
+                if (bx == null || by == null || bz == null) {
+                    throw new IllegalArgumentException(
+                            "Invalid coordinates: expected integer x y z.");
+                }
+                spec.bx = bx.intValue();
+                spec.by = by.intValue();
+                spec.bz = bz.intValue();
+                spec.pathRaw = args[idx++];
+                spec.pathNodes = parseStorePath(spec.pathRaw);
+                spec.type = parseStoreType(args[idx++]);
+                spec.scale = parseStoreScale(args[idx++]);
+                break;
+            case "entity":
+                if (idx + 3 >= args.length) {
+                    throw new IllegalArgumentException("store entity requires <target> <path>"
+                            + " <type> <scale>");
+                }
+                spec.targets = args[idx++];
+                spec.pathRaw = args[idx++];
+                spec.pathNodes = parseStorePath(spec.pathRaw);
+                spec.type = parseStoreType(args[idx++]);
+                spec.scale = parseStoreScale(args[idx++]);
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown store target: " + args[idx - 1]
+                        + " (expected block, bossbar, entity, score, or storage)");
+        }
+        return new Object[] {spec, Integer.valueOf(idx)};
+    }
+
+    /** 应用一条 store；成功返回 null，失败返回错误文本（不发送聊天）。 */
+    private static String applyStore(final CommandSender resolver, final StoreSpec spec,
+                                     final boolean success, final int result) {
+        final int value = spec.success ? (success ? 1 : 0) : (success ? result : 0);
+        switch (spec.kind) {
+            case "score":
+                return ScoreboardCommand.storeScore(resolver, spec.targets, spec.objective, value);
+            case "bossbar":
+                return BossBarCommand.storeBossBar(spec.targets, spec.bossbarMax, value);
+            case "storage": {
+                final String id;
+                try {
+                    id = CommandStorage.normalizeId(spec.targets);
+                } catch (final IllegalArgumentException ex) {
+                    return ex.getMessage();
+                }
+                final Nbt.Tag tag;
+                try {
+                    tag = storageNumericTag(spec.type, value, spec.scale);
+                } catch (final IllegalArgumentException ex) {
+                    return ex.getMessage();
+                }
+                try {
+                    final Nbt.CompoundTag root = CommandStorage.open(id);
+                    DataCommand.setAt(root, spec.pathNodes, tag, spec.pathRaw);
+                    CommandStorage.save(id);
+                } catch (final IllegalArgumentException ex) {
+                    return ex.getMessage();
+                } catch (final RuntimeException ex) {
+                    return "Failed to store into command storage " + id + ": "
+                            + ex.getMessage();
+                }
+                return null;
+            }
+            case "block":
+                return "execute store block is not supported by this runtime (block-entity NBT"
+                        + " writes are limited to container Items via /data ... block)";
+            case "entity":
+                return "Unable to modify player data";
+            default:
+                return "Unknown store target: " + spec.kind;
+        }
+    }
+
+    /**
+     * store storage 数值转换：value 为整数；byte/short/int/long 取 floor(value * scale)
+     * 并做范围校验（越界明确报错，不静默回绕）；float/double 存 (float)/(double)(value*scale)。
+     */
+    private static Nbt.Tag storageNumericTag(final String type, final int value,
+                                             final double scale) {
+        final double scaled = (double) value * scale;
+        switch (type) {
+            case "byte": {
+                final long v = (long) Math.floor(scaled);
+                if (v < -128L || v > 127L) {
+                    throw new IllegalArgumentException("Scaled value " + scaled
+                            + " is out of range for type byte (-128..127)");
+                }
+                return new Nbt.ByteTag((byte) v);
+            }
+            case "short": {
+                final long v = (long) Math.floor(scaled);
+                if (v < -32768L || v > 32767L) {
+                    throw new IllegalArgumentException("Scaled value " + scaled
+                            + " is out of range for type short (-32768..32767)");
+                }
+                return new Nbt.ShortTag((short) v);
+            }
+            case "int": {
+                final long v = (long) Math.floor(scaled);
+                if (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("Scaled value " + scaled
+                            + " is out of range for type int");
+                }
+                return new Nbt.IntTag((int) v);
+            }
+            case "long": {
+                final long v = (long) Math.floor(scaled);
+                return new Nbt.LongTag(v);
+            }
+            case "float":
+                return new Nbt.FloatTag((float) scaled);
+            case "double":
+                return new Nbt.DoubleTag(scaled);
+            default:
+                throw new IllegalArgumentException("Invalid store type: " + type);
+        }
     }
 
     /** B2：维度 token 归一化（overworld/the_nether/the_end 或带 minecraft: 前缀）。 */

@@ -366,6 +366,38 @@ public final class BossBarCommand implements BuiltinCommand {
         }
     }
 
+    /**
+     * round 141：{@code /execute store bossbar} —— 写入 value（夹到 0..max）或 max（至少 1，
+     * 当前 value 夹到新 max 内）。成功返回 null，失败返回错误文本（不发送聊天）。
+     */
+    static String storeBossBar(final String idToken, final boolean max, final int value) {
+        final NamespacedKey key = parseKey(idToken);
+        if (key == null) {
+            return "Invalid bossbar id: " + idToken;
+        }
+        final KeyedBossBar found = BossRegistry.instance().bossBar(key);
+        if (!(found instanceof McKeyedBossBar)) {
+            return "No bossbar exists with id '" + key + "'";
+        }
+        final McKeyedBossBar bar = (McKeyedBossBar) found;
+        try {
+            if (max) {
+                final int newMax = Math.max(1, value);
+                final int oldValue = currentValue(bar, key);
+                final int clamped = Math.min(oldValue, newMax);
+                MAX_BY_KEY.put(key.toString(), Integer.valueOf(newMax));
+                bar.setProgress((double) clamped / (double) newMax);
+            } else {
+                final int currentMax = maxOf(key);
+                final int clamped = Math.max(0, Math.min(value, currentMax));
+                bar.setProgress((double) clamped / (double) currentMax);
+            }
+        } catch (final RuntimeException ex) {
+            return "Unable to store bossbar value: " + ex.getMessage();
+        }
+        return null;
+    }
+
     private static McKeyedBossBar bar(final CommandSender sender, final NamespacedKey key) {
         final KeyedBossBar found = BossRegistry.instance().bossBar(key);
         if (found == null) {

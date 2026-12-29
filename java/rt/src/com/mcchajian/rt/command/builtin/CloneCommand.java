@@ -177,6 +177,9 @@ public final class CloneCommand implements BuiltinCommand {
             message.append(" (").append(failures).append(" write failure(s))");
         }
         CommandSupport.send(sender, message.toString());
+        if (cloned > 0) {
+            com.mcchajian.rt.command.CommandResults.report(cloned);
+        }
         return cloned > 0;
     }
 

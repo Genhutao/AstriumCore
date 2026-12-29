@@ -180,7 +180,15 @@ public final class CommandRegistry {
      */
     public static boolean dispatch(final org.bukkit.command.CommandSender sender,
                                    final String commandLine) {
-        return commandMap().dispatch(sender, commandLine);
+        // round 141：每个 dispatch 帧收集命令输出值（/execute store 用）；失败命令 result=0。
+        CommandResults.begin();
+        boolean ok = false;
+        try {
+            ok = commandMap().dispatch(sender, commandLine);
+        } finally {
+            CommandResults.end(ok);
+        }
+        return ok;
     }
 
     /**

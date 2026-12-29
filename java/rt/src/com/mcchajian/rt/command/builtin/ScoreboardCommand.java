@@ -12,6 +12,8 @@ import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Score;
 import org.bukkit.scoreboard.Scoreboard;
 
+import com.mcchajian.rt.command.CommandResults;
+
 /**
  * {@code /scoreboard ...} —— 真实操作主计分板（{@code McScoreboard} / {@code McObjective}）。
  *
@@ -292,9 +294,11 @@ public final class ScoreboardCommand implements BuiltinCommand {
                 final String entry = args[2];
                 final Score score = objective.getScore(entry);
                 if (!score.isScoreSet()) {
+                    CommandResults.report(0);
                     CommandSupport.send(sender, "Score for " + entry + " on '"
                             + objective.getName() + "' is not set");
                 } else {
+                    CommandResults.report(score.getScore());
                     CommandSupport.send(sender, "Score for " + entry + " on '"
                             + objective.getName() + "' is " + score.getScore());
                 }
@@ -373,6 +377,59 @@ public final class ScoreboardCommand implements BuiltinCommand {
      * 解析目标：选择器 → 在线玩家名；普通 token → 直接作为计分板 entry（vanilla 支持
      * 离线/虚拟玩家名，真实写入同一份主计分板 entry 表）。
      */
+    /**
+     * round 141：{@code /execute store score} 写入 —— 把 value 写入 targets 在 objective 的分数。
+     * targets 支持选择器（{@code @s}/{@code @a}/...，按分支执行者解析）与字面记分持有者名；
+     * 成功返回 null，失败返回错误文本（不发送聊天）。
+     */
+    static String storeScore(final CommandSender resolver, final String targetsToken,
+                             final String objectiveName, final int value) {
+        final Server server = CommandSupport.server(resolver);
+        if (server == null || server.getScoreboardManager() == null) {
+            return "Scoreboard is unavailable.";
+        }
+        final Scoreboard board = server.getScoreboardManager().getMainScoreboard();
+        if (board == null) {
+            return "Main scoreboard is unavailable.";
+        }
+        final Objective objective = board.getObjective(objectiveName);
+        if (objective == null) {
+            return "Unknown scoreboard objective: " + objectiveName;
+        }
+        final List<String> entries = new ArrayList<>();
+        if (targetsToken.startsWith("@")) {
+            try {
+                final List<Player> players = CommandSupport.playerTargets(resolver, targetsToken);
+                if (players.isEmpty()) {
+                    return "No player was found matching " + targetsToken;
+                }
+                for (final Player player : players) {
+                    if (player != null && player.getName() != null) {
+                        entries.add(player.getName());
+                    }
+                }
+            } catch (final IllegalArgumentException ex) {
+                return ex.getMessage();
+            }
+        } else {
+            entries.add(targetsToken);
+        }
+        if (entries.isEmpty()) {
+            return "No player was found matching " + targetsToken;
+        }
+        int changed = 0;
+        for (final String entry : entries) {
+            try {
+                objective.getScore(entry).setScore(value);
+                changed++;
+            } catch (final RuntimeException ex) {
+                return "Unable to update score for " + entry + " on '" + objective.getName()
+                        + "': " + ex.getMessage();
+            }
+        }
+        return changed > 0 ? null : "No score holder matched " + targetsToken;
+    }
+
     private static List<String> resolveEntries(final CommandSender sender, final String token) {
         if (token == null || token.isEmpty()) {
             CommandSupport.error(sender, "Target cannot be empty");

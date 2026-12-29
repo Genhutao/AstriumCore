@@ -1668,6 +1668,164 @@ def main() -> int:
                  "Block-entity NBT writes other than Items are not supported by this runtime"
                  " (cannot change 'BurnTime'")
 
+        # ================= 6g-7. /execute align + store（round 141） =================
+        p.expect('execute.align.setup_x', a, '/setblock 2 -59 3 minecraft:glass',
+                 'Changed the block at 2, -59, 3')
+        p.expect('execute.align.xyz', a,
+                 '/execute positioned 2.7 -58.3 3.9 align xyz run execute if block ~ ~ ~'
+                 ' minecraft:glass run say r140-align-xyz',
+                 'r140-align-xyz')
+        p.expect('execute.align.y', a,
+                 '/execute positioned 2 -58.3 3 align y run execute if block ~ ~ ~'
+                 ' minecraft:glass run say r140-align-y',
+                 'r140-align-y')
+        p.expect('execute.align.setup_xz', a, '/setblock 2 -58 3 minecraft:glass',
+                 'Changed the block at 2, -58, 3')
+        p.expect('execute.align.xz', a,
+                 '/execute positioned 2.7 -58 3.9 align xz run execute if block ~ ~ ~'
+                 ' minecraft:glass run say r140-align-xz',
+                 'r140-align-xz')
+        p.expect('execute.align.invalid.duplicate', a, '/execute align xx run say hi',
+                 'Invalid axes: xx (expected a non-repeating combination of x, y, z)')
+        p.expect('execute.align.invalid.char', a, '/execute align q run say hi',
+                 'Invalid axes: q')
+        p.expect('execute.align.missing', a, '/execute align',
+                 'align requires <axes>')
+        p.expect('execute.store.score.setup', a,
+                 '/scoreboard objectives add storeres dummy', "Added objective 'storeres'")
+        p.expect('execute.store.score.result.cmd', a,
+                 '/execute store result score ProbeA storeres run random value 7',
+                 'The random value is 7 (range 7..7)')
+        p.expect('execute.store.score.result.read', a,
+                 '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 7")
+        p.expect('execute.store.score.success.cmd', a,
+                 '/execute store success score ProbeB storeres run random value 7',
+                 'The random value is 7 (range 7..7)')
+        p.expect('execute.store.score.success.read', a,
+                 '/scoreboard players get ProbeB storeres',
+                 "Score for ProbeB on 'storeres' is 1")
+        p.expect('execute.store.score.fail.cmd', a,
+                 '/execute store result score ProbeA storeres run setblock 20 100 28'
+                 ' minecraft:notablock',
+                 "Unknown block type 'minecraft:notablock'")
+        p.expect('execute.store.score.fail.read', a,
+                 '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 0")
+        p.expect('execute.store.score.nested.success.cmd', a,
+                 '/execute store result score ProbeA storeres run execute if block 20 100 24'
+                 ' minecraft:chest run random value 9',
+                 'The random value is 9 (range 9..9)')
+        p.expect('execute.store.score.nested.success.read', a,
+                 '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 9")
+        p.expect('execute.store.score.nested.fail.cmd', a,
+                 '/execute store success score ProbeB storeres run execute if block 20 100 28'
+                 ' minecraft:bedrock run say r140-never',
+                 'Condition failed: if block 20 100 28 minecraft:bedrock')
+        p.expect('execute.store.score.nested.fail.read', a,
+                 '/scoreboard players get ProbeB storeres',
+                 "Score for ProbeB on 'storeres' is 0")
+        p.expect('execute.store.score.multi.cmd', a,
+                 '/execute store result score @a storeres run random value 3',
+                 'The random value is 3 (range 3..3)')
+        p.expect('execute.store.score.multi.a', a,
+                 '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 3")
+        p.expect('execute.store.score.multi.b', a,
+                 '/scoreboard players get ProbeB storeres',
+                 "Score for ProbeB on 'storeres' is 3")
+        p.expect('execute.store.score.fill.cmd', a,
+                 '/execute store result score ProbeA storeres run fill 20 100 33 20 100 34'
+                 ' minecraft:glass',
+                 'Successfully filled 2 block(s)')
+        p.expect('execute.store.score.fill.read', a,
+                 '/scoreboard players get ProbeA storeres',
+                 "Score for ProbeA on 'storeres' is 2")
+        p.expect('execute.store.storage.int.cmd', a,
+                 '/execute store result storage r140:store a int 1 run random value 5',
+                 'The random value is 5 (range 5..5)')
+        p.expect('execute.store.storage.int.read', a,
+                 '/data get storage r140:store a',
+                 'Storage r140:store has the following contents: 5')
+        p.expect('execute.store.storage.int.scale.cmd', a,
+                 '/execute store result storage r140:store b int 3 run random value 4',
+                 'The random value is 4 (range 4..4)')
+        p.expect('execute.store.storage.int.scale.read', a,
+                 '/data get storage r140:store b',
+                 'Storage r140:store has the following contents: 12')
+        p.expect('execute.store.storage.double.cmd', a,
+                 '/execute store result storage r140:store c double 0.5 run random value 6',
+                 'The random value is 6 (range 6..6)')
+        p.expect('execute.store.storage.double.read', a,
+                 '/data get storage r140:store c',
+                 'Storage r140:store has the following contents: 3.0d')
+        p.expect('execute.store.storage.success.cmd', a,
+                 '/execute store success storage r140:store ok byte 1 run random value 1',
+                 'The random value is 1 (range 1..1)')
+        p.expect('execute.store.storage.success.read', a,
+                 '/data get storage r140:store ok',
+                 'Storage r140:store has the following contents: 1b')
+        p.expect('execute.store.storage.nested.cmd', a,
+                 '/execute store result storage r140:store nested.x long 2 run random value 3',
+                 'The random value is 3 (range 3..3)')
+        p.expect('execute.store.storage.nested.read', a,
+                 '/data get storage r140:store nested',
+                 'Storage r140:store has the following contents: {x:6L}')
+        p.expect('execute.store.storage.byte.range', a,
+                 '/execute store result storage r140:store bad byte 100 run random value 2',
+                 'Scaled value 200.0 is out of range for type byte (-128..127)')
+        p.expect('execute.store.bossbar.setup', a,
+                 '/bossbar add r140:bar Store Bar', "Created bossbar 'r140:bar'")
+        p.expect('execute.store.bossbar.value.cmd', a,
+                 '/execute store result bossbar r140:bar value run random value 30',
+                 'The random value is 30 (range 30..30)')
+        p.expect('execute.store.bossbar.value.read', a, '/bossbar get r140:bar value',
+                 "Bossbar 'r140:bar' value = 30")
+        p.expect('execute.store.bossbar.max.cmd', a,
+                 '/execute store result bossbar r140:bar max run random value 50',
+                 'The random value is 50 (range 50..50)')
+        p.expect('execute.store.bossbar.max.read', a, '/bossbar get r140:bar max',
+                 "Bossbar 'r140:bar' max = 50")
+        p.expect('execute.store.bossbar.value_after_max', a, '/bossbar get r140:bar value',
+                 "Bossbar 'r140:bar' value = 30")
+        p.expect('execute.store.bossbar.success.cmd', a,
+                 '/execute store success bossbar r140:bar value run random value 1',
+                 'The random value is 1 (range 1..1)')
+        p.expect('execute.store.bossbar.success.read', a, '/bossbar get r140:bar value',
+                 "Bossbar 'r140:bar' value = 1")
+        p.expect('execute.store.bossbar.missing', a,
+                 '/execute store result bossbar r140:nope value run random value 1',
+                 "No bossbar exists with id 'r140:nope'")
+        p.expect('execute.store.score.missing_objective', a,
+                 '/execute store result score ProbeA no_such_obj run random value 1',
+                 'Unknown scoreboard objective: no_such_obj')
+        p.expect('execute.store.without_run', a,
+                 '/execute store result score ProbeA storeres',
+                 'execute store requires a final run <command> in this runtime')
+        p.expect('execute.store.block.unsupported', a,
+                 '/execute store result block 20 100 24 Items int 1 run random value 1',
+                 'execute store block is not supported by this runtime')
+        p.expect('execute.store.entity.unsupported', a,
+                 '/execute store result entity ProbeA Pos int 1 run random value 1',
+                 'Unable to modify player data')
+        p.expect('execute.store.invalid_type', a,
+                 '/execute store result storage r140:store x bogus 1 run random value 1',
+                 'Invalid store type: bogus')
+        p.expect('execute.store.invalid_scale', a,
+                 '/execute store result storage r140:store x int abc run random value 1',
+                 'Invalid scale: abc')
+        p.expect('execute.store.unknown_mode', a,
+                 '/execute store bogus score ProbeA storeres run random value 1',
+                 'Unknown store mode: bogus')
+        p.expect('execute.store.unknown_target', a,
+                 '/execute store result bogus x 1 run random value 1',
+                 'Unknown store target: bogus')
+        p.expect('execute.store.score.cleanup', a,
+                 '/scoreboard objectives remove storeres', "Removed objective 'storeres'")
+        p.expect('execute.store.bossbar.cleanup', a,
+                 '/bossbar remove r140:bar', "Removed bossbar 'r140:bar'")
+
         # ================= 6h. /random（真实 ThreadLocalRandom） =================
         joined, _ = p.run(a, '/random roll 1..6', 'Random value is', 2.0)
         m = re.search(r'Random value is (-?\d+) \(range 1\.\.6\)', joined)

@@ -79,6 +79,7 @@ public final class RandomCommand implements BuiltinCommand {
         final int result = (int) value;
         final String prefix = "value".equals(action) ? "The random value is " : "Random value is ";
         CommandSupport.send(sender, prefix + result + " (range " + min + ".." + max + ")");
+        com.mcchajian.rt.command.CommandResults.report(result);
         return true;
     }
 

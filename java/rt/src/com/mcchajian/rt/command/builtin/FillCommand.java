@@ -238,6 +238,7 @@ public final class FillCommand implements BuiltinCommand {
                     .append(dropError).append(")");
         }
         CommandSupport.send(sender, message.toString());
+        com.mcchajian.rt.command.CommandResults.report(filled);
         return true;
     }
 
