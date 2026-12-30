@@ -5,6 +5,7 @@
 #include "gameplay_rules.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -26,9 +27,10 @@
 #include "mcchajian/registry/api.h"
 #include "mob_types.h"
 #include "mob_collision.h"
+#include "mob_navigation.h"
 #include "melee_reach.h"
 #include "mob_worlds.h"
-#include "mob_storage.h"
+#include "mob_index.h"
 #include <limits>
 #include "store.h"
 
@@ -53,7 +55,6 @@ constexpr int kTotalCap = 256;
 constexpr int kHostileCapPerPlayer = 8;
 constexpr int kPassiveCapPerPlayer = 6;
 constexpr double kAggroRange = 16.0;
-constexpr double kAttackReach = 2.2;
 constexpr int kAttackCooldown = 20;
 constexpr int kAttackDamageMilli = 3000;  // 3.0 (zombie-class melee)
 constexpr double kDespawnRange = 64.0;
@@ -72,6 +73,7 @@ struct Mob : mc::mobs::State {
     int wander_ticks = 0;
     double wander_dx = 0.0, wander_dz = 0.0;
     std::int32_t target_player = 0;
+    mc::mobs::navigation::Route route;
     bool hurt_this_tick = false;
 };
 
@@ -79,6 +81,7 @@ struct MobWorld {
     Mob mobs[kMaxMobs];
     int dimension = 0;
     int count = 0;
+    int path_cursor = (std::numeric_limits<int>::max)();
     mc_chunk_store* store = nullptr;
     std::uint64_t rng = 0;
     std::vector<mc_mob_attack_event> attacks;
@@ -86,8 +89,11 @@ struct MobWorld {
     bool writable = true;
 };
 
-MobWorld worlds[3];
-bool valid_dimension(int dimension) { return dimension >= 0 && dimension < 3; }
+MobWorld worlds[mc::mobs::WireIndex::dimensions];
+mc::mobs::WireIndex wire_index;
+bool valid_dimension(int dimension) {
+    return dimension >= 0 && dimension < mc::mobs::WireIndex::dimensions;
+}
 
 bool loaded(const MobWorld& world, double x, double z) {
     return world.store && mc_store_chunk_is_loaded(world.store, static_cast<int>(std::floor(x)) >> 4,
@@ -195,13 +201,6 @@ bool find_surface(mc_chunk_store* s, int x, int z, int* out_y) {
     return false;
 }
 
-int find_mob_by_wire(const MobWorld& world, std::uint32_t wire) {
-    for (int i = 0; i < world.count; ++i) {
-        if (world.mobs[i].active && world.mobs[i].wire_id == wire) return i;
-    }
-    return -1;
-}
-
 struct MobLookup {
     MobWorld* world = nullptr;
     int index = -1;
@@ -209,27 +208,35 @@ struct MobLookup {
 };
 
 MobLookup locate(std::uint32_t wire) {
-    if (wire) {
-        for (auto& world : worlds) {
-            const auto index = find_mob_by_wire(world, wire);
-            if (index >= 0) return {&world, index};
-        }
-    }
-    return {};
+    const auto address = wire_index.find(wire);
+    if (!address) return {};
+    auto& world = worlds[address.dimension];
+    if (address.row >= world.count) return {};
+    const auto& mob = world.mobs[address.row];
+    if (!mob.active || mob.wire_id != wire) return {};
+    return {&world, address.row};
 }
 
 void remove_mob_at(MobWorld& world, int index) {
     if (index < 0 || index >= world.count) return;
     Mob& m = world.mobs[index];
-    if (m.pool_slot >= 0) {
-        mc_entity_despawn(m.pool_slot);
-    }
-    m = Mob{};
-    if (index != world.count - 1) {
-        world.mobs[index] = world.mobs[world.count - 1];
-    }
-    world.mobs[world.count - 1] = Mob{};
+    const int last = world.count - 1;
+    const bool erased = wire_index.erase_swap(world.dimension, index, last, m.wire_id, world.mobs[last].wire_id);
+    if (m.pool_slot >= 0) mc_entity_despawn(m.pool_slot);
+    if (index != last) m = world.mobs[last];
+    world.mobs[last] = Mob{};
     --world.count;
+    if (!erased) {
+        // The dense rows remain authoritative if an invariant ever fails.
+        std::fprintf(stderr, "[mobs] rebuilding inconsistent entity index dimension=%d row=%d\n",
+                     world.dimension, index);
+        wire_index.clear();
+        for (const auto& source : worlds) {
+            for (int i = 0; i < source.count; ++i) {
+                wire_index.insert(source.mobs[i].wire_id, source.dimension, i);
+            }
+        }
+    }
 }
 
 // ---- 实体战利品表 upcall（第 31 轮）：击杀结算时让 Java LootTables 按真实实体表求值 ----
@@ -538,9 +545,9 @@ int summon_impl(MobWorld& world, const char* type, double x, double y, double z,
         return -2;
     }
     const std::uint32_t wire = mc_entity_id(slot);
-    if (wire == 0u) {
+    if (!wire_index.insert(wire, world.dimension, world.count)) {
         mc_entity_despawn(slot);
-        set_error("failed to allocate entity id");
+        set_error("failed to reserve unique mob entity id");
         return -2;
     }
     Mob& m = world.mobs[world.count];
@@ -667,7 +674,7 @@ extern "C" {
 
 int mc_mobs_init(struct mc_chunk_store* store) {
     mc_mobs_shutdown();
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < mc::mobs::WireIndex::dimensions; ++i) {
         auto& world = worlds[i];
         world.dimension = i;
         world.store = i == 0 ? store : mc_store_dimension_store(i);
@@ -692,6 +699,7 @@ void mc_mobs_shutdown(void) {
         world.pending.clear();
         world.store = nullptr;
     }
+    wire_index.clear();
 }
 
 int mc_mobs_save(const char* world_dir) {
@@ -847,11 +855,9 @@ int mc_mobs_summon_raw(const char* type, double x, double y, double z, double he
     auto& world = worlds[0];
     const int wire = summon_impl(world, type, x, y, z, true);
     if (wire > 0 && health > 0.0) {
-        const int idx = find_mob_by_wire(world, static_cast<std::uint32_t>(wire));
-        if (idx >= 0 && world.mobs[idx].pool_slot >= 0) {
-            world.mobs[idx].health = health;
-            mc_entity_set_health(world.mobs[idx].pool_slot, health);
-        }
+        Mob& added = world.mobs[world.count - 1];
+        added.health = health;
+        mc_entity_set_health(added.pool_slot, health);
     }
     return wire;
 }
@@ -1106,14 +1112,15 @@ std::vector<std::int32_t> fallback_drops(const char* name) {
 int player_hit(mc_bridge* bridge, std::uint32_t target_wire_id, int attacker_pool_slot,
                double damage, double ax, double ay, double az, double impulse,
                int loot_looting, int loot_smelts, double* out_health, int* out_killed, int* out_slot,
-               bool handled_loot, double revive_health) {
+               bool handled_loot, double revive_health, double eye_height) {
     const auto found = locate(target_wire_id);
     if (!found.world) return 0;
     auto& world = *found.world;
     const int idx = found.index;
     Mob& m = world.mobs[idx];
     if (m.pool_slot < 0 || attacker_pool_slot < 0) return -1;
-    if (!mc::combat::melee_in_reach(world.store, ax, ay, az, m.x, m.y, m.z, 36.0)) return 0;
+    if (!m.def || !mc::combat::player_melee_in_reach(world.store, ax, ay, az, eye_height,
+            m.x, m.y, m.z, m.def->width, m.def->height, 36.0)) return 0;
     if (out_slot != nullptr) *out_slot = m.pool_slot;
     const int rc = impulse < 0 ?
         mc_combat_attack(bridge, attacker_pool_slot, m.pool_slot, static_cast<float>(damage)) :
@@ -1170,6 +1177,55 @@ bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out) {
     out.x = mob->x;
     out.y = mob->y;
     out.z = mob->z;
+    out.vx = mob->vx;
+    out.vy = mob->vy;
+    out.vz = mob->vz;
+    out.flags = mob->on_ground ? MC_MOB_FLAG_ON_GROUND : 0u;
+    return true;
+}
+
+void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64_t>& rows) {
+    rows.clear();
+    if (!valid_dimension(dimension)) return;
+    const auto& world = worlds[dimension];
+    if (!world.count) return;
+    // The entity pool already supplies position and health to Java. Only
+    // return identity and fields that would otherwise require per-mob calls.
+    const auto pair = [](std::uint32_t high, std::uint32_t low) {
+        return std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(high) << 32) | low);
+    };
+    const auto append = [&](const Mob& m) {
+        if (!m.active || !m.def || m.pool_slot < 0 || m.health <= 0 || !loaded(world, m.x, m.z)) return;
+        rows.push_back(pair(m.wire_id, static_cast<std::uint32_t>(m.pool_slot)));
+        rows.push_back(pair(static_cast<std::uint32_t>(m.def->id), m.on_ground ? 1u : 0u));
+        rows.push_back(pair(static_cast<std::uint32_t>(m.age_ticks), static_cast<std::uint32_t>(m.target_player)));
+        rows.push_back(pair(std::bit_cast<std::uint32_t>(m.yaw), std::bit_cast<std::uint32_t>(m.pitch)));
+        rows.push_back(std::bit_cast<std::int64_t>(m.vx));
+        rows.push_back(std::bit_cast<std::int64_t>(m.vy));
+        rows.push_back(std::bit_cast<std::int64_t>(m.vz));
+    };
+    if (wanted) {
+        const auto found = locate(wanted);
+        if (found.world == &world) {
+            rows.reserve(7);
+            append(*found.mob());
+        }
+        return;
+    }
+    rows.reserve(static_cast<std::size_t>(world.count) * 7);
+    for (int i = 0; i < world.count; ++i) append(world.mobs[i]);
+}
+
+bool replace_motion(const mc_mob_view& expected, double x, double y, double z) {
+    const auto found = locate(expected.wire_id);
+    if (!found.world) return false;
+    auto* mob = &found.world->mobs[found.index];
+    if (mob->pool_slot != expected.pool_slot || !mob->active ||
+        mob->vx != expected.vx || mob->vy != expected.vy || mob->vz != expected.vz ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    mob->vx = std::clamp(x, -3.2, 3.2);
+    mob->vy = std::clamp(y, -3.2, 3.2);
+    mob->vz = std::clamp(z, -3.2, 3.2);
     return true;
 }
 
@@ -1219,7 +1275,8 @@ int take_attacks(int dimension, mc_mob_attack_event* out, int max) {
 }
 
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
-          const mc_mob_player* players, int player_count, std::int64_t day_time) {
+          const mc_mob_player* players, int player_count, std::int64_t day_time,
+          const TargetState* targets) {
     if (!valid_dimension(dimension)) return;
     auto& world = worlds[dimension];
     if (store == nullptr) return;
@@ -1254,6 +1311,9 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
     }
 
     // 2) 逐 mob 推进 AI / 物理 / 近战。
+    navigation::Budget path_budget;
+    path_budget.first = world.path_cursor;
+    world.path_cursor = path_budget.next;
     for (int i = world.count - 1; i >= 0; --i) {
         Mob& m = world.mobs[i];
         if (!m.active || !loaded(world, m.x, m.z)) continue;
@@ -1265,6 +1325,7 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
         // 目标：最近的在 16 格内的玩家（仅 hostile）。
         std::int32_t target_id = 0;
         double target_dx = 0.0, target_dz = 0.0, target_distance_sq = 1e9, target_y = 0;
+        double target_eye = 1.62;
         double nearest_any = 1e9;
         if (players != nullptr) {
             for (int pi = 0; pi < player_count; ++pi) {
@@ -1273,32 +1334,39 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
                 const double dz = players[pi].z - m.z;
                 const double d2 = dx * dx + dy * dy + dz * dz;
                 if (d2 < nearest_any) nearest_any = d2;
+                // Creative observers keep the world active without diverting
+                // aggro. A mode change also invalidates the former route below.
+                if (targets && !targets[pi].attackable) continue;
                 if (m.def != nullptr && m.def->hostile && d2 <= kAggroRange * kAggroRange &&
                     d2 < target_distance_sq) {
                     target_distance_sq = d2;
                     target_id = players[pi].entity_id;
                     target_dx = dx;
                     target_y = players[pi].y;
+                    if (targets) target_eye = targets[pi].eye_height;
                     target_dz = dz;
                 }
             }
         }
+        if (m.target_player != target_id) m.route.cancel();
         m.target_player = target_id;
+        const motion::Size size(*m.def);
 
         double move_dx = 0.0, move_dz = 0.0, speed = 0.0;
         if (target_id != 0) {
             // Stop at contact range. Advancing a fixed step through the target's
             // centre made a stationary pair oscillate and emit movement every tick.
-            const double horizontal_sq = target_dx * target_dx + target_dz * target_dz;
-            if (horizontal_sq > 1.000001) {
-                const double horizontal = std::sqrt(horizontal_sq);
-                move_dx = target_dx / horizontal;
-                move_dz = target_dz / horizontal;
-                speed = std::min(0.14, horizontal - 1.0);
-            }
-            if (target_distance_sq <= kAttackReach * kAttackReach && m.attack_cooldown <= 0 &&
+            const auto heading = navigation::steer(store, size, m, m.x + target_dx,
+                target_y, m.z + target_dz, m.route, path_budget, m.wire_id, i);
+            world.path_cursor = path_budget.next;
+            move_dx = heading.x;
+            move_dz = heading.z;
+            speed = heading.speed;
+
+            if (target_distance_sq <= kAttackReachSq && m.attack_cooldown <= 0 &&
                 mc::combat::melee_in_reach(store, m.x, m.y, m.z,
-                    m.x + target_dx, target_y, m.z + target_dz, kAttackReach * kAttackReach)) {
+                    m.x + target_dx, target_y, m.z + target_dz, kAttackReachSq,
+                    mc::combat::mob_eye_height(*m.def), target_eye)) {
                 mc_mob_attack_event ev{};
                 ev.wire_id = m.wire_id;
                 ev.pool_slot = m.pool_slot;
@@ -1327,8 +1395,10 @@ void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
             speed = 0.06;
         }
 
-        if (!motion::move(store, motion::Size(*m.def), m, move_dx * speed, move_dz * speed) &&
+        const double old_x = m.x, old_z = m.z;
+        if (!motion::move(store, size, m, move_dx * speed, move_dz * speed) &&
                 m.on_ground) m.wander_ticks = 0;
+        if (target_id != 0) m.route.feedback(m, old_x, old_z, move_dx, move_dz, speed);
         if (speed > 0.0 && (std::fabs(move_dx) > 1.0e-6 || std::fabs(move_dz) > 1.0e-6)) {
             m.yaw = static_cast<float>(std::atan2(-move_dx, move_dz) * 180.0 / 3.141592653589793);
         }

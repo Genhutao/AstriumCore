@@ -6,6 +6,7 @@
 #include <fstream>
 #include <stdexcept>
 #include "../../../native/src/world/collision_ray.h"
+#include "../../../native/gen/state_support.gen.h"
 
 extern "C" std::uint32_t mc_reg_block_of_state(std::uint32_t id) { return id; }
 static unsigned fallbacks = 0;
@@ -79,6 +80,24 @@ void cells(Input& input) {
                 index::states, count, index::states * count, boxes);
 }
 
+void support(Input& input) {
+    using namespace mc::support;
+    unsigned count = 0;
+    for (unsigned id = 0; id < states; ++id) {
+        const unsigned bits = input.word();
+        require(conductor(id) == ((bits >> 18) != 0), "conductor", id, 0, 0, 0);
+        for (unsigned face = 0; face < 6; ++face) {
+            for (const auto type : {Type::full, Type::center, Type::rigid}) {
+                const auto expected = (bits & (static_cast<unsigned>(type) << (face * 3))) != 0;
+                require(sturdy(id, face, type) == expected, "sturdy", id, face, 0, 0);
+                ++count;
+            }
+        }
+    }
+    input.finish();
+    std::printf("PASS native redstone conductors=%u face support tests=%u\n", states, count);
+}
+
 void rays(Input& input) {
     const unsigned count = input.word();
     if (count != 12 * index::states) throw std::runtime_error("Unexpected ray sample count");
@@ -119,11 +138,13 @@ void rays(Input& input) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
     try {
         Input oracle(argv[1]), samples(argv[2]);
         cells(oracle);
         rays(samples);
+        Input faces(argv[3]);
+        support(faces);
         if (fallbacks) throw std::runtime_error("Vanilla state fell through to the mod registry");
         return 0;
     } catch (const std::exception& ex) {

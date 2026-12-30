@@ -96,6 +96,8 @@ struct Change {
     Stack after{};
     // Resolve against the original snapshot, even if `after_source` is also being changed.
     // Splits retain their source. Merging into an existing stack retains its source.
+    // A new crafting remainder references the consumed input, but has the
+    // remainder's item id and default components, never the input's payload.
     SlotAddress after_source{};
 };
 
@@ -107,6 +109,7 @@ struct Transaction {
     Change cursor{{Owner::cursor, 0}};
     Change drop{{Owner::drop, 0}};
     int furnace_output_taken = 0;
+    int crafted_batches = 0;
 };
 
 // Plan a click over one server-owned snapshot. On rejection the result has no changes,

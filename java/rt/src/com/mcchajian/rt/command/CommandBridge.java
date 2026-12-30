@@ -257,6 +257,7 @@ public final class CommandBridge {
                 break;
             }
             try {
+                com.mcchajian.rt.event.PlayerEventDispatcher.beforeNetworkAction();
                 if (pending.expired()) {
                     // 连接线程已超时（C++ 已按"未执行"处理）：不再执行，避免迟到副作用。
                     COMMAND_NOT_EXECUTED.incrementAndGet();

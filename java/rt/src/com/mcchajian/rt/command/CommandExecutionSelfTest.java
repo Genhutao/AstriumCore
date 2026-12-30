@@ -1267,9 +1267,9 @@ public final class CommandExecutionSelfTest {
                 "Usage: /effect ");
         expectContains(allowed, "effect.unknown effect", "/effect give Nobody notaneffect",
                 "Unknown effect: notaneffect");
-        expectContains(allowed, "effect.instant rejected explicitly",
+        expectContains(allowed, "effect.instant resolves target",
                 "/effect give Nobody instant_health",
-                "Unable to apply instant effect instant_health: no live instant-effect settlement");
+                "Player not found: Nobody");
         expectContains(allowed, "effect.invalid duration", "/effect give Nobody speed 0",
                 "Invalid duration: 0");
         expectContains(allowed, "effect.invalid amplifier", "/effect give Nobody speed 10 300",
@@ -1957,6 +1957,7 @@ public final class CommandExecutionSelfTest {
                     "{\"values\":[\"r19test:on_tick\"]}\n");
             writeText(pack.resolve("pack.mcmeta"),
                     "{\"pack\":{\"pack_format\":71,\"description\":\"selftest datapack\"}}\n");
+            writeLootNumberFixtures(pack.resolve("data/r19test/loot_table"));
             writeText(pack.resolve("data/r19test/loot_table/test.json"),
                     "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:alternatives\","
                             + "\"children\":[{\"type\":\"minecraft:item\",\"name\":"
@@ -2418,6 +2419,7 @@ public final class CommandExecutionSelfTest {
                     LootTables.evaluate("r19test:zerochance");
             check("loot.evaluate random_chance=0 yields nothing", lootD.isEmpty(),
                     "n=" + lootD.size());
+            checkLootNumbers();
             // Entity loot table (round 31). Round 48 bundles vanilla loot tables
             // (java/rt/resources/vanilla-data.zip): unknown ids still return null, while
             // minecraft:zombie now resolves to the real vanilla entity table.
@@ -2543,6 +2545,34 @@ public final class CommandExecutionSelfTest {
                         ex.getMessage());
             }
             expectContains(allowed, "loot.usage", "/loot", "Usage: /loot");
+            expectContains(allowed, "loot.kill syntax", "/loot give Nobody kill", "Usage: /loot");
+            expectContains(allowed, "loot.kill extra", "/loot give Nobody kill ProbeB extra", "Usage: /loot");
+            expectContains(allowed, "loot.kill missing", "/loot give Nobody kill Nobody", "No entity was found");
+            expectContains(allowed, "loot.kill invalid type", "/loot give Nobody kill @n[type=unknown_entity]",
+                    "Unknown entity type");
+            expectContains(allowed, "execute.entity repeated type",
+                    "/execute if entity @e[type=cow,type=player]", "duplicate type");
+            expectContains(allowed, "execute.entity invalid range",
+                    "/execute if entity @e[type=cow,distance=4..1]", "invalid distance range");
+            expectContains(allowed, "loot.mine missing coordinates",
+                    "/loot give Nobody mine 1 2", "Usage: /loot");
+            expectContains(allowed, "loot.mine hand requires player",
+                    "/loot give Nobody mine 1 2 3 mainhand", "A player is required");
+            expectContains(allowed, "loot.mine multiple hands",
+                    "/loot give Nobody mine 1 2 3 offhand mainhand", "Only one mining tool");
+            expectContains(allowed, "loot.mine amount rejected",
+                    "/loot insert 0 0 0 mine 1 2 3 shears 2", "Expected one mining tool");
+            expectContains(allowed, "loot.mine unknown tool",
+                    "/loot replace entity Nobody weapon.mainhand mine 1 2 3 not_an_item", "Unknown item");
+            final var miningHands = CommandRegistry.tabComplete(allowed,
+                    "/loot replace block 1 2 3 container.0 2 mine ~ ~ ~ off", null);
+            check("loot.mine hand completion", List.of("offhand").equals(miningHands), String.valueOf(miningHands));
+            final var miningTool = LootTables.ToolInfo.of(new org.bukkit.inventory.ItemStack(
+                    org.bukkit.Material.SHEARS));
+            check("loot.mine tool snapshot", miningTool != null && miningTool.shears
+                    && "shears".equals(miningTool.vanillaName) && miningTool.fortune == 0
+                    && miningTool.silkTouch == 0 && LootTables.ToolInfo.of(null) == null,
+                    String.valueOf(miningTool));
             expectContains(allowed, "loot.unknown action explicit", "/loot frob",
                     "Unknown loot action: frob");
             expectContains(allowed, "loot.give unknown player explicit",
@@ -2553,7 +2583,13 @@ public final class CommandExecutionSelfTest {
                     "/loot spawn 0 0 0 r19test:nope", "Unknown loot table: r19test:nope");
             expectContains(allowed, "loot.spawn invalid coords explicit",
                     "/loot spawn x 0 0 r19test:test",
-                    "Invalid coordinates: expected integer x y z.");
+                    "Invalid coordinates: expected numeric x y z.");
+            expectContains(allowed, "loot.spawn decimal coordinates",
+                    "/loot spawn 4.25 0.75 -3.5 r19test:test", "No world is available.");
+            expectContains(allowed, "loot.spawn non-finite",
+                    "/loot spawn 0.25 NaN 0 r19test:test", "Invalid coordinates: expected numeric x y z.");
+            expectContains(allowed, "loot.spawn bounds",
+                    "/loot spawn 30000000.01 20.0 6 r19test:test", "That position is out of this world!");
             expectContains(allowed, "loot.spawn no world explicit",
                     "/loot spawn 0 0 0 r19test:test", "No world is available.");
             expectContains(allowed, "loot.insert no world explicit",
@@ -2567,6 +2603,15 @@ public final class CommandExecutionSelfTest {
                     "/loot replace block 0 0 0 container.1 0 loot r19test:test", "Invalid slot count");
             expectContains(allowed, "loot.replace block no world",
                     "/loot replace block 0 0 0 container.1 loot r19test:test", "No world is available.");
+            expectContains(allowed, "loot.replace ender invalid 27",
+                    "/loot replace entity Nobody enderchest.27 loot r19test:test", "Unknown item slot");
+            expectContains(allowed, "loot.replace ender invalid negative",
+                    "/loot replace entity Nobody enderchest.-1 loot r19test:test", "Unknown item slot");
+            expectContains(allowed, "loot.replace ender valid 26",
+                    "/loot replace entity Nobody enderchest.26 loot r19test:test", "Player not found");
+            final var enderSlots = CommandRegistry.tabComplete(allowed, "/item clear Nobody enderchest.", null);
+            check("item.enderchest all slots", enderSlots.size() == 27 && enderSlots.contains("enderchest.0")
+                    && enderSlots.contains("enderchest.26"), String.valueOf(enderSlots));
             expectContains(allowed, "loot.replace entity invalid slot",
                     "/loot replace entity Nobody hotbar.99 loot r19test:test", "Unknown item slot");
             expectContains(allowed, "loot.replace entity no player",
@@ -4478,6 +4523,85 @@ public final class CommandExecutionSelfTest {
                 "Replaced offhand of ModTest");
         check("item.modify metadata independent", !inventory.copyForCommand(0).isSimilar(inventory.copyForCommand(40)),
                 "separate source and copy");
+    }
+
+    private static void writeLootNumberFixtures(Path path) throws java.io.IOException {
+        writeText(path.resolve("counts.json"), """
+                {"pools":[{"rolls":{"type":"minecraft:binomial","n":2,"p":1},
+                  "entries":[{"type":"minecraft:item","name":"minecraft:stick","functions":[
+                    {"function":"minecraft:set_count","count":{"type":"minecraft:binomial","n":6,"p":1}},
+                    {"function":"minecraft:limit_count","limit":{"min":2,"max":9}}]}],
+                  "functions":[{"function":"minecraft:set_count","count":3,"add":true}]}],
+                 "functions":[{"function":"minecraft:limit_count","limit":{"max":8}}]}
+                """);
+        writeText(path.resolve("wrap.json"), """
+                {"pools":[{"rolls":1,"entries":[{"type":"minecraft:loot_table","value":"r19test:counts",
+                  "functions":[{"function":"minecraft:set_count","count":-2,"add":true}]}],
+                  "functions":[{"function":"minecraft:limit_count","limit":{"min":7}}]}]}
+                """);
+        writeText(path.resolve("inline.json"), """
+                {"pools":[{"entries":[{"type":"minecraft:loot_table","value":{"pools":[{"entries":[
+                  {"type":"minecraft:item","name":"minecraft:stone","functions":[
+                    {"function":"minecraft:set_count","count":70}]}]}]},
+                  "functions":[{"function":"minecraft:limit_count","limit":{"max":32}}]}]}]}
+                """);
+        writeText(path.resolve("fortune.json"), """
+                {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:carrot","functions":[
+                  {"function":"minecraft:apply_bonus","formula":"minecraft:binomial_with_bonus_count",
+                   "enchantment":"minecraft:fortune","parameters":{"extra":2,"probability":1}}]}]}]}
+                """);
+        writeText(path.resolve("entities/looting.json"), """
+                {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:leather","functions":[
+                  {"function":"minecraft:enchanted_count_increase","enchantment":"minecraft:looting",
+                   "count":{"type":"minecraft:uniform","min":1.5,"max":1.5},"limit":5}]}]}]}
+                """);
+        writeText(path.resolve("overflow.json"), """
+                {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:stone","functions":[
+                  {"function":"minecraft:set_count","count":2147483647,"add":true}]}]}]}
+                """);
+        writeText(path.resolve("flood.json"), """
+                {"pools":[{"rolls":{"type":"minecraft:binomial","n":2147483647,"p":0.5},
+                  "entries":[{"type":"minecraft:empty"}]}]}
+                """);
+        writeText(path.resolve("inverted.json"), """
+                {"pools":[{"entries":[{"type":"minecraft:item","name":"minecraft:stone","functions":[
+                  {"function":"minecraft:limit_count","limit":{"min":44,"max":1}}]}]}]}
+                """);
+    }
+
+    private static void checkLootNumbers() {
+        var counts = LootTables.evaluate("r19test:counts");
+        check("loot.binomial pool + clamp + root order", counts.size() == 2
+                && counts.stream().allMatch(stack -> stack.getAmount() == 8), "stacks=" + counts);
+        var outer = LootTables.evaluate("r19test:wrap");
+        check("loot.nested applies each parent function once", outer.size() == 2
+                && outer.stream().allMatch(stack -> stack.getAmount() == 7), "stacks=" + outer);
+        var inline = LootTables.evaluate("r19test:inline");
+        check("loot.inline functions precede final split", inline.size() == 1
+                && inline.getFirst().getAmount() == 32, "stacks=" + inline);
+        for (int level : new int[] {0, 1, 3}) {
+            var tool = new LootTables.ToolInfo("diamond_hoe", null, level, 0);
+            var crop = LootTables.commandRoll(tool, ignored -> false, () -> LootTables.evaluate("r19test:fortune"));
+            check("loot.binomial bonus at fortune " + level, crop.size() == 1
+                    && crop.getFirst().getAmount() == level + 3, "stacks=" + crop);
+            var leather = LootTables.evaluateEntity("r19test:looting", true, level);
+            check("loot.looting continuous count at " + level, leather.size() == 1
+                    && leather.getFirst().getAmount() == (level == 0 ? 1 : level == 1 ? 3 : 5), "stacks=" + leather);
+        }
+        for (String[] bad : new String[][] {{"overflow", "count out of range"},
+                {"flood", "work limit"}, {"inverted", "max < min"}}) {
+            String error = "";
+            try {
+                LootTables.commandRoll(new LootTables.ToolInfo("diamond_hoe", null, 3, 0),
+                        ignored -> true, () -> LootTables.evaluate("r19test:" + bad[0]));
+            } catch (IllegalArgumentException expected) {
+                error = expected.getMessage();
+            }
+            check("loot.reject " + bad[0], error.contains(bad[1]), "result=" + error);
+        }
+        var bare = LootTables.evaluate("r19test:fortune");
+        check("loot.exception clears command tool", bare.size() == 1 && bare.getFirst().getAmount() == 1,
+                "stacks=" + bare);
     }
 
     private static void writeText(final Path file, final String content) throws java.io.IOException {

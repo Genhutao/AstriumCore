@@ -74,6 +74,9 @@
 #include "config_state.h"
 #include "blockentity.h"
 #include "container_transaction.h"
+#include "ender_window.h"
+#include "player_grid.h"
+#include "../../gen/state_support.gen.h"
 #include "bed_pair.h"
 #include "vertical_pair.h"
 #include "placement_profiles.h"
@@ -101,7 +104,7 @@
 #include "legacy340.h"
 #include "legacy340_session.h"
 #include "modern778_preview.h"
-#include "protocol773.h"
+#include "protocol_compat.h"
 #include "mcchajian/bridge/abi.h"
 #include "mcchajian/registry/api.h"
 #include "mcchajian/registry/state.h"
@@ -552,7 +555,7 @@ void log_net(const char* format, ...) {
 // ---------------------------------------------------------------------------
 struct NetCodec {
     // Installed after Finish Configuration, before this PLAY connection is published.
-    std::unique_ptr<protocol773::Client> compatibility773;
+    std::unique_ptr<protocol_compat::Client> compatibility;
     // ---- 压缩 ----
     mc::net::PacketCompressor compressor;       // 出站（Set Compression 后启用）
     mc::net::ZlibDecompressor inflater;         // 入站
@@ -581,13 +584,13 @@ struct NetCodec {
     std::uint64_t inflate_ns = 0;
 
     bool compression_enabled() const noexcept { return compressor.enabled(); }
-    bool needs_transform() const noexcept { return compression_enabled() || encrypted || compatibility773; }
+    bool needs_transform() const noexcept { return compression_enabled() || encrypted || compatibility; }
 
     // 出站变换：WriteBuffer 帧字节 → 压缩线缆字节（→ AES 加密）。
     // 无需变换时 out 直接指向 data（零拷贝）。失败返回 false + err（不静默发送）。
     bool encode_out(const std::uint8_t* data, std::size_t len, const std::uint8_t** out,
                     std::size_t* out_len, std::string& err) {
-        if (compatibility773 && !compatibility773->outgoing(data, len, err)) return false;
+        if (compatibility && !compatibility->outgoing(data, len, err)) return false;
         *out = data;
         *out_len = len;
         if (!needs_transform()) {
@@ -877,7 +880,9 @@ struct PassengerView {
     std::array<std::int32_t, MC_PASSENGER_MAX> ids{};
 };
 
+struct PlayRuntime;
 struct PlaySlot : PlayOutbox {
+    std::weak_ptr<PlayRuntime> runtime; // Assigned before publishing the slot.
     std::shared_ptr<PlayWriterPool> writers;
     std::int32_t entity_id = 0;            // Join Game 的 entity_id（广播 Teleport 用）
     std::uint64_t conn_index = 0;          // 连接序号（仅日志/诊断用）
@@ -900,6 +905,15 @@ struct PlaySlot : PlayOutbox {
     // Host-only lookup and scan markers. Connection-side respawns read
     // only published_orbs, which is protected by mob_publish_mutex.
     std::unordered_map<std::int32_t, std::uint64_t> tracked_orbs;
+    // XP is committed before publishing the animation. A concurrent chunk
+    // transfer may invalidate that publication while the award is final.
+    struct OrbTake {
+        std::weak_ptr<PlaySlot> collector;
+        std::uint32_t epoch;
+        std::int32_t orb;
+        double x, y, z;
+    };
+    std::vector<OrbTake> pending_orb_takes;
     std::uint64_t orb_scan = 0;
     std::uint32_t orb_epoch = 0;
     bool orb_repair = false;
@@ -912,6 +926,7 @@ struct PlaySlot : PlayOutbox {
     std::uint32_t passenger_epoch = 0;
     std::atomic<bool> pose_replay{false};
     std::atomic<std::uint8_t> pose_flags{0};
+    std::atomic<std::int32_t> air_supply{300};
     std::uint64_t pose_revision = 0;       // protected by pose_publish_mutex
     std::int64_t bed_position = 0;         // packed BlockPos, same lock
     std::uint64_t hand_revision = 0;       // survival tick thread only
@@ -1015,6 +1030,7 @@ struct PlaySlot : PlayOutbox {
     //   （Paper ServerPlayer.containerMenu.broadcastChanges() 语义）。
     // Serialize this player's menu state and snapshot publication across producers.
     std::mutex inventory_sync_mutex;
+    std::atomic<std::shared_ptr<const mc::net::PlayerGridView>> player_grid;
     mc::net::PlayInventoryItem inventory_baseline[mc::net::kPlayInventorySyncSlots];
     bool inventory_baseline_valid = false;
     // 0x14 的 stateId 必须单调递增（首屏 0x12=1、两条 0x14=2/3 → 下一条从 4 起）。
@@ -1314,13 +1330,22 @@ struct InventoryJni {
     // 与既有 placeHeldBlock()/setHeldSlot() 同语义）。wire-multiconn 落地后走上一项。
     jmethodID set_creative_item_current = nullptr;  // (III)I menuSlot,count,itemId
     jmethodID container_click = nullptr;
+    jmethodID menu_player_payload = nullptr;
+    jmethodID open_ender = nullptr;
+    jmethodID read_ender = nullptr;
+    jmethodID close_ender = nullptr;
+    jmethodID edit_ender = nullptr;
+    jmethodID click_ender = nullptr;
     bool container_top_payload_registered = false;
     jmethodID encode_stored_stack = nullptr;
     jmethodID stored_prototype_id = nullptr;
     jmethodID player_potion_payload = nullptr;
     jmethodID set_creative_potion = nullptr;
     jmethodID return_menu_cursor = nullptr;
+    jmethodID smithing_trim = nullptr;
+    jmethodID crafting_components = nullptr;
     jmethodID prepare_checked_placement = nullptr;
+    jmethodID preview_replacing_placement = nullptr;
     jmethodID prepare_resolved_placement = nullptr;
     jmethodID allow_block_open = nullptr;
     jmethodID offhand_state = nullptr;
@@ -1401,6 +1426,7 @@ struct ManagedPlacement {
     int ready_waits = 0;
     bool commit_retried = false;
     std::optional<mc::net::PairedBlock> pair{};
+    mc::net::vertical::DisplacedPlants displaced{};
     std::uint8_t vertical_hit = 0;
     struct Activation { int hand; float x, y, z; };
     std::optional<Activation> activation{};
@@ -1422,24 +1448,29 @@ jboolean JNICALL apply_managed_placement(JNIEnv*, jclass, jlong token) {
     }
     applying_managed_placement = nullptr;
     try {
-        if (request->pair) return request->pair->commit(request->store) ? JNI_TRUE : JNI_FALSE;
-        if (request->compost) {
-            return mc::compost::insert(request->store, request->position, request->before,
-                request->after, request->generation) ? JNI_TRUE : JNI_FALSE;
-        }
-        const auto status = mc::containers::apply_block(request->store, request->position,
-            request->before, request->after, request->generation, nullptr,
-            request->chest ? &*request->chest : nullptr);
-        if (status != mc::containers::Status::ok) {
-            // 第 147 轮（round 109）：apply_block 失败不再无迹可查。
-            const auto [px, py, pz] = request->position;
-            log_net_hot("managed apply_block rejected: pos=(%d,%d,%d) before=%u after=%u "
-                        "status=%d", px, py, pz,
-                        static_cast<unsigned>(request->before),
-                        static_cast<unsigned>(request->after), static_cast<int>(status));
-            return JNI_FALSE;
-        }
-        return JNI_TRUE;
+        const auto apply = [&](bool locked) -> bool {
+            if (request->pair) {
+                return locked ? request->pair->commit_locked(request->store) : request->pair->commit(request->store);
+            }
+            if (request->compost) {
+                return mc::compost::insert(request->store, request->position, request->before,
+                    request->after, request->generation);
+            }
+            const auto status = mc::containers::apply_block(request->store, request->position,
+                request->before, request->after, request->generation, nullptr,
+                request->chest ? &*request->chest : nullptr);
+            if (status != mc::containers::Status::ok) {
+                // 第 147 轮（round 109）：apply_block 失败不再无迹可查。
+                const auto [px, py, pz] = request->position;
+                log_net_hot("managed apply_block rejected: pos=(%d,%d,%d) before=%u after=%u "
+                            "status=%d", px, py, pz,
+                            static_cast<unsigned>(request->before),
+                            static_cast<unsigned>(request->after), static_cast<int>(status));
+                return false;
+            }
+            return true;
+        };
+        return request->displaced.commit(request->store, apply) ? JNI_TRUE : JNI_FALSE;
     } catch (const std::exception& e) {
         log_net_hot("managed placement commit failed: %s", e.what());
         return JNI_FALSE;
@@ -1471,13 +1502,14 @@ struct SmithingWindow {
 // 组件身份和线上菜单地址使用同一套平铺索引，直至提交时才切分。
 static_assert(container_slots::kMaxTopSlots == 2 * mc::containers::kMaxSlots);
 struct StoredWindow {
+    int ender_limit = 0;  // Personal storage uses the Java player's revision, never a world BE.
     mc::containers::Snapshot storage;
     std::optional<mc::containers::Snapshot> second;
     mc::containers::ChestBinding chest;
     container_slots::Snapshot descriptors;
     std::array<std::vector<std::uint8_t>, container_slots::kMaxTopSlots> patches;
     // 非 BE 菜单（附魔台/铁砧等）显式指定规划器菜单类型；inventory = 沿用按 kind/槽数推断。
-    container_slots::MenuKind forced_menu = container_slots::MenuKind::inventory;
+    std::optional<container_slots::MenuKind> forced_menu;
 
     int top_count() const { return storage.slot_count + (second ? second->slot_count : 0); }
     const mc::containers::Stack& top(int index) const {
@@ -1511,11 +1543,31 @@ struct RepairWindow {
     bool only_rename = false;
 };
 
+using GridDrops = std::array<std::unique_ptr<mc_itemdrop_batch>, mc::net::kPlayCraftingContainerSlots>;
+struct CraftingWindow {
+    StoredWindow view;
+    GridDrops drops{};
+    int dimension = -1;
+    std::uint32_t epoch = 0;
+
+    bool valid(const mc_chunk_store* store, mc::containers::Position pos) const {
+        if (view.descriptors.menu == container_slots::MenuKind::inventory) return true;
+        auto* current = mc_store_current();
+        if (!store || store != current || mc_store_dimension(store) != dimension) return false;
+        const auto block = mc_reg_block_of_state_exact(
+            mc::net::play_store_read_block(current, pos.x, pos.y, pos.z));
+        const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+        return name && std::string_view(name) == "crafting_table";
+    }
+};
+
 struct InventoryClickRequest {
     int entity_id = 0;
     mc::containers::Stack* cursor = nullptr;
     mc::containers::Stack next_cursor;
     std::unique_ptr<mc_itemdrop_batch> next_cursor_drop;
+    CraftingWindow* crafting = nullptr;
+    GridDrops next_grid_drops{};
     StonecutterWindow* cutter = nullptr;
     SmithingWindow* smithing = nullptr;
     EnchantingWindow* enchanting = nullptr;
@@ -1548,39 +1600,6 @@ bool reserve_menu_drops(InventoryClickRequest& request);
 
 // 仅在 InventoryBridge.containerClick 的同步回调内读取原槽。沿用现有 Java 磁盘编解码器，
 // 不能从客户端预测或归一化后的线缆组件重建装备；不支持无损往返的补丁拒绝整次事务。
-jbyteArray smithing_player_payload(JNIEnv* env, jint entity, jint slot) {
-    if (env->PushLocalFrame(8) < 0) return nullptr;
-    const auto encode = [&]() -> jobject {
-        const auto bridge = inventory_jni().cls;
-        const auto lookup = env->GetStaticMethodID(bridge, "inventoryOf",
-                "(I)Lcom/mcchajian/rt/inventory/PlayerInventoryImpl;");
-        if (!lookup) return nullptr;
-        const auto inventory = env->CallStaticObjectMethod(bridge, lookup, entity);
-        if (env->ExceptionCheck() || !inventory) return nullptr;
-        const auto thread = env->FindClass("java/lang/Thread");
-        if (!thread) return nullptr;
-        const auto held = env->GetStaticMethodID(thread, "holdsLock", "(Ljava/lang/Object;)Z");
-        if (!held || env->CallStaticBooleanMethod(thread, held, inventory) != JNI_TRUE ||
-            env->ExceptionCheck()) return nullptr;
-        const auto cls = env->GetObjectClass(inventory);
-        if (!cls) return nullptr;
-        const auto reliable = env->GetMethodID(cls, "isContainerItemReliable", "(I)Z");
-        if (!reliable || env->CallBooleanMethod(inventory, reliable, slot) != JNI_TRUE ||
-            env->ExceptionCheck()) return nullptr;
-        const auto get = env->GetMethodID(cls, "internalItem", "(I)Lorg/bukkit/inventory/ItemStack;");
-        if (!get) return nullptr;
-        const auto stack = env->CallObjectMethod(inventory, get, slot);
-        if (env->ExceptionCheck() || !stack) return nullptr;
-        const auto codec = env->FindClass("com/mcchajian/rt/inventory/ContainerStackCodec");
-        if (!codec) return nullptr;
-        const auto disk = env->GetStaticMethodID(codec, "encodeDiskStack", "(Lorg/bukkit/inventory/ItemStack;)[B");
-        if (!disk) return nullptr;
-        return env->CallStaticObjectMethod(codec, disk, stack);
-    };
-    const auto payload = encode();
-    return static_cast<jbyteArray>(env->PopLocalFrame(env->ExceptionCheck() ? nullptr : payload));
-}
-
 std::string inventory_mod_item_name(int runtime_id);
 
 bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
@@ -1594,7 +1613,20 @@ bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
         const auto source = change.after_source;
         if (source.owner == container_slots::Owner::top) {
             if (!request.view || source.index < 0 || source.index >= request.view->top_count()) return false;
-            target = request.view->top(source.index);
+            const auto& original = request.snapshot.top[source.index];
+            if (original.item_id == change.after.item_id) {
+                target = request.view->top(source.index);
+            } else {
+                // A remainder (milk bucket -> bucket etc.) is a new prototype.
+                // Its provenance is the consumed input, never its old payload.
+                if (!request.crafting || source.index == 0 ||
+                    change.after.components != container_slots::Components::prototype ||
+                    change.after.item_id != crafting_remainder_id(original.item_id)) return false;
+                const auto* name = furnace_item_name_by_id(change.after.item_id);
+                if (!name) return false;
+                target.id = name;
+                target.payload.clear();
+            }
         } else if (source.owner == container_slots::Owner::cursor && request.cursor) {
             target = *request.cursor;
         } else if (source.owner == container_slots::Owner::player) {
@@ -1608,9 +1640,9 @@ bool prepare_stored_slot_edits(JNIEnv* env, InventoryClickRequest& request) {
             }
             if (change.after.components != container_slots::Components::prototype) {
                 jbyteArray bytes = nullptr;
-                if ((request.smithing && request.options.smithing_payloads) || request.enchanting ||
-                    request.repair) {
-                    bytes = smithing_player_payload(env, request.entity_id, source.index);
+                if (request.options.full_payloads) {
+                    bytes = static_cast<jbyteArray>(env->CallStaticObjectMethod(jni.cls,
+                        jni.menu_player_payload, request.entity_id, source.index));
                 } else if (request.options.allow_potion_payloads && jni.player_potion_payload) {
                     bytes = static_cast<jbyteArray>(env->CallStaticObjectMethod(jni.cls,
                         jni.player_potion_payload, request.entity_id, source.index, change.after.item_id));
@@ -1693,12 +1725,54 @@ jbyteArray JNICALL read_inventory_click_top_payload(JNIEnv* env, jclass, jlong t
     return result;
 }
 
-jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
+bool is_ender_state(std::uint32_t state) {
+    const auto block = mc_reg_block_of_state_exact(state);
+    const char* name = block < mc_reg_block_count() ? mc_reg_block_name(block) : nullptr;
+    return name && std::string_view(name) == "ender_chest";
+}
+
+bool ender_block_present(const mc_chunk_store* store, mc::containers::Position pos) {
+    auto* current = mc_store_current();
+    return current && current == store &&
+           is_ender_state(mc::net::play_store_read_block(current, pos.x, pos.y, pos.z));
+}
+
+// Called from InventoryBridge.clickEnder with both Java monitors held. Even
+// an edit confined to the bottom inventory validates the chest revision.
+bool commit_ender_click(JNIEnv* env, InventoryClickRequest& request) {
+    auto& jni = inventory_jni();
+    if (!jni.edit_ender || !ender_block_present(request.store, request.position)) return false;
+    WriteBuffer patches;
+    if (!mc::net::ender::encode(std::span(*request.slot_edits).first(request.slot_edit_count),
+                                patches)) return false;
+    const auto size = static_cast<jsize>(patches.size());
+    const auto data = env->NewByteArray(size);
+    if (!data) return false;
+    if (size) env->SetByteArrayRegion(data, 0, size, reinterpret_cast<const jbyte*>(patches.data()));
+    const bool result = !env->ExceptionCheck() &&
+        env->CallStaticBooleanMethod(jni.cls, jni.edit_ender, request.entity_id,
+            static_cast<jlong>(request.view->storage.revision), data) == JNI_TRUE;
+    env->DeleteLocalRef(data);
+    return result && !env->ExceptionCheck();
+}
+
+jboolean JNICALL commit_inventory_click(JNIEnv* env, jclass, jlong token) {
     auto* request = current_inventory_click(token);
     if (request == nullptr || !request->ready || request->committed) {
         return JNI_FALSE;
     }
-    if (request->smithing) {
+    if (request->crafting) {
+        auto& grid = *request->crafting;
+        if (!grid.valid(request->store, request->position)) return JNI_FALSE;
+        // Preflight finished under the Java inventory lock. Moving prepared
+        // values here avoids allocating or copying after the player commit.
+        for (std::size_t i = 0; i < request->slot_edit_count; ++i) {
+            auto& edit = (*request->slot_edits)[i];
+            grid.view.storage.slots[edit.slot] = std::move(edit.after);
+            grid.drops[edit.slot] = std::move(request->next_grid_drops[edit.slot]);
+        }
+        if (request->slot_edit_count) ++grid.view.storage.revision;
+    } else if (request->smithing) {
         // 在 Java 发布背包前复查工作台，只移动已预留回退掉落的三个真实输入。
         auto& table = *request->smithing;
         if (!table.valid(mc_store_current(), request->position)) return JNI_FALSE;
@@ -1737,6 +1811,13 @@ jboolean JNICALL commit_inventory_click(JNIEnv*, jclass, jlong token) {
             cutter.input_drop = std::move(request->next_input_drop);
         }
         if (request->overflow_drop) request->overflow_drop->publish();
+    } else if (request->view && request->view->ender_limit > 0) {
+        try {
+            if (!request->commit_storage || !commit_ender_click(env, *request)) return JNI_FALSE;
+        } catch (const std::exception& e) {
+            log_net_hot("personal inventory commit failed: %s", e.what());
+            return JNI_FALSE;
+        }
     } else if (request->view && request->commit_storage) {
         const auto& chest = request->view->chest;
         try {
@@ -1871,6 +1952,17 @@ bool inventory_jni_ensure() {
         if (!jni.break_eye_height && env->ExceptionCheck()) env->ExceptionClear();
     }
     // Keep the existing inventory APIs available with older external classpaths.
+    const auto optional_menu_method = [&](const char* name, const char* signature) {
+        auto method = env->GetStaticMethodID(jni.cls, name, signature);
+        if (!method && env->ExceptionCheck()) env->ExceptionClear();
+        return method;
+    };
+    jni.menu_player_payload = optional_menu_method("playerMenuPayload", "(II)[B");
+    jni.open_ender = optional_menu_method("openEnder", "(IIII)[B");
+    jni.read_ender = optional_menu_method("readEnder", "(IJ)[B");
+    jni.close_ender = optional_menu_method("closeEnder", "(I)V");
+    jni.edit_ender = optional_menu_method("editEnder", "(IJ[B)Z");
+    jni.click_ender = optional_menu_method("clickEnder", "(IJ)Z");
     jni.container_click = env->GetStaticMethodID(jni.cls, "containerClick", "(IJ)Z");
     if (jni.container_click == nullptr) {
         if (env->ExceptionCheck()) env->ExceptionClear();
@@ -1923,6 +2015,9 @@ bool inventory_jni_ensure() {
                 jni.prepare_resolved_placement = env->GetStaticMethodID(
                     jni.cls, "prepareResolvedPlacement", "(IIIZZ)J");
                 if (env->ExceptionCheck()) env->ExceptionClear();
+                jni.preview_replacing_placement = env->GetStaticMethodID(
+                    jni.cls, "previewReplacingPlacement", "(IIIF)J");
+                if (env->ExceptionCheck()) env->ExceptionClear();
                 const auto secondary = env->GetStaticMethodID(jni.cls, "offhandBlockState", "(I)I");
                 if (env->ExceptionCheck()) env->ExceptionClear();
                 const auto stage = env->GetStaticMethodID(jni.cls, "previewOffhandPlacement", "(IIIIF)J");
@@ -1944,6 +2039,10 @@ bool inventory_jni_ensure() {
     jni.player_potion_payload = env->GetStaticMethodID(jni.cls, "playerPotionPayload", "(III)[B");
     if (env->ExceptionCheck()) env->ExceptionClear();
     jni.set_creative_potion = env->GetStaticMethodID(jni.cls, "setCreativePotion", "(IIII)I");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jni.smithing_trim = env->GetStaticMethodID(jni.cls, "smithingTrimPayload", "(Ljava/lang/String;[BII)[B");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jni.crafting_components = env->GetStaticMethodID(jni.cls, "craftingResultPayload", "(Ljava/lang/String;I[B[B)[B");
     if (env->ExceptionCheck()) env->ExceptionClear();
     jni.return_menu_cursor = env->GetStaticMethodID(jni.cls, "returnMenuCursor", "(ILjava/lang/String;I[B)Z");
     if (env->ExceptionCheck()) env->ExceptionClear();
@@ -3675,6 +3774,8 @@ struct PlayerRegistryJni {
     jmethodID on_join_with_values = nullptr;
     jmethodID saved_values = nullptr;
     jmethodID saved_abilities = nullptr;
+    jmethodID on_join_with_ender = nullptr;
+    jmethodID saved_ender = nullptr;
     jmethodID before_disconnect = nullptr;
     jmethodID checkpoint_book = nullptr;
     jmethodID apply_checkpoint = nullptr;
@@ -3684,6 +3785,7 @@ struct PlayerRegistryJni {
     // fix-reconnect-state（A3）：playerdata 背包 ↔ Java 真实背包
     jmethodID apply_inventory = nullptr;   // (ILjava/lang/String;)I
     jmethodID saved_inventory = nullptr;   // (I)Ljava/lang/String;
+    jmethodID saved_inventory_with_menu = nullptr;
     // fix-reconnect-state（a2-dead-v2）：playerdata 血量/饥饿/经验 → Java 真实状态
     jmethodID apply_stats = nullptr;       // (ILjava/lang/String;)I
     jmethodID apply_recipe_book = nullptr; // (I[B)V
@@ -3834,10 +3936,13 @@ bool player_registry_jni_ensure() {
         {"onJoin", "(ILjava/lang/String;[BDDDIFF[I)V", &jni.on_join_with_points},
         {"onJoin", "(ILjava/lang/String;[BDDDIFF[I[B[B)V", &jni.on_join_with_values},
         {"savedPersistentData", "(I)[B", &jni.saved_values},
+        {"savedInventoryWithMenu", "(I[B)Ljava/lang/String;", &jni.saved_inventory_with_menu},
         {"savedAbilities", "(I)[B", &jni.saved_abilities},
+        {"onJoin", "(ILjava/lang/String;[BDDDIFF[I[B[B[B)V", &jni.on_join_with_ender},
+        {"savedEnderItems", "(I)[B", &jni.saved_ender},
         {"beforeDisconnect", "(I)V", &jni.before_disconnect},
         {"checkpointBook", "(I)[B", &jni.checkpoint_book},
-        {"applyCheckpoint", "(IIDDDFFIILjava/lang/String;Ljava/lang/String;[I[B[B[B)Z", &jni.apply_checkpoint},
+        {"applyCheckpoint", "(IIDDDFFIILjava/lang/String;Ljava/lang/String;[I[B[B[B[B)Z", &jni.apply_checkpoint},
         {"savedPoints", "(I)[I", &jni.saved_points},
         {"applySavedRecipeBook", "(I[B)V", &jni.apply_recipe_book},
         {"savedRecipeBook", "(I)[B", &jni.saved_recipe_book},
@@ -3913,7 +4018,9 @@ jbyteArray player_registry_document(JNIEnv* env, int field) {
 
 bool player_registry_capture_document(int entity_id, int field) {
     auto& jni = player_registry_jni();
-    auto method = field == MC_PD_ABILITIES ? jni.saved_abilities : jni.saved_values;
+    if (field == MC_PD_ENDER_ITEMS && !jni.on_join_with_ender) return true;
+    auto method = field == MC_PD_ENDER_ITEMS ? jni.saved_ender :
+                  field == MC_PD_ABILITIES ? jni.saved_abilities : jni.saved_values;
     if (!method || !jni.on_join_with_values) return true;
     bool attached = false;
     auto* env = player_registry_attach(jni, attached);
@@ -4040,11 +4147,19 @@ bool player_registry_on_join(int entity_id, const std::string& name,
             if (!env->ExceptionCheck() && jni.on_join_with_values && jni.saved_values) {
                 const auto values = player_registry_document(env, MC_PD_BUKKIT_VALUES);
                 const auto abilities = env->ExceptionCheck() ? nullptr : player_registry_document(env, MC_PD_ABILITIES);
-                if (!env->ExceptionCheck()) {
+                const bool load_ender = jni.on_join_with_ender && jni.saved_ender;
+                const auto ender = !env->ExceptionCheck() && load_ender
+                    ? player_registry_document(env, MC_PD_ENDER_ITEMS) : nullptr;
+                if (!env->ExceptionCheck() && load_ender) {
+                    env->CallStaticVoidMethod(jni.cls, jni.on_join_with_ender, static_cast<jint>(entity_id),
+                        js_name, js_uuid, static_cast<jdouble>(x), static_cast<jdouble>(y),
+                        static_cast<jdouble>(z), static_cast<jint>(gamemode), yaw, pitch, points, values, abilities, ender);
+                } else if (!env->ExceptionCheck()) {
                     env->CallStaticVoidMethod(jni.cls, jni.on_join_with_values, static_cast<jint>(entity_id),
                         js_name, js_uuid, static_cast<jdouble>(x), static_cast<jdouble>(y),
                         static_cast<jdouble>(z), static_cast<jint>(gamemode), yaw, pitch, points, values, abilities);
                 }
+                if (ender) env->DeleteLocalRef(ender);
                 if (abilities) env->DeleteLocalRef(abilities);
                 if (values) env->DeleteLocalRef(values);
             } else if (!env->ExceptionCheck()) {
@@ -4484,6 +4599,27 @@ int player_registry_apply_saved_inventory(int entity_id, const std::string& entr
     return static_cast<int>(applied);
 }
 
+// Private format shared by checkpoint projection and confirmed player death.
+// Only real player-owned stacks are encoded, excluding derived previews.
+jbyteArray encode_menu_items(JNIEnv* env, std::span<const mc::containers::Stack* const> stacks) {
+    if (stacks.empty() || stacks.size() > 10) return nullptr;
+    mc::net::WriteBuffer out;
+    for (const auto* stack : stacks) {
+        if (!stack || stack->count <= 0 || stack->count > 99 ||
+            !mc::net::ender::valid_key(stack->id) ||
+            stack->payload.size() > mc::net::ender::kMaxPayload) return nullptr;
+        out.append_u8(static_cast<std::uint8_t>(stack->count));
+        out.append_u16(static_cast<std::uint16_t>(stack->id.size()));
+        out.append(stack->id.data(), stack->id.size());
+        out.append_i32(static_cast<std::int32_t>(stack->payload.size()));
+        if (!stack->payload.empty()) out.append(stack->payload.data(), stack->payload.size());
+    }
+    const auto size = static_cast<jsize>(out.size());
+    const auto bytes = env->NewByteArray(size);
+    if (bytes) env->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte*>(out.data()));
+    return bytes;
+}
+
 /**
  * fix-reconnect-state（A3）：退服时把该玩家的 Java 真实背包读成 playerdata 条目串。
  *
@@ -4492,7 +4628,8 @@ int player_registry_apply_saved_inventory(int entity_id, const std::string& entr
  *
  * @return true 且 {@code out} 已填充（可能为空串 = 背包全空）；false = 无该玩家/桥不可用
  */
-bool player_registry_read_saved_inventory(int entity_id, std::string& out) {
+bool player_registry_read_saved_inventory(int entity_id, std::string& out,
+        std::span<const mc::containers::Stack* const> held = {}, bool* merged = nullptr) {
     out.clear();
     PlayerRegistryJni& jni = player_registry_jni();
     if (entity_id <= 0) {
@@ -4508,8 +4645,19 @@ bool player_registry_read_saved_inventory(int entity_id, std::string& out) {
         ++jni.skipped;
         return false;
     }
-    jstring js_text = static_cast<jstring>(env->CallStaticObjectMethod(
-        jni.cls, jni.saved_inventory, static_cast<jint>(entity_id)));
+    const bool project = merged && !held.empty() && jni.saved_inventory_with_menu;
+    const auto encoded = project ? encode_menu_items(env, held) : nullptr;
+    if (project && (!encoded || env->ExceptionCheck())) {
+        player_registry_note_exception(env, "savedInventoryWithMenu(bytes)");
+        if (encoded) env->DeleteLocalRef(encoded);
+        player_registry_detach(jni, attached);
+        return false;
+    }
+    jstring js_text = static_cast<jstring>(project
+        ? env->CallStaticObjectMethod(jni.cls, jni.saved_inventory_with_menu, static_cast<jint>(entity_id), encoded)
+        : env->CallStaticObjectMethod(jni.cls, jni.saved_inventory, static_cast<jint>(entity_id)));
+    if (encoded) env->DeleteLocalRef(encoded);
+    if (merged) *merged = project;
     if (env->ExceptionCheck() == JNI_TRUE) {
         player_registry_note_exception(env, "PlayerRegistry.savedInventory");
         player_registry_detach(jni, attached);
@@ -4702,7 +4850,8 @@ std::string playerdata_inventory_entries(const mc_player_profile& profile) {
 }
 
 // Parse and validate the whole Java snapshot before replacing any session state.
-int capture_playerdata_inventory(std::string_view text) {
+int capture_playerdata_inventory(std::string_view text,
+        std::span<const mc::containers::Stack* const> held = {}) {
     std::array<mc_pd_item, MC_PD_INVENTORY_SLOTS> items{};
     std::array<const std::uint8_t*, MC_PD_INVENTORY_SLOTS> payloads{};
     std::array<std::size_t, MC_PD_INVENTORY_SLOTS> sizes{};
@@ -4783,6 +4932,27 @@ int capture_playerdata_inventory(std::string_view text) {
         ++entries;
     }
     if (legacy && modern) return MC_PD_ERR_NBT;
+    // Persist an ordinary vanilla inventory as if the cursor and unpaid
+    // inputs were returned on close. Never change the live GUI, include a
+    // preview, overwrite armor, or silently discard a stack if storage is full.
+    if (!held.empty() && legacy) return MC_PD_ERR_STATE;
+    int free_slot = 0;
+    for (const auto* stack : held) {
+        while (free_slot < 36 && (seen & (std::uint64_t{1} << free_slot))) ++free_slot;
+        if (free_slot >= 36 || entries >= MC_PD_INVENTORY_SLOTS) return MC_PD_ERR_CAPACITY;
+        auto& item = items[entries];
+        if (!stack || stack->id.empty() || stack->id.size() >= sizeof(item.item_id) ||
+            stack->count < 1 || stack->count > 99 || stack->payload.size() > 2 * 1024 * 1024)
+            return MC_PD_ERR_NBT;
+        item.local_slot = free_slot++;
+        item.count = stack->count;
+        std::memcpy(item.item_id, stack->id.data(), stack->id.size());
+        if (!stack->payload.empty()) {
+            payloads[entries] = stack->payload.data();
+            sizes[entries] = stack->payload.size();
+        }
+        ++entries;
+    }
     const int rc = legacy ? mc_playerdata_session_set_inventory(items.data(), entries)
                           : mc_playerdata_session_set_inventory_payloads(items.data(), entries,
                                                                          payloads.data(), sizes.data());
@@ -5472,6 +5642,9 @@ long long inventory_place_held_block_at(int clicked_face, float player_yaw, bool
         value = env->CallStaticLongMethod(jni.cls, jni.prepare_resolved_placement, t_inventory_entity_id,
             static_cast<jint>(expected), static_cast<jint>(resolved),
             instabuild ? JNI_TRUE : JNI_FALSE, combined ? JNI_TRUE : JNI_FALSE);
+    } else if (combined && jni.preview_replacing_placement) {
+        value = env->CallStaticLongMethod(jni.cls, jni.preview_replacing_placement, t_inventory_entity_id,
+            static_cast<jint>(expected), static_cast<jint>(clicked_face), static_cast<jfloat>(player_yaw));
     } else {
         const auto prepare = jni.prepare_checked_placement ? jni.prepare_checked_placement : jni.place_held_block_at;
         value = env->CallStaticLongMethod(
@@ -5604,7 +5777,8 @@ bool inventory_read_snapshot(mc::net::PlayInventoryItem* out) {
 bool inventory_build_sync_frames(mc::net::WriteBuffer& held_frame,
                                  mc::net::WriteBuffer& content_frame,
                                  std::int32_t state_id = mc::net::kPlayInventorySyncStateId,
-                                 mc::net::PlayInventoryItem* offhand = nullptr) {
+                                 mc::net::PlayInventoryItem* offhand = nullptr,
+                                 const mc::net::PlayerGridView* grid = nullptr) {
     mc::net::PlayInventoryItem items[mc::net::kPlayInventorySyncSlots];
     if (!inventory_read_snapshot(items)) {
         return false;
@@ -5614,10 +5788,13 @@ bool inventory_build_sync_frames(mc::net::WriteBuffer& held_frame,
     }
     const int held = inventory_held_slot();
     mc::net::append_play_set_held_slot(held_frame, held >= 0 ? held : 0);
-    const mc::net::PlayInventoryItem carried{0, 0};
-    mc::net::append_play_container_set_content_for(
-        t_inventory_entity_id, content_frame, mc::net::kPlayInventoryContainerId,
-        state_id, items, mc::net::kPlayInventorySyncSlots, carried);
+    if (grid) {
+        grid->append(t_inventory_entity_id, content_frame, state_id, items);
+    } else {
+        mc::net::append_play_container_set_content_for(
+            t_inventory_entity_id, content_frame, mc::net::kPlayInventoryContainerId,
+            state_id, items, mc::net::kPlayInventorySyncSlots, {});
+    }
     return true;
 }
 
@@ -5684,7 +5861,8 @@ bool inventory_send_container_sync_locked(const PlaySlotPtr& slot, std::uint64_t
     mc::net::WriteBuffer held_frame;
     mc::net::WriteBuffer content_frame;
     const auto state_id = slot->next_inventory_state_id & 0x7FFF;
-    if (!inventory_build_sync_frames(held_frame, content_frame, state_id)) {
+    const auto grid = slot->player_grid.load(std::memory_order_acquire);
+    if (!inventory_build_sync_frames(held_frame, content_frame, state_id, nullptr, grid.get())) {
         return false;
     }
     const bool sent = play_slot_send_frame(slot, held_frame) &&
@@ -5905,7 +6083,7 @@ void play_inventory_broadcast_changes(std::uint64_t conn_index, const char* trig
             const int local_slot =
                 inventory_local_slot_from_menu(static_cast<std::int32_t>(menu));
             if (local_slot < 0) {
-                continue;  // menu 0..4 = 合成输出/输入槽，没有本地背包槽（恒空）
+                continue;  // menu 0..4 = 合成预览和输入由菜单事务单独同步
             }
             // 0x14 stateId 单调递增（首屏 0x12=1 + 0x14=2/3 之后从 4 起）。
             const std::int32_t state_id = slot->next_inventory_state_id & 0x7FFF;
@@ -6831,7 +7009,8 @@ std::uint64_t sync_player_pose(const PlaySlotPtr& subject, const std::vector<Pla
         const int bed_change = (pose & 8u) ? 1 : was_sleeping ? 0 : -1;
         if (bed_change == 0) mc::net::append_play_animation(frame, subject->entity_id, 2);
         mc::net::append_play_set_entity_data_player_state(frame, subject->entity_id,
-                (pose & 1) != 0, (pose & 2) != 0, (pose & 4) != 0, bed_change, subject->bed_position);
+                (pose & 1) != 0, (pose & 2) != 0, (pose & 4) != 0, bed_change, subject->bed_position,
+                (pose & 16) != 0);
     };
     if (echo && subject->player_ready && !subject->respawning && !subject->portal_travel_pending) {
         write_pose();
@@ -6877,40 +7056,39 @@ bool change_world_difficulty(std::int32_t difficulty) {
     return true;
 }
 
-/**
- * 0x63 entity_velocity：击退/爆炸后的速度变化广播。
- *
- * 公式 = vanilla `LivingEntity.hurtServer` 的 `knockback(0.4F, d, d1)`（源码
- * build/tmp/decompiled/net/minecraft/world/entity/LivingEntity.java:1521-1528）：
- *   d/d1 = 伤害源位置 - 受害者位置（水平两轴）；
- *   `LivingEntity.knockback`（:2030-2050）：vec3 = normalize(d,0,d1)*strength，
- *   final = (dm.x/2 - vec3.x, onGround ? min(0.4, dm.y/2+strength) : dm.y,
- *            dm.z/2 - vec3.z)。玩家 dm≈0 → v = (-unit_x*0.4, onGround?0.4:0, -unit_z*0.4)。
- * 即"把受害者朝远离攻击者方向推 0.4 格/tick"。接收者 = 观察者 + 受害者自己
- * （Player.java:1201 对受害者自己的连接发 0x63；ServerEntity:282 也 sendToTracking...AndSelf）。
- */
+
+struct CombatMotion {
+    double x = 0, y = 0, z = 0;
+    bool operator==(const CombatMotion&) const = default;
+};
+
+CombatMotion motion_away(double dx, double dz, double force, bool grounded) {
+    const double length = std::hypot(dx, dz);
+    return {length > 1e-5 ? dx * force / length : force,
+            grounded ? (std::min)(0.4, force) : 0,
+            length > 1e-5 ? dz * force / length : 0};
+}
+
+CombatMotion read_player_motion(int slot) {
+    const auto& target = mcchajian::bridge::hot::combat_state()->slots[slot];
+    return {target.velocity_x, target.velocity_y, target.velocity_z};
+}
+
+void write_player_motion(int slot, CombatMotion motion) {
+    auto& target = mcchajian::bridge::hot::combat_state()->slots[slot];
+    target.velocity_x = motion.x;
+    target.velocity_y = motion.y;
+    target.velocity_z = motion.z;
+}
+
+// PLAY Entity Motion carries the final velocity. An independent knockback veto
+// must not suppress damage, armor wear or the accepted hit's cooldown.
 void entity_track_knockback(std::int32_t victim_entity_id, std::int32_t attacker_entity_id,
-                            double attacker_x, double attacker_z, double impulse = 0.4, int mob_dimension = -1) {
-    if (!(impulse > 0)) return;
+                            const std::optional<CombatMotion>& motion, int mob_dimension = -1) {
+    if (!motion) return;
     const PlaySlotPtr victim = play_slot_by_entity(victim_entity_id);
-    if (!victim) {
-        return;  // 受害者已退服/离线：不发（不伪造实体）
-    }
-    const mc::net::PlayPosition victim_position = play_slot_position(victim);
-    double dx = attacker_x - victim_position.x;
-    double dz = attacker_z - victim_position.z;
-    const double length = std::sqrt(dx * dx + dz * dz);
-    double vx = 0.0;
-    double vz = 0.0;
-    if (length > 1.0E-5) {
-        vx = -dx / length * impulse;
-        vz = -dz / length * impulse;
-    } else {
-        // 完全重合（vanilla 用随机方向跳出 while(x²+z²<1e-5)；这里取确定方向，
-        // 保证可复现，不用随机数）。+X 方向与攻击者朝向无关，只求不为零向量。
-        vx = impulse;
-    }
-    const double vy = victim_position.on_ground ? (std::min)(0.4, impulse) : 0.0;
+    if (!victim || victim->closed || victim->portal_travel_pending || victim->respawning) return;
+    const auto [vx, vy, vz] = *motion;
     mc::net::WriteBuffer frame;
     mc::net::append_play_entity_velocity(frame, victim_entity_id, vx, vy, vz);
     std::uint64_t bytes = 0;
@@ -7358,18 +7536,26 @@ SurvivalEffects survival_collect_effects(const mc_ext_state* ext, std::uint64_t 
                 if (!slot.active || slot.entity_id != entity_id) continue;
                 if (slot.expire_tick != 0 && slot.expire_tick <= now) continue;
                 const int amp = static_cast<int>(slot.amplifier);
+                // Pre-event runtimes read the original primitive inputs.
+                // A period applies before duration decreases, including the
+                // first eligible tick after an effect is replaced.
+                const auto phase = slot.expire_tick ? slot.expire_tick - now : now;
+                const auto due = [&](unsigned period) {
+                    period >>= static_cast<unsigned>(amp) & 31u;
+                    return period < 2 || phase % period == 0;
+                };
                 switch (slot.effect_id) {
                     case 4: tmp.strength = amp; break;
                     case 7: tmp.jump_boost = amp; break;
-                    case 9: tmp.regeneration = amp; break;
+                    case 9: if (due(50)) tmp.regeneration = amp; break;
                     case 10: tmp.resistance = amp; break;
                     case 11: tmp.fire_resistance = amp; break;
                     case 12: tmp.water_breathing = amp; break;
                     case 14: tmp.blindness = amp; break;
                     case 16: tmp.hunger = amp; break;
                     case 17: tmp.weakness = amp; break;
-                    case 18: tmp.poison = amp; break;
-                    case 19: tmp.wither = amp; break;
+                    case 18: if (due(25)) tmp.poison = amp; break;
+                    case 19: if (due(40)) tmp.wither = amp; break;
                     case 27: tmp.slow_falling = amp; break;
                     default: break;
                 }
@@ -7425,6 +7611,37 @@ float player_attack_damage_for(std::int32_t attacker_entity_id) {
     return damage;
 }
 
+// A plugin can schedule a same-world teleport inside a damage event. Until
+// adoption next tick the network position still belongs to the old encounter.
+// Never hold this lock across a view lock, a plugin callback or a packet send.
+bool combat_has_pending_teleport(int entity, int other = 0) {
+    std::lock_guard guard(g_java_tp_mutex);
+    return g_java_tp_pending.contains(entity) || (other > 0 && g_java_tp_pending.contains(other));
+}
+
+bool pvp_in_reach(const mc_chunk_store* store, const PlaySlotPtr& attacker, const PlaySlotPtr& target,
+                  double ax, double ay, double az, double tx, double ty, double tz) {
+    const auto pose = target->pose_flags.load(std::memory_order_acquire);
+    const double height = (pose & 8u) ? .2 : (pose & (4u | 16u)) ? .6 : (pose & 1u) ? 1.5 : 1.8;
+    const double eye = player_eye_height(attacker->pose_flags.load(std::memory_order_acquire));
+    return mc::combat::player_melee_in_reach(store, ax, ay, az, eye, tx, ty, tz,
+        (pose & 8u) ? .2 : .6, height, kPlayerAttackMaxDistanceSq);
+}
+
+bool pvp_still_in_reach(const PlaySlotPtr& attacker, int attacker_slot,
+                        const PlaySlotPtr& target, int target_slot, int dimension) {
+    if (combat_has_pending_teleport(attacker->entity_id, target->entity_id)) return false;
+    {
+        std::lock_guard publish(attacker->mob_publish_mutex);
+        if (!player_pair_locked(*attacker, *target)) return false;
+    }
+    double ax, ay, az, tx, ty, tz;
+    const auto* store = dimension == 0 ? mc_store_current() : mc_store_dimension_store(dimension);
+    return store && mcchajian::bridge::hot::entity_position(attacker_slot, &ax, &ay, &az) &&
+        mcchajian::bridge::hot::entity_position(target_slot, &tx, &ty, &tz) &&
+        pvp_in_reach(store, attacker, target, ax, ay, az, tx, ty, tz);
+}
+
 bool available_for_combat(const PlaySlotPtr& player) {
     return player && !player->closed && !player->respawning && !player->death_event_reported &&
            !player->portal_travel_pending && player->gamemode != 3;
@@ -7433,7 +7650,7 @@ bool available_for_combat(const PlaySlotPtr& player) {
 int settle_player_attack(mc_bridge* bridge, const PlaySlotPtr& attacker, int attacker_slot,
                          const PlaySlotPtr& target, int target_slot, int dimension,
                          float& damage, double& health_before, bool& synchronous,
-                         unsigned& feedback);
+                         unsigned& feedback, std::optional<CombatMotion>& push);
 
 // The landing callback uses the ordinary incoming-damage transaction. Keep
 // the pre-attribute inputs separate from the damage used by older runtimes.
@@ -7446,7 +7663,8 @@ struct PlayerLanding {
 int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slot, int dimension,
                            const mc_mob_attack_event* actor, int type, int resistance,
                            double& damage, double& before, double& impulse, bool& synchronous,
-                           unsigned* shield_feedback = nullptr, const PlayerLanding* landing = nullptr);
+                           unsigned* shield_feedback = nullptr, const PlayerLanding* landing = nullptr,
+                           std::optional<CombatMotion>* push = nullptr);
 
 // Java commits shield wear/disable only after the combat pool accepted the hit.
 // Registry IDs are zero based. The sound packet encoder adds one on the wire.
@@ -7625,7 +7843,8 @@ void combat_net_tick() {
             continue;
         }
         const auto* combat_store = dimension == 0 ? mc_store_current() : mc_store_dimension_store(dimension);
-        if (!mc::combat::melee_in_reach(combat_store, ax, ay, az, tx, ty, tz, kPlayerAttackMaxDistanceSq)) {
+        if (!combat_store || combat_has_pending_teleport(attacker_id, target_id) ||
+            !pvp_in_reach(combat_store, attacker, victim_slot, ax, ay, az, tx, ty, tz)) {
             log_combat_attack_rejected(
                 g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
                 attacker_id, target_id, "too far or obstructed (attack distance > 6 blocks)");
@@ -7648,8 +7867,9 @@ void combat_net_tick() {
         }
         bool synchronous = false;
         unsigned feedback = (400u << 8) | 8u;  // legacy 0.4 impulse + strong attack
+        std::optional<CombatMotion> push = motion_away(tx - ax, tz - az, .4, play_slot_position(victim_slot).on_ground);
         const int rc = settle_player_attack(bridge, attacker, attacker_slot, victim_slot, target_slot,
-                                            dimension, player_damage, health_before, synchronous, feedback);
+                                            dimension, player_damage, health_before, synchronous, feedback, push);
         if (rc != MC_COMBAT_HIT && rc != MC_COMBAT_KILL) {
             log_combat_attack_rejected(
                 g_combat_attack_rejected.fetch_add(1, std::memory_order_relaxed) + 1,
@@ -7666,6 +7886,7 @@ void combat_net_tick() {
                 (void)inventory_send_container_sync(victim_slot, victim_slot->conn_index, "shield blocked");
             }
             play_shield_feedback(feedback, tx, ty, tz, dimension);
+            entity_track_knockback(attacker_id, target_id, push);
             continue;
         }
         // 攻击/受伤音效（本轮接线）：vanilla 在伤害真正结算后由服务端广播两条位置音——
@@ -7683,7 +7904,7 @@ void combat_net_tick() {
         // ---- Set Entity Motion(0x63)：击退速度（hurtServer 的 knockback(0.4F,dx,dz)）----
         // 接收者 = 该受害者的观察者 **+ 受害者自己的连接**（Player.java:1201 对受害者
         // 自己的 connection 发 0x63，客户端据此表现"被打飞"）。
-        entity_track_knockback(target_id, attacker_id, ax, az, static_cast<double>(feedback >> 8) / 1000);
+        entity_track_knockback(target_id, attacker_id, push);
         if (feedback & 1u) {
             (void)inventory_send_container_sync(victim_slot, victim_slot->conn_index, "melee armor");
         }
@@ -7808,6 +8029,23 @@ std::string mob_display_name(std::uint32_t wire_id) {
     return name;
 }
 
+// The hostile AI moves between queueing an attack and delivering it. During
+// damage dispatch a plugin can also place cover, move the player, or remove
+// an actor. Recheck identity, dimension, posture and sight before committing.
+bool mob_still_in_reach(const PlaySlotPtr& victim, const mc_mob_attack_event& ev, int dimension) {
+    if (combat_has_pending_teleport(victim->entity_id) ||
+        !sees_mob(victim, dimension, static_cast<std::int32_t>(ev.wire_id))) return false;
+    int current_dimension = -1;
+    mc_mob_view actor{};
+    if (!mc::mobs::lookup(ev.wire_id, current_dimension, actor) || current_dimension != dimension ||
+        actor.pool_slot != ev.pool_slot || mc_entity_health(actor.pool_slot) <= 0) return false;
+    const auto* type = mc_mobs_type_by_id(actor.net_type);
+    const auto* store = dimension == 0 ? mc_store_current() : mc_store_dimension_store(dimension);
+    const auto pos = play_slot_position(victim);
+    return type && store && mc::combat::melee_in_reach(store, actor.x, actor.y, actor.z,
+        pos.x, pos.y, pos.z, mc::mobs::kAttackReachSq, mc::combat::mob_eye_height(*type), pos.eye_height);
+}
+
 void settle_mob_attack_on_player(const mc_mob_attack_event& ev, int dimension) {
     mc_bridge* const bridge = mc_bridge_current();
     const PlaySlotPtr victim = play_slot_by_entity(ev.target_player_entity_id);
@@ -7841,7 +8079,7 @@ void settle_mob_attack_on_player(const mc_mob_attack_event& ev, int dimension) {
     }
     const int victim_slot = host_player_slot(ev.target_player_entity_id);
     if (victim_slot < 0 || ev.pool_slot < 0 ||
-        !sees_mob(victim, dimension, static_cast<std::int32_t>(ev.wire_id))) return;
+        !mob_still_in_reach(victim, ev, dimension)) return;
     double health_before = mc_entity_health(victim_slot);
     if (!(health_before > 0.0) || mc_combat_hurt_time(victim_slot) > 0 ||
         mcchajian::bridge::hot::combat_state()->slots[victim_slot].invulnerable) return;
@@ -7851,8 +8089,11 @@ void settle_mob_attack_on_player(const mc_mob_attack_event& ev, int dimension) {
     double impulse = 0.4;
     bool synchronous = false;
     unsigned shield = 0;
+    const auto initial = play_slot_position(victim);
+    std::optional<CombatMotion> push = motion_away(initial.x - ev.x, initial.z - ev.z, impulse, initial.on_ground);
     const int rc = settle_incoming_damage(bridge, victim, victim_slot, dimension, &ev,
-        kPlayDamageTypeMobAttack, effects.resistance + 1, damage, health_before, impulse, synchronous, &shield);
+        kPlayDamageTypeMobAttack, effects.resistance + 1, damage, health_before, impulse, synchronous,
+        &shield, nullptr, &push);
     if (shield & 0x10u) {
         const auto pos = play_slot_position(victim);
         play_shield_feedback(shield, pos.x, pos.y, pos.z, dimension);
@@ -7907,7 +8148,7 @@ void settle_mob_attack_on_player(const mc_mob_attack_event& ev, int dimension) {
         (void)play_slot_send_frame(victim, hurt_frame);
     }
     entity_track_knockback(ev.target_player_entity_id, static_cast<std::int32_t>(ev.wire_id),
-                           ev.x, ev.z, impulse, dimension);
+                           push, dimension);
     log_net_hot("play mob attack: mob=%u(%s) -> player=%d dmg=%.2f health=%.2f->%.2f "
                 "result=%s | Damage Event(0x19) + Hurt(0x29) sent",
                 ev.wire_id, attacker_name.c_str(), ev.target_player_entity_id, damage,
@@ -7921,7 +8162,9 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
     auto& tracked = tracking.entries;
     if (tracked.empty() && !tracking.deferred && !mc::mobs::needs_tick(dimension)) return;
     static std::vector<mc_mob_player> players;
+    static std::vector<mc::mobs::TargetState> targets;
     players.clear();
+    targets.clear();
     for (const PlaySlotPtr& slot : slots) {
         if (!available_for_combat(slot) || slot->entity_id <= 0 || slot->dimension != dimension) continue;
         const PlayPosition pos = play_slot_position(slot);
@@ -7931,13 +8174,15 @@ void tick_mob_dimension(const struct mc_worldtime* world_time, const std::vector
         p.y = pos.y;
         p.z = pos.z;
         players.push_back(p);
+        const auto mode = slot->gamemode.load(std::memory_order_acquire);
+        targets.push_back({pos.eye_height, mode == 0 || mode == 2});
     }
     const std::int64_t ticks = world_time != nullptr ? mc_worldtime_ticks(world_time) : 0;
     const std::int64_t day_time =
         world_time != nullptr ? mc_worldtime_day_time(world_time) : -1;
     mc::mobs::tick(dimension, static_cast<std::uint64_t>(ticks), store,
                  players.empty() ? nullptr : players.data(),
-                 static_cast<int>(players.size()), day_time);
+                 static_cast<int>(players.size()), day_time, targets.data());
 
     // 玩家被 mob 近战：mob 槽 → 玩家槽（含事件/反馈/血量同步登记）。
     static mc_mob_view buffer[mc::mobs::kCapacity];
@@ -8531,6 +8776,8 @@ void equipment_net_tick(const std::vector<PlaySlotPtr>& slots = play_slots_snaps
             if (!previous) {
                 const auto& pos = subject.position;
                 append_play_add_entity(updates, actor->add_entity, pos.x, pos.y, pos.z, pos.yaw, pos.pitch);
+                const auto air = actor->air_supply.load(std::memory_order_relaxed);
+                if (air != 300) append_play_player_air(updates, actor->entity_id, air);
                 actor->track_force_resync.store(true, std::memory_order_relaxed);
                 changed = true;
             }
@@ -9573,9 +9820,12 @@ struct ClientStateJni {
     jmethodID abilities_method = nullptr; // networkPlayerAbilities(II)[B
     jmethodID movement_method = nullptr; // networkPlayerInput(II)V
     jmethodID hand_action_method = nullptr; // networkPlayerHandAction(II)Ljava/lang/String;
+    jmethodID use_aim_method = nullptr;    // networkPlayerUseItem(IIFF)Ljava/lang/String;
     jmethodID use_hand_method = nullptr;   // networkPlayerUseItem(II)Ljava/lang/String;
     jmethodID use_respawn_block = nullptr; // networkPlayerUseRespawnBlock(IIIIIIIZ)I
+    jmethodID use_block_item = nullptr;    // networkPlayerUseBlockItem(IIIIIIIIFFF)I
     jmethodID death_method = nullptr;
+    jmethodID death_menu = nullptr;
     jmethodID xp_method = nullptr;
     bool xp_trigger = false;
     bool xp_reason = false;
@@ -9583,8 +9833,10 @@ struct ClientStateJni {
     jmethodID landing_damage_method = nullptr;
     jmethodID incoming_resolution_method = nullptr;
     jmethodID incoming_applied_method = nullptr;
+    jmethodID combat_knockback_method = nullptr;
     jmethodID environment_damage_method = nullptr;
     jmethodID survival_tick_method = nullptr;
+    jmethodID water_tick_method = nullptr;
     jmethodID melee_method = nullptr;
     jmethodID melee_mob_method = nullptr;
     jmethodID mob_death_method = nullptr;
@@ -9968,7 +10220,13 @@ bool client_state_actions_ensure(std::string& why) {
     jni.movement_method = optional("networkPlayerInput", "(II)V");
     jni.hand_action_method = optional("networkPlayerHandAction", "(II)Ljava/lang/String;");
     jni.use_hand_method = optional("networkPlayerUseItem", "(II)Ljava/lang/String;");
+    jni.use_aim_method = optional("networkPlayerUseItem", "(IIFF)Ljava/lang/String;");
     jni.use_respawn_block = optional("networkPlayerUseRespawnBlock", "(IIIIIIIZ)I");
+    jni.use_block_item = optional("networkPlayerUseBlockItem", "(IIIIIIIIFFF)I");
+    if (!jni.use_block_item) {
+        jni.use_block_item = optional("networkPlayerUseCauldron", "(IIIIIIIIFFF)I");
+    }
+    jni.death_menu = optional("networkPlayerDeathWithMenu", "(IIIDLjava/lang/String;Z[B)[B");
     jni.death_method = optional("networkPlayerDeathWithTrigger", "(IIIDLjava/lang/String;Z)[B");
     if (!jni.death_method) {
         jni.death_method = optional("networkPlayerDeath", "(IIIDLjava/lang/String;Z)[B");
@@ -9978,6 +10236,7 @@ bool client_state_actions_ensure(std::string& why) {
     if (!jni.xp_method) jni.xp_method = optional("networkPlayerPickupExperience", "(IIIIDDDJJJJ)J");
     jni.xp_trigger = jni.xp_method != nullptr;
     if (!jni.xp_method) jni.xp_method = optional("networkPlayerPickupExperience", "(IIIIDDDJJ)J");
+    jni.combat_knockback_method = optional("networkCombatKnockback", "(Ljava/lang/Object;ZDDDDDDD)[D");
     jni.incoming_damage_method = optional("networkIncomingDamage",
         "(IIDIIILjava/lang/String;D)Lcom/mcchajian/rt/bukkit/PlayerProtection;");
     if (jni.incoming_damage_method) {
@@ -9990,6 +10249,7 @@ bool client_state_actions_ensure(std::string& why) {
     }
     jni.environment_damage_method = optional("networkPlayerEnvironmentalDamage", "(IID)D");
     jni.survival_tick_method = optional("networkPlayerSurvivalTick", "(IIIIFD)I");
+    jni.water_tick_method = optional("networkPlayerWaterTick", "(IIIIID)J");
     jni.melee_method = optional("networkPlayerMelee", "(IIIII)Lcom/mcchajian/rt/bukkit/PlayerMelee;");
     if (jni.melee_method) {
         jni.melee_mob_method = optional("networkPlayerMeleeMob",
@@ -10056,15 +10316,40 @@ int play_use_respawn_block(int entity_id, int dim, const mc::net::PlayUseItemOn&
     return static_cast<int>(result);
 }
 
+// Return 0 to pass through to ordinary block placement, 1 for a veto, 2 on commit.
+int play_use_block_item(int entity_id, int dimension, const mc::net::PlayUseItemOn& hit, std::uint32_t state) {
+    std::string why;
+    if (!client_state_actions_ensure(why)) return 0;
+    auto& jni = client_state_jni();
+    if (!jni.use_block_item) return 0;
+    bool attached = false;
+    auto* env = client_state_attach(jni, attached);
+    if (!env) return 1;
+    auto result = env->CallStaticIntMethod(jni.bootstrap_cls, jni.use_block_item,
+        static_cast<jint>(entity_id), static_cast<jint>(dimension), static_cast<jint>(hit.x),
+        static_cast<jint>(hit.y), static_cast<jint>(hit.z), static_cast<jint>(hit.hand),
+        static_cast<jint>(state), static_cast<jint>(hit.face),
+        static_cast<jfloat>(hit.cursor_x), static_cast<jfloat>(hit.cursor_y), static_cast<jfloat>(hit.cursor_z));
+    if (env->ExceptionCheck()) {
+        client_state_note_exception(env, "Bootstrap.networkPlayerUseBlockItem");
+        result = 1;
+    }
+    client_state_detach(jni, attached);
+    return static_cast<int>(result);
+}
+
 /** New runtimes route main hand, offhand and release through the same host-thread action. */
 bool play_use_item_via_bridge(std::int32_t entity_id, int hand, std::string& out_text,
-                              std::string& why, bool inventory_action = false) {
+                              std::string& why, bool inventory_action = false,
+                              const mc::net::PlayUseItem* aim = nullptr) {
     out_text.clear();
     if (!client_state_actions_ensure(why)) {
         return false;
     }
     ClientStateJni& jni = client_state_jni();
-    const auto method = inventory_action ? jni.hand_action_method : jni.use_hand_method;
+    const bool aimed = !inventory_action && aim && jni.use_aim_method;
+    const auto method = inventory_action ? jni.hand_action_method :
+                        (aimed ? jni.use_aim_method : jni.use_hand_method);
     const char* action = inventory_action ? "Bootstrap.networkPlayerHandAction" : "Bootstrap.networkPlayerUseItem";
     if (!method && (inventory_action || hand != 0 || !jni.use_item_method)) {
         why = std::string(action) + " is unavailable";
@@ -10078,8 +10363,11 @@ bool play_use_item_via_bridge(std::int32_t entity_id, int hand, std::string& out
         return false;
     }
     ++jni.actions_calls;
-    jstring result = static_cast<jstring>(method ?
+    jstring result = static_cast<jstring>(aimed ?
         env->CallStaticObjectMethod(jni.bootstrap_cls, method,
+                                    static_cast<jint>(entity_id), static_cast<jint>(hand),
+                                    static_cast<jfloat>(aim->yaw), static_cast<jfloat>(aim->pitch)) :
+        method ? env->CallStaticObjectMethod(jni.bootstrap_cls, method,
                                     static_cast<jint>(entity_id), static_cast<jint>(hand)) :
         env->CallStaticObjectMethod(jni.bootstrap_cls, jni.use_item_method,
                                     static_cast<jint>(entity_id)));
@@ -10177,6 +10465,70 @@ struct HitReference {
     ~HitReference() { if (hit) env->DeleteLocalRef(hit); }
 };
 
+
+// The Bukkit event uses final velocity, the Paper event uses the change from
+// the previous value. Do not call either while holding a view or queue lock.
+std::optional<CombatMotion> event_motion(HostActionCall& call, jobject hit, bool shield,
+        double strength, CombatMotion previous, CombatMotion desired) {
+    auto& jni = call.jni;
+    if (!call.env || !jni.combat_knockback_method || !hit) return desired;
+    HitReference result{call.env};
+    result.hit = call.env->CallStaticObjectMethod(jni.bootstrap_cls, jni.combat_knockback_method,
+        hit, shield ? JNI_TRUE : JNI_FALSE, strength, previous.x, previous.y, previous.z,
+        desired.x - previous.x, desired.y - previous.y, desired.z - previous.z);
+    if (call.failed("networkCombatKnockback") || !result.hit) return desired;
+    const auto values = static_cast<jdoubleArray>(result.hit);
+    if (call.env->GetArrayLength(values) != 3) return std::nullopt;
+    double delta[3]{};
+    call.env->GetDoubleArrayRegion(values, 0, 3, delta);
+    if (call.failed("networkCombatKnockback(delta)")) return desired;
+    const double x = previous.x + delta[0], y = previous.y + delta[1], z = previous.z + delta[2];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return std::nullopt;
+    return CombatMotion{std::clamp(x, -3.2, 3.2), std::clamp(y, -3.2, 3.2), std::clamp(z, -3.2, 3.2)};
+}
+
+std::optional<CombatMotion> player_push(HostActionCall& call, jobject hit, bool shield,
+        const PlaySlotPtr& player, int slot, double source_x, double source_z, double strength,
+        CombatMotion previous, CombatMotion written) {
+    // A damage or durability listener can replace velocity or transfer levels.
+    // Preserve that decision and only emit the authoritative result locally.
+    const auto current = [&] {
+        return player && !player->closed && !player->portal_travel_pending && !player->respawning &&
+            host_player_slot(player->entity_id) == slot && !combat_has_pending_teleport(player->entity_id);
+    };
+    if (!current() || read_player_motion(slot) != written) return std::nullopt;
+    write_player_motion(slot, previous);
+    if (!(strength > 0)) return std::nullopt;
+    auto position = play_slot_position(player);
+    auto desired = motion_away(position.x - source_x, position.z - source_z, strength, position.on_ground);
+    auto result = event_motion(call, hit, shield, strength, previous, desired);
+    if (!current() || read_player_motion(slot) != previous) return std::nullopt;
+    if (result) write_player_motion(slot, *result);
+    return result;
+}
+
+void mob_push(HostActionCall& call, jobject hit, int dimension, const mc_mob_view& original,
+              double strength, const PlayPosition* blocker) {
+    mc_mob_view current{};
+    int world = -1;
+    if (!mc::mobs::lookup(original.wire_id, world, current) || world != dimension ||
+        current.pool_slot != original.pool_slot || mc_entity_health(current.pool_slot) <= 0) return;
+    const bool shield = blocker != nullptr;
+    const auto& old = shield ? current : original;
+    const CombatMotion previous{old.vx, old.vy, old.vz};
+    CombatMotion desired{current.vx, current.vy, current.vz};
+    if (shield) {
+        const bool grounded = (current.flags & MC_MOB_FLAG_ON_GROUND) != 0;
+        desired = motion_away(current.x - blocker->x, current.z - blocker->z, strength, grounded);
+        desired.x += previous.x * 0.5;
+        desired.z += previous.z * 0.5;
+        desired.y = grounded ? (std::min)(0.4, strength + previous.y * 0.5) : previous.y;
+    }
+    const auto final_motion = event_motion(call, hit, shield, strength, previous, desired).value_or(previous);
+    if (!shield && final_motion == desired) return;
+    (void)mc::mobs::replace_motion(current, final_motion.x, final_motion.y, final_motion.z);
+}
+
 struct MeleeInputs {
     int motion;
     int bonus;
@@ -10260,6 +10612,7 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     double ax = 0, ay = 0, az = 0;
     const auto valid = [&] {
         return available_for_combat(attacker) && attacker->dimension == dimension &&
+            !combat_has_pending_teleport(attacker->entity_id) &&
             sees_mob(attacker, dimension, static_cast<std::int32_t>(mob.wire_id)) &&
             host_player_slot(attacker->entity_id) == attacker_slot && mc_entity_health(attacker_slot) > 0 &&
             mob.pool_slot >= 0 && mc_entity_health(mob.pool_slot) > 0 &&
@@ -10267,8 +10620,10 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
             !mcchajian::bridge::hot::combat_state()->slots[mob.pool_slot].invulnerable &&
             mcchajian::bridge::hot::entity_position(attacker_slot, &ax, &ay, &az);
     };
-    if (!valid() || !mc::combat::melee_in_reach(store, ax, ay, az,
-            mob.x, mob.y, mob.z, kPlayerAttackMaxDistanceSq)) return 0;
+    const auto* type = mc_mobs_type_by_id(mob.net_type);
+    const auto eye = [&] { return player_eye_height(attacker->pose_flags.load(std::memory_order_acquire)); };
+    if (!store || !type || !valid() || !mc::combat::player_melee_in_reach(store, ax, ay, az, eye(),
+            mob.x, mob.y, mob.z, type->width, type->height, kPlayerAttackMaxDistanceSq)) return 0;
     const int loot = inventory_held_loot_context(attacker->entity_id);
     HostActionCall call;
     auto* env = call.env;
@@ -10276,8 +10631,7 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     HitReference event{env};
     double impulse = -1;
     if (env && jni.melee_mob_method && jni.melee_resolution_method && jni.melee_applied_method) {
-        const auto* type = mc_mobs_type_by_id(mob.net_type);
-        if (!type || !type->name) return 0;
+        if (!type->name) return 0;
         const auto inputs = melee_inputs(bridge, attacker);
         auto name = env->NewStringUTF(type->name);
         if (call.failed("networkPlayerMeleeMob(name)") || !name) return 0;
@@ -10308,7 +10662,7 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
     }
     const int rc = mc::mobs::player_hit(bridge, mob.wire_id, attacker_slot, damage,
         ax, ay, az, impulse, loot & 0xff, (loot & 0x100) ? 1 : 0, &health, &killed, &out_slot,
-        death.handled, death.revive);
+        death.handled, death.revive, eye());
     if (rc > 0 && killed && death.xp > 0) {
         std::uint8_t source[16]{};
         mob_views::mob_entity_uuid(mob.wire_id, source);
@@ -10320,6 +10674,7 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
         const auto result = env->CallStaticIntMethod(jni.bootstrap_cls, jni.melee_applied_method,
             event.hit, before, health);
         if (!call.failed("networkPlayerMeleeApplied(mob)")) feedback = static_cast<unsigned>(result) & 15u;
+        if (!killed && impulse > 0) mob_push(call, event.hit, dimension, mob, impulse, nullptr);
     }
     return rc;
 }
@@ -10327,7 +10682,8 @@ int settle_player_hit_mob(mc_bridge* bridge, const PlaySlotPtr& attacker, int at
 int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slot, int dimension,
                            const mc_mob_attack_event* actor, int type, int resistance,
                            double& damage, double& before, double& impulse, bool& synchronous,
-                           unsigned* shield_feedback, const PlayerLanding* landing) {
+                           unsigned* shield_feedback, const PlayerLanding* landing,
+                           std::optional<CombatMotion>* push) {
     HostActionCall call;
     auto& jni = call.jni;
     auto* env = call.env;
@@ -10374,11 +10730,13 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
     before = mc_entity_health(slot);
     if (!(before > 0)) return MC_COMBAT_INVALID;
     int rc;
+    CombatMotion previous{}, written{};
     if (actor) {
-        if (mc_mobs_pool_slot_of_wire(actor->wire_id) != actor->pool_slot ||
-                mc_entity_health(actor->pool_slot) <= 0) return MC_COMBAT_INVALID;
+        if (!mob_still_in_reach(victim, *actor, dimension)) return MC_COMBAT_INVALID;
+        previous = read_player_motion(slot);
         rc = mcchajian::bridge::hot::combat_attack_resolved(bridge, actor->pool_slot, slot,
             static_cast<float>(damage), absorbed, impulse, play_slot_position(victim).on_ground);
+        written = read_player_motion(slot);
     } else {
         const double hp = (std::max)(0.0, before - damage);
         if (damage > 0) mc_entity_set_health(slot, hp);
@@ -10390,6 +10748,16 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
         if (!call.failed("networkIncomingApplied")) {
             if (flags & 1) (void)inventory_send_container_sync(victim, victim->conn_index, "damage armor");
             if (shield_feedback) *shield_feedback = static_cast<unsigned>(flags) & 0x30u;
+            if (actor && (flags & 0x10)) {
+                mc_mob_view source{};
+                source.wire_id = actor->wire_id;
+                source.pool_slot = actor->pool_slot;
+                const auto pos = play_slot_position(victim);
+                mob_push(call, event.hit, dimension, source, .5, &pos);
+            } else if (actor && push) {
+                *push = player_push(call, event.hit, false, victim, slot, actor->x, actor->z, impulse,
+                                    previous, written);
+            }
         }
     }
     return rc;
@@ -10398,7 +10766,7 @@ int settle_incoming_damage(mc_bridge* bridge, const PlaySlotPtr& victim, int slo
 int settle_player_attack(mc_bridge* bridge, const PlaySlotPtr& attacker, int attacker_slot,
                          const PlaySlotPtr& target, int target_slot, int dimension,
                          float& damage, double& health_before, bool& synchronous,
-                         unsigned& feedback) {
+                         unsigned& feedback, std::optional<CombatMotion>& push) {
     HostActionCall call;
     auto* env = call.env;
     auto& jni = call.jni;
@@ -10453,16 +10821,27 @@ int settle_player_attack(mc_bridge* bridge, const PlaySlotPtr& attacker, int att
         attacker->dimension == dimension && target->dimension == dimension &&
         host_player_slot(attacker->entity_id) == attacker_slot &&
         host_player_slot(target->entity_id) == target_slot &&
-        mc_entity_health(attacker_slot) > 0 && mc_entity_health(target_slot) > 0) {
+        mc_entity_health(attacker_slot) > 0 && mc_entity_health(target_slot) > 0 &&
+        pvp_still_in_reach(attacker, attacker_slot, target, target_slot, dimension)) {
         health_before = mc_entity_health(target_slot);
+        const auto previous = read_player_motion(target_slot);
+        const auto source_motion = read_player_motion(attacker_slot);
         rc = advanced ? mcchajian::bridge::hot::combat_attack_resolved(bridge, attacker_slot,
                     target_slot, damage, absorbed, impulse, play_slot_position(target).on_ground)
                 : mc_combat_attack(bridge, attacker_slot, target_slot, damage);
         if (rc == MC_COMBAT_HIT || rc == MC_COMBAT_KILL) {
             if (advanced) {
+                const auto written = read_player_motion(target_slot);
+                const auto from = play_slot_position(attacker);
+                const auto to = play_slot_position(target);
                 const auto result = env->CallStaticIntMethod(jni.bootstrap_cls, jni.melee_applied_method,
                     event, health_before, mc_entity_health(target_slot));
                 if (!call.failed("networkPlayerMeleeApplied")) feedback |= static_cast<unsigned>(result) & 63u;
+                push = (feedback & 0x10u)
+                    ? player_push(call, event, true, attacker, attacker_slot, to.x, to.z, .5,
+                                  source_motion, source_motion)
+                    : player_push(call, event, false, target, target_slot, from.x, from.z, impulse,
+                                  previous, written);
             } else {
                 env->CallStaticVoidMethod(jni.bootstrap_cls, jni.player_attack_applied_method,
                                           event, health_before, mc_entity_health(target_slot));
@@ -10476,17 +10855,26 @@ int settle_player_attack(mc_bridge* bridge, const PlaySlotPtr& attacker, int att
 }  // namespace
 
 std::vector<std::uint8_t> player_death_via_bridge(const PlaySlotPtr& slot,
-                                                 const std::string& default_message) {
+        const std::string& default_message, std::span<const mc::containers::Stack* const> held) {
     HostActionCall call;
     auto* env = call.env;
     if (!env || !call.jni.death_method) return {};
     const auto message = env->NewStringUTF(default_message.c_str());
     if (call.failed("networkPlayerDeath(message)") || !message) return {};
     const auto& cause = slot->death;
-    const auto result = static_cast<jbyteArray>(env->CallStaticObjectMethod(
-            call.jni.bootstrap_cls, call.jni.death_method, slot->entity_id, cause.attacker,
-            cause.damage_type, cause.damage, message,
-            static_cast<jboolean>(experience::can_award())));
+    const auto menu = call.jni.death_menu ? encode_menu_items(env, held) : nullptr;
+    if (call.failed("networkPlayerDeath(menu)")) {
+        if (menu) env->DeleteLocalRef(menu);
+        env->DeleteLocalRef(message);
+        return {};
+    }
+    const auto capacity = static_cast<jboolean>(experience::can_award());
+    const auto result = static_cast<jbyteArray>(menu
+        ? env->CallStaticObjectMethod(call.jni.bootstrap_cls, call.jni.death_menu,
+            slot->entity_id, cause.attacker, cause.damage_type, cause.damage, message, capacity, menu)
+        : env->CallStaticObjectMethod(call.jni.bootstrap_cls, call.jni.death_method,
+            slot->entity_id, cause.attacker, cause.damage_type, cause.damage, message, capacity));
+    if (menu) env->DeleteLocalRef(menu);
     env->DeleteLocalRef(message);
     if (call.failed("networkPlayerDeath") || !result) return {};
     const jsize length = env->GetArrayLength(result);
@@ -11476,6 +11864,7 @@ constexpr std::int32_t kOpenWindowSmithing = 8;
 constexpr std::int32_t kOpenWindowEnchanting = 9;
 constexpr std::int32_t kOpenWindowAnvil = 10;
 constexpr std::int32_t kOpenWindowGrindstone = 11;
+constexpr std::int32_t kOpenWindowEnder = 12;
 
 constexpr bool is_repair_window(std::int32_t kind) {
     return kind == kOpenWindowAnvil || kind == kOpenWindowGrindstone;
@@ -11496,6 +11885,7 @@ constexpr std::int32_t kPlayDispenserWindowSlots = 45;
 //  hopper HopperMenu 5+36=41；dispenser/dropper DispenserMenu 9+36=45）。
 std::int32_t container_window_container_slots(std::int32_t window_kind) {
     switch (window_kind) {
+        case kOpenWindowEnder:
         case kOpenWindowChest:
             return mc::net::kPlayChestContainerSlots;
         case kOpenWindowCrafting:
@@ -11523,6 +11913,7 @@ std::int32_t container_window_container_slots(std::int32_t window_kind) {
 
 std::int32_t container_window_slot_count(std::int32_t window_kind) {
     switch (window_kind) {
+        case kOpenWindowEnder:
         case kOpenWindowChest:
             return mc::net::kPlayChestWindowSlots;
         case kOpenWindowCrafting:
@@ -11552,6 +11943,7 @@ std::int32_t container_window_slot_count(std::int32_t window_kind) {
 const char* menu_window_label(std::int32_t window_kind) {
     switch (window_kind) {
         case kOpenWindowChest: return "chest";
+        case kOpenWindowEnder: return "ender_chest";
         case kOpenWindowCrafting: return "crafting";
         case kOpenWindowStonecutter: return "stonecutter";
         case kOpenWindowSmithing: return "smithing_table";
@@ -11603,6 +11995,9 @@ void build_container_window_slots(const mc::net::PlayInventoryItem* inv,
 
 // ---------------------------------------------------------------------------
 struct PlayRuntime {
+    // Serializes temporary menu ownership with save/load. Acquire before the
+    // packet ordering lock and Java inventory monitors, never after either.
+    std::mutex menu_mutex;
     mc::net::PlayKeepAlive keep_alive;
     mc::net::PlayClientInformation client_information;
     bool got_client_information = false;
@@ -11635,10 +12030,12 @@ struct PlayRuntime {
     mc::containers::Revision stored_window_incarnation = 0;
     mc::containers::Revision stored_window_revision = 0;
     mc::containers::ChestBinding chest_binding;
+    int ender_dimension = -1;
+    std::uint32_t ender_epoch = 0;
     // Crafting table has no block entity: its 10 top slots (result + 3x3 grid) live
     // in the connection-local window state; recipe matching is native (crafting_rules).
     bool stored_crafting_window = false;
-    StoredWindow crafting_window;
+    CraftingWindow crafting_window;
     StonecutterWindow cutter;
     SmithingWindow smithing;
     EnchantingWindow enchanting;
@@ -12399,8 +12796,8 @@ bool encode_stored_window(StoredWindow& view) {
     // task-193：菜单类型优先按 BE kind 判定（hopper 5 槽 / dispenser·dropper 9 槽），
     // 其余沿用既有按槽数判定（furnace 3 / crafting 10 / chest 27）。
     // B1b：附魔台等非 BE 菜单由 forced_menu 显式指定（2 槽与 furnace 无关）。
-    if (view.forced_menu != container_slots::MenuKind::inventory) {
-        descriptors.menu = view.forced_menu;
+    if (view.forced_menu) {
+        descriptors.menu = *view.forced_menu;
     } else {
         const auto stored_kind = view.storage.kind;
         if (stored_kind == mc::containers::Kind::brewing_stand) {
@@ -12514,7 +12911,7 @@ bool encode_menu_cursor(const mc::containers::Stack& cursor, StoredWindow& view)
 
 // 在提交前为临时输入、光标和快捷取出尾数预留掉落实体。失败则整个事务不生效。
 bool reserve_menu_drops(InventoryClickRequest& request) {
-    if (!request.cutter && !request.smithing && !request.enchanting && !request.repair &&
+    if (!request.crafting && !request.cutter && !request.smithing && !request.enchanting && !request.repair &&
         request.snapshot.menu != container_slots::MenuKind::brewing &&
         request.snapshot.menu != container_slots::MenuKind::chest) return true;
     const auto& p = request.position;
@@ -12530,7 +12927,16 @@ bool reserve_menu_drops(InventoryClickRequest& request) {
         return reserve(batch, {view.descriptors.top[0].item_id, stack.count,
                                size ? patch.data() : nullptr, size});
     };
-    if (request.smithing) {
+    if (request.crafting) {
+        for (std::size_t i = 0; i < request.slot_edit_count; ++i) {
+            const auto& edit = (*request.slot_edits)[i];
+            if (edit.slot < 0 || edit.slot >= request.snapshot.top_count ||
+                edit.slot >= mc::net::kPlayCraftingContainerSlots) return false;
+            if (!edit.after.count) continue;
+            if (edit.slot == 0 || !reserve_stack(request.next_grid_drops[edit.slot], edit.after))
+                return false;
+        }
+    } else if (request.smithing) {
         for (std::size_t i = 0; i < request.slot_edit_count; ++i) {
             const auto& edit = (*request.slot_edits)[i];
             if (edit.slot < 0 || edit.slot > mc::smithing::kResult) return false;
@@ -12617,7 +13023,7 @@ bool settle_menu_stack(PlayRuntime& runtime, mc::containers::Stack& cursor,
         const mc_itemdrop_batch_entry drop{view.descriptors.top[0].item_id, cursor.count,
             patch.data(), static_cast<std::uint32_t>(patch.size())};
         mc_itemdrop_batch drops;
-        const auto& p = runtime.position;
+        const auto p = play_slot_position(runtime.slot);
         if (drops.reserve(p.x, p.y + 0.5, p.z, &drop, 1) != MC_ITEMDROP_OK) return false;
         drops.publish();
     }
@@ -12625,8 +13031,196 @@ bool settle_menu_stack(PlayRuntime& runtime, mc::containers::Stack& cursor,
     return true;
 }
 
-bool settle_menu_items(PlayRuntime& runtime) {
+enum class EnderRead { failed, unchanged, changed };
+
+EnderRead read_ender_view(int entity, StoredWindow& contents, mc::containers::Revision previous,
+                          const mc::net::PlayUseItemOn* opening = nullptr) {
+    if (!inventory_jni_ensure()) return EnderRead::failed;
+    auto& jni = inventory_jni();
+    if (!jni.open_ender || !jni.read_ender || !jni.edit_ender || !jni.close_ender ||
+        !jni.container_click || !jni.click_ender) return EnderRead::failed;
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (!env) return EnderRead::failed;
+    struct Detach {
+        InventoryJni& jni;
+        bool attached;
+        ~Detach() { inventory_detach(jni, attached); }
+    } detach{jni, attached};
+    const auto data = static_cast<jbyteArray>(opening
+        ? env->CallStaticObjectMethod(jni.cls, jni.open_ender, entity, opening->x, opening->y, opening->z)
+        : env->CallStaticObjectMethod(jni.cls, jni.read_ender, entity, static_cast<jlong>(previous)));
+    if (env->ExceptionCheck() || !data) {
+        inventory_jni_note_exception(env, "readEnder");
+        return EnderRead::failed;
+    }
+    const auto size = env->GetArrayLength(data);
+    if (size == 0 || static_cast<std::size_t>(size) > mc::net::ender::kMaxBytes) {
+        env->DeleteLocalRef(data);
+        return !size && previous ? EnderRead::unchanged : EnderRead::failed;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    env->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+    env->DeleteLocalRef(data);
+    if (env->ExceptionCheck()) {
+        inventory_jni_note_exception(env, "readEnder(bytes)");
+        return EnderRead::failed;
+    }
+    return mc::net::ender::decode(bytes, contents.storage, contents.ender_limit)
+        ? EnderRead::changed : EnderRead::failed;
+}
+
+void close_ender_view(int entity) {
+    auto& jni = inventory_jni();
+    if (!jni.close_ender) return;
+    bool attached = false;
+    if (auto* env = inventory_attach(jni, attached)) {
+        env->CallStaticVoidMethod(jni.cls, jni.close_ender, entity);
+        inventory_jni_note_exception(env, "closeEnder");
+        inventory_detach(jni, attached);
+    }
+}
+
+// Only the lid animation and sound are shared. The viewer count is scoped by
+// dimension and position. No inventory bytes enter this table or its frames.
+void publish_ender_lid(const PlayRuntime& runtime, bool opening) {
+    const int dimension = runtime.ender_dimension;
+    const int x = runtime.open_window_x, y = runtime.open_window_y, z = runtime.open_window_z;
+    using Key = std::array<int, 4>;
+    static std::mutex mutex;
+    static std::map<Key, unsigned> viewers;
+    unsigned count;
+    {
+        std::lock_guard lock(mutex);
+        const Key key{dimension, x, y, z};
+        if (opening) {
+            count = ++viewers[key];
+        } else {
+            const auto it = viewers.find(key);
+            if (it == viewers.end()) return;
+            count = --it->second;
+            if (!count) viewers.erase(it);
+        }
+    }
+    WriteBuffer frame;
+    mc::net::append_play_block_action(frame, x, y, z, 1,
+        static_cast<std::uint8_t>((std::min)(count, 255u)), mc::net::kPlayEnderChestBlockRegistryId);
+    if (opening ? count == 1 : count == 0) {
+        const auto sound = opening ? mc::net::kPlaySoundRegistryBlockEnderChestOpen
+                                   : mc::net::kPlaySoundRegistryBlockEnderChestClose;
+        mc::net::append_play_sound_effect(frame, sound, x + 0.5, y + 0.5, z + 0.5,
+                                           0.5f, 1.0f, mc::net::kPlaySoundSourceBlocks);
+    }
+    mc::net::play_broadcast_chunk_frames(frame, dimension, x >> 4, z >> 4);
+}
+
+void finish_ender_view(PlayRuntime& runtime) {
+    if (runtime.ender_dimension < 0) return;
+    if (runtime.slot) close_ender_view(runtime.slot->entity_id);
+    publish_ender_lid(runtime, false);
+    runtime.ender_dimension = -1;
+}
+
+// Read only while menu_mutex is held. These pointers are local to the
+// capture, never retained by playerdata. A recipe result is a preview, not
+// property of the player until taken.
+struct TemporaryInventory {
+    std::array<const mc::containers::Stack*, 10> items{};
+    std::size_t size = 0;
+    void add(const mc::containers::Stack& item) {
+        if (item.count > 0) items[size++] = &item;
+    }
+};
+TemporaryInventory temporary_inventory(const PlayRuntime& runtime) {
+    TemporaryInventory result;
+    result.add(runtime.menu_cursor);
+    switch (runtime.open_window_kind) {
+    case kOpenWindowNone:
+    case kOpenWindowCrafting:
+        if (runtime.open_window_kind == kOpenWindowNone || runtime.stored_crafting_window) {
+            for (int i = 1; i < runtime.crafting_window.view.top_count(); ++i)
+                result.add(runtime.crafting_window.view.storage.slots[i]);
+        }
+        break;
+    case kOpenWindowStonecutter:
+        result.add(runtime.cutter.input);
+        break;
+    case kOpenWindowSmithing:
+        for (const auto& stack : runtime.smithing.inputs) result.add(stack);
+        break;
+    case kOpenWindowEnchanting:
+        result.add(runtime.enchanting.item);
+        result.add(runtime.enchanting.lapis);
+        break;
+    case kOpenWindowAnvil:
+    case kOpenWindowGrindstone:
+        result.add(runtime.repair.left);
+        result.add(runtime.repair.right);
+        break;
+    default: break;
+    }
+    return result;
+}
+
+// An API save may run on the main thread while PLAY belongs to a connection
+// thread. Keep a strong reference only during the operation. Never wait for a
+// packet that might itself be waiting on a plugin callback on this thread.
+struct MenuCheckpoint {
+    std::shared_ptr<PlayRuntime> runtime;
+    std::unique_lock<std::mutex> guard;
+    TemporaryInventory held;
+    // A checkpoint called by a death listener must not try to lock the
+    // same non-recursive mutex twice or snapshot a half-paid transaction.
+    static inline thread_local const MenuCheckpoint* current = nullptr;
+    const MenuCheckpoint* previous = nullptr;
+    ~MenuCheckpoint() {
+        if (guard.owns_lock()) current = previous;
+    }
+    bool begin(int entity_id) {
+        const auto slot = play_slot_by_entity(entity_id);
+        if (!slot) return true; // Before publication or after disconnect settlement.
+        runtime = slot->runtime.lock();
+        if (!runtime) return false;
+        for (auto* active = current; active; active = active->previous)
+            if (active->runtime == runtime) return false;
+        guard = std::unique_lock<std::mutex>(runtime->menu_mutex, std::try_to_lock);
+        if (!guard.owns_lock()) return false;
+        previous = current;
+        current = this;
+        held = temporary_inventory(*runtime);
+        return true;
+    }
+};
+
+bool settle_menu_items(PlayRuntime& runtime, bool consumed = false) {
+    if (consumed) {
+        // The JVM has paid all owned inputs and the cursor. Never touch
+        // persistent container slots, and cancel the unused fallback drops.
+        runtime.cursor_drop.reset();
+        runtime.menu_cursor = {};
+        runtime.crafting_window = {};
+        runtime.stored_crafting_window = false;
+        runtime.cutter = {};
+        runtime.smithing = {};
+        runtime.enchanting = {};
+        runtime.repair = {};
+        if (runtime.slot) runtime.slot->player_grid.store(nullptr, std::memory_order_release);
+        if (runtime.open_window_kind == kOpenWindowEnder) finish_ender_view(runtime);
+        return true;
+    }
     if (!settle_menu_stack(runtime, runtime.menu_cursor, runtime.cursor_drop)) return false;
+    if (runtime.open_window_kind == kOpenWindowEnder) finish_ender_view(runtime);
+    if (runtime.open_window_kind == kOpenWindowNone ||
+        (runtime.open_window_kind == kOpenWindowCrafting && runtime.stored_crafting_window)) {
+        auto& grid = runtime.crafting_window;
+        for (int i = 1; i < grid.view.top_count(); ++i) {
+            if (!settle_menu_stack(runtime, grid.view.storage.slots[i], grid.drops[i])) return false;
+        }
+        if (runtime.slot) runtime.slot->player_grid.store(nullptr, std::memory_order_release);
+        runtime.crafting_window = {};
+        runtime.stored_crafting_window = false;
+        return true;
+    }
     if (runtime.open_window_kind == kOpenWindowSmithing) {
         auto& table = runtime.smithing;
         for (int i = 0; i < mc::smithing::kResult; ++i) {
@@ -12722,6 +13316,7 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     if (!runtime.slot || runtime.slot->entity_id <= 0) {
         return false;
     }
+    std::lock_guard menu_guard(runtime.menu_mutex);
     if (!settle_menu_items(runtime)) return false;
     mc::net::PlayInventoryItem inv[mc::net::kPlayInventorySyncSlots];
     if (!inventory_read_snapshot(inv)) {
@@ -12738,6 +13333,39 @@ bool open_chest_window(PlayRuntime& runtime, std::uint64_t conn_index,
     }
     runtime.next_window_id = (window_id >= 100) ? 1 : (window_id + 1);
 
+    if (is_ender_state(chest_state)) {
+        auto* store = mc_store_current();
+        const int dimension = runtime.slot->dimension.load(std::memory_order_acquire);
+        if (!ender_block_present(store, {use.x, use.y, use.z}) || mc_store_dimension(store) != dimension ||
+            mc::support::conductor(mc::net::play_store_read_block(store, use.x, use.y + 1, use.z))) return false;
+        StoredWindow contents;
+        WriteBuffer frame;
+        const int entity = runtime.slot->entity_id;
+        mc::net::append_play_open_window(frame, window_id, mc::net::kPlayMenuTypeGeneric9x3,
+                                          "container.enderchest");
+        if (read_ender_view(entity, contents, 0, &use) != EnderRead::changed ||
+            !encode_stored_window(contents) ||
+            !append_stored_window(frame, entity, window_id, 1, contents, inv) ||
+            !play_slot_send_frame(runtime.slot, frame)) {
+            close_ender_view(entity);
+            return false;
+        }
+        clear_furnace_window(runtime);
+        runtime.stored_crafting_window = false;
+        runtime.open_window_kind = kOpenWindowEnder;
+        runtime.stored_window_kind = mc::containers::Kind::none;
+        runtime.stored_window_incarnation = 0;
+        runtime.stored_window_revision = contents.storage.revision;
+        runtime.open_window_id = window_id;
+        runtime.window_state_id = 1;
+        runtime.open_window_x = use.x;
+        runtime.open_window_y = use.y;
+        runtime.open_window_z = use.z;
+        runtime.ender_dimension = dimension;
+        runtime.ender_epoch = runtime.slot->dimension_epoch.load(std::memory_order_acquire);
+        publish_ender_lid(runtime, true);
+        return true;
+    }
     const auto kind = mc::containers::kind_of_state(chest_state);
     StoredWindow contents;
     const auto status = mc::containers::read_chest(mc_store_current(), {use.x, use.y, use.z}, kind,
@@ -12835,6 +13463,7 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
     if (!runtime.slot || runtime.slot->entity_id <= 0) {
         return false;
     }
+    std::lock_guard menu_guard(runtime.menu_mutex);
     if (!settle_menu_items(runtime)) return false;
     mc::net::PlayInventoryItem inv[mc::net::kPlayInventorySyncSlots];
     if (!inventory_read_snapshot(inv)) {
@@ -13089,7 +13718,9 @@ bool open_menu_window(PlayRuntime& runtime, std::uint64_t conn_index,
             runtime.stored_window_revision = contents.storage.menu_revision();
         } else if (window_kind == kOpenWindowCrafting) {
             runtime.stored_crafting_window = true;
-            runtime.crafting_window = contents;
+            runtime.crafting_window.view = std::move(contents);
+            runtime.crafting_window.dimension = mc_store_dimension(mc_store_current());
+            runtime.crafting_window.epoch = runtime.slot->dimension_epoch.load(std::memory_order_acquire);
         }
     }
     log_net_hot("play conn=%llu %s GUI: hit=(%d,%d,%d) state=%u -> Open Window(0x%X) "
@@ -13371,11 +14002,16 @@ bool handle_play_container_close(std::uint64_t conn_index,
         why = "play: invalid Container Close payload";
         return false;  // 结构非法 = 协议错误
     }
-    if (runtime.open_window_kind == kOpenWindowNone ||
-        window_id != runtime.open_window_id) {
-        return true;   // 非本连接登记的窗口（含背包 0）：只消费关窗，不发包/音效
+    std::lock_guard menu_guard(runtime.menu_mutex);
+    if (window_id != runtime.open_window_id) return true;
+    if (runtime.open_window_kind == kOpenWindowNone) {
+        if (window_id != 0 || !temporary_inventory(runtime).size) return true;
+        return !settle_menu_items(runtime) ||
+               inventory_send_container_sync(runtime.slot, conn_index, "player inventory close");
     }
-    const bool return_chest_cursor = runtime.open_window_kind == kOpenWindowChest && runtime.menu_cursor.count > 0;
+    const bool return_temporary = temporary_inventory(runtime).size != 0;
+    const bool return_chest_cursor = (runtime.open_window_kind == kOpenWindowChest ||
+        runtime.open_window_kind == kOpenWindowEnder) && runtime.menu_cursor.count > 0;
     if (!settle_menu_items(runtime)) {
         log_net("container close deferred: cannot return cursor; preserving the open transaction");
         return true;
@@ -13388,13 +14024,17 @@ bool handle_play_container_close(std::uint64_t conn_index,
     runtime.stored_window_incarnation = 0;
     runtime.stored_window_revision = 0;
     runtime.stored_crafting_window = false;
-    runtime.crafting_window = StoredWindow{};
+    runtime.crafting_window = {};
     runtime.menu_cursor = mc::containers::Stack{};
     clear_furnace_window(runtime);
+    if (return_temporary && kind != kOpenWindowChest && kind != kOpenWindowEnder)
+        return inventory_send_container_sync(runtime.slot, conn_index, "menu contents returned");
     if (kind == kOpenWindowSmithing)
         return inventory_send_container_sync(runtime.slot, conn_index, "smithing close");
     if (kind == kOpenWindowStonecutter)
         return inventory_send_container_sync(runtime.slot, conn_index, "stonecutter close");
+    if (kind == kOpenWindowEnder)
+        return !return_chest_cursor || inventory_send_container_sync(runtime.slot, conn_index, "ender chest close");
     if (kind != kOpenWindowChest) {
         // A3b（P1 5.4/5.5）：工作台/熔炉关窗 —— vanilla 这两类方块没有开/关 SoundEvent，
         // 只清跟踪；绝不借用 chest 音效（那会是伪造的声音）。
@@ -13885,8 +14525,8 @@ bool handle_play_use_item(std::uint64_t conn_index,
     // 2) Java 真实数据源（吃的 nutrition/saturation、消耗真实背包物品）。
     std::string result;
     std::string java_why;
-    const bool java_ok = play_use_item_via_bridge(runtime.slot->entity_id, use.hand, result, java_why);
-    if (java_ok && (result == "SHIELD" || result == "CONSUMING")) {
+    const bool java_ok = play_use_item_via_bridge(runtime.slot->entity_id, use.hand, result, java_why, false, &use);
+    if (java_ok && (result == "SHIELD" || result == "CONSUMING" || result == "BUCKET")) {
         ++runtime.use_item_applied;
         return true;
     }
@@ -13997,7 +14637,7 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
                       container_tx::PreparedClick& output, const StoredWindow* view = nullptr,
                       const mc_chunk_store* store = nullptr, mc::containers::Position position = {},
                       bool commit_storage = true,
-                      std::vector<mc::containers::SlotEdit>* out_edits = nullptr,
+                      CraftingWindow* crafting = nullptr,
                       mc::containers::Stack* cursor = nullptr,
                       std::unique_ptr<mc_itemdrop_batch>* fallback = nullptr,
                       StonecutterWindow* cutter = nullptr, SmithingWindow* smithing = nullptr,
@@ -14006,9 +14646,8 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
         return false;
     }
     InventoryJni& jni = inventory_jni();
-    if (jni.container_click == nullptr) {
-        return false;
-    }
+    const bool ender = view && view->ender_limit > 0;
+    if (!jni.container_click || (ender && !jni.click_ender)) return false;
     bool attached = false;
     JNIEnv* env = inventory_attach(jni, attached);
     if (env == nullptr) {
@@ -14017,13 +14656,16 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
     InventoryClickRequest request;
     request.entity_id = entity_id;
     request.cursor = cursor;
+    request.crafting = crafting;
     request.cutter = cutter;
     request.smithing = smithing;
     request.enchanting = enchanting;
     request.repair = repair;
     // B1b：附魔台/铁砧与锻造台同用 Java 锁内无损组件往返（物品/青金石/附魔物品/铁砧输入）。
-    request.options.smithing_payloads =
-        (smithing || enchanting || repair) && jni.container_top_payload_registered && jni.return_menu_cursor;
+    if (ender) request.options.top_limit = view->ender_limit;
+    const bool chest = view && view->descriptors.menu == container_slots::MenuKind::chest;
+    request.options.full_payloads = (smithing || enchanting || repair || chest || crafting) &&
+        jni.menu_player_payload && jni.container_top_payload_registered && jni.return_menu_cursor;
     request.options.allow_drop = cutter && click.slot == 1 && click.mode == 1;
     if (view) {
         request.view = view;
@@ -14078,7 +14720,7 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
     request.commit_storage = commit_storage;
     request.options.allow_cursor = true;
     active_inventory_click = &request;
-    const jboolean success = env->CallStaticBooleanMethod(jni.cls, jni.container_click, entity_id,
+    const jboolean success = env->CallStaticBooleanMethod(jni.cls, ender ? jni.click_ender : jni.container_click, entity_id,
             static_cast<jlong>(reinterpret_cast<std::intptr_t>(&request)));
     active_inventory_click = nullptr;
     const bool failed = env->ExceptionCheck();
@@ -14099,22 +14741,16 @@ bool apply_menu_click(int entity_id, const mc::net::PlayWindowClick& click,
     }
     if (cursor) *cursor = std::move(request.next_cursor);
     output = request.prepared;
-    if (out_edits != nullptr) {
-        out_edits->clear();
-        if (request.slot_edits) {
-            out_edits->assign(request.slot_edits->begin(),
-                              request.slot_edits->begin() +
-                                  static_cast<std::ptrdiff_t>(request.slot_edit_count));
-        }
-    }
     return true;
 }
 
-bool close_stored_window(PlayRuntime& runtime) {
+bool close_stored_window(PlayRuntime& runtime, bool consumed = false, bool resync = true) {
+    const bool return_temporary = temporary_inventory(runtime).size != 0;
     const bool cutter = runtime.open_window_kind == kOpenWindowStonecutter;
     const bool smithing = runtime.open_window_kind == kOpenWindowSmithing;
-    const bool return_chest_cursor = runtime.open_window_kind == kOpenWindowChest && runtime.menu_cursor.count > 0;
-    if (!settle_menu_items(runtime)) return false;
+    const bool return_chest_cursor = (runtime.open_window_kind == kOpenWindowChest ||
+        runtime.open_window_kind == kOpenWindowEnder) && runtime.menu_cursor.count > 0;
+    if (!settle_menu_items(runtime, consumed)) return false;
     WriteBuffer payload;
     payload.append_varint(runtime.open_window_id);
     WriteBuffer frame;
@@ -14125,105 +14761,208 @@ bool close_stored_window(PlayRuntime& runtime) {
     runtime.stored_window_incarnation = 0;
     runtime.stored_window_revision = 0;
     runtime.stored_crafting_window = false;
-    runtime.crafting_window = StoredWindow{};
+    runtime.crafting_window = {};
     runtime.menu_cursor = mc::containers::Stack{};
     clear_furnace_window(runtime);
     if (!play_slot_send_frame(runtime.slot, frame)) return false;
     // 失效关窗路径在同步锁内；退还后同步背包，不能再次申请同一把锁。
-    return (!smithing && !cutter && !return_chest_cursor) || inventory_send_container_sync_locked(
+    return !resync || (!smithing && !cutter && !return_chest_cursor && !return_temporary) || inventory_send_container_sync_locked(
         runtime.slot, runtime.slot->conn_index, smithing ? "smithing invalidated" :
             cutter ? "stonecutter invalidated" : "chest invalidated");
 }
 
 // Recompute the crafting result slot (index 0) from grid slots 1..9 (row-major 3x3).
-void recompute_crafting_result(StoredWindow& window) {
-    const char* grid[9] = {};
-    for (int i = 0; i < 9; ++i) {
-        const auto& stack = window.storage.slots[i + 1];
-        grid[i] = (stack.count > 0 && !stack.id.empty()) ? stack.id.c_str() : "";
+// The original counted stack is never a JNI output buffer. Only publish a
+// complete replacement after every JNI operation (including the copy) succeeds.
+template<class Invoke>
+bool make_menu_payload(const char* item, const std::vector<std::uint8_t>& source,
+                       std::vector<std::uint8_t>& out, const char* name, Invoke invoke) {
+    constexpr std::size_t limit = 2 * 1024 * 1024;
+    if (!item || source.size() > limit || !inventory_jni_ensure()) return false;
+    auto& jni = inventory_jni();
+    bool attached = false;
+    JNIEnv* env = inventory_attach(jni, attached);
+    if (!env) return false;
+    struct Scope {
+        InventoryJni& jni;
+        bool attached;
+        JNIEnv* env;
+        const char* name;
+        bool frame;
+        ~Scope() {
+            inventory_jni_note_exception(env, name);
+            if (frame) env->PopLocalFrame(nullptr);
+            inventory_detach(jni, attached);
+        }
+    } scope{jni, attached, env, name, env->PushLocalFrame(8) == 0};
+    if (!scope.frame) return false;
+    auto id = env->NewStringUTF(item);
+    if (!id) return false;
+    jbyteArray input = nullptr;
+    if (!source.empty()) {
+        auto n = static_cast<jsize>(source.size());
+        input = env->NewByteArray(n);
+        if (!input) return false;
+        env->SetByteArrayRegion(input, 0, n, reinterpret_cast<const jbyte*>(source.data()));
+        if (env->ExceptionCheck()) return false;
     }
-    char result[64] = {};
-    int count = 0;
-    auto& out = window.storage.slots[0];
-    if (crafting_find_recipe(grid, result, sizeof(result), &count) != 0) {
-        out.id = result;
-        out.count = count;
-        out.payload.clear();
-    } else {
-        out = mc::containers::Stack{};
-    }
+    auto result = static_cast<jbyteArray>(invoke(env, jni, id, input));
+    if (env->ExceptionCheck() || !result) return false;
+    auto size = env->GetArrayLength(result);
+    if (static_cast<std::size_t>(size) > limit) return false;
+    std::vector<std::uint8_t> next(static_cast<std::size_t>(size));
+    if (size) env->GetByteArrayRegion(result, 0, size, reinterpret_cast<jbyte*>(next.data()));
+    if (env->ExceptionCheck()) return false;
+    out.swap(next);
+    return true;
 }
 
-// Crafting table window: 10 top slots (result + 3x3 grid) live in connection-local
-// state; clicks run the same native slot transaction as chest/furnace, then recipe
-// accounting consumes one of each grid stack when the result is taken.
+bool smithing_trim_payload(const char* base_id, const std::vector<std::uint8_t>& payload,
+                           int material, int pattern, std::vector<std::uint8_t>& out) {
+    return make_menu_payload(base_id, payload, out, "smithingTrimPayload",
+        [&](JNIEnv* env, InventoryJni& jni, jstring id, jbyteArray input) -> jobject {
+            if (!jni.smithing_trim) return nullptr;
+            return env->CallStaticObjectMethod(jni.cls, jni.smithing_trim, id, input,
+                                               static_cast<jint>(material), static_cast<jint>(pattern));
+        });
+}
+
+bool crafting_result_payload(const mc::crafting::Preview& recipe, std::vector<std::uint8_t>& payload) {
+    if (recipe.components.size() > 262144) return false;
+    return make_menu_payload(recipe.item, payload, payload, "craftingResultPayload",
+        [&](JNIEnv* env, InventoryJni& jni, jstring id, jbyteArray input) -> jobject {
+            if (!jni.crafting_components) return nullptr;
+            auto n = static_cast<jsize>(recipe.components.size());
+            auto json = env->NewByteArray(n);
+            if (!json) return nullptr;
+            env->SetByteArrayRegion(json, 0, n, reinterpret_cast<const jbyte*>(recipe.components.data()));
+            if (env->ExceptionCheck()) return nullptr;
+            return env->CallStaticObjectMethod(jni.cls, jni.crafting_components, id,
+                                               static_cast<jint>(recipe.count), input, json);
+        });
+}
+
+void recompute_crafting_result(StoredWindow& window) {
+    const char* grid[9] = {};
+    const int width = window.top_count() == mc::net::PlayerGridView::kSlots ? 2 : 3;
+    for (int i = 0; i < width * width; ++i) {
+        const auto& stack = window.storage.slots[i + 1];
+        // Both layouts use the same recipe index, embedded at stride three.
+        grid[(i / width) * 3 + i % width] = stack.count > 0 ? stack.id.c_str() : "";
+    }
+    auto& out = window.storage.slots[0];
+    out = {};
+    const auto recipe = mc::crafting::preview(grid);
+    // Never flatten a component-bearing result to a different plain item.
+    if (!recipe.item || recipe.count < 1 || recipe.count > 99) return;
+    if (recipe.source_cell >= 0) {
+        const int source = 1 + (recipe.source_cell / 3) * width + recipe.source_cell % 3;
+        if (source >= window.top_count()) return;
+        out.payload = window.storage.slots[source].payload;
+    }
+    if (!recipe.components.empty() && !crafting_result_payload(recipe, out.payload)) {
+        out = {};
+        return;
+    }
+    out.id = recipe.item;
+    out.count = recipe.count;
+}
+
+bool refresh_crafting_preview(StoredWindow& contents) {
+    recompute_crafting_result(contents);
+    if (encode_stored_window(contents)) return true;
+    // Unsupported data-pack output or incompatible inherited patch. Keep
+    // valid inputs recoverable rather than forcing the whole menu closed.
+    auto& result = contents.storage.slots[0];
+    if (!result.count) return false;
+    result = {};
+    return encode_stored_window(contents);
+}
+
+// The player inventory and a workbench cannot be active at the same time.
+// They share a single owned grid, with a 2x2 or 3x3 layout respectively.
+bool apply_player_inventory(PlayRuntime& runtime, const mc::net::PlayWindowClick& click,
+                            bool stale, container_tx::PreparedClick& prepared,
+                            bool& committed, bool& refresh) {
+    auto& grid = runtime.crafting_window;
+    auto& view = grid.view;
+    if (view.top_count() == 0) {
+        view.storage.slot_count = mc::net::PlayerGridView::kSlots;
+        view.forced_menu = container_slots::MenuKind::inventory;
+        view.descriptors.menu = container_slots::MenuKind::inventory;
+        view.descriptors.top_count = view.storage.slot_count;
+    }
+    if (view.top_count() != mc::net::PlayerGridView::kSlots ||
+        view.descriptors.menu != container_slots::MenuKind::inventory) return false;
+    const auto revision = view.storage.revision;
+    const auto& player = runtime.position;
+    const mc::containers::Position pos{static_cast<int>(std::floor(player.x)),
+                                      static_cast<int>(std::floor(player.y)),
+                                      static_cast<int>(std::floor(player.z))};
+    const auto& slot = runtime.slot;
+    refresh = (click.slot >= 0 && click.slot < view.top_count()) ||
+              slot->player_grid.load(std::memory_order_acquire) != nullptr;
+    committed = !stale && click.mode >= 0 && click.mode <= 2 &&
+        refresh_runtime_gamemode(runtime, slot->conn_index) != 3 &&
+        apply_menu_click(slot->entity_id, click, prepared, &view, mc_store_current(), pos,
+                         false, &grid, &runtime.menu_cursor, &runtime.cursor_drop);
+    if (!committed) return true;
+    const auto& cursor = prepared.transaction.cursor;
+    if (revision == view.storage.revision && cursor.before == cursor.after) return true;
+    refresh = true;
+    if (revision != view.storage.revision) {
+        if (!refresh_crafting_preview(view)) return false;
+    }
+    if (temporary_inventory(runtime).size == 0) {
+        slot->player_grid.store(nullptr, std::memory_order_release);
+        return true;
+    }
+    auto wire = std::make_shared<mc::net::PlayerGridView>();
+    for (int i = 0; i < view.top_count(); ++i) {
+        const auto& stack = view.descriptors.top[i];
+        wire->top[i] = {stack.count, stack.item_id};
+        wire->patches[i] = view.patches[i];
+    }
+    if (runtime.menu_cursor.count) {
+        StoredWindow carried;
+        if (!encode_menu_cursor(runtime.menu_cursor, carried)) return false;
+        WriteBuffer bytes;
+        bytes.append_varint(runtime.menu_cursor.count);
+        bytes.append_varint(carried.descriptors.top[0].item_id);
+        bytes.append(carried.patches[0].data(), carried.patches[0].size());
+        wire->cursor.assign(bytes.data(), bytes.data() + bytes.size());
+    }
+    slot->player_grid.store(std::move(wire), std::memory_order_release);
+    return true;
+}
+
 bool sync_crafting_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* click) {
     if (runtime.open_window_kind != kOpenWindowCrafting || !runtime.slot ||
         !runtime.stored_crafting_window) {
         return close_stored_window(runtime);
     }
-    StoredWindow& contents = runtime.crafting_window;
-    contents.storage.slot_count = 10;
-    recompute_crafting_result(contents);
-    if (!encode_stored_window(contents)) return close_stored_window(runtime);
-    const InventoryEntityScope scope(runtime.slot->entity_id);
-    if (click != nullptr) {
-        bool accepted = false;
-        if (click->state_id == runtime.window_state_id && click->mode >= 0 &&
-            click->mode <= 2 &&
-            refresh_runtime_gamemode(runtime, runtime.slot->conn_index) != 3) {
-            container_tx::PreparedClick prepared;
-            std::vector<mc::containers::SlotEdit> edits;
-            if (apply_menu_click(runtime.slot->entity_id, *click, prepared, &contents,
-                                 nullptr, {}, false, &edits, &runtime.menu_cursor)) {
-                bool result_taken = false;
-                for (std::size_t i = 0; i < prepared.transaction.change_count; ++i) {
-                    const auto& change = prepared.transaction.changes[i];
-                    if (change.address.owner == container_slots::Owner::top &&
-                        change.address.index == 0 && change.before.count > 0 &&
-                        change.after.count < change.before.count) {
-                        result_taken = true;
-                    }
-                }
-                log_net_hot("crafting click: slot=%d mode=%d changes=%zu top_edits=%zu "
-                            "result_taken=%d sent_state=%d",
-                            click->slot, click->mode, prepared.transaction.change_count,
-                            edits.size(), result_taken ? 1 : 0, click->state_id);
-                for (std::size_t i = 0; i < prepared.transaction.change_count; ++i) {
-                    const auto& c = prepared.transaction.changes[i];
-                    log_net_hot("crafting change[%zu]: owner=%d index=%d before=%d/id%d "
-                                "after=%d/id%d source=%d",
-                                i, static_cast<int>(c.address.owner), c.address.index,
-                                c.before.count, c.before.item_id,
-                                c.after.count, c.after.item_id,
-                                static_cast<int>(c.after_source.owner));
-                }
-                for (const auto& e : edits) {
-                    log_net_hot("crafting edit: slot=%d after=%d/%s",
-                                e.slot, e.after.count, e.after.id.c_str());
-                }
-                for (const auto& edit : edits) {
-                    if (edit.slot >= 0 && edit.slot < 10) {
-                        contents.storage.slots[edit.slot] = edit.after;
-                    }
-                }
-                if (result_taken) {
-                    for (int i = 1; i < 10; ++i) {
-                        auto& grid = contents.storage.slots[i];
-                        if (grid.count > 0) {
-                            --grid.count;
-                            if (grid.count <= 0) grid = mc::containers::Stack{};
-                        }
-                    }
-                }
-                ++contents.storage.revision;
-                accepted = true;
-                ++runtime.window_click_set_slots;
-            }
+    auto& window = runtime.crafting_window;
+    auto& contents = window.view;
+    const auto entity = runtime.slot->entity_id;
+    const mc::containers::Position pos{runtime.open_window_x, runtime.open_window_y, runtime.open_window_z};
+    auto* store = mc_store_current();
+    if (window.epoch != runtime.slot->dimension_epoch.load(std::memory_order_acquire) ||
+        mc::net::play_validate_block_target(runtime.position, runtime.chunk_view, store,
+            pos.x, pos.y, pos.z).status != mc::net::PlayBlockTargetStatus::ok ||
+        !window.valid(store, pos)) return close_stored_window(runtime);
+    if (!click) return true;
+    const InventoryEntityScope scope(entity);
+    container_tx::PreparedClick prepared;
+    if (click->state_id == runtime.window_state_id && click->mode >= 0 && click->mode <= 2 &&
+        refresh_runtime_gamemode(runtime, runtime.slot->conn_index) != 3 &&
+        apply_menu_click(entity, *click, prepared, &contents, store, pos, false,
+                         &window, &runtime.menu_cursor, &runtime.cursor_drop)) {
+        if (prepared.transaction.change_count != 0) {
+            ++runtime.window_click_set_slots;
+            if (!refresh_crafting_preview(contents)) return close_stored_window(runtime);
         }
-        if (!accepted) ++runtime.window_click_rejected;
-        recompute_crafting_result(contents);
-        if (!encode_stored_window(contents)) return close_stored_window(runtime);
+    } else {
+        ++runtime.window_click_rejected;
     }
     mc::net::PlayInventoryItem inventory[mc::net::kPlayInventorySyncSlots];
     if (!inventory_read_snapshot(inventory)) return close_stored_window(runtime);
@@ -14302,53 +15041,6 @@ bool sync_stonecutter(PlayRuntime& runtime, const mc::net::PlayWindowClick* clic
 }
 
 void broadcast_menu_level_event(mc::containers::Position pos, int event_id, int data, int dimension);
-
-// 调用 Java 侧 InventoryBridge.smithingTrimPayload 写入 trim 组件。
-// 返回 false = 无法编码（JVM 未就绪/方法缺失/异常），调用方不给预览。
-// 返回 true 且 out 为空 = 同纹饰（无操作）。
-bool smithing_trim_payload(const char* base_id, const std::vector<std::uint8_t>& payload,
-                           int material, int pattern, std::vector<std::uint8_t>& out) {
-    if (!inventory_jni_ensure()) { log_net_hot("[trimjni] ensure failed"); return false; }
-    auto& jni = inventory_jni();
-    if (!jni.cls) { log_net_hot("[trimjni] cls null"); return false; }
-    bool attached = false;
-    JNIEnv* env = inventory_attach(jni, attached);
-    if (!env) { log_net_hot("[trimjni] attach failed"); return false; }
-    struct Detach {
-        InventoryJni& jni;
-        bool attached;
-        ~Detach() { inventory_detach(jni, attached); }
-    } detach{jni, attached};
-    if (env->PushLocalFrame(8) < 0) { log_net_hot("[trimjni] push frame failed"); return false; }
-    const auto method = env->GetStaticMethodID(jni.cls, "smithingTrimPayload",
-            "(Ljava/lang/String;[BII)[B");
-    if (!method) { env->PopLocalFrame(nullptr); return false; }
-    const auto base = env->NewStringUTF(base_id);
-    if (!base) { env->PopLocalFrame(nullptr); return false; }
-    jbyteArray in = nullptr;
-    if (!payload.empty()) {
-        in = env->NewByteArray(static_cast<jsize>(payload.size()));
-        if (!in) { env->PopLocalFrame(nullptr); return false; }
-        env->SetByteArrayRegion(in, 0, static_cast<jsize>(payload.size()),
-                                reinterpret_cast<const jbyte*>(payload.data()));
-    }
-    const auto result = static_cast<jbyteArray>(env->CallStaticObjectMethod(
-            jni.cls, method, base, in, static_cast<jint>(material), static_cast<jint>(pattern)));
-    if (env->ExceptionCheck()) {
-        env->ExceptionDescribe();
-        env->ExceptionClear();
-        env->PopLocalFrame(nullptr);
-        return false;
-    }
-    if (!result) { env->PopLocalFrame(nullptr); return false; }  // null = 拒绝
-    const auto size = env->GetArrayLength(result);
-    out.resize(static_cast<std::size_t>(size));
-    if (size > 0) {
-        env->GetByteArrayRegion(result, 0, size, reinterpret_cast<jbyte*>(out.data()));
-    }
-    env->PopLocalFrame(nullptr);
-    return true;
-}
 
 bool smithing_view(const SmithingWindow& table, StoredWindow& view) {
     using namespace mc::smithing;
@@ -14968,6 +15660,7 @@ bool handle_play_rename_item(std::uint64_t conn_index, const mc::net::PacketView
         why = "play: invalid Rename Item payload";
         return false;
     }
+    std::lock_guard menu_guard(runtime.menu_mutex);
     if (runtime.open_window_kind != kOpenWindowAnvil) {
         log_net_hot("play conn=%llu Rename Item(0x2F) ignored: no anvil window (name_len=%zu)",
                     static_cast<unsigned long long>(conn_index), name.size());
@@ -14993,13 +15686,20 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
                                        runtime.open_window_z};
     auto* store = mc_store_current();
     if (mc::net::play_validate_block_target(runtime.position, runtime.chunk_view, store,
-            pos.x, pos.y, pos.z).status != mc::net::PlayBlockTargetStatus::ok ||
-        mc::containers::kind_of_state(mc::net::play_store_read_block(store, pos.x, pos.y, pos.z))
+            pos.x, pos.y, pos.z).status != mc::net::PlayBlockTargetStatus::ok) {
+        return close_stored_window(runtime);
+    }
+    const bool ender = runtime.open_window_kind == kOpenWindowEnder;
+    if (ender) {
+        if (runtime.ender_dimension != mc_store_dimension(store) ||
+            runtime.ender_epoch != runtime.slot->dimension_epoch.load(std::memory_order_acquire) ||
+            !ender_block_present(store, pos)) return close_stored_window(runtime);
+    } else if (mc::containers::kind_of_state(mc::net::play_store_read_block(store, pos.x, pos.y, pos.z))
             != runtime.stored_window_kind) {
         return close_stored_window(runtime);
     }
     const bool chest = runtime.open_window_kind == kOpenWindowChest;
-    if (!click && (chest ? mc::containers::chest_current(store, runtime.chest_binding)
+    if (!click && !ender && (chest ? mc::containers::chest_current(store, runtime.chest_binding)
                          : mc::containers::menu_generation(store, pos) == runtime.stored_window_revision)) {
         return true;
     }
@@ -15017,7 +15717,12 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
                    mc::containers::Status::ok &&
                contents.storage.incarnation == runtime.stored_window_incarnation;
     };
-    if (!read()) return close_stored_window(runtime);
+    if (ender) {
+        const auto status = read_ender_view(runtime.slot->entity_id, contents,
+            click ? 0 : runtime.stored_window_revision);
+        if (status == EnderRead::unchanged) return true;
+        if (status == EnderRead::failed) return close_stored_window(runtime);
+    } else if (!read()) return close_stored_window(runtime);
     const bool brewing = runtime.open_window_kind == kOpenWindowBrewing;
     const bool slots_changed = brewing && !std::equal(runtime.brewing_slots.begin(),
         runtime.brewing_slots.end(), contents.storage.slots.begin());
@@ -15037,10 +15742,11 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
         container_tx::PreparedClick prepared;
         // 箱子 stateId 只证明客户端收过本连接的帧。其他人写任一半后，在
         // 本连接轮询刷新前到达的旧点击也必须拒绝，不能对新槽内容重新解释。
-        const bool stale_chest = chest && contents.chest.revisions != runtime.chest_binding.revisions;
+        const bool stale_chest = (chest && contents.chest.revisions != runtime.chest_binding.revisions) ||
+            (ender && contents.storage.revision != runtime.stored_window_revision);
         const bool stale_hopper = runtime.open_window_kind == kOpenWindowHopper &&
             contents.storage.menu_revision() != runtime.stored_window_revision;
-        const bool committed = (chest ||
+        const bool committed = (chest || ender ||
                                 runtime.open_window_kind == kOpenWindowFurnace ||
                                 runtime.open_window_kind == kOpenWindowBrewing ||
                                 runtime.open_window_kind == kOpenWindowHopper ||
@@ -15067,7 +15773,11 @@ bool sync_stored_window(PlayRuntime& runtime, const mc::net::PlayWindowClick* cl
                         static_cast<unsigned long long>(contents.storage.menu_revision()),
                         static_cast<unsigned long long>(runtime.stored_window_revision));
         }
-        if (chest ? !mc::containers::chest_current(store, contents.chest)
+        if (ender) {
+            const auto status = read_ender_view(runtime.slot->entity_id, contents, contents.storage.revision);
+            if (status == EnderRead::failed || (status == EnderRead::changed && !encode_stored_window(contents)))
+                return close_stored_window(runtime);
+        } else if (chest ? !mc::containers::chest_current(store, contents.chest)
                   : mc::containers::menu_generation(store, pos) != contents.storage.menu_revision()) {
             contents = {};
             if (!read() || !encode_stored_window(contents)) return close_stored_window(runtime);
@@ -15101,6 +15811,9 @@ bool handle_play_window_click(std::uint64_t conn_index,
     if (!runtime.slot) {
         return true;  // 只消费
     }
+    std::lock_guard menu_guard(runtime.menu_mutex);
+    if (runtime.slot->death_event_reported.load(std::memory_order_acquire) ||
+        runtime.slot->respawning.load(std::memory_order_acquire)) return true;
     const bool player_menu = click.window_id == mc::net::kPlayInventoryContainerId;
     const auto active_window = runtime.open_window_kind == kOpenWindowNone
         ? mc::net::kPlayInventoryContainerId : runtime.open_window_id;
@@ -15110,6 +15823,7 @@ bool handle_play_window_click(std::uint64_t conn_index,
     }
     std::lock_guard<std::mutex> inventory_sync_lock(runtime.slot->inventory_sync_mutex);
     if (runtime.stored_window_kind != mc::containers::Kind::none ||
+        runtime.open_window_kind == kOpenWindowEnder ||
         runtime.stored_crafting_window || runtime.open_window_kind == kOpenWindowStonecutter ||
         runtime.open_window_kind == kOpenWindowSmithing ||
         runtime.open_window_kind == kOpenWindowEnchanting ||
@@ -15127,10 +15841,12 @@ bool handle_play_window_click(std::uint64_t conn_index,
     const bool stale = click.state_id != current_state;
     const InventoryEntityScope scope(runtime.slot->entity_id);
     container_tx::PreparedClick prepared;
-    const bool committed = player_menu && runtime.open_window_kind == kOpenWindowNone &&
-                           !stale && runtime.gamemode != 3 && click.mode >= 0 && click.mode <= 2 &&
-                           apply_menu_click(runtime.slot->entity_id, click, prepared, nullptr,
-                                            nullptr, {}, true, nullptr, &runtime.menu_cursor);
+    bool committed = false, refresh_grid = false;
+    if (player_menu && runtime.open_window_kind == kOpenWindowNone &&
+        !apply_player_inventory(runtime, click, stale, prepared, committed, refresh_grid)) {
+        why = "play: inventory grid serialization failed";
+        return false;
+    }
     mc::net::WriteBuffer frame;
     // fix-ui-packets：先统一收集「窗口槽序 → 权威内容」，0x14 逐槽回滚与 0x12
     // 全量回滚共用同一份数据（绝不发与权威内容不一致的槽）。
@@ -15181,7 +15897,7 @@ bool handle_play_window_click(std::uint64_t conn_index,
     }
     // Include server changes even when the client omitted or mispredicted a slot.
     std::array<bool, mc::net::kPlayChestWindowSlots> dirty{};
-    bool per_slot_ok = !stale;
+    bool per_slot_ok = !stale && !refresh_grid;
     for (std::int32_t i = 0; i < click.changed_slots; ++i) {
         const auto slot = click.changed_slot_indices[i];
         if (slot < 0 || slot >= slot_count) {
@@ -15209,16 +15925,20 @@ bool handle_play_window_click(std::uint64_t conn_index,
             ++set_slot_count;
         }
     }
-    const mc::net::PlayInventoryItem carried{0, 0};  // 权威光标：本运行时恒空
+    const mc::net::PlayInventoryItem carried{};  // Per-slot replies have no pending cursor.
     if (per_slot_ok) {
         // 客户端也可能只预测了光标（changedSlots 为空）→ 0x5E 始终下发。
         mc::net::append_play_window_cursor_item_for(runtime.slot->entity_id, frame, carried);
     } else {
         frame.clear();
         if (menu_slot_route) {
-            mc::net::append_play_container_set_content_for(
-                runtime.slot->entity_id, frame, mc::net::kPlayInventoryContainerId, state_id, items,
-                mc::net::kPlayInventorySyncSlots, carried);
+            if (const auto grid = runtime.slot->player_grid.load(std::memory_order_acquire)) {
+                grid->append(runtime.slot->entity_id, frame, state_id, items);
+            } else {
+                mc::net::append_play_container_set_content_for(
+                    runtime.slot->entity_id, frame, mc::net::kPlayInventoryContainerId, state_id, items,
+                    mc::net::kPlayInventorySyncSlots, carried);
+            }
         } else {
             mc::net::append_play_window_items_local_slots(
                 frame, runtime.slot->entity_id, click.window_id, state_id, items,
@@ -16261,6 +16981,16 @@ void correct_managed_placement(const PlaySlotPtr& slot, mc::containers::Position
 }
 
 bool enqueue_managed_placement(ManagedPlacement request) {
+    if (request.after != 0 && !request.activation && !request.compost) {
+        const auto [x, y, z] = request.position;
+        if (request.pair) {
+            const auto& pair = *request.pair;
+            if (!request.displaced.collect(request.store, x, y, z, request.before,
+                    pair.other_x, pair.other_y, pair.other_z) ||
+                !request.displaced.collect(request.store, pair.other_x, pair.other_y, pair.other_z,
+                    pair.other_before, x, y, z)) return false;
+        } else if (!request.displaced.collect(request.store, x, y, z, request.before, x, y, z)) return false;
+    }
     std::lock_guard<std::mutex> guard(managed_placement_mutex);
     constexpr std::size_t kMaxQueuedPlacements = 64;
     const auto& enabled = request.after == 0 ? managed_break_enabled : managed_placement_enabled;
@@ -16796,6 +17526,20 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                     return true;
                 }
             }
+            if (frame_name && runtime.slot && !runtime.sneaking &&
+                    (std::strcmp(frame_name, "cauldron") == 0 || std::string_view(frame_name).ends_with("_cauldron") ||
+                     std::strcmp(frame_name, "beehive") == 0 || std::strcmp(frame_name, "bee_nest") == 0)) {
+                const int result = play_use_block_item(runtime.slot->entity_id, runtime.dimension, use, frame_state);
+                if (result != 0) {
+                    mc::net::WriteBuffer ack;
+                    mc::net::append_play_block_changed_ack(ack, use.sequence);
+                    (void)play_slot_send_frame(runtime.slot, ack);
+                    if (result == 2) {
+                        (void)inventory_send_container_sync(runtime.slot, conn_index, "block item use");
+                    }
+                    return true;
+                }
+            }
             if (use.hand == 0 && action_gamemode < 2 && frame_name && std::strcmp(frame_name, "end_portal_frame") == 0) {
                 const std::string held = inventory_held_item_debug();
                 if (held.find("ENDER_EYE") != std::string::npos) {
@@ -16960,8 +17704,6 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     const auto held_state = secondary_held ? *secondary_held
         : static_cast<std::uint32_t>(inventory_placement_state(use.hand));
     const bool offhand = use.hand == 1;
-    // Only the managed callback consumes bit 4. Bit 3 continues to mean a same-cell merge.
-    const int managed_face = use.face | (offhand ? 16 : 0);
     const auto resync_hand = [&](const char* reason) {
         if (!runtime.slot || instabuild) return;
         if (offhand) {
@@ -16974,7 +17716,12 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
     const bool profiles = inventory_jni().prepare_resolved_placement != nullptr;
     const int direct = profiles ? mc::net::placement::combine(
         held_state, hit_state, use.face, use.cursor_y, true, runtime.sneaking) : 0;
-    const bool replace_clicked = direct > 0;
+    const bool replace_clicked = direct > 0 ||
+        (direct == 0 && profiles && inventory_jni().preview_replacing_placement &&
+         mc::net::play_place_replaces_hit(hit_state, held_state, static_cast<std::uint32_t>(use.face)));
+    // Bits 3/4 are private to the managed interaction callback. A replaced
+    // grass or snow layer is its own clicked support, just like a slab merge.
+    const int managed_face = use.face | (replace_clicked ? 8 : 0) | (offhand ? 16 : 0);
     if (!replace_clicked) direction_normal(use.face, nx, ny, nz);
     const int px = use.x + nx;
     const int py = use.y + ny;
@@ -17069,8 +17816,11 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
                     "previewManagedPlacement", 0LL);
             if (static_cast<std::uint32_t>(inventory_place_state(preview)) == held_state &&
                 (!vertical || (preview & kPlaceCheckSupport) != 0)) {
-                ManagedPlacement request{store, {px, py, pz}, 0, target_state, pair->after,
-                    runtime.slot->entity_id, managed_face, use.sequence, preview, instabuild};
+                // A removed chest can leave a nonzero tombstone revision until the next
+                // save. Snapshot it just as for single-block placements.
+                const mc::containers::Position pos{px, py, pz};
+                ManagedPlacement request{store, pos, mc::containers::block_generation(store, pos),
+                    target_state, pair->after, runtime.slot->entity_id, managed_face, use.sequence, preview, instabuild};
                 request.pair = pair;
                 request.vertical_hit = vertical_hit;
                 if (enqueue_managed_placement(std::move(request))) return true;
@@ -17124,10 +17874,21 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
         - static_cast<double>(py));
     const long long place_tx = offhand ? inventory_preview_offhand(held_state, resolved, use.face, runtime.position.yaw)
         : inventory_place_held_block_at(use.face, runtime.position.yaw, instabuild, px, py, pz, click_offset_y,
-                                        held_state, resolved, merged > 0);
+                                        held_state, resolved, replace_clicked || merged > 0 ||
+                                        (inventory_jni().preview_replacing_placement &&
+                                         mc::net::vertical::plant(target_state)));
     if (place_tx == 0LL) {
         ++runtime.place_rejected;
-        if (held_state != 0) reject_prediction();
+        if (held_state != 0) {
+            reject_prediction();
+        } else if (runtime.slot) {
+            // A non-block item can pass through Use Item On and perform its
+            // actual action (for example filling a bucket) on the following
+            // Use Item. Acknowledge both sequence numbers independently.
+            mc::net::WriteBuffer ack;
+            mc::net::append_play_block_changed_ack(ack, use.sequence);
+            (void)play_slot_send_frame(runtime.slot, ack);
+        }
         if (offhand) return true;
         const std::string held_debug = inventory_held_item_debug();
         log_net_hot("play conn=%llu Use Item On(0x%X) hit=(%d,%d,%d) face=%d "
@@ -17150,7 +17911,7 @@ bool handle_play_use_item_on(std::uint64_t conn_index,
             const auto version = mc::containers::block_generation(store, pos);
             if (enqueue_managed_placement({store, pos, version, target_state,
                     static_cast<std::uint32_t>(place_state), runtime.slot->entity_id,
-                    managed_face | (replace_clicked ? 8 : 0), use.sequence, place_tx, instabuild})) return true;
+                    managed_face, use.sequence, place_tx, instabuild})) return true;
         }
         ++runtime.place_rejected;
         reject_prediction();
@@ -18534,9 +19295,10 @@ bool handle_play_packet(std::uint64_t conn_index, const mc::net::PacketView& pac
     if (packet.id == mc::net::kPlayServerboundUseItem) {
         return handle_play_use_item(conn_index, packet, runtime, why);
     }
-    if (packet.id == mc::net::kPlayServerboundContainerButtonClick &&
-        (runtime.open_window_kind == kOpenWindowStonecutter ||
-         runtime.open_window_kind == kOpenWindowEnchanting)) {
+    if (packet.id == mc::net::kPlayServerboundContainerButtonClick) {
+        std::lock_guard menu_guard(runtime.menu_mutex);
+        if (runtime.open_window_kind != kOpenWindowStonecutter &&
+            runtime.open_window_kind != kOpenWindowEnchanting) return true;
         mc::net::Reader payload(packet.payload, packet.length);
         std::int32_t window = 0, button = -1;
         if (payload.read_varint(window) != mc::net::CodecError::none ||
@@ -18878,16 +19640,18 @@ static bool apply_managed_break(const ManagedPlacement& request, int decision,
 }
 
 static bool apply_pair_break(const ManagedPlacement& request, int decision) {
-    if (decision == 0 || !request.pair) return false;
+    if (decision <= 0 || !request.pair) return false;
     const auto& pair = *request.pair;
     mc_itemdrop_batch drops;
-    const bool orphan_upper = vertical::index_of(pair.before) && !vertical::is_lower(pair.before)
-        && pair.other_before == pair.other_after;
-    if (decision == 2 && !orphan_upper && !request.creative && g_do_tile_drops.load(std::memory_order_relaxed)) {
-        const auto id = inventory_network_item_id_of_state(static_cast<int>(request.before));
-        const mc_itemdrop_batch_entry entry{id, 1, nullptr, 0};
-        if (id <= 0 || drops.reserve(pair.x + 0.5, pair.y + 0.25, pair.z + 0.5, &entry, 1) !=
-                       MC_ITEMDROP_OK) return false;
+    const bool custom = decision > 2;
+    const bool orphan = pair.other_before == pair.other_after &&
+        (custom || (vertical::index_of(pair.before) && !vertical::is_lower(pair.before)));
+    if (decision >= 2 && !orphan && !request.creative && g_do_tile_drops.load(std::memory_order_relaxed)) {
+        const auto id = custom ? (decision >> 8) : inventory_network_item_id_of_state(static_cast<int>(request.before));
+        const int amount = custom ? (decision & 255) : 1;
+        if (id <= 0 || amount < 1 || amount > 64) return false;
+        const mc_itemdrop_batch_entry entry{id, amount, nullptr, 0};
+        if (drops.reserve(pair.x + 0.5, pair.y + 0.25, pair.z + 0.5, &entry, 1) != MC_ITEMDROP_OK) return false;
     }
     if (!pair.commit(request.store)) return false;
     drops.publish(pair.dimension);
@@ -18903,6 +19667,10 @@ static void pair_correction(const ManagedPlacement& request, const PlaySlotPtr& 
     };
     cell(pair.x, pair.y, pair.z);
     cell(pair.other_x, pair.other_y, pair.other_z);
+    for (unsigned i = 0; i < request.displaced.count; ++i) {
+        const auto& c = request.displaced.cells[i];
+        cell(c.x, c.y, c.z);
+    }
     if (request.after != 0) append_play_block_changed_ack(correction, request.sequence);
     (void)play_slot_send_frame(slot, correction);
     if (!request.creative && request.after != 0) {
@@ -18912,6 +19680,12 @@ static void pair_correction(const ManagedPlacement& request, const PlaySlotPtr& 
 }
 
 static void publish_managed_block(const ManagedPlacement& request) {
+    for (unsigned i = 0; i < request.displaced.count; ++i) {
+        const auto& c = request.displaced.cells[i];
+        const int dim = mc_store_dimension(request.store);
+        play_light_mark_change_dim(dim, c.x, c.y, c.z, c.state, 0);
+        (void)broadcast_play_block_update(c.x, c.y, c.z, 0, dim);
+    }
     if (request.pair) {
         const auto& pair = *request.pair;
         const auto cell = [&](int x, int y, int z, std::uint32_t before, std::uint32_t after) {
@@ -18983,6 +19757,14 @@ void managed_placement_drain(ManagedPlacementDecision decide, ManagedBreakDecisi
         }
         ManagedResult result{*slot, request.after == 0};
         const auto correct_placement = [&] {
+            if (request.displaced.count) {
+                WriteBuffer corrections;
+                for (unsigned i = 0; i < request.displaced.count; ++i) {
+                    const auto& c = request.displaced.cells[i];
+                    append_play_block_update(corrections, c.x, c.y, c.z, play_store_read_block(store, c.x, c.y, c.z));
+                }
+                (void)play_slot_send_frame(slot, corrections);
+            }
             correct_managed_placement(slot, request.position, play_store_read_block(store, x, y, z), request.sequence);
             if ((request.held_preview & kPlaceCheckSupport) != 0 && !request.creative) {
                 (void)inventory_sync_slot_to_player(request.entity_id, inventory_place_slot(request.held_preview),
@@ -19312,10 +20094,19 @@ int play_save_player_data(int entity_id, int dimension, double x, double y, doub
     if (opened != MC_PD_OK) return opened;
     const CheckpointGuard cleanup;
     std::string inventory, stats, why;
-    if (!player_registry_read_saved_inventory(entity_id, inventory) ||
-        !play_player_stats_via_bridge(entity_id, stats, why, true)) return MC_PD_ERR_STATE;
-    const int entries = capture_playerdata_inventory(inventory);
-    if (entries < 0) return entries;
+    {
+        MenuCheckpoint menu;
+        if (!menu.begin(entity_id)) return MC_PD_ERR_STATE;
+        const auto pending = std::span(menu.held.items).first(menu.held.size);
+        bool merged = false;
+        if (!player_registry_read_saved_inventory(entity_id, inventory, pending, &merged) ||
+            !player_registry_capture_document(entity_id, MC_PD_ENDER_ITEMS)) return MC_PD_ERR_STATE;
+        // Older runtimes provide a storage-only image. Append each temporary
+        // stack to a free slot there, without guessing stack/alias equivalence.
+        const int entries = capture_playerdata_inventory(inventory, merged ? pending.first(0) : pending);
+        if (entries < 0) return entries;
+    }
+    if (!play_player_stats_via_bridge(entity_id, stats, why, true)) return MC_PD_ERR_STATE;
     double health = 0, saturation = 0, progress = 0;
     int food = 0, level = 0, total = 0, timer = 0;
     float exhaustion = 0;
@@ -19341,6 +20132,10 @@ int play_load_player_data(JNIEnv* env, int entity_id) {
     if (!player_registry_jni_ensure()) return MC_PD_ERR_STATE;
     auto& jni = player_registry_jni();
     if (!jni.apply_checkpoint) return MC_PD_ERR_STATE;
+    // A successful load replaces all persisted slots. It must not duplicate
+    // or destroy items still held by an active cursor or workstation.
+    MenuCheckpoint menu;
+    if (!menu.begin(entity_id) || menu.held.size != 0) return MC_PD_ERR_STATE;
     const int opened = mc_playerdata_checkpoint_begin(entity_id, 1);
     if (opened != MC_PD_OK) return opened;
     const CheckpointGuard cleanup;
@@ -19371,6 +20166,8 @@ int play_load_player_data(JNIEnv* env, int entity_id) {
     if (!values || env->ExceptionCheck()) return MC_PD_ERR_NBT;
     const auto abilities = player_registry_document(env, MC_PD_ABILITIES);
     if (!abilities || env->ExceptionCheck()) return MC_PD_ERR_NBT;
+    const auto ender = player_registry_document(env, MC_PD_ENDER_ITEMS);
+    if (!ender || env->ExceptionCheck()) return MC_PD_ERR_NBT;
     const auto items = env->NewStringUTF(inventory.c_str());
     if (!items) return MC_PD_ERR_CAPACITY;
     const auto attributes = env->NewStringUTF(stats.c_str());
@@ -19382,7 +20179,7 @@ int play_load_player_data(JNIEnv* env, int entity_id) {
         static_cast<jfloat>(profile.rotation[0]), static_cast<jfloat>(profile.rotation[1]),
         static_cast<jint>(profile.has_game_type ? profile.game_type : -1),
         static_cast<jint>(profile.has_selected_item_slot ? profile.selected_item_slot : 0),
-        items, attributes, points, values, abilities, recipes);
+        items, attributes, points, values, abilities, recipes, ender);
     if (env->ExceptionCheck() || restored != JNI_TRUE) return MC_PD_ERR_STATE;
     return mc_playerdata_checkpoint_accept();
 }
@@ -19697,9 +20494,9 @@ std::uint16_t resolve_port(int argc, char** argv, std::uint16_t fallback) {
 //  Acceptor
 // ---------------------------------------------------------------------------
 Acceptor::Acceptor(std::uint16_t port, StatusConfig status, std::string bind_ip,
-                   std::shared_ptr<const protocol773::Tables> compatibility773)
+                   std::vector<std::shared_ptr<const protocol_compat::Tables>> compatibility)
     : status_(std::move(status)), port_(port), bind_ip_(std::move(bind_ip)),
-      compatibility773_(bind_ip_ == "127.0.0.1" ? std::move(compatibility773) : nullptr) {
+      compatibility_(bind_ip_ == "127.0.0.1" ? std::move(compatibility) : decltype(compatibility){}) {
     // P2-01：配置只读一次（宿主先写 env 再构造，连接线程只读）。
     online_mode_ = env_flag("MCCHAJIAN_ONLINE_MODE");
     net_profile_ = env_flag("MCCHAJIAN_NET_PROFILE");
@@ -20110,9 +20907,6 @@ static void play_container_tick() {
 //  (0x19) + Entity Event(0x22, hurt=2) 同步，死亡由 player_death_watch_tick 发 0x42。
 // ---------------------------------------------------------------------------
 struct SurvivalTrack {
-    std::uint64_t next_regen = 0;
-    std::uint64_t next_poison = 0;
-    std::uint64_t next_wither = 0;
     std::uint64_t next_fire = 0;
     std::uint64_t next_lava = 0;
     std::uint64_t next_drown = 0;
@@ -20302,14 +21096,7 @@ void survival_tick() {
                 if (t.in_water || t.on_ground) distance = static_cast<float>(std::sqrt(horizontal));
             }
         }
-        if (fx.regeneration >= 0) {
-            const auto interval = 50ull >> std::min<std::uint32_t>(static_cast<std::uint32_t>(fx.regeneration), 5u);
-            if (t.next_regen == 0) t.next_regen = now + interval;
-            if (now >= t.next_regen) {
-                flags |= 8;
-                t.next_regen = now + interval;
-            }
-        } else t.next_regen = 0;
+        if (fx.regeneration >= 0) flags |= 8;
         int response = -1;
         if (bridge.env && bridge.jni.survival_tick_method) {
             response = bridge.env->CallStaticIntMethod(bridge.jni.bootstrap_cls,
@@ -20353,8 +21140,9 @@ void survival_tick() {
         if ((flags & 8) != 0 && health > previous_health) {
             log_net_hot("play survival heal: player=%d regeneration health=%.2f", entity_id, health);
         }
+        const bool water_bridge = bridge.env && bridge.jni.water_tick_method;
+        const bool water_pending = response >= 0 && (response & 0x20000);
         if (dead || !(health > 0.0) || gm == 1 || gm == 3) {
-            t.next_regen = t.next_poison = t.next_wither = 0;
             t.next_fire = t.next_lava = t.next_drown = t.next_void = t.next_freeze = 0;
             t.in_powder_snow = false;
             t.air = 300;
@@ -20363,12 +21151,15 @@ void survival_tick() {
             t.has_last = false;
             if (dead || !(health > 0.0) || gm == 3) {
                 t.portal_ticks = 0;
-                continue;
+                // A newly spectating player still needs to exit the swimming
+                // pose and refill air. No portal or hazard checks apply.
+                if (dead || !(health > 0.0) || !water_bridge || !water_pending) continue;
             }
         }
         const int pdim = slot->dimension.load(std::memory_order_acquire);
         mc_chunk_store* pstore = mc_store_dimension_store(pdim);
-        if (pstore == nullptr) pstore = store;
+        if (pstore == nullptr && pdim == 0) pstore = store;
+        if (!pstore) continue; // never sample another dimension's water or hazards
         // 维度切换后重置位置基准/摔落/传送门/环境状态（否则跨维度坐标差会误算成摔落）。
         {
             const std::uint32_t epoch = slot->dimension_epoch.load(std::memory_order_acquire);
@@ -20382,7 +21173,6 @@ void survival_tick() {
                 t.next_freeze = 0;
                 t.air = 300;
                 t.next_fire = t.next_lava = t.next_drown = t.next_void = 0;
-                t.next_regen = t.next_poison = t.next_wither = 0;
             }
         }
         const int bx = static_cast<int>(std::floor(pos.x));
@@ -20390,9 +21180,36 @@ void survival_tick() {
         const int bz = static_cast<int>(std::floor(pos.z));
         const auto feet_state = pstore ? mc::net::play_store_read_block(pstore, bx, by, bz) : 0u;
         const auto feet = survival_block_name(feet_state);
-        const int eye_y = static_cast<int>(std::floor(pos.y + pos.eye_height));
-        const auto head = eye_y == by || !pstore ? feet :
-            survival_block_name(mc::net::play_store_read_block(pstore, bx, eye_y, bz));
+        const double eye_height = pos.y + pos.eye_height;
+        const int eye_y = static_cast<int>(std::floor(eye_height));
+        const auto head_state = eye_y == by || !pstore ? feet_state :
+            mc::net::play_store_read_block(pstore, bx, eye_y, bz);
+        const auto head = survival_block_name(head_state);
+        bool feet_water = !water_bridge && (survival_is_water(feet) || survival_is_water(head));
+        bool drown = false;
+        // The ordinary dry-ground path uses only the existing survival call.
+        // A submerged player, active swimmer or pending refill also needs the
+        // current fluid heights, Bukkit events and signed air counter.
+        if (water_bridge && (feet_state || head_state || water_pending)) {
+            const jlong sample = bridge.env->CallStaticLongMethod(bridge.jni.bootstrap_cls,
+                    bridge.jni.water_tick_method, entity_id, pdim, static_cast<jint>(feet_state),
+                    static_cast<jint>(head_state), static_cast<jint>(fx.water_breathing >= 0),
+                    static_cast<jdouble>(eye_height));
+            if (bridge.failed("networkPlayerWaterTick") || (sample & (1LL << 32)) == 0 ||
+                    host_player_slot(entity_id) != pool_slot || slot->closed ||
+                    slot->dimension.load(std::memory_order_acquire) != pdim) continue;
+            feet_water = (sample & (1LL << 33)) != 0;
+            drown = (sample & (1LL << 34)) != 0 && mc::rules::enabled(mc::rules::Id::DrowningDamage);
+            const auto air = static_cast<std::int32_t>(static_cast<std::uint32_t>(sample));
+            if ((sample & (1LL << 35)) != 0 || slot->air_supply.load(std::memory_order_relaxed) != air || drown) {
+                slot->air_supply.store(air, std::memory_order_relaxed);
+                WriteBuffer air_frame;
+                mc::net::append_play_player_air(air_frame, entity_id, air);
+                if (drown) mc::net::append_play_entity_status(air_frame, entity_id, 67);
+                (void)track_fanout(slots, slot, true, air_frame, nullptr);
+            }
+        }
+        if (gm == 3) continue;
         // Portal cooldown and dwell time apply to creative players too.
         // The entry switch cannot strand players who are returning from the Nether.
         // ---- 第 137 轮（round 104）：末地传送门旅行（站在 end_portal 中 2 s = 40 tick）----
@@ -20494,7 +21311,6 @@ void survival_tick() {
             }
         }
         if (gm == 1) continue; // creative mode is immune to environmental damage
-        const bool feet_water = survival_is_water(feet) || survival_is_water(head);
         const bool feet_lava = survival_is_lava(feet) || survival_is_lava(head);
         const bool feet_fire = survival_is_fire(feet) || survival_is_fire(head);
         const auto support_state = standing_support(pstore, pos, bx, by, bz, feet_state);
@@ -20506,33 +21322,22 @@ void survival_tick() {
             : 1.0;
 
         // ---- 效果：中毒 / 凋零；再生与食物代谢由 Java 主线程统一结算。 ----
-        if (fx.poison >= 0) {
-            const std::uint64_t interval = 25ull >> std::min<std::uint32_t>(static_cast<std::uint32_t>(fx.poison), 5u);
-            if (t.next_poison == 0) t.next_poison = now + interval;
-            if (now >= t.next_poison) {
-                if (health > 1.0) {
-                    const double dmg = std::min(1.0, health - 1.0);
-                    survival_apply_damage(slot, pool_slot, dmg, 27 /* magic */, "poison", resistance);
-                    health = mc_entity_health(pool_slot);
-                }
-                t.next_poison = now + interval;
-            }
-        } else {
-            t.next_poison = 0;
+        // PlayerEffectTicks dispatches Paper events on the primary thread.
+        // Preserve the old Java callback shape and settle through the same
+        // protection, immunity, health, and death path as other damage.
+        const bool handled = response >= 0 && (response & 0x40000) != 0;
+        const bool poison = handled ? (response & 0x80000) != 0 : fx.poison >= 0;
+        const bool wither = handled ? (response & 0x100000) != 0 : fx.wither >= 0;
+        if (poison && health > 1.0) {
+            const double dmg = std::min(1.0, health - 1.0);
+            survival_apply_damage(slot, pool_slot, dmg, 27 /* magic */, "poison", resistance);
+            health = mc_entity_health(pool_slot);
         }
-        if (fx.wither >= 0) {
-            const std::uint64_t interval = 40ull >> std::min<std::uint32_t>(static_cast<std::uint32_t>(fx.wither), 5u);
-            if (t.next_wither == 0) t.next_wither = now + interval;
-            if (now >= t.next_wither) {
-                survival_apply_damage(slot, pool_slot, 1.0, 48 /* wither */, "wither", resistance);
-                health = mc_entity_health(pool_slot);
-                t.next_wither = now + interval;
-            }
-        } else {
-            t.next_wither = 0;
+        if (wither) {
+            survival_apply_damage(slot, pool_slot, 1.0, 48 /* wither */, "wither", resistance);
+            health = mc_entity_health(pool_slot);
         }
 
-        // ---- 摔落伤害（按真实位置变化累计；落地结算，水/传送重置） ----
         if (!t.has_last) {
             t.last_x = pos.x;
             t.last_y = pos.y;
@@ -20617,8 +21422,14 @@ void survival_tick() {
             t.next_freeze = now + 40;
         }
 
-        // ---- 溺水（空气 300 tick；耗尽后每 20 tick 2 点伤害；水下呼吸/含水重置） ----
-        if (survival_is_water(head) && mc::rules::enabled(mc::rules::Id::DrowningDamage)) {
+        // New runtimes own the mutable air counter. Preserve the native
+        // fallback for Java builds which predate the optional callback.
+        if (water_bridge) {
+            if (drown) {
+                survival_apply_damage(slot, pool_slot, 2.0, 6 /* drown */, "drown", 1.0);
+                health = mc_entity_health(pool_slot);
+            }
+        } else if (survival_is_water(head) && mc::rules::enabled(mc::rules::Id::DrowningDamage)) {
             if (fx.water_breathing >= 0) {
                 t.air = 300;
                 t.next_drown = 0;
@@ -20696,6 +21507,7 @@ struct DeathResult {
     const std::uint8_t* trigger = nullptr; // Borrows the current result buffer.
     std::int32_t xp = 0;
     std::uint8_t inventory = 0;
+    bool menu_consumed = false;
     std::int32_t sound = -1;
     std::uint8_t category = 7;
     float volume = 1, pitch = 1;
@@ -20708,7 +21520,8 @@ struct DeathResult {
             data.read_u8(category) != CodecError::none ||
             data.read_i32(v) != CodecError::none || data.read_i32(p) != CodecError::none ||
             data.empty()) return false;
-        if (inventory > 3) return false;
+        if (inventory > 7 || (inventory & 5) == 4) return false;
+        menu_consumed = (inventory & 4) != 0;
         if ((inventory & 2) && (data.read_bytes(16, trigger) != CodecError::none || data.empty())) {
             return false;
         }
@@ -20765,8 +21578,11 @@ void player_death_watch_tick() {
         const int dim = slot->dimension.load(std::memory_order_acquire);
         // A death screen restored from playerdata has already paid its drops.
         // Reconnecting must not redispatch listeners or mint a second XP reward.
+        MenuCheckpoint menu;
+        if (!menu.begin(id)) continue; // A click owns the menu. Retry on the next tick.
         const bool resumed = std::exchange(slot->restored_dead, false);
-        const auto bytes = resumed ? std::vector<std::uint8_t>{} : player_death_via_bridge(slot, message);
+        const auto bytes = resumed ? std::vector<std::uint8_t>{} :
+            player_death_via_bridge(slot, message, std::span(menu.held.items).first(menu.held.size));
         if (host_player_slot(id) == pool && mc_entity_is_dead(pool) != 1) {
             context = {};
             slot->auto_respawn_pending.store(false, std::memory_order_release);
@@ -20776,7 +21592,21 @@ void player_death_watch_tick() {
         Reader data(bytes);
         DeathResult result;
         WriteBuffer frame;
-        if (result.read(data)) {
+        const bool received = result.read(data);
+        if (menu.runtime && (menu.runtime->open_window_kind != kOpenWindowNone || menu.held.size)) {
+            // Only a confirmed death closes the menu. The same lock ordering
+            // as connection clicks prevents a concurrent claim or stale close.
+            const bool paid = received && result.menu_consumed;
+            std::lock_guard<std::mutex> sync(slot->inventory_sync_mutex);
+            const bool settled = menu.runtime->open_window_kind == kOpenWindowNone
+                ? settle_menu_items(*menu.runtime, paid)
+                : close_stored_window(*menu.runtime, paid, false);
+            if (!settled) log_net("play death: failed to settle menu for player=%d", id);
+            if (menu.held.size && (!received || !result.inventory)) {
+                (void)inventory_send_container_sync_locked(slot, slot->conn_index, "retained menu");
+            }
+        }
+        if (received) {
             slot->keep_on_respawn.store(result.inventory == 0, std::memory_order_release);
             const auto* trigger = result.trigger ? result.trigger : (killer ? killer->uuid : nullptr);
             if (result.xp > 0 &&
@@ -20834,11 +21664,6 @@ void append_orb_spawn(WriteBuffer& frame, const experience::Orb& orb) {
 }
 
 struct OrbViewer {
-    struct Take {
-        const PlaySlot* collector; // held by the viewers vector until this tick ends
-        std::int32_t orb;
-        double x, y, z;
-    };
     PlaySlotPtr slot;
     PlayPosition position;
     PlayChunkScope scope;
@@ -20847,7 +21672,6 @@ struct OrbViewer {
     bool picked = false;
     std::size_t seen = 0;
     std::vector<std::int32_t> entering;
-    std::vector<Take> takes;
     WriteBuffer frame;
 
     explicit OrbViewer(const PlaySlotPtr& peer)
@@ -20865,6 +21689,7 @@ struct OrbViewer {
         if (peer->orb_epoch != epoch) {
             peer->orb_epoch = epoch;
             peer->tracked_orbs.clear();
+            peer->pending_orb_takes.clear();
             peer->orb_repair = false;
         }
     }
@@ -20874,6 +21699,7 @@ struct OrbViewer {
     // Only accepted writes become the next view, including after a retry.
     void flush() {
         auto& known = slot->tracked_orbs;
+        auto& takes = slot->pending_orb_takes;
         std::vector<std::int32_t> removed;
         if (seen != known.size()) {
             for (const auto& [id, scan] : known) {
@@ -20891,10 +21717,16 @@ struct OrbViewer {
         }
         WriteBuffer prefix;
         for (const auto& take : takes) {
-            if (take.collector != slot.get() && !player_pair_locked(*slot, *take.collector)) continue;
-            append_play_take_item_entity(prefix, take.orb, take.collector->entity_id, 1);
-            append_play_sound_effect(prefix, 587, take.x, take.y, take.z, 0.1F, 1.0F,
-                                     kPlaySoundSourcePlayers, take.orb);
+            const auto actor = take.collector.lock();
+            if (!actor || actor->player_epoch != take.epoch || !known.contains(take.orb) ||
+                    std::abs(take.x - position.x) > 64 || std::abs(take.z - position.z) > 64 ||
+                    !scope.contains(static_cast<int>(std::floor(take.x)) >> 4,
+                                    static_cast<int>(std::floor(take.z)) >> 4) ||
+                    (actor != slot && !player_pair_locked(*slot, *actor))) continue;
+            // In 774 handleTakeItemEntity plays the XP sound locally and
+            // keeps grouped orbs until Remove Entities. A separate Sound
+            // Effect packet here would play twice for every observer.
+            append_play_take_item_entity(prefix, take.orb, actor->entity_id, 1);
         }
         if (!prefix.empty() && !frame.empty()) prefix.append(frame.data(), frame.size());
         const auto& message = prefix.empty() ? frame : prefix;
@@ -20902,6 +21734,7 @@ struct OrbViewer {
             slot->orb_repair = true;
             return;
         }
+        takes.clear();
         slot->orb_repair = false;
         if (removed.empty() && entering.empty()) return;
         for (const auto id : removed) known.erase(id);
@@ -20945,7 +21778,7 @@ void update_orbs(std::span<experience::Orb> orbs, std::vector<OrbViewer>& viewer
         const auto cx = static_cast<int>(std::floor(orb.x)) >> 4;
         const auto cz = static_cast<int>(std::floor(orb.z)) >> 4;
         const int before = orb.value;
-        const PlaySlot* collector = nullptr;
+        const PlaySlotPtr* collector = nullptr;
         if (active && orb.age >= 3 && best < 6.25) {
             for (std::size_t n = 0; n < candidates.count; ++n) {
                 auto& viewer = viewers[candidates[n]];
@@ -20958,7 +21791,7 @@ void update_orbs(std::span<experience::Orb> orbs, std::vector<OrbViewer>& viewer
                     viewer.slot->respawning || !viewer.scope.contains(cx, cz) ||
                     !viewer.slot->tracked_orbs.contains(orb.id)) continue;
                 if (collect_experience_via_bridge(viewer.slot->entity_id, orb)) {
-                    collector = viewer.slot.get();
+                    collector = &viewer.slot;
                     viewer.picked = true;
                     break;
                 }
@@ -20974,7 +21807,10 @@ void update_orbs(std::span<experience::Orb> orbs, std::vector<OrbViewer>& viewer
                     std::abs(orb.z - p.z) > 64 || !viewer.scope.contains(cx, cz)) continue;
             const auto entry = known.find(orb.id);
             if (collector && entry != known.end()) {
-                viewer.takes.push_back({collector, orb.id, orb.x, orb.y, orb.z});
+                auto& pending = viewer.slot->pending_orb_takes;
+                if (pending.size() < experience::kCapacity) {
+                    pending.push_back({*collector, (*collector)->orb_epoch, orb.id, orb.x, orb.y, orb.z});
+                }
             }
             if (orb.count <= 0 || orb.value <= 0) continue;
             if (entry == known.end()) {
@@ -21220,7 +22056,8 @@ bool publish_player_bed(std::int32_t id, std::int64_t position, bool sleeping) {
 
 bool publish_player_motion(std::int32_t id, int bits, bool echo) {
     const auto actor = play_slot_by_entity(id);
-    if (!actor || actor->closed || bits < 0 || bits > 7) return false;
+    constexpr int motion_mask = 1 | 2 | 4 | 16; // sleeping has an independent position and update path
+    if (!actor || actor->closed || (bits & ~motion_mask) != 0) return false;
     if (echo && actor->pose_flags.load(std::memory_order_acquire) == bits) {
         // An invalid/cancelled glide needs only a self correction. Avoid a
         // scan of all connections for each duplicate or invalid request.
@@ -21229,12 +22066,12 @@ bool publish_player_motion(std::int32_t id, int bits, bool echo) {
             if (!actor->player_ready || actor->respawning || actor->portal_travel_pending) return false;
             mc::net::WriteBuffer frame;
             mc::net::append_play_set_entity_data_player_state(frame, id, (bits & 1) != 0,
-                    (bits & 2) != 0, (bits & 4) != 0);
+                    (bits & 2) != 0, (bits & 4) != 0, -1, 0, (bits & 16) != 0);
             return play_slot_send_frame(actor, frame);
         }
     }
     const auto revision = g_pose_view_revision.load(std::memory_order_acquire);
-    (void)sync_player_pose(actor, play_slots_snapshot_all(), revision, bits, 7, echo);
+    (void)sync_player_pose(actor, play_slots_snapshot_all(), revision, bits, motion_mask, echo);
     return true;
 }
 
@@ -21302,6 +22139,28 @@ bool update_player_visibility(std::int32_t viewer_id, std::uint64_t most, std::u
     }
     g_pose_view_revision.fetch_add(1, std::memory_order_release);
     return true;
+}
+
+void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out) {
+    out.clear();
+    if (dimension < 0 || dimension > 2 || id <= 0) return;
+    // Called only on the host thread. The tracked set advances after a successful
+    // send. The epoch excludes players whose connection has already reset its view.
+    for (const auto& peer : play_slots_snapshot_all()) {
+        if (!peer || peer->closed || peer->dimension != dimension || !peer->tracked_orbs.contains(id)) continue;
+        std::lock_guard publish(peer->mob_publish_mutex);
+        if (peer->player_ready && !peer->closed && !peer->respawning && !peer->portal_travel_pending &&
+                peer->dimension == dimension && peer->mob_scope.radius > 0 && peer->orb_epoch == peer->player_epoch)
+            out.push_back(peer->entity_id);
+    }
+}
+
+void mob_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out) {
+    out.clear();
+    if (dimension < 0 || dimension > 2 || id <= 0) return;
+    for (const auto& peer : play_slots_snapshot_all()) {
+        if (peer && peer->dimension == dimension && sees_mob(peer, dimension, id)) out.push_back(peer->entity_id);
+    }
 }
 
 void item_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out) {
@@ -21877,7 +22736,8 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
     bool close_after = false;
     std::string conn_player_name; // 登录成功的玩家名（断线注销用）
     auto deadline = std::chrono::steady_clock::time_point::max();
-    PlayRuntime play_runtime;     // PLAY 每连接运行态（KeepAlive / Client Info）
+    auto connection_runtime = std::make_shared<PlayRuntime>();
+    auto& play_runtime = *connection_runtime;     // PLAY 每连接运行态（KeepAlive / Client Info）
     std::string close_reason;     // 断开原因（KeepAlive 超时等，清理时记录）
     // 性能：PLAY 后本线程 attach 一次，连接结束再 detach（不再每次 JNI 调用 Attach/Detach）。
     bool inventory_thread_attached = false;
@@ -21924,9 +22784,12 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
         // 保证），观察表跨连接共享；无待观察记录时只是一次空表检查（锁内 empty 判断）。
         if (state == ConnectionState::play) {
             (void) sweep_block_rollback_watches();
-            if (play_runtime.stored_window_kind != mc::containers::Kind::none ||
+            if (std::unique_lock menu_guard(play_runtime.menu_mutex, std::try_to_lock);
+                menu_guard.owns_lock() && (play_runtime.stored_window_kind != mc::containers::Kind::none ||
+                play_runtime.open_window_kind == kOpenWindowEnder ||
+                play_runtime.open_window_kind == kOpenWindowCrafting ||
                 play_runtime.open_window_kind == kOpenWindowStonecutter ||
-                play_runtime.open_window_kind == kOpenWindowSmithing) {
+                play_runtime.open_window_kind == kOpenWindowSmithing)) {
                 std::lock_guard<std::mutex> inventory_lock(play_runtime.slot->inventory_sync_mutex);
                 if (!sync_stored_window(play_runtime, nullptr)) {
                     close_reason = "play: stored menu refresh failed";
@@ -22111,9 +22974,9 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 // 发完整 Registry Data（每项带 NBT）+ Update Tags + Finish Configuration，
                 // 避免死等。
                 out.clear();
-                const bool to773 = compatibility773_ && offered_protocol == 773;
-                if (to773) {
-                    compatibility773_->append_configuration(out, false);
+                const auto adapter = adapter_for(offered_protocol);
+                if (adapter) {
+                    adapter->append_configuration(out, false);
                 } else {
                     append_config_registry_data(out, false);
                     append_config_update_tags(out, false);
@@ -22124,9 +22987,9 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                 }
                 state = ConnectionState::configuration_await_finish;
                 deadline = state_deadline(state);
-                if (to773) {
-                    log_net("conn=%llu config 773: known packs timeout, full NBT + tags",
-                            static_cast<unsigned long long>(index));
+                if (adapter) {
+                    log_net("conn=%llu config %d: known packs timeout, full NBT + tags",
+                            static_cast<unsigned long long>(index), offered_protocol);
                     continue;
                 }
                 const ConfigUpdateTagsStats tags = config_update_tags_stats(false);
@@ -22205,7 +23068,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             // 在 PLAY 重发，必须在首批区块之前保存本连接最近一次有效设置。
             bool ok = true;
             if (state == ConnectionState::play) {
-                ok = (!codec->compatibility773 || codec->compatibility773->incoming(packet, why)) &&
+                ok = (!codec->compatibility || codec->compatibility->incoming(packet, why)) &&
                      handle_play_packet(index, packet, out, play_runtime, why);
             } else if ((state == ConnectionState::configuration ||
                         state == ConnectionState::configuration_await_finish) &&
@@ -22450,8 +23313,12 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     std::lock_guard<std::mutex> guard(clients_mutex_);
                     share_chunks = active_clients_ > 1;
                 }
+                // The compression cache looks at one wire byte, not a full VarInt.
+                static_assert(kPlayClientboundChunkData >= 0 && kPlayClientboundChunkData < 0x80);
+                const auto wire_chunk_id = codec->compatibility ? codec->compatibility->chunk_packet()
+                    : static_cast<std::uint8_t>(kPlayClientboundChunkData);
                 if (share_chunks)
-                    codec->compressor.set_chunk_cache(chunk_cache_, kPlayClientboundChunkData);
+                    codec->compressor.set_chunk_cache(chunk_cache_, wire_chunk_id);
                 if (!send_play_initial(client, index, codec.get(), play_session, world,
                                        join_store, status_.description,
                                        play_runtime.client_state, play_error, share_chunks)) {
@@ -22468,7 +23335,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     break;
                 }
                 if (!share_chunks)
-                    codec->compressor.set_chunk_cache(chunk_cache_, kPlayClientboundChunkData);
+                    codec->compressor.set_chunk_cache(chunk_cache_, wire_chunk_id);
                 // Record the same footprint sent at join so crossings send only the delta.
                 mc::net::play_chunk_view_reset(play_runtime.chunk_view,
                                                play_session.center_cx,
@@ -22497,7 +23364,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                     g_pose_view_revision.fetch_add(1, std::memory_order_release);
                     slot->restored_dead = pd_available && pd_snapshot.has_health && pd_snapshot.health <= 0;
                     slot->codec = codec;  // P2-01：广播写 socket 走同一压缩/加密流
-                    if (codec && !codec->compatibility773 && !codec->encrypted && codec->compression_enabled() &&
+                    if (codec && !codec->compatibility && !codec->encrypted && codec->compression_enabled() &&
                         !codec->compressor.supporting_present()) {
                         slot->shared_compress_ok = true;
                         slot->codec_threshold = codec->compressor.threshold();
@@ -22523,6 +23390,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
                                 static_cast<unsigned long long>(index), slot->entity_id);
                     }
                     play_runtime.slot = slot;
+                    slot->runtime = connection_runtime;
                     register_play_player(index, slot,
                                          play_runtime.client_state.initial_difficulty, play_session,
                                          world, world_mutex_, world_snapshot_);
@@ -22625,9 +23493,13 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
     (void)clear_play_break_animation(play_runtime);
     discard_client_plugin_messages(play_runtime.slot);
     // Settle the server-owned carried item before the final player inventory snapshot.
-    if (!settle_menu_items(play_runtime)) {
-        log_net("disconnect: cursor settlement failed (inventory and drop pool unavailable): %s x%d",
-                play_runtime.menu_cursor.id.c_str(), play_runtime.menu_cursor.count);
+    {
+        std::lock_guard menu_guard(play_runtime.menu_mutex);
+        if (!settle_menu_items(play_runtime)) {
+            finish_ender_view(play_runtime);
+            log_net("disconnect: cursor settlement failed (inventory and drop pool unavailable): %s x%d",
+                    play_runtime.menu_cursor.id.c_str(), play_runtime.menu_cursor.count);
+        }
     }
 
     // A LOGIN or CONFIGURATION disconnect (including initial PLAY send failure)
@@ -22671,6 +23543,7 @@ void Acceptor::serve_client(std::uintptr_t socket_handle, std::uint64_t index) {
             player_registry_capture_points(play_runtime.player_java_entity_id);
             (void)player_registry_capture_document(play_runtime.player_java_entity_id, MC_PD_BUKKIT_VALUES);
             (void)player_registry_capture_document(play_runtime.player_java_entity_id, MC_PD_ABILITIES);
+            (void)player_registry_capture_document(play_runtime.player_java_entity_id, MC_PD_ENDER_ITEMS);
             std::string inv_text;
             const bool inv_read = player_registry_read_saved_inventory(
                 play_runtime.player_java_entity_id, inv_text);
@@ -23077,9 +23950,17 @@ std::uint32_t mc_reg_runtime_extra_registry_count(void);
 std::uint32_t mc_reg_runtime_tag_count(void);
 }
 
-// The 773 pack only describes the verified vanilla registries. Never
-// advertise a translation for dynamic entries absent from its pinned data.
-static bool supports_vanilla_773() {
+std::shared_ptr<const protocol_compat::Tables> Acceptor::adapter_for(std::int32_t protocol) const {
+    // The 26.x adapters only support local offline sessions. Never let a
+    // protocol change bypass the standard host's online login policy.
+    for (const auto& candidate : compatibility_)
+        if (candidate && candidate->protocol() == protocol && (!online_mode_ || protocol == 773))
+            return candidate;
+    return {};
+}
+
+// The compatibility tables only describe the verified vanilla registries.
+static bool supports_vanilla_adapter() {
     if (mc_reg_runtime_block_count() || mc_reg_runtime_extra_registry_count() ||
         mc_reg_runtime_tag_count()) return false;
     for (std::size_t i = 0; i < config_known_pack_registry_count(); ++i) {
@@ -23092,7 +23973,8 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                              const PacketView& packet, WriteBuffer& out, bool& close_after,
                              bool& status_sent, std::string& why, std::string& out_player_name,
                              NetCodec* codec) {
-    const bool to773 = compatibility773_ && offered_protocol == 773;
+    const auto adapter = adapter_for(offered_protocol);
+    const bool login_session = adapter && adapter->format().session_id();
     switch (state) {
         case ConnectionState::handshaking: {
             HandshakeInfo info;
@@ -23126,9 +24008,9 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                 if (legacy_world_ && legacy340::for_protocol(legacy_world_, offered_protocol)) {
                     status.protocol = offered_protocol;
                     status.version_name = legacy340::version_name(offered_protocol);
-                } else if (to773 && supports_vanilla_773()) {
-                    status.protocol = 773;
-                    status.version_name = "1.21.9/1.21.10";
+                } else if (adapter && supports_vanilla_adapter()) {
+                    status.protocol = offered_protocol;
+                    status.version_name = adapter->format().display;
                 }
                 status.online_players = static_cast<std::int32_t>(online);
                 append_status_response(out, status);
@@ -23157,18 +24039,23 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
             return false;
         }
         case ConnectionState::login: {
-            if (to773 && !supports_vanilla_773()) {
-                append_login_disconnect(out, "Protocol 773 compatibility requires vanilla registries and tags.");
+            if (adapter && !supports_vanilla_adapter()) {
+                append_login_disconnect(out, "Protocol compatibility requires vanilla registries and tags.");
                 close_after = true;
                 return true;
             }
-            if (!to773 && offered_protocol != (legacy_world_ ? status_.protocol : kProtocolVersion)) {
-                append_login_disconnect(out, legacy_world_
-                    ? "This AstriumCore listener requires Minecraft " + status_.version_name +
-                      " (protocol " + std::to_string(status_.protocol) + ")."
-                    : compatibility773_
-                    ? "AstriumCore requires Minecraft 1.21.9 to 1.21.11 (protocols 773 or 774)."
-                    : "AstriumCore requires Minecraft 1.21.11 (protocol 774).");
+            if (!adapter && offered_protocol != (legacy_world_ ? status_.protocol : kProtocolVersion)) {
+                if (legacy_world_) {
+                    append_login_disconnect(out, "This AstriumCore listener requires Minecraft " + status_.version_name +
+                        " (protocol " + std::to_string(status_.protocol) + ").");
+                } else {
+                    std::string protocols = "774";
+                    for (const auto& f : protocol_compat::formats)
+                        if (adapter_for(f.protocol)) protocols += ", " + std::to_string(f.protocol);
+                    append_login_disconnect(out, protocols == "774"
+                        ? "AstriumCore requires Minecraft 1.21.11 (protocol 774)."
+                        : "AstriumCore accepts protocols " + protocols + ".");
+                }
                 close_after = true;
                 return true;
             }
@@ -23419,6 +24306,34 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
             {
                 mc_player_profile pd_profile{};
                 const int pd_rc = mc_playerdata_session_begin(uuid_hex, &pd_profile);
+                if (adapter) {
+                    // A peer missing a saved item must never enter PLAY with
+                    // that stack replaced, or trigger an inventory checkpoint.
+                    // The normal pre-PLAY cleanup aborts this TLS session and
+                    // releases the already reserved login name without saving.
+                    bool incompatible_item = false;
+                    if (pd_rc == MC_PD_OK && pd_profile.has_inventory) {
+                        for (int i = 0; i < pd_profile.inventory_count; ++i) {
+                            const auto& saved = pd_profile.inventory[i];
+                            const int backend = furnace_item_id_by_name(saved.item_id);
+                            if (saved.count <= 0 || backend <= 0 ||
+                                adapter->client(protocol_compat::Registry::item, backend) <= 0) {
+                                incompatible_item = true;
+                                break;
+                            }
+                        }
+                    }
+                    if ((pd_rc != MC_PD_OK && pd_rc != 1) || incompatible_item) {
+                        out_player_name = info.name;
+                        log_net("login rejected: protocol=%d name=\"%s\" saved inventory incompatible=%d read_rc=%d",
+                                offered_protocol, info.name.c_str(), incompatible_item ? 1 : 0, pd_rc);
+                        append_login_disconnect(out, incompatible_item
+                            ? "Your saved inventory contains an item this version cannot represent. Use Minecraft 1.21.11."
+                            : "Cannot read saved player data safely. Please contact the server operator.");
+                        close_after = true;
+                        return true;
+                    }
+                }
                 if (pd_rc == MC_PD_OK) {
                     log_net("playerdata load name=\"%s\" uuid=%s pos=(%.2f,%.2f,%.2f) "
                             "health=%.2f food=%d xp=%d tags=%d nbt_bytes=%lld",
@@ -23438,7 +24353,33 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
             // P2-01：Set Compression（vanilla 在 Login Success 之前发；该包自身**不压缩**，
             // 从下一个包起生效 —— 由 PacketCompressor::enable_after_next_frame 保证）。
             // 正版模式此时 AES 已启用：Set Compression 帧加密但未压缩（与 vanilla 一致）。
-            if (codec != nullptr && compression_threshold_ >= 0) {
+            if (login_session) {
+                modern778::LoginSuccess login;
+                login.game_profile.name = info.name;
+                std::memcpy(login.game_profile.id.data(), uuid, login.game_profile.id.size());
+                if (!random_bytes(login.session_id.data(), login.session_id.size())) {
+                    why = "modern login: cannot create a server session ID";
+                    return false;
+                }
+                login.session_id[6] = static_cast<std::uint8_t>((login.session_id[6] & 0x0fU) | 0x40U);
+                login.session_id[8] = static_cast<std::uint8_t>((login.session_id[8] & 0x3fU) | 0x80U);
+                if (compression_threshold_ >= 0) {
+                    modern778::append_set_compression(out, compression_threshold_);
+                    if (adapter->format().deferred_compression())
+                        login.options.flags = modern778::ConnectionOptions::kCompression;
+                    else if (codec)
+                        codec->compressor.enable_after_next_frame(compression_threshold_);
+                }
+                // Both Set Compression and Login Success are uncompressed
+                // until 26.4 acknowledges. 26.2 and 26.3 share a compressed
+                // Login Success layout with a session UUID and no options.
+                const auto release = adapter->format().deferred_compression()
+                    ? modern778::Release::v264 : modern778::Release::v263;
+                if (!modern778::append_login_success(out, login, release)) {
+                    why = "modern login: invalid Login Success";
+                    return false;
+                }
+            } else if (codec != nullptr && compression_threshold_ >= 0) {
                 append_login_set_compression(out, compression_threshold_);
                 codec->compressor.enable_after_next_frame(compression_threshold_);
                 log_net("login: Set Compression(0x%X) threshold=%d (self uncompressed; "
@@ -23446,7 +24387,7 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                         static_cast<unsigned>(kPacketIdLoginSetCompression),
                         compression_threshold_, codec->encrypted ? "aes-128-cfb8" : "off");
             }
-            append_login_success(out, uuid, info.name);
+            if (!login_session) append_login_success(out, uuid, info.name);
             log_net("login success name=\"%s\" uuid=%s client_uuid=%s online=%d "
                     "encrypted=%s compression_threshold=%d",
                     info.name.c_str(), uuid_hex,
@@ -23467,11 +24408,23 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
             // 进入 CONFIGURATION：按 vanilla 顺序先发 Update Enabled Features(0x0C)
             // 和 Select Known Packs(0x0E)；等客户端回 Select Known Packs(0x07)
             // 后再发 Registry Data（顺序来自真实 1.21.11 反汇编/抓包）。
-            append_config_feature_flags(out);
-            if (to773) {
-                protocol773::append_known_packs(out);
+            if (adapter && adapter->format().since_26_3()) {
+                static const std::array<std::string, 1> features{"minecraft:vanilla"};
+                if (modern778::parse_login_acknowledged(packet) != CodecError::none ||
+                    !modern778::append_config_feature_flags(out, features)) {
+                    why = "modern login: invalid acknowledgement or feature flags";
+                    return false;
+                }
+                if (compression_threshold_ >= 0 && adapter->format().deferred_compression())
+                    codec->compressor.set_threshold(compression_threshold_);
+            } else {
+                append_config_feature_flags(out);
+            }
+            if (adapter) {
+                adapter->append_known_packs(out);
                 state = ConnectionState::configuration;
-                log_net("config 773: Login Acknowledged -> CONFIGURATION, offered minecraft:core:1.21.10");
+                log_net("config %d: Login Acknowledged -> CONFIGURATION, offered minecraft:core:%s",
+                        offered_protocol, adapter->core());
                 return true;
             }
             append_config_select_known_packs(out);
@@ -23489,13 +24442,14 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
                     why = "configuration: " + error;
                     return false;
                 }
-                if (to773) {
+                if (adapter) {
                     const bool known = packs.size() == 1 && packs[0].name_space == "minecraft" &&
-                                       packs[0].id == "core" && packs[0].version == protocol773::kCore;
-                    compatibility773_->append_configuration(out, known);
+                                       packs[0].id == "core" && packs[0].version == adapter->core();
+                    adapter->append_configuration(out, known);
                     append_config_finish(out);
                     state = ConnectionState::configuration_await_finish;
-                    log_net("config 773: 21 registries / 363 entries (%s) + tags + Finish Configuration",
+                    log_net("config %d: %d registries / %d entries (%s) + tags + Finish Configuration",
+                            offered_protocol, adapter->format().registries, adapter->format().entries,
                             known ? "ID-only" : "full NBT");
                     return true;
                 }
@@ -23533,7 +24487,13 @@ bool Acceptor::handle_packet(ConnectionState& state, std::int32_t& offered_proto
         }
         case ConnectionState::configuration_await_finish: {
             if (packet.id == kConfigServerboundFinishConfiguration) {
-                if (to773) codec->compatibility773 = std::make_unique<protocol773::Client>(compatibility773_);
+                if (adapter) {
+                    if (packet.length != 0) {
+                        why = "configuration: trailing Finish Configuration acknowledgement bytes";
+                        return false;
+                    }
+                    codec->compatibility = std::make_unique<protocol_compat::Client>(adapter);
+                }
                 state = ConnectionState::play;
                 log_net("config: client Finish Configuration ack -> PLAY, "
                         "sending initial sequence (Join Game / position / chunks)");

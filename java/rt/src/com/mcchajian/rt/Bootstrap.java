@@ -1108,6 +1108,7 @@ public final class Bootstrap {
         for (int n = 0; n < 256; n++) {
             final var task = PLAYER_ACTIONS.poll();
             if (task == null) break;
+            com.mcchajian.rt.event.PlayerEventDispatcher.beforeNetworkAction();
             task.run();
         }
 
@@ -1205,7 +1206,8 @@ public final class Bootstrap {
 
         // P6c：tick 7 合成实体并跑一遍打击流程（契约 entity-damage-v1 §2）。
         // 放在 drain 之后：本 tick 的桥事件已全部派发完，实体流程不与之交错。
-        if (tick == 7L && !entityProbed) {
+        // Production servers must not dispatch synthetic damage or death to live plugins.
+        if (tick == 7L && !entityProbed && !diagnosticsDisabled()) {
             entityProbed = true;
             EntityProbe.run(bukkitPluginManager, bukkitWorld);
         }
@@ -2106,24 +2108,32 @@ public final class Bootstrap {
     public static byte[] networkPlayerDeath(final int entityId, final int attackerId,
                                              final int damageType, final double damage,
                                              final String defaultMessage, final boolean xpCapacity) {
-        return playerDeath(entityId, attackerId, damageType, damage, defaultMessage, xpCapacity, false);
+        return playerDeath(entityId, attackerId, damageType, damage, defaultMessage, xpCapacity, false, null);
     }
 
     /** A newer host can pass the responsible player's UUID through to XP orb callbacks. */
     public static byte[] networkPlayerDeathWithTrigger(int entityId, int attackerId, int damageType,
                                                        double damage, String message, boolean xpCapacity) {
-        return playerDeath(entityId, attackerId, damageType, damage, message, xpCapacity, true);
+        return playerDeath(entityId, attackerId, damageType, damage, message, xpCapacity, true, null);
+    }
+
+    /** Native-owned, unpaid menu inputs and carrying stack, encoded from the authoritative snapshot. */
+    public static byte[] networkPlayerDeathWithMenu(int entityId, int attackerId, int damageType,
+                                                    double damage, String message, boolean xpCapacity,
+                                                    byte[] temporaryItems) {
+        return playerDeath(entityId, attackerId, damageType, damage, message, xpCapacity, true, temporaryItems);
     }
 
     private static byte[] playerDeath(int entityId, int attackerId, int damageType, double damage,
-                                      String defaultMessage, boolean xpCapacity, boolean includeTrigger) {
+                                      String defaultMessage, boolean xpCapacity, boolean includeTrigger,
+                                      byte[] temporaryItems) {
         final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
         if (player == null || player.getHealth() > 0) return null;
         final var killer = damageType == 34
                 ? com.mcchajian.rt.player.PlayerRegistry.get(attackerId) : null;
         final byte[] result = com.mcchajian.rt.player.PlayerDeathHandler.handleDeath(
                 player, killer, damageType, damage, defaultMessage, tickCount, bukkitPluginManager,
-                xpCapacity, includeTrigger);
+                xpCapacity, includeTrigger, temporaryItems);
         entityDeathDispatched++;
         return result;
     }
@@ -2133,6 +2143,13 @@ public final class Bootstrap {
                                                 float distance, double health) {
         final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
         return player == null ? -1 : player.tickFood(difficulty, hunger, flags, distance, health);
+    }
+
+    /** Invoked only in nonempty columns or when air or a swimming pose still needs an update. */
+    public static long networkPlayerWaterTick(int entityId, int dimension, int feet, int head, int flags,
+                                              double eyeY) {
+        final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        return player == null ? 0L : player.tickWater(dimension, feet, head, flags, eyeY);
     }
 
     /** Read live attributes only on landing, before the normal damage event. */
@@ -2175,6 +2192,13 @@ public final class Bootstrap {
         if (victim.isInvulnerable() || victim.getGameMode() == org.bukkit.GameMode.CREATIVE
                 || victim.getGameMode() == org.bukkit.GameMode.SPECTATOR) return null;
         return hit;
+    }
+
+    /** Null preserves the host impulse. An empty array cancels velocity only. */
+    public static double[] networkCombatKnockback(Object strike, boolean shield, double strength,
+                                                 double vx, double vy, double vz,
+                                                 double x, double y, double z) {
+        return com.mcchajian.rt.bukkit.CombatKnockback.dispatch(strike, shield, strength, vx, vy, vz, x, y, z);
     }
 
     public static long networkIncomingResolution(com.mcchajian.rt.bukkit.PlayerProtection hit) {
@@ -2483,6 +2507,18 @@ public final class Bootstrap {
         }
         if (!event.isDropItems()) return 1;
         final Material previous = BlockRegistry.materialOfState(oldState);
+        if (previous == Material.TALL_GRASS || previous == Material.LARGE_FERN) {
+            if (creative) return 1;
+            // Both loot tables require an intact matching partner. Native checks it
+            // while reserving the drop, then commits both halves under one lock.
+            var held = player.getInventory().getItemInMainHand();
+            boolean shears = held != null && held.getType() == Material.SHEARS;
+            if (!shears && java.util.concurrent.ThreadLocalRandom.current().nextInt(8) != 0) return 1;
+            var drop = !shears ? Material.WHEAT_SEEDS :
+                    previous == Material.TALL_GRASS ? Material.SHORT_GRASS : Material.FERN;
+            int id = com.mcchajian.rt.inventory.ItemRegistryIds.idOf(drop);
+            return id > 0 && id < (1 << 23) ? (id << 8) | (shears ? 2 : 1) : 0;
+        }
         if (previous.name().endsWith("_DOOR") && !com.mcchajian.rt.inventory.BlockHarvest.isCorrectTool(
                 previous, com.mcchajian.rt.inventory.BlockHarvest.heldOf(player.getInventory().getItemInMainHand()))) {
             return 1;
@@ -2516,7 +2552,7 @@ public final class Bootstrap {
             }
         }
         if (material.name().endsWith("_DOOR") || switch (material) {
-            case PITCHER_PLANT, SUNFLOWER, LILAC, ROSE_BUSH, PEONY -> true;
+            case PITCHER_PLANT, SUNFLOWER, LILAC, ROSE_BUSH, PEONY, TALL_GRASS, LARGE_FERN -> true;
             default -> false;
         }) return world.getBlockAt(x, y + 1, z).getState();
         return null;
@@ -2632,7 +2668,7 @@ public final class Bootstrap {
      * 生效（见 {@code onTick} 的调用条件），因此不会与真实进服事件混淆。</p>
      */
     private static boolean syntheticJoinBaselineEnabled() {
-        return !"0".equals(System.getProperty("mcchajian.synthetic-join"));
+        return !diagnosticsDisabled() && !"0".equals(System.getProperty("mcchajian.synthetic-join"));
     }
 
     /** 包内可见：供 {@link NativeBridge} 的 Unsafe 快路径取桥基址。 */
@@ -2726,6 +2762,25 @@ public final class Bootstrap {
 
     private static final java.util.concurrent.ConcurrentLinkedQueue<java.util.concurrent.FutureTask<String>>
             PLAYER_ACTIONS = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    public static int networkPlayerUseCauldron(int entityId, int dimension, int x, int y, int z,
+                                               int hand, int state, int face, float cx, float cy, float cz) {
+        return networkPlayerUseBlockItem(entityId, dimension, x, y, z, hand, state, face, cx, cy, cz);
+    }
+
+    /** Return 0 for an unrelated hand item, 1 for a veto and 2 after a completed transaction. */
+    public static int networkPlayerUseBlockItem(int entityId, int dimension, int x, int y, int z,
+                                               int hand, int state, int face, float cx, float cy, float cz) {
+        var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
+        if (player == null || hand < 0 || hand > 1 || face < 0 || face > 5) return 1;
+        var task = new java.util.concurrent.FutureTask<>(() -> {
+            if (com.mcchajian.rt.player.PlayerRegistry.get(entityId) != player) return "1";
+            return Integer.toString(com.mcchajian.rt.bukkit.PlayerBlockItems.use(
+                    player, dimension, x, y, z, hand, state, blockFaceOf(face), cx, cy, cz));
+        });
+        String result = runPlayerAction(task, entityId, "BLOCK_ITEM");
+        return "2".equals(result) ? 2 : "0".equals(result) ? 0 : 1;
+    }
 
     public static int networkPlayerUseRespawnBlock(int entityId, int dimension, int x, int y, int z,
                                                    int hand, int expectedState, boolean sneaking) {
@@ -2895,21 +2950,27 @@ public final class Bootstrap {
 
     /** 0 = main hand, 1 = offhand, -1 = release the active item. */
     public static String networkPlayerUseItem(final int entityId, final int hand) {
+        return networkPlayerUseItem(entityId, hand, Float.NaN, Float.NaN);
+    }
+
+    /** 0x40 carries its own aim, which can precede the next rotation update. */
+    public static String networkPlayerUseItem(int entityId, int hand, float yaw, float pitch) {
         if (hand < -1 || hand > 1) return "INVALID_HAND";
         final var player = com.mcchajian.rt.player.PlayerRegistry.get(entityId);
         if (player == null) return "NO_PLAYER";
         return runPlayerAction(new java.util.concurrent.FutureTask<>(() ->
-                useItemOnTick(entityId, player, hand)), entityId, "USE_ITEM");
+                useItemOnTick(entityId, player, hand, yaw, pitch)), entityId, "USE_ITEM");
     }
 
-    private static String useItemOnTick(int entityId, com.mcchajian.rt.bukkit.McPlayer player, int hand) {
+    private static String useItemOnTick(int entityId, com.mcchajian.rt.bukkit.McPlayer player,
+                                        int hand, float yaw, float pitch) {
         try {
             if (com.mcchajian.rt.player.PlayerRegistry.get(entityId) != player) return "NO_PLAYER";
             if (hand == -1) {
                 player.releaseUsingItem();
                 return "RELEASED";
             }
-            return player.beginUsingHand(hand == 1);
+            return player.beginUsingHand(hand == 1, yaw, pitch);
         } catch (final Throwable failure) {
             System.err.println("[play] networkPlayerUseItem(" + entityId + ") failed: "
                     + failure);

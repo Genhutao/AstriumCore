@@ -328,7 +328,7 @@ public class McItem implements Item {
         this.name = "item#" + wireEntityId;
         this.type = EntityType.ITEM;
         // Keep plugin identity identical to the Add Entity packet's UUID.
-        this.uuid = wireUuid(wireEntityId);
+        this.uuid = WireEntityUuid.ITEM.encode(wireEntityId);
         this.ownerUuid = owner;
         this.staged = staged;
         this.entityId = wireEntityId;
@@ -360,20 +360,14 @@ public class McItem implements Item {
     /** slot → 句柄；LinkedHashMap 保证 spawn 顺序稳定（快照输出可确定性比对）。 */
     private static final java.util.Map<Integer, McItem> LIVE = new java.util.LinkedHashMap<>();
 
-    private static UUID wireUuid(int id) {
-        return new UUID(0x4d43495400003000L | (id & 0xffff0fffL),
-                0x8000000000495445L | ((long) id << 24));
-    }
-
     public static java.util.List<McItem> snapshotInWorld(com.mcchajian.rt.bukkit.McWorld world) {
         return snapshot(world, 0);
     }
 
     /** A synthetic UUID carries the entire positive wire ID. Match both halves. */
     public static McItem byUuid(com.mcchajian.rt.bukkit.McWorld world, UUID uuid) {
-        if (uuid == null) return null;
-        int id = (int) (uuid.getLeastSignificantBits() >>> 24);
-        if (id <= 0 || !wireUuid(id).equals(uuid)) return null;
+        int id = WireEntityUuid.ITEM.decode(uuid);
+        if (id == 0) return null;
         var found = snapshot(world, id);
         return found.isEmpty() ? null : found.getFirst();
     }

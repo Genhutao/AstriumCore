@@ -63,8 +63,8 @@ public final class PlayerSleep {
     }
 
     private boolean current(McWorld world) {
-        return owner.getWorld() == world && owner.getHealth() > 0 && owner.isOnline() &&
-                PlayerRegistry.get(owner.getNetworkEntityId()) == owner &&
+        return owner.isOnline() && PlayerRegistry.get(owner.getNetworkEntityId()) == owner &&
+                owner.getWorld() == world && owner.getHealth() > 0 &&
                 owner.getGameMode() != GameMode.SPECTATOR && !PlayerTeleports.transferring(owner);
     }
 
@@ -161,6 +161,10 @@ public final class PlayerSleep {
             Session acquired = new Session(bed, world, (int) (states >>> 32), (int) states);
             boolean committed = false;
             try {
+                if (owner.isSwimming()) {
+                    owner.setSwimming(false);
+                    if (owner.isSwimming() || !current(world) || !acquired.matches()) return false;
+                }
                 if (owner.isGliding()) owner.setGliding(false);
                 owner.setSprinting(false);
                 owner.setSneaking(false);
@@ -279,8 +283,14 @@ public final class PlayerSleep {
         if (ready < required) return;
         if (NativeBridge.worldtimeAdvanceTime()) {
             long full = world.getFullTime(), shift = 24000L - Math.floorMod(full, 24000L);
-            if (full > Long.MAX_VALUE - shift ||
-                    !world.applyTime(full + shift, TimeSkipEvent.SkipReason.NIGHT_SKIP)) return;
+            try {
+                if (full > Long.MAX_VALUE - shift ||
+                        !world.applyTime(full + shift, TimeSkipEvent.SkipReason.NIGHT_SKIP)) return;
+            } catch (ArithmeticException oversizedPluginSkip) {
+                // A listener can propose a duration beyond the representable
+                // world clock. Preserve the old night without aborting the tick.
+                return;
+            }
         }
         for (PlayerSleep sleeper : List.copyOf(ACTIVE)) sleeper.leave(false, true, false);
         if (NativeBridge.worldtimeWeatherCycle() && world.hasStorm()) {

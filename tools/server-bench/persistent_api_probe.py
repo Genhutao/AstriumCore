@@ -53,13 +53,13 @@ def profile(out, name):
     return nbt_decode(gzip.decompress(player_file(out, name).read_bytes()))
 
 
-def wait_saved(out, name):
+def wait_saved(out, name, leaves=1):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         # The session flush precedes deregistration. Waiting for the file alone
         # can still observe a live player on the same server tick.
         marker = ('unregister player "' + name + '"').encode()
-        if player_file(out, name).is_file() and marker in (out / 'write.log').read_bytes():
+        if player_file(out, name).is_file() and (out / 'write.log').read_bytes().count(marker) >= leaves:
             if profile(out, name).get('BukkitValues', {}).get('probe:exit') == 1:
                 return
         time.sleep(.05)
@@ -82,7 +82,11 @@ def validate_players(out, saved):
 
 
 def main():
-    args = arguments(__doc__).parse_args()
+    parser = arguments(__doc__)
+    parser.add_argument('--reconnects', type=int, default=3)
+    args = parser.parse_args()
+    if not 1 <= args.reconnects <= 256:
+        parser.error('--reconnects must be between 1 and 256')
     out = stage(args, 'persistent', ADMIN)
     compile_plugin(out, Path(__file__).parent / 'persistent-api-plugin', 'DataProbe')
     world = out / 'world'
@@ -111,12 +115,15 @@ def main():
         fp.wait_initial_sync(guest)
         count += request(bot, ADMIN, 'write')
         count += request(bot, GUEST, 'write')
-        guest.close()
-        wait_saved(out, GUEST)
-        count += request(bot, GUEST, 'offline')
-        guest = join(GUEST)
-        fp.wait_initial_sync(guest)
-        count += request(bot, GUEST, 'read')
+        for leaves in range(1, args.reconnects + 1):
+            guest.close()
+            wait_saved(out, GUEST, leaves)
+            count += request(bot, GUEST, 'offline')
+            guest = join(GUEST)
+            fp.wait_initial_sync(guest)
+            # Both the reconnecting player and a peer can be the first
+            # sender. Do not sleep or retry around the lifecycle assertion.
+            count += request(bot if leaves % 2 else guest, GUEST, 'read')
         broken = join(BROKEN)
         fp.wait_initial_sync(broken)
         count += request(bot, BROKEN, 'invalid')
@@ -160,7 +167,7 @@ def main():
             count += request(bot, user, 'clean')
         for w in WORLDS:
             count += request(bot, w, 'empty')
-    result = {'pass': True, 'checks': count}
+    result = {'pass': True, 'checks': count, 'reconnects': args.reconnects}
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf8')
     print('PASS', result, out / 'result.json')
 

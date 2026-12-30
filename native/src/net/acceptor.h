@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 #include "play_state.h"
 #include "status.h"
@@ -42,7 +43,7 @@ class PlayWriterPool;
 class RsaKeyPair;
 namespace legacy340 { class World; }
 namespace modern778 { struct Preview; }
-namespace protocol773 { class Tables; }
+namespace protocol_compat { class Tables; }
 
 inline constexpr std::uint16_t kDefaultPort = 25565;
 inline constexpr std::uintptr_t kInvalidSocketHandle =
@@ -52,7 +53,7 @@ class Acceptor {
 public:
     explicit Acceptor(std::uint16_t port = kDefaultPort, StatusConfig status = StatusConfig{},
                       std::string bind_ip = {},
-                      std::shared_ptr<const protocol773::Tables> compatibility773 = {});
+                      std::vector<std::shared_ptr<const protocol_compat::Tables>> compatibility = {});
     Acceptor(std::uint16_t port, std::shared_ptr<const legacy340::World> world,
              StatusConfig status, std::int32_t compression_threshold = -1);
     Acceptor(std::uint16_t port, std::shared_ptr<const modern778::Preview> preview,
@@ -136,7 +137,8 @@ private:
     StatusConfig status_;
     std::uint16_t port_ = kDefaultPort;
     std::string bind_ip_;
-    const std::shared_ptr<const protocol773::Tables> compatibility773_;
+    const std::vector<std::shared_ptr<const protocol_compat::Tables>> compatibility_;
+    std::shared_ptr<const protocol_compat::Tables> adapter_for(std::int32_t protocol) const;
     const std::shared_ptr<const legacy340::World> legacy_world_;
     const std::shared_ptr<const modern778::Preview> modern_preview_;
     // A legacy Login Success reserves capacity through Configuration. STATUS
@@ -248,6 +250,8 @@ std::size_t play_slots_count() noexcept;
 
 // Managed block actions are decided and applied on the host tick thread.
 using ManagedPlacementDecision = bool (*)(void*, int, int, int, int, int, int, int, int, int);
+// 0 cancels, 1 suppresses drops and 2 uses the block item. For paired plants
+// a custom positive value packs a registry ID in bits 8..30 and a count in 0..7.
 using ManagedBreakDecision = int (*)(void*, int, int, int, int, int, bool);
 using ManagedBreakNotification = void (*)(void*);
 // 第 147 轮（round 109）：托管放置就绪判定（玩家注册 + 背包桥已建该实体）；未就绪延迟重试。

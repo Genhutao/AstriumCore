@@ -16,6 +16,7 @@
 //  后只读。重复 load 会重建并重新发布（旧块释放），因此不在运行期调用。
 // ============================================================================
 #include "datapack.h"
+#include "crafting_index.h"
 #include "miniz.h"
 #include "pack.h"
 #include "recipe.h"
@@ -57,12 +58,14 @@ struct UnsupportedType {
 };
 
 struct BuildContext {
+    mc::recipes::DetailsById details;
     std::vector<mc_recipe_record>* records = nullptr;
     std::vector<UnsupportedType>*  unsupported = nullptr;
     std::unordered_map<std::string, size_t>* index = nullptr; // id -> records 下标（同 id 去重）
 };
 
 struct ExportState {
+    mc::recipes::CraftingIndex crafting;
     bool                           loaded = false;
     unsigned char*                 block = nullptr;
     uint64_t                       block_bytes = 0;
@@ -122,8 +125,9 @@ void emit_recipe(BuildContext* context, const char* relative_path,
 
     mc_recipe parsed{};
     char unsupported_type[MC_DP_RECIPE_TYPE_MAX] = {};
-    const int status = mc_datapack_parse_recipe(
-        data, size, &parsed, unsupported_type, sizeof(unsupported_type));
+    mc::recipes::Details details;
+    const int status = mc::recipes::parse(
+        data, size, &parsed, unsupported_type, sizeof(unsupported_type), details);
     if (status == MC_RECIPE_PARSE_UNSUPPORTED) {
         bump_unsupported(context->unsupported, unsupported_type);
         return;
@@ -156,6 +160,10 @@ void emit_recipe(BuildContext* context, const char* relative_path,
         copy_str(record.ingredients[slot], sizeof(record.ingredients[slot]),
                  parsed.ingredients[slot]);
     }
+    // Datapack replacements remove the old extra fields even when the new
+    // recipe only has literal ingredients.
+    if (details.empty()) context->details.erase(id);
+    else context->details.insert_or_assign(id, std::move(details));
     add_record(context, record);
 }
 
@@ -268,7 +276,8 @@ void dump_if_requested(const unsigned char* block, uint64_t bytes) {
 
 // 由记录集合构建扁平表并发布 MCCHAJIAN_RECIPE_TABLE（原版内嵌 + 世界 datapack 共用）。
 int publish_records(const std::vector<mc_recipe_record>& records,
-                    const std::vector<UnsupportedType>& unsupported) {
+                    const std::vector<UnsupportedType>& unsupported,
+                    mc::recipes::DetailsById details) {
     const uint64_t header_bytes = sizeof(mc_recipe_table_header);
     const uint64_t record_bytes = sizeof(mc_recipe_record);
     const uint64_t record_span = static_cast<uint64_t>(records.size()) * record_bytes;
@@ -304,6 +313,12 @@ int publish_records(const std::vector<mc_recipe_record>& records,
 
     // 发布：先替换表指针，再写环境变量（单线程初始化阶段调用，无需加锁）。
     ExportState& st = state();
+    try {
+        st.crafting = mc::recipes::CraftingIndex({block_records, records.size()}, std::move(details));
+    } catch (const std::bad_alloc&) {
+        std::free(block);
+        return -1;
+    }
     std::free(st.block);
     st.block = block;
     st.block_bytes = total;
@@ -381,10 +396,14 @@ int recipes_load_impl(const char* world_dir, const char* mods_dir) {
         }
     }
     load_mod_recipes(&context, mods_dir);
-    return publish_records(records, unsupported);
+    return publish_records(records, unsupported, std::move(context.details));
 }
 
 } // namespace
+
+const mc::recipes::CraftingIndex& mc::recipes::crafting_index() noexcept {
+    return state().crafting;
+}
 
 int mc_datapack_recipes_load(const char* world_dir) {
     if (world_dir == nullptr) return -1;

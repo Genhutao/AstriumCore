@@ -14,7 +14,7 @@ import com.mcchajian.rt.command.CommandResults;
 import com.mcchajian.rt.inventory.PlayerInventoryImpl;
 
 /**
- * {@code /item ...} —— 读写真实玩家背包与已加载的主世界容器。
+ * {@code /item ...} —— 读写玩家背包、末影箱与执行维度中已加载的方块容器。
  *
  * <p>支持的真实子命令（当前实现范围，未支持形态明确报 usage/错误）：
  * <ul>
@@ -27,7 +27,7 @@ import com.mcchajian.rt.inventory.PlayerInventoryImpl;
  * </ul>
  *
  * <p>槽位名：{@code mainhand/offhand/head/chest/legs/feet}、{@code hotbar.N}（0-8）、
- * {@code inventory.N}（0-26）或本地槽号 {@code 0..40}。写入后经背包同步包（0x14）
+ * {@code inventory.N}（0-26）、{@code enderchest.N}（0-26）或本地槽号 {@code 0..40}。写入后经背包同步包（0x14）
  * 真实下发；主手/副手读写统一走 {@code EquipmentSlot.HAND/OFF_HAND}。
  *
  * <p>权限：{@code minecraft.command.item}（默认 OP）。
@@ -40,9 +40,10 @@ public final class ItemCommand implements BuiltinCommand {
             + " | /item give <target> <item> [count] | /item clear <target> [slot]";
     private static final List<String> BLOCK_SLOTS = java.util.stream.IntStream.range(0, 27)
             .mapToObj(i -> "container." + i).toList();
-    private static final List<String> PLAYER_SLOTS = List.of("mainhand", "offhand", "head", "chest",
-            "legs", "feet", "weapon.mainhand", "weapon.offhand", "armor.head", "armor.chest",
-            "armor.legs", "armor.feet", "hotbar.0", "inventory.0");
+    static final List<String> PLAYER_SLOTS = java.util.stream.Stream.concat(
+            java.util.stream.Stream.of("mainhand", "offhand", "head", "chest", "legs", "feet",
+                    "weapon.mainhand", "weapon.offhand", "armor.head", "armor.chest", "armor.legs",
+                    "armor.feet", "hotbar.0", "inventory.0"), EnderSlots.NAMES.stream()).toList();
 
     @Override
     public String name() {
@@ -253,7 +254,7 @@ public final class ItemCommand implements BuiltinCommand {
     // ---------------------------------------------------------------- helpers
 
     /**
-     * 槽位解析：返回 -1 表示主手（EquipmentSlot.HAND，动态选中热键槽）；其余返回 0..40 本地槽号。
+     * 槽位解析：返回 -1 表示主手（EquipmentSlot.HAND，动态选中热键槽）；常规背包为 0..40，末影箱虚拟槽为 200..226。
      */
     static Integer parseSlot(final String token) {
         final String t = CommandSupport.lower(token);
@@ -291,6 +292,7 @@ public final class ItemCommand implements BuiltinCommand {
             default:
                 break;
         }
+        if (t.startsWith(EnderSlots.PREFIX)) return EnderSlots.parse(t);
         if (t.startsWith("hotbar.")) {
             final Integer n = CommandSupport.parseInt(t.substring("hotbar.".length()));
             return (n == null || n.intValue() < 0 || n.intValue() > 8) ? null : n;
@@ -321,6 +323,7 @@ public final class ItemCommand implements BuiltinCommand {
     }
 
     static ItemStack copySlot(final Player player, final int slot) {
+        if (EnderSlots.contains(slot)) return EnderSlots.copy(player, slot);
         final PlayerInventory inv = player.getInventory();
         if (inv instanceof PlayerInventoryImpl impl) return impl.copyForCommand(slot);
         final ItemStack item = unownedSlot(inv, slot);
@@ -335,6 +338,10 @@ public final class ItemCommand implements BuiltinCommand {
 
     /** Caller relinquishes ownership of this newly created or independently cloned stack. */
     static void setSlot(final Player player, final int slot, final ItemStack stack) {
+        if (EnderSlots.contains(slot)) {
+            EnderSlots.replace(player, slot, 1, stack == null ? List.of() : List.of(stack));
+            return;
+        }
         final PlayerInventory inv = player.getInventory();
         if (inv instanceof PlayerInventoryImpl impl) {
             synchronized (impl) {
@@ -364,6 +371,7 @@ public final class ItemCommand implements BuiltinCommand {
         if (args.length == 2 && ("give".equalsIgnoreCase(args[0]) || "clear".equalsIgnoreCase(args[0]))) {
             return CommandSupport.tabPlayerTargets(sender);
         }
+        if (args.length == 3 && "clear".equalsIgnoreCase(args[0])) return PLAYER_SLOTS;
         final boolean modify = "modify".equalsIgnoreCase(args[0]);
         if (!modify && !"replace".equalsIgnoreCase(args[0])) return List.of();
         if (args.length == 2) return List.of("entity", "block");

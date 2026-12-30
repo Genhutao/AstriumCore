@@ -170,6 +170,7 @@ public final class ChatBridge {
             }
             PENDING_COUNT.updateAndGet(v -> (v > 0) ? (v - 1) : 0);
             try {
+                com.mcchajian.rt.event.PlayerEventDispatcher.beforeNetworkAction();
                 if (pending.expired()) {
                     // 连接线程已超时回退旧行为：不再派发，避免重复副作用。
                     pending.reply = REPLY_NOT_READY;

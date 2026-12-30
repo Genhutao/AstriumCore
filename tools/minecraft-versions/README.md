@@ -80,6 +80,127 @@ python -B tools/minecraft-versions/replay_release_play.py `
 
 首次运行提供 `--references`，检查全量 JAR。开发复测可改用 `--reference-report <已核验的 reference-verification.json>`，报告会标记复用记录。重复 `--release 1.13 --release 1.13.1` 只跑选定条目，离线重放子集时省略 `--all`。`--native-views` 额外直连同一 774 宿主，核对 CONFIG 前后发送、最后值生效、距离上下限、重连回退、PLAY 视距变化的逐区块加载与卸载集合。完整记录见[版本覆盖审计](../../docs/audits/2026-12-29-version-coverage.md)。
 
+## 1.21.9 与 1.21.10 原生接入可写的 1.21.11 世界
+
+普通宿主默认只接受 774。在普通启动命令中显式添加 `--compat-773 <表目录> --bind-ip 127.0.0.1 --net-port <端口>` 后，同一监听器可直接接受 773 和 774。必须使用经过校验的原版注册表，不能与 `--legacy-world` 或 `--modern-world` 同用。**此模式实际读写普通世界、箱子和玩家文件**。建议先用独立副本。上面的跨版 ViaProxy 方案和下文的只读预览都可单独运行。
+
+以下命令基于三个本地官方服务端 JAR 生成仅供本机使用的表，执行 11 个启动拒绝场景，再对全新超平坦存档副本做三轮直连和两次重启。将宿主和 Java 类目录替换为同一轮构建的路径。验证脚本允许省略运行目录中的 `server` 子目录，保留各轮抓包、日志、玩家文件、原点区域文件与报告即可复核。
+
+```powershell
+$batch = 'build/tmp/minecraft-versions'
+$java = 'F:/JDK21/jdk-21.0.3+9/bin/java.exe'
+$tools = 'tools/minecraft-versions'
+$exe = 'build/native/msvc-x64-rel/mcchajian_host.exe'
+$tables = "$batch/native773-tables"
+$run = "$batch/native773-run"
+python -B "$tools/generate_native773.py" --references "$batch/references" --java $java --out $tables
+python -B "$tools/guard_native773.py" --host $exe --tables $tables --out "$batch/native773-guards"
+python -B "$tools/run_native773.py" --host $exe --classes java/rt/build/classes `
+    --demo java/demo/build/classes --tables $tables --world "$batch/translated-340-02/astrium/backend/world" --out $run
+python -B "$tools/verify_native773.py" --run $run --tables $tables --java $java `
+    --references "$batch/references" --out "$batch/native773-replay"
+```
+
+实测覆盖两条 CONFIG 路径、区块、传送、移动、心跳、创造放置与破坏、背包和箱子跨协议重登。1.21.9 使用完整网络注册表，1.21.10 还检查内置包命中。物品、实体、音效等编号在连接边界换算。客户端无法表示的真实物品不会替换为空气或另一件物品，遇到不支持的组件或包时会终止该条连接。仅配方提示会省去旧版缺少的物品。当前不支持 774 的骑乘菜单、交易列表、爆炸及 PLAY 阶段动态标签包。此项仍处于回环试验阶段，未验证所有玩法、桌面客户端或在线认证。详见[原生可写实测](../../docs/audits/2026-12-29-version-coverage.md#q113-原生-773-与-774-共用可写世界)。
+
+## 26.1 至 26.4 原生接入可写的 1.21.11 世界
+
+普通宿主增加 `--compat-778 <表目录> --bind-ip 127.0.0.1 --net-port <端口>` 后可直接接收 26.4 的离线连接。使用普通 774 存档副本和 `online-mode=false`。**此模式会写入玩家文件、箱子和世界。** 不能与原生预览参数同用。26.4 原版存档的只读预览仍使用下文的 `--modern-world`。
+
+准备已校验的 `1.21.11/server.jar` 和 `26.4/server.jar`，以及来自 26.4 原生地形测试的 `registry-778-full-nbt.bin`、`registry-778-matching-core.bin`、`terrain-778.tsv`。将这三份文件放在 `$registry` 下。表生成器会逐个检查固定哈希，表目录必须是一个新路径。宿主使用 JDK 21，26.4 的导出和重放使用 JDK 25。
+
+```powershell
+$batch = 'build/tmp/minecraft-versions'
+$tools = 'tools/minecraft-versions'
+$exe = 'build/native/msvc-x64-rel/mcchajian_host.exe'
+$java = 'F:/JDK21/jdk-21.0.3+9/bin/java.exe'
+$java25 = "$batch/runtime-25/bin/java.exe"
+$registry = "$batch/native-778-natural-wire-01/registry"
+$tables = "$batch/native778-tables"
+$run = "$batch/native778-run"
+python -B "$tools/generate_native778.py" --references "$batch/references" --java $java `
+    --java25 $java25 --registry $registry --out $tables
+python -B "$tools/guard_native773.py" --protocol 778 --host $exe --tables $tables --out "$batch/native778-guards"
+python -B "$tools/run_native773.py" --protocol 778 --host $exe --classes java/rt/build/classes `
+    --demo java/demo/build/classes --tables $tables --world "$batch/translated-340-02/astrium/backend/world" --out $run
+python -B "$tools/verify_native773.py" --protocol 778 --run $run --tables $tables --java $java25 `
+    --references "$batch/references" --out "$batch/native778-replay"
+```
+
+运行器沿用 773 脚本名，省略 `--protocol` 时选择 773。用 26.4 存下界之星、放置石头，重启后用 1.21.11 取出并破坏，再重启后用 26.4 检查同一账号的快捷栏、箱子和区块。重放以真实 CONFIG 包载入 34 个网络注册表，官方编解码器还会逐格读取区块并校验流体。仅对有明确对应项的物品和组件提供转换。未知物品会拒绝，未适配的爆炸、交易、坐骑菜单和动态标签包会中止相应连接。见[实测范围](../../docs/audits/2026-12-29-version-coverage.md#q124-原生-778-与-774-共用可写世界)。
+
+26.1 至 26.3 使用同一套工具。提供固定版本的本地 `server.jar` 和 `client.jar`，不传 `--registry` 时生成器会在本机重建注册表与地形标志，使用原版客户端的注册表加载器核对注册表编号和标签内容。26.3 也可传入 [26.3 投影生成器](generate_modern777.py) 已校验的注册表目录。
+
+| 普通宿主参数 | 可接入版本 | 动态注册表 | 群系样点每节 | 全局方块状态位宽 |
+|---|---|---:|---:|---:|
+| `--compat-775 <表目录>` | 26.1、26.1.1、26.1.2 | 28 张 382 项 | 64 | 15 |
+| `--compat-776 <表目录>` | 26.2 | 29 张 397 项 | 64 | 15 |
+| `--compat-777 <表目录>` | 26.3 | 32 张 432 项 | 64 | 16 |
+| `--compat-778 <表目录>` | 26.4 | 34 张 601 项 | 4096 | 16 |
+
+```powershell
+foreach ($protocol in 775, 776, 777) {
+    $tables = "$batch/native$protocol-tables"
+    $run = "$batch/native$protocol-run"
+    python -B "$tools/generate_native778.py" --protocol $protocol --references "$batch/references" `
+        --java $java --java25 $java25 --out $tables
+    if ($LASTEXITCODE) { throw "protocol $protocol table build failed" }
+    python -B "$tools/guard_native773.py" --protocol $protocol --host $exe --tables $tables `
+        --out "$batch/native$protocol-guards"
+    if ($LASTEXITCODE) { throw "protocol $protocol startup guard failed" }
+    python -B "$tools/run_native773.py" --protocol $protocol --host $exe --classes java/rt/build/classes `
+        --demo java/demo/build/classes --tables $tables --world "$batch/translated-340-02/astrium/backend/world" --out $run
+    if ($LASTEXITCODE) { throw "protocol $protocol live test failed" }
+    python -B "$tools/verify_native773.py" --protocol $protocol --run $run --tables $tables --java $java25 `
+        --references "$batch/references" --out "$batch/native$protocol-replay"
+    if ($LASTEXITCODE) { throw "protocol $protocol stock replay failed" }
+}
+```
+
+775 只提供 26.1.2 核心包。26.1 和 26.1.1 的测试连接拒绝该包，使用完整 NBT 后各自移动、保存和重放。每个协议使用独立目录和固定摘要，不可混用。详见 [26.1 与 26.2](../../docs/audits/2026-12-29-version-coverage.md#q139-和-q140-原生-775776-可写世界) 和 [26.3](../../docs/audits/2026-12-29-version-coverage.md#q131-原生-777-与-774-共用可写世界) 的实测记录。
+
+### 降版时拒绝不能表示的背包
+
+774 玩家已有 773 不能表示的木矛时，适配器会在压缩与 Login Success 之前拒绝 773 登录。本测试也在副本中生成未知物品与损坏存档，逐字节核对登录遭拒前后的文件，最后换回 774 验证木矛及账号仍可使用。
+
+```powershell
+$options = @('--tables', "$batch/native773-tables", '--out', "$batch/native-guard-inventory")
+python -B "$tools/guard_native_inventory.py" @options --host $exe --classes java/rt/build/classes `
+    --demo java/demo/build/classes --world "$batch/translated-340-02/astrium/backend/world"
+python -B "$tools/guard_native_inventory.py" @options --replay
+```
+
+### 三人同时在线的原生普通服测试
+
+先按上文生成 773 和 778 两份表，再执行以下命令。`--replay` 仅需报告、宿主日志、玩家文件和双向转录，可移除运行目录中的 `server` 子目录。复核不会启动宿主。要换成 26.1.2、26.2 或 26.3，请同步更换 `--modern-protocol`、`--modern-tables` 和新输出路径。
+
+```powershell
+$room = "$batch/direct-mixed"
+$opts = @('--tables773', "$batch/native773-tables", '--modern-tables', "$batch/native778-tables",
+          '--modern-protocol', '778', '--out', $room)
+python -B "$tools/run_native_mixed.py" @opts --host $exe --classes java/rt/build/classes `
+    --demo java/demo/build/classes --world "$batch/translated-340-02/astrium/backend/world"
+python -B "$tools/run_native_mixed.py" @opts --replay --java $java --java25 $java25 `
+    --references "$batch/references" --stock-out "$batch/direct-mixed-verify"
+```
+
+普通 774 控制账户负责解锁配方。两个其他协议的账户直接发送移动、聊天、创造物品栏、放置和破坏包。三方分别核对玩家列表、实体坐标、金块状态和聊天发送者。最后构造 774 无对应项的物品，确认只拒绝该连接，随后以相同 UUID 和 774 协议重登，核对位置与物品数量。[三人测试证据](../../docs/audits/2026-12-29-version-coverage.md#q131-普通服三人同时在线)
+
+### 九个发行版的 2×2 背包合成和跨协议重登
+
+在上文五份适配表齐备后执行。第一轮用九个不同的账号依次进入同一个后端，实测原木合成、混合木板合成、过期修订回滚及逐槽背包更新。重启后所有账号使用不同的协议重登。复核检查两轮玩家文件和合成结果，对适配版本额外执行 8 个原版 JAR 的双向包回放。详见[验证结果](../../docs/audits/2026-12-29-version-coverage.md#q140-九个发行版背包合成与重登)。
+
+```powershell
+$pocket = @('--out', "$batch/pocket")
+foreach ($protocol in 773, 775, 776, 777, 778) {
+    $pocket += @("--tables$protocol", "$batch/native$protocol-tables")
+}
+python -B "$tools/run_native_pocket.py" @pocket --host $exe --classes java/rt/build/classes `
+    --demo java/demo/build/classes --world "$batch/translated-340-02/astrium/backend/world"
+python -B "$tools/run_native_pocket.py" @pocket --replay --java $java --java25 $java25 `
+    --references "$batch/references" --stock-out "$batch/pocket-verify"
+```
+
 ## ViaProxy 创造模式与跨进程存档
 
 同一份 774 超平坦输入还可以用 [玩法探针](run_release_gameplay.py) 做三轮测试。要求出生点 `(8.5, 5, 8.5)` 周围是空地，草方块在 Y=4，新玩家第一格有 64 个石头。工具为每个标签分配独立的普通玩家、石头数量和测试坐标。第一轮用创造物品栏包写入快捷栏，向草方块上表面放置石头。关服重启后从区块和玩家菜单读取方块与数量，再修改数量并破坏同一块石头。第二次重启后逐个检查该位置为空气和快捷栏数量。每轮都核对服务端操作统计、退出保存的玩家 NBT、命令响应和客户端数据，全部写入只发生在新的运行目录中。

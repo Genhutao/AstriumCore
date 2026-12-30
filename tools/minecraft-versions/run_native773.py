@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Use 1.21.9, 1.21.10 and 1.21.11 directly on the same staged writable server.
+"""Use 1.21.5–1.21.10 or 26.x directly on the same writable 1.21.11 server.
 
 All packets come from verified local reports and all sockets use loopback.
 Three host lifetimes separate the writes from both cross-version reads.
@@ -16,33 +16,63 @@ import socket
 import struct
 import time
 
-from generate_native773 import DIGEST, FILENAME, OLD, PACKET_DIGESTS, VERSIONS
+from generate_native773 import DIGESTS, PACKET_DIGESTS, PATCHES, PER_VERSION, VERSIONS
+from generate_native778 import PROFILES
 from release_chest_storage import REGION, read_origin, saved_chests
 from release_chunks import require
 from release_containers import CHESTS, ChestSetup, chest_click, read_open
-from release_gameplay import Game, place_stone, read_menu, registered_session, saved_hotbar
+from release_gameplay import Game, connection_id, place_stone, read_menu, registered_session, saved_hotbar
 from release_packets import Profile
 from release_wire import list_command, login_start, probe, replay
 from run_play393_dual import bounded_int, sha256_file, stop_process, tree_snapshot, write_json
 from run_release_play import ROOT, check_status, free_ports, host_evidence, stage, start_backend, stop_host, wait_log
 from viaproxy import LOOPBACK, MAX_FRAME, Payload, Wire, encode_string, encode_varint
 
-STARS = {773: 1236, 774: 1240}  # minecraft:nether_star in the two pinned reports
+STARS = {770: 1172, 771: 1190, 772: 1190, 773: 1236, 774: 1240,
+         775: 1241, 776: 1270, 777: 1391, 778: 1416}  # minecraft:nether_star
 STAR_NAME = b'minecraft:nether_star'
+TABLES = ({p: (f'protocol-{p}.bin', digest) for p, digest in DIGESTS.items()} |
+          {p: (v.filename, v.digest) for p, v in PROFILES.items()})
+TARGET = {p: versions[-1] for p, versions in PATCHES.items()} | {p: v.version for p, v in PROFILES.items()}
+RELEASE_PROTOCOL = PER_VERSION | {'26.1': 775, '26.1.1': 775} | {v: p for p, v in TARGET.items()}
+NEIGHBOURS = {770: (769, 771, 773), 771: (770, 772, 773), 772: (770, 771, 773), 773: (772, 775),
+              775: (773, 776, 777), 776: (773, 775, 777),
+              777: (773, 776, 778), 778: (773, 777, 779)}
+
+
+def roles_for(protocol, index):
+    native = '1.21.11'
+    if protocol != 773:
+        build = chest = (TARGET[protocol], native, TARGET[protocol])[index]
+    else:
+        build, chest = VERSIONS[index], VERSIONS[(index + 1) % len(VERSIONS)]
+    # The non-matching 26.1 and 26.1.1 core packs must receive full NBT.
+    extra = [('MoveA', '26.1'), ('MoveB', '26.1.1')] if protocol == 775 and index == 0 else []
+    if protocol == 772 and index == 0:
+        extra = [('MoveA', '1.21.7')]
+    return ([('Fixture', native)] if index == 0 else []) + extra + [
+        ('Build', build), ('Storage', chest), ('Move' + str(index), build)]
+
+
+def pack_for(profile, role, index):
+    if profile.protocol in TABLES and profile.protocol != 773:
+        return profile.release if index == 2 else None
+    return profile.release if profile.release == '1.21.10' and role != 'Build' else None
 
 
 def profile_for(directory, release):
-    require(release in VERSIONS, 'unsupported test version')
-    protocol = 773 if release in OLD else 774
+    require(release in RELEASE_PROTOCOL, 'unsupported test version')
+    protocol = RELEASE_PROTOCOL[release]
     path = directory / f'packets-{protocol}.json'
-    require(sha256_file(path) == PACKET_DIGESTS[protocol], f'unverified packet table for {release}')
+    digest = PROFILES[protocol].packets if protocol in PROFILES else PACKET_DIGESTS[protocol]
+    require(sha256_file(path) == digest, f'unverified packet table for {release}')
     report = json.loads(path.read_text('utf-8'))
 
     def table(state, direction):
         return {key.removeprefix('minecraft:').upper(): value['protocol_id']
                 for key, value in report[state][direction].items()}
 
-    return Profile(release, protocol, {'source': 'official server report', 'sha256': PACKET_DIGESTS[protocol]},
+    return Profile(release, protocol, {'source': 'official server report', 'sha256': digest},
                    *(table(state, direction) for state in ('play', 'configuration')
                      for direction in ('clientbound', 'serverbound')))
 
@@ -61,19 +91,22 @@ def rejected(port, protocol):
         return reason
 
 
-def config_sections(binary):
-    require(sha256_file(binary) == DIGEST, 'unverified compatibility data')
+def config_sections(binary, protocol=773):
+    require(sha256_file(binary) == TABLES[protocol][1], 'unverified compatibility data')
     data = Payload(binary.read_bytes())
-    require(data.read(8) == b'ASTR773\x01', 'wrong 773 format')
-    for _ in range(8):
+    require(data.read(8) == f'ASTR{protocol}\x01'.encode('ascii'), 'wrong adapter format')
+    for _ in range(8 if protocol == 773 else 19):
         old, _new = data.unpack('>HH')
         data.read(old * 2)
-    full, known, tags = (bytes(data.read(data.unpack('>I')[0])) for _ in range(3))
+    if protocol in PROFILES:
+        data.read(PROFILES[protocol].states)  # Air/fluid flags, one per client block state.
+    full, known = (bytes(data.read(data.unpack('>I')[0])) for _ in range(2))
+    tags = bytes(data.read(data.unpack('>I')[0])) if protocol <= 773 else b''
     data.finish()
     return {False: full + tags, True: known + tags}
 
 
-def captured_config(path):
+def captured_config(path, protocol=773):
     """Collect CONFIG Registry Data and Update Tags exactly as sent by the live host."""
     config = False
     frames = bytearray()
@@ -87,7 +120,7 @@ def captured_config(path):
                 if config:
                     return bytes(frames)
                 config = True
-            if direction == b'C' and config and packet in (7, 13):
+            if direction == b'C' and config and packet in (7, 14 if protocol >= 777 else 13):
                 frames += encode_varint(1 + size) + bytes((packet,)) + body
     raise ValueError('missing configuration acknowledgement')
 
@@ -185,52 +218,55 @@ def run(args):
     out = args.out.resolve()
     for source in (args.world, args.classes, args.demo, args.tables, args.host.parent):
         require(not out.is_relative_to(source.resolve(strict=True)), 'output inside inputs')
-    sections = config_sections(args.tables / FILENAME)
-    profiles = {release: profile_for(args.tables, release) for release in VERSIONS}
-    old, next_patch, native = profiles.values()
+    protocol = args.protocol
+    filename, digest = TABLES[protocol]
+    sections = config_sections(args.tables / filename, protocol)
+    native = profile_for(args.tables, '1.21.11')
     out.mkdir(parents=True)
     nonce = secrets.token_hex(3)
-    admin, motd, port = 'Ctl' + nonce, 'Native773-' + nonce, free_ports()[0]
+    admin, motd, port = 'Ctl' + nonce, f'Native{protocol}-' + nonce, free_ports()[0]
     server = stage(args, out, admin, port, motd)
     world = server / 'world'
-    report = {'schema': 'astrium.direct-773.v1', 'started': datetime.now(timezone.utc).isoformat(),
+    report = {'schema': f'astrium.direct-{protocol}.v1', 'started': datetime.now(timezone.utc).isoformat(),
               'scope': 'direct writable 774 server, loopback only', 'source': before, 'host': sha256_file(args.host),
-              'bridge': sha256_file(args.host.with_name('mcchajian_bridge.dll')), 'tables': DIGEST,
+              'bridge': sha256_file(args.host.with_name('mcchajian_bridge.dll')), 'tables': digest,
               'classes': tree_snapshot(server / 'rt'), 'demo': tree_snapshot(server / 'demo'),
               'rounds': [], 'pass': False}
     require(tree_snapshot(world)['sha256_manifest'] == before['sha256_manifest'], 'world copy mismatch')
     host = None
     try:
-        for index, (mode, build, chest) in enumerate(zip(('deposit', 'withdraw', 'check'),
-                                                       ('place', 'break', 'check'),
-                                                       (next_patch, native, old))):
+        for index, (mode, build) in enumerate(zip(('deposit', 'withdraw', 'check'),
+                                                 ('place', 'break', 'check'))):
             folder = out / mode
             folder.mkdir()
             log_path = folder / 'host.log'
             part = {'action': mode, 'sessions': []}
             report['rounds'].append(part)
-            host = start_backend(args, server, port, log_path, 5, compat_773=args.tables)
+            host = start_backend(args, server, port, log_path, 5, compatibility={protocol: args.tables})
             wait_log(log_path, '[host] holding for ', host, args.startup_timeout)
             if index == 0:
-                part['rejected'] = {str(p): rejected(port, p) for p in (772, 775)}
+                part['rejected'] = {str(p): rejected(port, p) for p in NEIGHBOURS[protocol]}
 
             def session(profile, role, make_game=None):
                 player = role + nonce
                 path = folder / (role + '.bin.gz')
                 print(f'{mode} {role} {profile.release}', flush=True)
                 status = check_status(port, profile.protocol, motd)
-                use_pack = profile.release == '1.21.10' and role != 'Build'
-                pack = profile.release if use_pack else None
+                pack = pack_for(profile, role, index)
                 game = make_game() if make_game else None
                 row = probe(port, profile, player, args.timeout, path, game=game, known_core=pack)
                 row.update(status=status, core=pack, trace_sha256=sha256_file(path))
                 part['sessions'].append(row)
                 require(row['wire_pass'], f'{mode}/{role}: {row.get("phase")} {row.get("error")}')
-                if profile.protocol == 773:
-                    require(captured_config(path) == sections[use_pack], 'different live registry/tag payloads')
-                    require(row['config']['known_pack_offer'] == [['minecraft', 'core', '1.21.10']],
+                if profile.protocol == protocol:
+                    require(captured_config(path, protocol) == sections[bool(pack)], 'different registry/tag payloads')
+                    require(row['config']['known_pack_offer'] == [['minecraft', 'core', TARGET[protocol]]],
                             'wrong core offer')
                 log = wait_log(log_path, f'unregister player "{player}"', host, 12)
+                # `unregister` precedes the final play stats. A partial read
+                # can otherwise report a missing command or missing movement.
+                conn = connection_id(log, row)
+                log = wait_log(log_path, f'[net] close conn={conn}\n', host, 12)
                 player_file = world / 'playerdata' / (row['uuid'] + '.dat')
                 evidence = replay(path, profile, row, game=make_game() if make_game else None, known_core=pack)
                 require(all(row.get(k) == val for k, val in evidence.items()), 'wire replay differs from live run')
@@ -239,12 +275,11 @@ def run(args):
                 shutil.copy2(player_file, folder / (role + '.dat'))
                 row['pass'] = True
 
-            if index == 0:
-                session(native, 'Fixture', lambda: ChestSetup(native, 1))
-            builder = (old, next_patch, native)[index]
-            session(builder, 'Build', lambda: Game(builder, 0, build))
-            session(chest, 'Storage', lambda: MappedChest(chest, mode))
-            session((old, next_patch, native)[index], 'Move' + str(index))
+            for role, release in roles_for(protocol, index):
+                profile = profile_for(args.tables, release)
+                factory = {'Fixture': lambda: ChestSetup(profile, 1), 'Build': lambda: Game(profile, 0, build),
+                           'Storage': lambda: MappedChest(profile, mode)}.get(role)
+                session(profile, role, factory)
             stop_host(host, port, motd, admin, native)
             part['shutdown'] = stop_process(host, 'Astrium')
             host = None
@@ -272,7 +307,8 @@ def run(args):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--tables', type=Path, required=True, help='output from generate_native773.py')
+    p.add_argument('--protocol', type=int, choices=tuple(TABLES), default=773)
+    p.add_argument('--tables', type=Path, required=True, help='output from the matching generate_native script')
     p.add_argument('--world', type=Path, required=True, help='unmodified flat 774 test world to copy')
     p.add_argument('--out', type=Path, required=True, help='new disposable run folder')
     p.add_argument('--host', type=Path, required=True)

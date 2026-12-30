@@ -15,10 +15,14 @@ org.bukkit.event.EventHandler
 org.bukkit.event.EventPriority
 org.bukkit.event.block.BlockEvent
 org.bukkit.event.block.BlockBreakEvent
+org.bukkit.event.block.CauldronLevelChangeEvent
 org.bukkit.plugin.Plugin
 org.bukkit.plugin.PluginManager
 org.bukkit.plugin.SimplePluginManager
 org.bukkit.event.player.PlayerJoinEvent
+org.bukkit.event.player.PlayerBucketEvent
+org.bukkit.event.player.PlayerBucketFillEvent
+org.bukkit.event.player.PlayerBucketEmptyEvent
 org.bukkit.event.player.PlayerRecipeDiscoverEvent
 # ---- 审计 C-1：PlayerRespawnEvent 改为手写真实实现（重生时真实派发；不再生成 athrow 桩）----
 #   java/rt/src/org/bukkit/event/player/PlayerRespawnEvent.java（真实构造器 + HandlerList +

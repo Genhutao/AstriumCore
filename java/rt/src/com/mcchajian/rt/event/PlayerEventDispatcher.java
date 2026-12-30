@@ -51,10 +51,10 @@ import org.bukkit.plugin.SimplePluginManager;
  */
 public final class PlayerEventDispatcher {
 
-    /** 待派发 join（FIFO；进服顺序）。 */
-    private static final ConcurrentLinkedQueue<JoinRecord> JOINS = new ConcurrentLinkedQueue<>();
-    /** 待派发 quit（FIFO；退服顺序）。 */
-    private static final ConcurrentLinkedQueue<QuitRecord> QUITS = new ConcurrentLinkedQueue<>();
+    // One FIFO preserves a short-lived session's join -> quit ordering
+    // even if a disconnect arrives while the tick is draining the queue.
+    private sealed interface Lifecycle permits JoinRecord, QuitRecord {}
+    private static final ConcurrentLinkedQueue<Lifecycle> LIFECYCLE = new ConcurrentLinkedQueue<>();
 
     /** 事件系统就绪后的插件管理器（{@code Bootstrap.start} 绑定；volatile 单次读）。 */
     private static volatile SimplePluginManager boundManager;
@@ -104,7 +104,7 @@ public final class PlayerEventDispatcher {
             return;
         }
         final String name = player.getName();
-        JOINS.offer(new JoinRecord(player,
+        LIFECYCLE.offer(new JoinRecord(player,
                 Component.text(((name != null) ? name : "<unknown>") + " joined the game")));
         JOIN_QUEUED.incrementAndGet();
     }
@@ -121,7 +121,7 @@ public final class PlayerEventDispatcher {
 
     public static void enqueueQuit(final McPlayer player, final java.util.concurrent.CountDownLatch saved) {
         final String name = player.getName();
-        QUITS.offer(new QuitRecord(player,
+        LIFECYCLE.offer(new QuitRecord(player,
                 Component.text(((name != null) ? name : "<unknown>") + " left the game"), saved));
     }
 
@@ -166,61 +166,57 @@ public final class PlayerEventDispatcher {
     // ==================================================================
 
     /**
-     * 在 tick 线程派发全部待处理 join/quit（join → quit 顺序；各自保留 FIFO）。
+     * 在 tick 线程派发全部待处理 join/quit（按入队顺序统一派发）。
      * move 不在此处：见 {@link #dispatchMove(McPlayer, Location)}（连接线程同步派发，
      * 取消必须在同一移动包内生效）。
      *
      * @param pm 真实插件管理器（{@code null} = 未启动，丢弃本批，不抛异常）
      */
     public static void pump(final SimplePluginManager pm) {
-        if (pm == null) {
-            JOINS.clear();
-            QuitRecord quit;
-            while ((quit = QUITS.poll()) != null) quit.complete();
-            return;
-        }
-        bind(pm);
-        // join：进服顺序派发（真实 PlayerJoinEvent 在玩家加入到在线列表后派发）。
-        JoinRecord join;
-        while ((join = JOINS.poll()) != null) {
-            final PlayerJoinEvent event = new PlayerJoinEvent(join.player);
-            event.joinMessage(join.message);
-            pm.call(event);
-            // 一处派发 → 两个订阅者：同一真实 join 事件源也 post 到 Forge 游戏总线
-            // （无 Forge 订阅者时内部 1 次 volatile 读直接返回，零构造）。
-            com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerLoggedIn(
-                    join.player, join.player.getName());
-            // Fabric：ServerPlayConnectionEvents.JOIN —— 复用同一个真实 join 派发点
-            // （不另起一套；无 Fabric 模组时 sets 为空数组，1 次 volatile 读即返回）。
-            com.mcchajian.rt.mod.FabricEventHooks.onJoin(join.player);
-            JOIN_DISPATCHED.incrementAndGet();
-        }
-        // quit：退服顺序派发（玩家仍 online；PlayerRegistry.onLeave 在入队后才置离线）。
-        QuitRecord quit;
-        while ((quit = QUITS.poll()) != null) {
-            try {
-                final PlayerQuitEvent event =
-                        new PlayerQuitEvent(quit.player, quit.message, PlayerQuitEvent.QuitReason.DISCONNECTED);
+        if (pm != null) bind(pm);
+        Lifecycle record;
+        while ((record = LIFECYCLE.poll()) != null) {
+            if (record instanceof JoinRecord join) {
+                if (pm == null) continue;
+                final PlayerJoinEvent event = new PlayerJoinEvent(join.player);
+                event.joinMessage(join.message);
                 pm.call(event);
-                // 一处派发 → 两个订阅者：同一真实 quit 事件源也 post 到 Forge 游戏总线。
-                com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerLoggedOut(
-                        quit.player, quit.player.getName());
-                // Fabric：ServerPlayConnectionEvents.DISCONNECT（同一个真实 quit 派发点）。
-                com.mcchajian.rt.mod.FabricEventHooks.onQuit(quit.player);
-                QUIT_DISPATCHED.incrementAndGet();
-            } finally {
-                quit.complete();
+                com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerLoggedIn(
+                        join.player, join.player.getName());
+                com.mcchajian.rt.mod.FabricEventHooks.onJoin(join.player);
+                JOIN_DISPATCHED.incrementAndGet();
+            } else if (record instanceof QuitRecord quit) {
+                try {
+                    if (pm == null) continue;
+                    final PlayerQuitEvent event =
+                            new PlayerQuitEvent(quit.player, quit.message, PlayerQuitEvent.QuitReason.DISCONNECTED);
+                    pm.call(event);
+                    com.mcchajian.rt.mod.forge.ForgeGameEvents.postPlayerLoggedOut(
+                            quit.player, quit.player.getName());
+                    com.mcchajian.rt.mod.FabricEventHooks.onQuit(quit.player);
+                    QUIT_DISPATCHED.incrementAndGet();
+                } finally {
+                    quit.complete();
+                }
             }
         }
     }
 
-    /** 当前待派发队列表（join/quit）是否为空（诊断/探针用）。 */
+    /**
+     * Tick thread only. Check after polling each network request. A player
+     * can finish joining while another request in the same batch is running.
+     * Check the request deadline after the listeners return.
+     */
+    public static void beforeNetworkAction() {
+        if (!LIFECYCLE.isEmpty()) pump(boundManager);
+    }
+
     public static void finishPending() {
         pump(boundManager);
     }
 
     public static boolean isEmpty() {
-        return JOINS.isEmpty() && QUITS.isEmpty();
+        return LIFECYCLE.isEmpty();
     }
 
     /**
@@ -248,7 +244,7 @@ public final class PlayerEventDispatcher {
 
     // ---- 入队记录（小对象分配只发生在真实网络事件点；默认无连接 = 0 分配） ----
 
-    private static final class JoinRecord {
+    private static final class JoinRecord implements Lifecycle {
         final McPlayer player;
         final Component message;
 
@@ -258,7 +254,7 @@ public final class PlayerEventDispatcher {
         }
     }
 
-    private static final class QuitRecord {
+    private static final class QuitRecord implements Lifecycle {
         final McPlayer player;
         final Component message;
 

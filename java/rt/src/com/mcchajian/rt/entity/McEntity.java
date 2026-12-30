@@ -291,6 +291,19 @@ public class McEntity implements Entity {
 
     /** slot → 句柄；LinkedHashMap 保证 spawn 顺序稳定（快照输出可确定性比对）。 */
     private static final java.util.Map<Integer, McEntity> LIVE = new java.util.LinkedHashMap<>();
+    private static final boolean DIAGNOSTIC_PLAYER = !com.mcchajian.rt.Bootstrap.diagnosticsDisabled();
+
+    // A Java handle exists while LOGIN is still preparing inventory and the
+    // first world. Only the published session belongs in live entity queries.
+    // The synthetic player is retained for diagnostic commands and events.
+    private static boolean published(McEntity entity) {
+        if (!(entity instanceof com.mcchajian.rt.bukkit.McPlayer player)) return true;
+        if (player.getNetworkEntityId() > 0) {
+            return com.mcchajian.rt.player.PlayerRegistry.byName(player.getName()) == player;
+        }
+        return DIAGNOSTIC_PLAYER && player == com.mcchajian.rt.player.PlayerRegistry.fallback()
+                && !com.mcchajian.rt.event.PlayerEventDispatcher.hasRealConnections();
+    }
 
     /**
      * P5：{@code world} 内<b>有效</b>实体句柄快照（未 remove()、未 dead）。
@@ -306,7 +319,7 @@ public class McEntity implements Entity {
         final java.util.List<McEntity> out = new java.util.ArrayList<>();
         synchronized (LIVE) {
             for (final McEntity e : LIVE.values()) {
-                if (e.removed || e.getWorld() != world) {
+                if (e.removed || !published(e) || e.getWorld() != world) {
                     continue;
                 }
                 // 只列有效实体（dead 或已移除的不在世界活实体集合里）；池不可用时跳过而不是崩。

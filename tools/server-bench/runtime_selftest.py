@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PROBES = HERE / "geometry"
 TESTS = (
+    "inventory.EnderChestSelfTest",
     "inventory.PersistentDataSelfTest", "inventory.ItemStackBytesSelfTest",
     "inventory.ItemMetaSelfTest", "inventory.AnvilRulesSelfTest",
     "inventory.GrindstoneRulesSelfTest", "command.CommandQueueSelfTest",
@@ -24,7 +25,7 @@ TESTS = (
 )
 
 
-def native_parity(compiler, work, oracle, rays):
+def native_parity(compiler, work, oracle, rays, support):
     source = PROBES / "collision_parity.cpp"
     include = ROOT / "native/include"
     binary = work / ("collision_parity.exe" if os.name == "nt" else "collision_parity")
@@ -41,7 +42,7 @@ def native_parity(compiler, work, oracle, rays):
         with gzip.open(item, "rb") as src, raw.open("wb") as dest:
             shutil.copyfileobj(src, dest)
         files.append(str(raw))
-    subprocess.run([str(binary), *files], cwd=work, timeout=120, check=True)
+    subprocess.run([str(binary), *files, str(support)], cwd=work, timeout=120, check=True)
 
 
 def main():
@@ -119,19 +120,22 @@ def main():
         entities = launch("EntityParity", cp="api")
         if launch("EntityParity", "runtime").splitlines()[0] != entities:
             raise AssertionError("Entity type comparison failed")
-        compile_tests(runtime, "rt", "IteratorParity", "ShapeParity", "RayParity", "AttributeParity")
+        compile_tests(runtime, "rt", "IteratorParity", "ShapeParity", "RayParity", "AttributeParity", "SupportParity")
         launch("IteratorParity", "@deps.txt")
         if args.paper_server:
+            support = work / "support.bin"
             oracle, rays, attributes = (work / (s + ".bin") for s in ("oracle", "rays", "attributes"))
             subprocess.run([sys.executable, "-B", str(ROOT / "tools/codegen/geometry/generate.py"),
                             "--server", str(args.paper_server.resolve()), "--check",
+                            "--support-oracle", str(support),
                             "--oracle", str(oracle), "--rays", str(rays), "--attributes", str(attributes)],
                            cwd=work, env=env, timeout=900, check=True)
             launch("com.mcchajian.rt.bukkit.ShapeParity", oracle)
             launch("com.mcchajian.rt.bukkit.RayParity", rays)
             launch("com.mcchajian.rt.bukkit.AttributeParity", attributes)
+            launch("com.mcchajian.rt.bukkit.SupportParity", support)
             if args.native_geometry:
-                native_parity(args.native_geometry, work, oracle, rays)
+                native_parity(args.native_geometry, work, oracle, rays, support)
     print("PASS runtime self-tests and Paper parity")
 
 

@@ -217,6 +217,7 @@ public final class ContainerStackCodec {
                 || !Objects.equals(meta.repairCost, restored.repairCost)
                 || !Objects.equals(meta.glintOverride, restored.glintOverride)
                 || !Objects.equals(meta.potionContents, restored.potionContents)
+                || !Objects.equals(meta.stewEffects, restored.stewEffects)
                 || !Objects.equals(meta.trim, restored.trim)
                 || meta.unbreakable != restored.unbreakable
                 || !Objects.equals(meta.glider, restored.glider)
@@ -290,6 +291,9 @@ public final class ContainerStackCodec {
             putInt(components, "minecraft:repair_cost", meta.repairCost);
             if (meta.potionContents != null) {
                 components.put("minecraft:potion_contents", meta.potionContents.disk());
+            }
+            if (meta.stewEffects != null) {
+                components.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
             }
             if (meta.trim != null) {
                 components.put("minecraft:trim", meta.trim.disk());
@@ -443,6 +447,7 @@ public final class ContainerStackCodec {
                         case CUSTOM_MODEL_DATA -> wire = customModelDataValue(value);
                         case ENCHANTMENT_GLINT_OVERRIDE -> wire = boolValue(bool(value));
                         case POTION_CONTENTS -> wire = potionContents(value).wire();
+                        case SUSPICIOUS_STEW_EFFECTS -> wire = stewEffects(value).wire();
                         case TRIM -> wire = trimValue(value).wire();
                         default -> throw invalid("unsupported component " + key);
                     }
@@ -491,6 +496,25 @@ public final class ContainerStackCodec {
             if (table[i].equals(name)) return i;
         }
         return -1;
+    }
+
+    private static StewEffects stewEffects(Value value) {
+        if (value.type() != TAG_LIST) throw invalid("stew effects must be a list");
+        var entries = new ArrayList<io.papermc.paper.potion.SuspiciousEffectEntry>();
+        for (var entry : value.list()) {
+            var fields = entry.compound();
+            var ticks = fields.get("duration");
+            if (!fields.containsKey("id") || fields.size() != (ticks == null ? 1 : 2)) {
+                throw invalid("invalid stew effect fields");
+            }
+            var id = org.bukkit.NamespacedKey.fromString(fields.get("id").string());
+            var type = org.bukkit.potion.PotionEffectType.getByKey(id);
+            if (type == null) throw invalid("unknown stew effect " + id);
+            int duration = ticks == null ? StewEffects.DEFAULT_DURATION
+                    : rangedInt(ticks, Integer.MIN_VALUE, Integer.MAX_VALUE, "stew duration");
+            entries.add(io.papermc.paper.potion.SuspiciousEffectEntry.create(type, duration));
+        }
+        return new StewEffects(entries);
     }
 
     private static BasePotionContents potionContents(Value value) {

@@ -67,6 +67,16 @@ final class PredicateLocation {
                 ExecuteCommand.commandOrigin(sender), dx, dy, dz);
     }
 
+    static boolean matchesLoot(JsonObject obj, int dimension, Location origin) {
+        fields(obj, "condition", "predicate", "offsetX", "offsetY", "offsetZ");
+        int dx = offset(obj, "offsetX"), dy = offset(obj, "offsetY"), dz = offset(obj, "offsetZ");
+        int[] work = {128};
+        Query location = query(obj.get("predicate"), depth -> {
+            if (depth > 16 || --work[0] < 0) throw invalid("loot location expansion limit exceeded");
+        }, 0);
+        return location.matches(dimension, origin, dx, dy, dz);
+    }
+
     private static int offset(JsonObject obj, String name) {
         return obj.has(name) ? integer(obj.get(name), name) : 0;
     }

@@ -20,6 +20,10 @@ int furnace_item_in_tag(const char* tag, const char* item);
 const char* furnace_item_name_by_id(int item_id);
 int furnace_item_id_by_name(const char* item);
 
+// Dense 1.21.11 item IDs, 0 for non-fuel and for no crafting remainder.
+int furnace_item_burn_ticks(int item_id);
+int crafting_remainder_id(int item_id);
+
 #ifdef __cplusplus
 }
 #endif

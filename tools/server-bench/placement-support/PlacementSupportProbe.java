@@ -143,6 +143,7 @@ public final class PlacementSupportProbe extends JavaPlugin implements Listener 
         if ("tag_late".equals(mode)) setActiveItem(e.getPlayer(), enchanted(hand, 3));
         if ("cancel".equals(mode)) e.setCancelled(true);
         if ("break_late".equals(mode)) source.setType(Material.AIR, false);
+        if ("race_old".equals(mode)) target.getRelative(BlockFace.UP).setType(Material.STONE, false);
         if ("swap".equals(mode)) setActiveItem(e.getPlayer(), new ItemStack(Material.APPLE, 3));
     }
 
@@ -198,6 +199,10 @@ public final class PlacementSupportProbe extends JavaPlugin implements Listener 
         if (args[5].equals("water[level=1]")) target.getRelative(BlockFace.WEST).setType(Material.WATER, false);
         if (args[5].equals("water[level=8]")) target.getRelative(BlockFace.UP).setType(Material.WATER, false);
         target.setBlockData(Bukkit.createBlockData("minecraft:" + args[5]), false);
+        if (args[5].equals("tall_grass[half=lower]") || args[5].equals("large_fern[half=lower]")) {
+            target.getRelative(BlockFace.UP).setBlockData(
+                    Bukkit.createBlockData("minecraft:" + args[5].replace("lower", "upper")), false);
+        }
         before = target.getType();
         hand = Material.valueOf(args[3]);
         mode = args[4];
@@ -248,6 +253,7 @@ public final class PlacementSupportProbe extends JavaPlugin implements Listener 
                     activations = activationErrors = 0;
                     if (mode.endsWith("_off")) actor.getInventory().setItemInOffHand(new ItemStack(Material.APPLE, 2));
                     if ("pick".equals(mode)) actor.getInventory().setItemInMainHand(new ItemStack(Material.IRON_PICKAXE));
+                    if ("shear".equals(mode)) actor.getInventory().setItemInMainHand(new ItemStack(Material.SHEARS));
                     if ("orphan".equals(mode)) target.getRelative(BlockFace.UP).setType(Material.STONE, false);
                     sender.sendMessage("SP tune " + mode);
                 }

@@ -1,0 +1,11 @@
+name: CauldronProbe
+version: "1.0"
+main: org.astrium.probe.CauldronProbe
+api-version: "1.21"
+commands:
+  potprobe:
+    description: Inspect cauldrons in an isolated test world
+    permission: potprobe.admin
+permissions:
+  potprobe.admin:
+    default: op

@@ -89,7 +89,7 @@ public final class PlayerRespawnPoints {
     }
 
     private static Block block(int state) {
-        if (state < 0) return null;
+        if (state < 0 || state >= com.mcchajian.rt.BlockRegistry.STATE_COUNT) return null;
         final String raw = com.mcchajian.rt.BlockStateCatalog.canonical(state);
         if (raw == null || raw.isEmpty()) return null;
         final int end = raw.indexOf('[');
@@ -104,25 +104,32 @@ public final class PlayerRespawnPoints {
 
     record Bed(int x, int y, int z, int dx, int dz, boolean occupied, int headState, int footState) {}
 
+    private record BedCheck(Bed bed, boolean unavailable) {
+        static final BedCheck MISSING = new BedCheck(null, false);
+        static final BedCheck UNLOADED = new BedCheck(null, true);
+    }
+
     static Bed bedAt(int x, int y, int z) {
-        return bed(read(0, x, y, z), x, y, z);
+        return bed(read(0, x, y, z), x, y, z).bed;
     }
 
     /** Accept a click on either half. Both parts must agree on color, facing and position. */
-    private static Bed bed(Block part, int x, int y, int z) {
-        if (part == null || !part.name.endsWith("_bed")) return null;
+    private static BedCheck bed(Block part, int x, int y, int z) {
+        if (part == null || !part.name.endsWith("_bed")) return BedCheck.MISSING;
         final String facing = part.prop("facing");
         final int dx = facing.equals("east") ? 1 : facing.equals("west") ? -1 : 0;
         final int dz = facing.equals("south") ? 1 : facing.equals("north") ? -1 : 0;
-        if (dx == 0 && dz == 0) return null;
+        if (dx == 0 && dz == 0) return BedCheck.MISSING;
         final boolean head = part.prop("part").equals("head");
-        if (!head && !part.prop("part").equals("foot")) return null;
-        final var other = read(0, head ? x - dx : x + dx, y, head ? z - dz : z + dz);
+        if (!head && !part.prop("part").equals("foot")) return BedCheck.MISSING;
+        int otherState = NativeBridge.worldStateInDimension(0, head ? x - dx : x + dx, y, head ? z - dz : z + dz);
+        if (otherState < 0) return BedCheck.UNLOADED;
+        final var other = block(otherState);
         if (other == null || !part.name.equals(other.name) || !facing.equals(other.prop("facing"))
-                || !other.prop("part").equals(head ? "foot" : "head")) return null;
-        return new Bed(head ? x : x + dx, y, head ? z : z + dz, dx, dz,
+                || !other.prop("part").equals(head ? "foot" : "head")) return BedCheck.MISSING;
+        return new BedCheck(new Bed(head ? x : x + dx, y, head ? z : z + dz, dx, dz,
                 "true".equals(part.prop("occupied")) || "true".equals(other.prop("occupied")),
-                head ? part.state : other.state, head ? other.state : part.state);
+                head ? part.state : other.state, head ? other.state : part.state), false);
     }
 
     /** 0 continues regular item placement, 1 consumes the action, 2 also resends inventory. */
@@ -144,7 +151,7 @@ public final class PlayerRespawnPoints {
             change(player, new Location(worldFor(player, dim), x, y, z), false, dim, Cause.RESPAWN_ANCHOR);
         } else if (dim == 0) {
             if (sneaking) return 0;
-            final var bed = bed(hit, x, y, z);
+            final var bed = bed(hit, x, y, z).bed;
             if (bed == null || bed.occupied) return 1;
             player.sleep.enter(bed, false, true);
         }
@@ -217,6 +224,18 @@ public final class PlayerRespawnPoints {
         }
     }
 
+    /** A negative exit search can only invalidate a spawn after seeing its entire perimeter. */
+    private static boolean perimeterLoaded(int dimension, int x, int z, Bed bed) {
+        final int headX = bed == null ? x : bed.x, headZ = bed == null ? z : bed.z;
+        final int footX = bed == null ? x : headX - bed.dx, footZ = bed == null ? z : headZ - bed.dz;
+        int minX = (Math.min(headX, footX) - 1) >> 4, maxX = (Math.max(headX, footX) + 1) >> 4;
+        int minZ = (Math.min(headZ, footZ) - 1) >> 4, maxZ = (Math.max(headZ, footZ) + 1) >> 4;
+        for (int cx = minX; cx <= maxX; ++cx) for (int cz = minZ; cz <= maxZ; ++cz) {
+            if (!NativeBridge.worldChunkLoadedInDimension(dimension, cx, cz)) return false;
+        }
+        return true;
+    }
+
     public static Selection select(McPlayer player, Location worldSpawn) {
         final var saved = player.personalSpawn();
         if (saved == null) return new Selection(worldSpawn, 0, false, false, null, -1);
@@ -232,13 +251,18 @@ public final class PlayerRespawnPoints {
             return new Selection(worldSpawn, 0, false, true, null, -1);
         }
         final var hit = block(state);
-        final var bed = dim == 0 ? bed(hit, x, y, z) : null;
+        final var check = dim == 0 ? bed(hit, x, y, z) : BedCheck.MISSING;
+        if (check.unavailable) return new Selection(worldSpawn, 0, false, true, null, -1);
+        final var bed = check.bed;
         final boolean anchor = dim == 1 && hit != null && hit.name.equals("respawn_anchor") && hit.charged();
         if (anchor || bed != null) {
             final var target = exit(source, dim, bed);
             if (target != null) {
                 facePoint(target, source);
                 return new Selection(target, dim, bed != null, false, anchor ? source : null, anchor ? state : -1);
+            }
+            if (!perimeterLoaded(dim, x, z, bed)) {
+                return new Selection(worldSpawn, 0, false, true, null, -1);
             }
         }
         change(player, null, false, 0, Cause.RESET);

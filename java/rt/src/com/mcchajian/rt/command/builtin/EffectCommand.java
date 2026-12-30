@@ -27,10 +27,7 @@ import org.bukkit.potion.PotionEffectType;
  *       {@link Player#removePotionEffect(PotionEffectType)}（真实释放效果槽 → 0x4C）。</li>
  * </ul>
  *
- * <p><b>诚实边界</b>：2 个瞬时效果（{@code instant_health}/{@code instant_damage}）在
- * 本运行时的效果模型里没有瞬时结算（{@code McPlayer.addPotionEffect} 明确拒绝），
- * 这里明确报错，不伪装已生效；持续性效果的状态/到期/客户端同步是真实的，但服务端
- * 属性玩法（移速/回血/伤害加成等）由各自玩法子系统决定，不在本命令伪造。
+ * <p>瞬时效果按 tick 计时（省略时为一 tick），经玩家效果结算和事件派发。
  *
  * <p>权限：{@code minecraft.command.effect}（默认 OP；vanilla 权限等级 2）。
  */
@@ -87,12 +84,7 @@ public final class EffectCommand implements BuiltinCommand {
         if (type == null) {
             return CommandSupport.error(sender, "Unknown effect: " + args[2]);
         }
-        if (type.isInstant()) {
-            return CommandSupport.error(sender, "Unable to apply instant effect " + effectName(type)
-                    + ": no live instant-effect settlement in this runtime "
-                    + "(McPlayer rejects instant potion effects; not faking success)");
-        }
-        int durationTicks = DEFAULT_SECONDS * 20;
+        int durationTicks = type.isInstant() ? 1 : DEFAULT_SECONDS * 20;
         if (args.length >= 4) {
             if ("infinite".equalsIgnoreCase(args[3])) {
                 durationTicks = PotionEffect.INFINITE_DURATION;
@@ -102,7 +94,7 @@ public final class EffectCommand implements BuiltinCommand {
                     return CommandSupport.error(sender, "Invalid duration: " + args[3]
                             + " (expected seconds 1..1000000 or 'infinite')");
                 }
-                durationTicks = seconds.intValue() * 20;
+                durationTicks = type.isInstant() ? seconds.intValue() : seconds.intValue() * 20;
             }
         }
         int amplifier = 0;

@@ -18,7 +18,7 @@ def emit(path):
         kind, name, *cells = line.split('\t')
         if kind == 'solid' and solids is None and not cells:
             solids = b64decode(name, validate=True)
-        elif kind in ('door', 'flower') and name not in ranges:
+        elif kind in ('door', 'plant') and name not in ranges:
             base = int(cells[0])
             pairs = [tuple(map(int, pair.split(','))) for pair in cells[1:]]
             door = kind == 'door'
@@ -47,8 +47,8 @@ def emit(path):
             observations[name][rot, powered] = tuple(state - base for state in values)
         else:
             raise ValueError('Unexpected row ' + kind)
-    if solids is None or len(solids) != (COUNT + 7) // 8 or len(ranges) != 26:
-        raise ValueError('Expected 774 collision mask, 21 doors and five tall flowers')
+    if solids is None or len(solids) != (COUNT + 7) // 8 or len(ranges) != 28:
+        raise ValueError('Expected 774 collision mask, 21 doors and seven tall plants')
     canonical = observations['oak_door']
     shifts, masks = [], []
     for rotation in range(4):
@@ -76,7 +76,7 @@ def emit(path):
                 if value != shift:
                     raise ValueError(f'Mismatch {name} {turn} {power} {index}')
                 count += 1
-    if count != 54792:
+    if count != 54936:
         raise ValueError(f'Unexpected number of cases {count}')
     print(f'{len(rows)-1} pairs, {len(seen)} states, {count} placements')
     words = [int.from_bytes(solids[pos:pos+8], 'little') for pos in range(0, len(solids), 8)]

@@ -218,10 +218,13 @@ enum SlotId {
     SLOT_COUNT
 };
 
-constexpr std::array<const char*, MC_PD_DOCUMENTS> document_names{"BukkitValues", "abilities"};
+constexpr std::array<const char*, MC_PD_DOCUMENTS> document_names{"BukkitValues", "abilities", "EnderItems"};
+constexpr int document_type(int field) {
+    return field == MC_PD_ENDER_ITEMS ? MC_NBT_LIST : MC_NBT_COMPOUND;
+}
 struct NamedDocument {
     int occurrences = 0;
-    bool compound = false;
+    bool correct_type = false;
     std::size_t begin = 0;
     std::size_t end = 0;
 };
@@ -461,11 +464,12 @@ bool scan_known_slots(const std::uint8_t* data, std::size_t size, Slots& slots) 
             continue;
         }
         if (int field = name_is("BukkitValues") ? MC_PD_BUKKIT_VALUES :
-                        name_is("abilities") ? MC_PD_ABILITIES : -1; field >= 0) {
+                        name_is("abilities") ? MC_PD_ABILITIES :
+                        name_is("EnderItems") ? MC_PD_ENDER_ITEMS : -1; field >= 0) {
             if (!cursor.skip_payload(type, 1)) return false;
             auto& doc = s->documents[field];
             ++doc.occurrences;
-            doc.compound = type == MC_NBT_COMPOUND;
+            doc.correct_type = type == document_type(field);
             doc.begin = tag_start;
             doc.end = cursor.pos();
             continue;
@@ -1960,9 +1964,20 @@ int validate_document(int field, const std::uint8_t* data, std::size_t size) {
     NbtScan scan(data, size);
     std::uint8_t kind;
     std::string_view name;
-    return scan.u8(kind) && kind == MC_NBT_COMPOUND && scan.read_name(name)
-        && name == document_names[field] && scan.skip_payload(MC_NBT_COMPOUND, 1, true) && scan.pos() == size
-        ? MC_PD_OK : MC_PD_ERR_NBT;
+    if (!scan.u8(kind) || kind != document_type(field) || !scan.read_name(name) ||
+        name != document_names[field]) return MC_PD_ERR_NBT;
+    if (field == MC_PD_ENDER_ITEMS) {
+        std::uint8_t elem = 0;
+        std::uint32_t count = 0;
+        if (!scan.u8(elem) || !scan.u32(count) || count > 27 ||
+            (elem != MC_NBT_COMPOUND && (count != 0 || elem != MC_NBT_END))) return MC_PD_ERR_NBT;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!scan.skip_payload(MC_NBT_COMPOUND, 2, true)) return MC_PD_ERR_NBT;
+        }
+    } else if (!scan.skip_payload(kind, 1, true)) {
+        return MC_PD_ERR_NBT;
+    }
+    return scan.pos() == size ? MC_PD_OK : MC_PD_ERR_NBT;
 }
 
 int read_document(int field, const std::vector<std::uint8_t>& nbt, const Slots& slots,
@@ -1971,7 +1986,7 @@ int read_document(int field, const std::vector<std::uint8_t>& nbt, const Slots& 
     *size = 0;
     const auto& doc = slots.documents[field];
     if (!doc.occurrences) return 0;
-    if (doc.occurrences != 1 || !doc.compound || doc.begin >= doc.end || doc.end > nbt.size())
+    if (doc.occurrences != 1 || !doc.correct_type || doc.begin >= doc.end || doc.end > nbt.size())
         return MC_PD_ERR_NBT;
     auto* begin = nbt.data() + doc.begin;
     auto length = doc.end - doc.begin;

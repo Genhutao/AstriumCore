@@ -166,6 +166,67 @@ int persist(const std::filesystem::path& path) {
 
 std::span<Orb> active() noexcept { return rows; }
 
+void plugin_snapshot(int dimension, int wanted, int hint, std::vector<std::int64_t>& out,
+                     const QueryBox* box) {
+    out.clear();
+    if (rows.empty() || dimension < 0 || dimension > 2 || wanted < 0) return;
+    const auto* store = mc_store_dimension_store(dimension);
+    if (!store && dimension == 0) store = mc_store_current();
+    if (!store) return;
+    // Keep UUID halves in wire order, independent of the host's byte order.
+    const auto half = [](const std::uint8_t* bytes) {
+        std::uint64_t value = 0;
+        for (int i = 0; i < 8; ++i) value = (value << 8) | bytes[i];
+        return std::bit_cast<std::int64_t>(value);
+    };
+    const auto pair = [](std::uint32_t hi, std::uint32_t lo) {
+        return std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(hi) << 32) | lo);
+    };
+    int last_x = 30000001, last_z = 30000001;
+    bool loaded = false;
+    const auto append = [&](std::size_t index) {
+        const Orb& orb = rows[index];
+        if (orb.dimension != dimension || orb.value <= 0 || orb.count <= 0 || orb.age >= kLifetime ||
+                (box && !box->includes(orb))) return;
+        const int cx = static_cast<int>(std::floor(orb.x)) >> 4;
+        const int cz = static_cast<int>(std::floor(orb.z)) >> 4;
+        if (cx != last_x || cz != last_z) {
+            loaded = mc_store_chunk_is_loaded(store, cx, cz) != 0;
+            last_x = cx;
+            last_z = cz;
+        }
+        if (!loaded) return;
+        if (out.empty()) {
+            const auto initial = box ? std::min<std::size_t>(64, rows.size()) : rows.size();
+            out.reserve(13 * (wanted ? 1 : initial));
+        }
+        const auto flags = static_cast<std::uint32_t>(orb.reason) | (orb.grounded ? 0x100u : 0u);
+        out.push_back(pair(orb.id, flags));
+        out.push_back(pair(orb.count, orb.value));
+        out.push_back(pair(orb.age, static_cast<std::uint32_t>(index)));
+        out.push_back(half(orb.source.data()));
+        out.push_back(half(orb.source.data() + 8));
+        out.push_back(half(orb.trigger.data()));
+        out.push_back(half(orb.trigger.data() + 8));
+        out.push_back(std::bit_cast<std::int64_t>(orb.x));
+        out.push_back(std::bit_cast<std::int64_t>(orb.y));
+        out.push_back(std::bit_cast<std::int64_t>(orb.z));
+        out.push_back(std::bit_cast<std::int64_t>(orb.vx));
+        out.push_back(std::bit_cast<std::int64_t>(orb.vy));
+        out.push_back(std::bit_cast<std::int64_t>(orb.vz));
+    };
+    // A pickup can compact all later indices. Never use a stale hint as identity.
+    if (wanted && hint >= 0 && static_cast<std::size_t>(hint) < rows.size() && rows[hint].id == wanted) {
+        append(static_cast<std::size_t>(hint));
+        return;
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (wanted && rows[i].id != wanted) continue;
+        append(i);
+        if (wanted) return;
+    }
+}
+
 static bool award_locked(int amount, int dimension, const std::uint8_t source[16],
                          double x, double y, double z, const std::uint8_t* trigger,
                          SpawnReason reason) {

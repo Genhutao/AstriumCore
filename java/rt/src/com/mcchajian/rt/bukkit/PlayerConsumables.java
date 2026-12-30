@@ -113,6 +113,11 @@ final class PlayerConsumables {
             case POTION -> {
                 for (var effect : InventoryBridge.potionEffects(used)) apply(p, effect);
             }
+            case SUSPICIOUS_STEW -> {
+                if (used.getItemMeta() instanceof org.bukkit.inventory.meta.SuspiciousStewMeta stew) {
+                    for (var effect : stew.getCustomEffects()) apply(p, effect);
+                }
+            }
             case MILK_BUCKET -> {
                 for (var effect : new ArrayList<PotionEffect>(p.getActivePotionEffects())) p.removePotionEffect(effect.getType());
             }

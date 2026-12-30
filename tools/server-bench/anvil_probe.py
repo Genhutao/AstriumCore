@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from functional_probe import Bot, free_port, item_id, offline_uuid, vi
 from enchanting_probe import (Checks, connect, start_host, latest_window, latest_state,
                               parse_data_all, parse_set_experience, click_wait, open_window,
-                              find_region)
+                              find_region, setup_command, menu_snapshot)
 
 
 def send_rename(bot, name):
@@ -77,16 +77,11 @@ def run(host, region, out, args, ck):
     try:
         bot = connect(port, result)
         time.sleep(0.8)
-        bot.command(f'setblock {TX} {TY} {TZ} anvil')
-        time.sleep(0.6)
-        bot.command('gamemode survival')
-        time.sleep(0.3)
-        bot.command('clear ProbeA')
-        time.sleep(0.4)
-        bot.command('xp add ProbeA 40 levels')
-        time.sleep(0.3)
-        bot.command('give ProbeA minecraft:diamond_sword 1')
-        time.sleep(0.4)
+        setup_command(bot, f'setblock {TX} {TY} {TZ} anvil')
+        setup_command(bot, 'gamemode survival')
+        setup_command(bot, 'clear ProbeA')
+        setup_command(bot, 'xp add ProbeA 40 levels')
+        setup_command(bot, 'give ProbeA minecraft:diamond_sword 1')
 
         w1 = open_window(bot, TX, TY, TZ, 1)
         ck.check('anvil.open_window_type8',
@@ -108,9 +103,7 @@ def run(host, region, out, args, ck):
         # rename -> result + cost 1
         st_r = len(bot.packets)
         send_rename(bot, 'Excalibur')
-        time.sleep(0.8)
-        wi_r = latest_window(bot, st_r)
-        data_r = parse_data_all(bot.packets[st_r:])
+        wi_r, data_r = menu_snapshot(bot, st_r, win)
         rslot = wi_r['slots'].get(2) if wi_r else None
         ck.check('anvil.rename_offers_result',
                  bool(rslot and rslot[0] == 1 and rslot[1] == SWORD and rslot[2] > 0 and
@@ -144,16 +137,13 @@ def run(host, region, out, args, ck):
             time.sleep(0.5)
 
         # second sword -> hotbar1; enchant both sharpness 2 via /enchant
-        bot.command('give ProbeA minecraft:diamond_sword 1')
-        time.sleep(0.4)
+        setup_command(bot, 'give ProbeA minecraft:diamond_sword 1')
         bot.send(0x34, struct.pack('>h', 0))
         time.sleep(0.3)
-        bot.command('enchant ProbeA sharpness 2')
-        time.sleep(0.4)
+        setup_command(bot, 'enchant ProbeA sharpness 2')
         bot.send(0x34, struct.pack('>h', 1))
         time.sleep(0.3)
-        bot.command('enchant ProbeA sharpness 2')
-        time.sleep(0.4)
+        setup_command(bot, 'enchant ProbeA sharpness 2')
         bot.send(0x34, struct.pack('>h', 0))
         time.sleep(0.3)
 
@@ -169,9 +159,7 @@ def run(host, region, out, args, ck):
         # left input changes; without it vanilla treats itemName=null and strips the name (+1).
         st_r2 = len(bot.packets)
         send_rename(bot, 'Excalibur')
-        time.sleep(0.7)
-        wi = latest_window(bot, st_r2)
-        data = parse_data_all(bot.packets[st_r2:])
+        wi, data = menu_snapshot(bot, st_r2, win)
         cost_combine = data.get(0)
         ck.check('anvil.enchant_combine_offers_cost3',
                  bool(wi and wi['slots'].get(0) is not None and
@@ -191,20 +179,15 @@ def run(host, region, out, args, ck):
         time.sleep(0.5)
 
         # conflict: sharpness 1 + smite 1 -> no result, cost -1
-        bot.command('clear ProbeA')
-        time.sleep(0.4)
-        bot.command('give ProbeA minecraft:diamond_sword 1')
-        time.sleep(0.4)
+        setup_command(bot, 'clear ProbeA')
+        setup_command(bot, 'give ProbeA minecraft:diamond_sword 1')
         bot.send(0x34, struct.pack('>h', 0))
         time.sleep(0.25)
-        bot.command('enchant ProbeA sharpness 1')
-        time.sleep(0.4)
-        bot.command('give ProbeA minecraft:diamond_sword 1')
-        time.sleep(0.4)
+        setup_command(bot, 'enchant ProbeA sharpness 1')
+        setup_command(bot, 'give ProbeA minecraft:diamond_sword 1')
         bot.send(0x34, struct.pack('>h', 1))
         time.sleep(0.25)
-        bot.command('enchant ProbeA smite 1')
-        time.sleep(0.4)
+        setup_command(bot, 'enchant ProbeA smite 1')
         bot.send(0x34, struct.pack('>h', 0))
         time.sleep(0.3)
         w4 = open_window(bot, TX, TY, TZ, 4)
@@ -220,6 +203,8 @@ def run(host, region, out, args, ck):
                      f"result={r2} cost={data.get(0)}")
             bot.container_close(win)
             time.sleep(0.4)
+        bot.command('stop')
+        proc.wait(timeout=45)
         bot.close()
         bot = None
     finally:
@@ -229,6 +214,7 @@ def run(host, region, out, args, ck):
             proc.wait(timeout=args.seconds + 32)
         except Exception:
             proc.kill()
+            proc.wait(timeout=10)
     ck.check('host.exit_zero', proc.returncode == 0, f'rc={proc.returncode}')
     log = proc._log_path.read_text(encoding='utf-8', errors='replace') if proc._log_path.exists() else ''
     took = [ln for ln in log.splitlines() if 'play anvil took result:' in ln]

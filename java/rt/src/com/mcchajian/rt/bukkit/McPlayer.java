@@ -142,6 +142,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * 并在构造时注册到 {@link com.mcchajian.rt.inventory.InventoryBridge} 供网络层读取。
      */
     private final org.bukkit.inventory.PlayerInventory inventory;
+    private final com.mcchajian.rt.inventory.EnderChestInventory enderChest =
+            new com.mcchajian.rt.inventory.EnderChestInventory(this);
     private volatile long lastMeleeTick = Long.MIN_VALUE;
     /**
      * P1-13：C++ 实体池槽号（构造时捕获）。
@@ -344,20 +346,32 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
                 org.bukkit.inventory.EquipmentSlot.HAND);
     }
 
+    public String beginUsingHand(boolean offhand, float yaw, float pitch) {
+        return itemUse.beginNetwork(offhand ? org.bukkit.inventory.EquipmentSlot.OFF_HAND :
+                org.bukkit.inventory.EquipmentSlot.HAND, yaw, pitch);
+    }
+
     public void releaseUsingItem() { itemUse.clear(true); }
 
     /** Called on the connection thread. No plugin callbacks or packet writes here. */
     public void invalidateActiveHand() { itemUse.invalidate(); }
 
+    private final PlayerEffectTicks effectTicks = new PlayerEffectTicks();
+    private int survivalAge;
+
     public int tickFood(int difficulty, int hunger, int flags, float distance, double health) {
         if (absorptionExpiry > 0 && hostTickNow() >= absorptionExpiry) clearPotionAbsorption();
         int result = itemUse.tick(health, (flags & 0x40) != 0);
         if (movement.gliding() && health > 0 && gliding.tick()) result |= 0x20;
-        result |= foodData.tick(this, difficulty, hunger, flags, distance, health);
+        // Consumption may have just added a one-tick effect or removed all
+        // effects with milk. Decide this turn from the committed Java state.
+        result |= effectTicks.tick(this, foodData, hostTickNow(), ++survivalAge);
+        result |= foodData.tick(this, difficulty, flags, distance, getHealth());
         // Bits 9..14 carry an item slot. The next two describe airborne motion
         // and Paper's separate fall-damage policy for players allowed to fly.
         final var flight = abilities.state();
         if (flight.flying()) result |= 0x8000;
+        if (water.needsTick()) result |= 0x20000;
         if (flight.allow() && flyingFallDamage != net.kyori.adventure.util.TriState.TRUE) result |= 0x10000;
         if (requestedInventorySync) {
             requestedInventorySync = false;
@@ -368,7 +382,14 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
                 && live.hasFreezeProtection() ? result | 0x08 : result;
     }
 
-    public void resetFood() { foodData.reset(this); }
+    public long tickWater(int dimension, int feet, int head, int flags, double eyeY) {
+        return water.tick(dimension, feet, head, flags, eyeY);
+    }
+
+    public void resetFood() {
+        foodData.reset(this);
+        water.reset();
+    }
     public int foodTickTimer() { return foodData.timer; }
     public void loadFoodTimer(int timer) { foodData.timer = Math.clamp(timer, 0, Integer.MAX_VALUE - 1); }
 
@@ -382,10 +403,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     private final PlayerAbilities abilities = new PlayerAbilities(this);
     final PlayerMovement movement = new PlayerMovement(this);
-    /** 最大氧气（vanilla Player 默认 300 tick）。 */
-    private int maximumAir = 300;
-    /** 剩余氧气。 */
-    private int remainingAir = 300;
+    private final PlayerWater water = new PlayerWater(this);
     /** 最大生命（vanilla 默认 20）。 */
     private double maxHealth = 20.0d;
     /** 玩家属性实例（懒创建；/attribute、AttributeInstance API 与 UpdateAttributes 0x81 的真实状态）。 */
@@ -496,7 +514,6 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     private boolean seenWinScreen;
     /** 滑翔/游泳/激流/跳跃/AI 状态。 */
     final PlayerGliding gliding = new PlayerGliding(this);
-    private volatile boolean swimming;
     private volatile boolean riptiding;
     private boolean jumping;
     private boolean ai = true;
@@ -3764,7 +3781,11 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public org.bukkit.inventory.Inventory getEnderChest() {
-        throw new UnsupportedOperationException("not implemented: getEnderChest（缺末影箱存储子系统：native/Java 均无末影箱数据）");
+        return enderChest;
+    }
+
+    public com.mcchajian.rt.inventory.EnderChestInventory personalStorage() {
+        return enderChest;
     }
 
     @Override
@@ -3929,6 +3950,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
             if ((com.mcchajian.rt.UnsafeAccess.getLong(address) & 0xFFFFFFFFL) == 0L) return false;
             applyNetworkPosition(to.getX(), to.getY(), to.getZ(), to.getYaw(), to.getPitch());
         }
+        water.relocated();
         if (networkEntityId > 0) sendServerTeleport(to.getX(), to.getY(), to.getZ(), relatives);
         return true;
     }
@@ -4323,7 +4345,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean canBreatheUnderwater() {
-        // 合理 false：Player 在 vanilla 中不能水下呼吸（需要水下呼吸效果/附魔，本实现无效果子系统）。
+        // This reports an intrinsic entity trait. Effects are evaluated during breathing.
         return false;
     }
 
@@ -4404,7 +4426,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public boolean isSwimming() {
-        return this.swimming;
+        return movement.swimming();
     }
 
     @Override
@@ -4436,7 +4458,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setMaximumAir(int p0) {
-        this.maximumAir = Math.max(0, p0);
+        requirePlayerActionThread();
+        water.maximum = Math.max(0, p0);
     }
 
     @Override
@@ -4490,12 +4513,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public int getRemainingAir() {
-        return this.remainingAir;
+        return water.remaining;
     }
 
     @Override
     public int getMaximumAir() {
-        return this.maximumAir;
+        return water.maximum;
     }
 
     @Override
@@ -4527,7 +4550,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setRemainingAir(int p0) {
-        this.remainingAir = Math.max(0, p0);
+        requirePlayerActionThread();
+        water.air(p0);
     }
 
     @Override
@@ -4623,16 +4647,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         return id > 0 && com.mcchajian.rt.NativeBridge.playerOnGround(id);
     }
 
-    @Override
-    public boolean isUnderWater() {
-        org.bukkit.Location eye = getEyeLocation();
-        if (!(eye.getWorld() instanceof McWorld handle)) return false;
-        int bx = eye.getBlockX(), by = eye.getBlockY(), bz = eye.getBlockZ();
-        int state = com.mcchajian.rt.NativeBridge.worldStateInDimension(handle.dimensionId(), bx, by, bz);
-        if (!BlockMining.water(state)) return false;
-        int above = com.mcchajian.rt.NativeBridge.worldStateInDimension(handle.dimensionId(), bx, by + 1, bz);
-        return BlockMining.eyeInWater(state, above, eye.getY());
-    }
+    @Override public boolean isUnderWater() { return water.submerged(); }
+    @Override public boolean isInWater() { return water.intersects(1); }
+    @Override public boolean isInLava() { return water.intersects(2); }
+    @Override public boolean isInBubbleColumn() { return water.at(org.bukkit.Material.BUBBLE_COLUMN); }
+    @Override public boolean isInPowderedSnow() { return water.at(org.bukkit.Material.POWDER_SNOW); }
+    @Override public boolean isInWaterOrBubbleColumn() { return isInWater() || isInBubbleColumn(); }
 
     @Override
     public org.bukkit.Location getEyeLocation() {
@@ -4806,7 +4826,8 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     @Override
     public void setSwimming(boolean p0) {
-        this.swimming = p0;
+        requirePlayerActionThread();
+        water.swimming(p0, false);
     }
 
     @Override
@@ -5829,12 +5850,15 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
      * {@code PotionEffectType.Effect} 构造器把同一 ordinal 写进 {@code VALUES[ordinal]}。
      * 找不到（非本运行时的效果实现）→ -1，调用方明确拒绝。
      */
+    private static final class EffectTypes {
+        static final org.bukkit.potion.PotionEffectType[] VALUES = org.bukkit.potion.PotionEffectType.values();
+    }
+
     private static int networkEffectId(final org.bukkit.potion.PotionEffectType type) {
         if (type == null) {
             return -1;
         }
-        final org.bukkit.potion.PotionEffectType[] all =
-                org.bukkit.potion.PotionEffectType.values();
+        final var all = EffectTypes.VALUES;
         for (int i = 0; i < all.length; i++) {
             if (all[i] == type) {
                 return i;
@@ -5844,13 +5868,12 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
     }
 
     private static org.bukkit.potion.PotionEffectType effectTypeById(final int id) {
-        final org.bukkit.potion.PotionEffectType[] all =
-                org.bukkit.potion.PotionEffectType.values();
+        final var all = EffectTypes.VALUES;
         return (id >= 0 && id < all.length) ? all[id] : null;
     }
 
     /** 本玩家一条活动效果的只读快照。 */
-    private static final class LiveEffect {
+    static final class LiveEffect {
         final int effectId;
         final int amplifier;
         final long expireTick; // 0 = 无限
@@ -6038,6 +6061,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         if (type == null) {
             return false;
         }
+        effectTicks.update(type, null);
         if (this.networkEntityId <= 0) {
             return this.localEffects.remove(type) != null;
         }
@@ -6071,6 +6095,7 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
 
     /** 清空本玩家全部效果。返回是否清掉了至少一条。 */
     private boolean clearAllEffects() {
+        effectTicks.clear();
         if (this.networkEntityId <= 0) {
             final boolean had = !this.localEffects.isEmpty();
             this.localEffects.clear();
@@ -6110,12 +6135,6 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
         if (type == null) {
             throw new IllegalArgumentException("PotionEffect.getType() == null");
         }
-        if (type.isInstant()) {
-            throw new UnsupportedOperationException(
-                    "not implemented: addPotionEffect(" + type.getName()
-                    + ") —— 瞬时效果没有玩法结算（本运行时无加血/扣血的效果语义；"
-                    + "不伪造“已生效”，故明确拒绝）");
-        }
         final int effectId = networkEffectId(type);
         if (effectId < 0) {
             throw new IllegalStateException("效果类型不在网络注册表（PotionEffectType.values()）: "
@@ -6130,20 +6149,18 @@ public final class McPlayer extends com.mcchajian.rt.entity.McEntity
             clearEffect(type);
         }
         final int duration = effect.getDuration();
-        final long expireTick = (duration < 0)
-                ? 0L                                       // 无限（PotionEffect.INFINITE_DURATION）
-                : (hostTickNow() + Math.max(0, duration));
+        final long expireTick = effectTicks.expiry(hostTickNow(), duration);
         final int flags = (effect.isAmbient() ? 1 : 0)
                 | (effect.hasParticles() ? 2 : 0)
                 | (effect.hasIcon() ? 4 : 0);
-        final boolean written = writeEffect(type,
-                new LiveEffect(effectId, Math.max(0, effect.getAmplifier()), expireTick, flags));
-        if (!written) {
+        final var live = new LiveEffect(effectId, Math.clamp(effect.getAmplifier(), 0, 255), expireTick, flags);
+        if (!writeEffect(type, live)) {
             throw new IllegalStateException(
                     "not implemented: addPotionEffect(" + type.getName()
-                    + ") —— ext 侧车 64 条效果槽已满（其它玩家的活动效果占满；"
+                    + ") —— ext 侧车效果槽已满（其它玩家的活动效果占满；"
                     + "清除效果后重试）");
         }
+        effectTicks.update(type, live);
         if (type == org.bukkit.potion.PotionEffectType.ABSORPTION) {
             final double manual = Math.max(0, absorptionAmount - potionAbsorption);
             final double grant = 4.0 * (Math.clamp(effect.getAmplifier(), 0, 255) + 1);

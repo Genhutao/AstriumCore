@@ -73,8 +73,10 @@ public abstract class PotionEffectType implements org.bukkit.Keyed, org.bukkit.T
     public static final PotionEffectType ABSORPTION = new Effect("absorption", "effect.minecraft.absorption", 0x000000,
             PotionEffectTypeCategory.BENEFICIAL, false, 21,
             new Object[] {"max_absorption", 4.0, org.bukkit.attribute.AttributeModifier.Operation.ADD_NUMBER});
+    // SaturationMobEffect extends InstantenousMobEffect and inherits
+    // isInstantenous(). The reference JSON missed the inherited method.
     public static final PotionEffectType SATURATION = new Effect("saturation", "effect.minecraft.saturation", 0xF82423,
-            PotionEffectTypeCategory.BENEFICIAL, false, 22, new Object[0][]);
+            PotionEffectTypeCategory.BENEFICIAL, true, 22, new Object[0][]);
     public static final PotionEffectType GLOWING = new Effect("glowing", "effect.minecraft.glowing", 0x000000,
             PotionEffectTypeCategory.NEUTRAL, false, 23, new Object[0][]);
     public static final PotionEffectType LEVITATION = new Effect("levitation", "effect.minecraft.levitation", 0x000000,

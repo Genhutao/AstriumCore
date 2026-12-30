@@ -287,6 +287,44 @@ public final class InventoryBridge {
     /** The native revision CAS and cursor publication. True must return after publication. */
     private static native boolean commitContainerClick(long transaction);
 
+    private static EnderChestInventory ender(final int id) {
+        var player = com.mcchajian.rt.player.PlayerRegistry.get(id);
+        return player == null ? null : player.personalStorage();
+    }
+
+    private static byte[] openEnder(int id, int x, int y, int z) {
+        var chest = ender(id);
+        return chest == null ? null : chest.open(x, y, z);
+    }
+
+    private static byte[] readEnder(int id, long previous) {
+        var chest = ender(id);
+        return chest == null ? null : chest.snapshot(previous);
+    }
+
+    private static void closeEnder(int id) {
+        var chest = ender(id);
+        if (chest != null) chest.close();
+    }
+
+    private static boolean editEnder(int id, long revision, byte[] edits) {
+        var chest = ender(id);
+        return chest != null && chest.commit(revision, edits);
+    }
+
+    private static boolean clickEnder(int id, long token) {
+        var inventory = inventoryOf(id);
+        var chest = ender(id);
+        if (inventory == null || chest == null) return false;
+        // Use the same order as checkpoint publication. Retain both monitors
+        // through the final top revision check and the bottom-slot publication.
+        synchronized (inventory) {
+            synchronized (chest) {
+                return containerClick(id, token);
+            }
+        }
+    }
+
     // Available only while the prepared transaction still owns its immutable source snapshot.
     private static native byte[] readContainerTopPayload(long transaction, int slot, int itemId, int identity);
 
@@ -314,6 +352,13 @@ public final class InventoryBridge {
 
     // Called re-entrantly by the native planner under this inventory's monitor. Never
     // reconstruct a clicked player stack from the client's prediction or a registry id.
+    private static byte[] playerMenuPayload(int entityId, int index) {
+        var inventory = inventoryOf(entityId);
+        if (inventory == null || !Thread.holdsLock(inventory) || index < 0 || index >= inventory.getSize()
+                || !inventory.isContainerItemReliable(index)) return null;
+        return ContainerStackCodec.encodeDiskStack(inventory.internalItem(index));
+    }
+
     private static byte[] playerPotionPayload(int entityId, int index, int id) {
         PlayerInventoryImpl inventory = inventoryOf(entityId);
         if (inventory == null || !Thread.holdsLock(inventory) || index < 0 || index >= InventoryLayout.SIZE
@@ -360,13 +405,7 @@ public final class InventoryBridge {
         ItemStack stack = ContainerStackCodec.decodeDiskStack(id, count, payload);
         synchronized (inventory) {
             if (inventoryOf(entityId) != inventory) return false;
-            for (int i = 0; i < 36; ++i) {
-                if (inventory.isContainerItemReliable(i) && inventory.internalItem(i) == null) {
-                    inventory.setInternalItem(i, stack);
-                    return true;
-                }
-            }
-            return false;
+            return inventory.returnMenuItem(stack);
         }
     }
 
@@ -689,6 +728,10 @@ public final class InventoryBridge {
             after[slot] = replacement;
         }
         return changed;
+    }
+
+    private static byte[] craftingResultPayload(String item, int count, byte[] source, byte[] components) {
+        return RecipeComponents.apply(item, count, source, components);
     }
 
     // ==================================================================
@@ -1251,6 +1294,12 @@ public final class InventoryBridge {
     }
 
     /** The host has already computed an orientation in the protocol's palette. Re-check the hand under lock. */
+    /** Non-profile placement in the hit cell (grass, snow, vines). Keep normal face/yaw resolution. */
+    private static long previewReplacingPlacement(int entityId, int expected, int face, float yaw) {
+        if (expected <= 0 || face < 0 || face > 5) return 0L;
+        return resolveHeldBlock(entityId, face, yaw, true, 0, 0, 0, 0, true, expected, 0, true, false);
+    }
+
     private static long prepareResolvedPlacement(int entityId, int expected, int resolved,
                                                   boolean instabuild, boolean combined) {
         if (resolved <= 0 || resolved >= BlockRegistry.STATE_COUNT) return 0L;
@@ -1280,7 +1329,7 @@ public final class InventoryBridge {
             int state;
             int itemId;
             if (stack.isModItem()) {
-                if (offhand || resolved != 0) return 0L;
+                if (offhand || expected != 0 || resolved != 0) return 0L;
                 final String modId = stack.getModItemId();
                 final int modDefault = com.mcchajian.rt.mixin.RealShadowRuntime
                         .runtimeBlockDefaultState(modId);
@@ -1305,7 +1354,7 @@ public final class InventoryBridge {
                     return 0L;
                 }
                 state = BlockRegistry.defaultState(blockIndex);
-                if ((offhand || resolved != 0) && expected != state) return 0L;
+                if ((offhand || expected != 0 || resolved != 0) && expected != state) return 0L;
                 if (resolved != 0) {
                     if (BlockRegistry.blockOfState(resolved) != blockIndex) return 0L;
                     state = resolved;
@@ -2071,21 +2120,8 @@ public final class InventoryBridge {
                 return null;
             }
             synchronized (inventory) {
-                final ItemStack stack = inventory.internalItem(inventory.getHeldItemSlot());
-                if (stack == null || stack.isEmpty()) {
-                    return null;
-                }
-                final int fortune = stack.getEnchantmentLevel(
-                        org.bukkit.enchantments.Enchantment.FORTUNE);
-                final int silk = stack.getEnchantmentLevel(
-                        org.bukkit.enchantments.Enchantment.SILK_TOUCH);
-                if (stack.isModItem()) {
-                    return new com.mcchajian.rt.command.LootTables.ToolInfo(null,
-                            stack.getModItemId(), fortune, silk);
-                }
-                return new com.mcchajian.rt.command.LootTables.ToolInfo(
-                        stack.getType().name().toLowerCase(java.util.Locale.ROOT), null,
-                        fortune, silk);
+                return com.mcchajian.rt.command.LootTables.ToolInfo.of(
+                        inventory.internalItem(inventory.getHeldItemSlot()));
             }
         } catch (final RuntimeException | LinkageError ex) {
             return null;

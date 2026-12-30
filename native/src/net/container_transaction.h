@@ -47,8 +47,8 @@ struct Options {
     bool (*is_fuel)(const void*, const container_slots::Stack&) noexcept = nullptr;
     bool allow_potion_payloads = false;  // Only when the caller can commit the validated potion payload.
     bool (*brewing_slot)(int slot, int item_id) noexcept = nullptr;
-    // 锻造台在 Java 背包锁内对单件装备做原始组件往返校验，不允许以原型替代。
-    bool smithing_payloads = false;
+    // The Java inventory lock protects a full component round-trip for this menu.
+    bool full_payloads = false;
 };
 
 struct PreparedClick {

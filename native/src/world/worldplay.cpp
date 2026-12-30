@@ -687,13 +687,15 @@ bool water_below_solid_or_source(int x, int y, int z) {
 
 // 已存在水格的目标状态。
 uint32_t desired_water(int x, int y, int z, uint32_t cur, int level, bool falling) {
+    // A source remains a source even underneath a flowing column. Downgrading
+    // it here would also delete the lower source when the upper one is drained.
+    if (level == 0 && !falling) return cur;
     const uint32_t above = get_state_at(x, y + 1, z);
     if (is_water(above)) {
         // 上方来水 -> 下落水（level 8, falling=true）；已在柱中则保持。
         if (falling && level >= 8) return cur;
         return make_water(8, true);
     }
-    if (level == 0 && !falling) return cur;  // 水源恒定
     // 无限水源：相邻 ≥2 水源 + 下方 solid/源 -> 本格转源（water only）。
     if (mc::rules::enabled(mc::rules::Id::WaterSourceConversion) &&
         horizontal_water_source_count(x, y, z) >= 2 && water_below_solid_or_source(x, y, z)) {

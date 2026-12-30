@@ -21,6 +21,7 @@ import com.mcchajian.rt.bukkit.McPlayer;
 import com.mcchajian.rt.chat.MessageBridge;
 import com.mcchajian.rt.chat.MessageWire;
 import com.mcchajian.rt.command.builtin.SoundRegistryIds;
+import com.mcchajian.rt.inventory.MenuItems;
 import com.mcchajian.rt.inventory.PlayerInventoryImpl;
 
 /**
@@ -72,6 +73,20 @@ public final class PlayerDeathHandler {
         }
     }
 
+    // Called only for a lethal transition with an outstanding cursor or
+    // unpaid grid. Completion bit 2 transfers ownership back to native for
+    // clearing. A cancelled death or a failed spawn never sets this bit.
+    private static final int MENU_CONSUMED = 4;
+
+    private static List<ItemStack> readMenu(byte[] data) {
+        try {
+            return MenuItems.decode(data);
+        } catch (RuntimeException malformed) {
+            System.err.printf("[death] menu retained: %s%n", malformed);
+            return List.of();
+        }
+    }
+
     private static final Sound PLAYER_DEATH_SOUND = com.mcchajian.rt.bukkit.DeathSound.forEntity("player");
 
     /**
@@ -85,16 +100,29 @@ public final class PlayerDeathHandler {
                                      final String message, final long tick,
                                      final SimplePluginManager plugins, final boolean xpCapacity,
                                      final boolean includeTrigger) {
+        return handleDeath(player, killer, damageType, damage, message, tick, plugins, xpCapacity,
+                           includeTrigger, null);
+    }
+
+    public static byte[] handleDeath(final McPlayer player, final McPlayer killer,
+                                     final int damageType, final double damage,
+                                     final String message, final long tick,
+                                     final SimplePluginManager plugins, final boolean xpCapacity,
+                                     final boolean includeTrigger, final byte[] temporaryItems) {
         final boolean initialKeep = keepInventory || player.getGameMode() == GameMode.SPECTATOR;
         final String name = player.getName();
         final Location location = player.getLocation();
         final PlayerInventoryImpl inventory = (PlayerInventoryImpl) player.getInventory();
         final List<ItemStack> drops = new ArrayList<>();
+        final List<ItemStack> menu = readMenu(temporaryItems);
         if (!initialKeep) {
             for (final ItemStack stack : inventory.deathSnapshot()) {
                 if (stack != null && !stack.containsEnchantment(Enchantment.VANISHING_CURSE)) {
                     drops.add(stack);
                 }
+            }
+            for (final ItemStack stack : menu) {
+                if (!stack.containsEnchantment(Enchantment.VANISHING_CURSE)) drops.add(stack);
             }
         }
         final var source = PlayerDamage.deathSource(player, damageType, damage, killer);
@@ -173,6 +201,10 @@ public final class PlayerDeathHandler {
             droppedItems = 0;
             System.err.printf("[death] player=%s tick=%d drop transaction failed: %s%n", name, tick, ex);
         }
+        // The result flags describe what actually committed. Retain menu
+        // ownership on capacity/codec failure just like ordinary inventory.
+        if (!inventoryCleared) response[4] &= (byte) ~1;
+        else if (!menu.isEmpty()) response[4] |= MENU_CONSUMED;
         if (!event.getKeepLevel()) {
             player.resetDeathExperience(event.getNewLevel(), event.getNewTotalExp(), event.getNewExp());
         }

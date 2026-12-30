@@ -9,11 +9,13 @@ import subprocess
 import tempfile
 
 import collision_index
+import support_index
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 INDEX = ROOT / "java/rt/resources/block-shapes.bin"
 ENTITIES = ROOT / "java/rt/resources/entity-types.bin"
+EYES = ROOT / "native/gen/mob_eye_heights.gen.h"
 
 
 def publish(binary: Path, output: Path, check: bool):
@@ -36,7 +38,10 @@ def main() -> None:
     ap.add_argument("--output", type=Path, default=INDEX)
     ap.add_argument("--collision-output", type=Path,
                     help="Native collider index (defaults to the tracked file for the standard shape path)")
+    ap.add_argument("--support-oracle", type=Path, help="Raw per-state support and conductor results")
+    ap.add_argument("--support-output", type=Path, help="Native per-state redstone and face support table")
     ap.add_argument("--entity-output", type=Path, default=ENTITIES)
+    ap.add_argument("--eyes-output", type=Path, help="Native eye heights by network entity ID")
     ap.add_argument("--oracle", type=Path, help="Also export unoptimized state/position results")
     ap.add_argument("--rays", type=Path, help="Also capture ray contacts from BlockGetter.clip")
     ap.add_argument("--attributes", type=Path, help="Export raw attribute modifier expectations")
@@ -57,7 +62,8 @@ def main() -> None:
                         str(HERE / "ShapeProbe.java"), str(HERE / "EntityProbe.java")], cwd=work, check=True)
         binary = work / "shapes.bin"
         jvm = ["java", "-Xmx768m", "-XX:ActiveProcessorCount=2", "@classpath.args"]
-        cmd = [*jvm, "ShapeProbe", str(binary)]
+        support = work / "support.bin"
+        cmd = [*jvm, f"-Dastrium.support={support}", "ShapeProbe", str(binary)]
         if args.oracle:
             args.oracle.parent.mkdir(parents=True, exist_ok=True)
             cmd.append(str(args.oracle.resolve()))
@@ -72,12 +78,37 @@ def main() -> None:
         if args.attributes:
             args.attributes.parent.mkdir(parents=True, exist_ok=True)
             cmd.append(str(args.attributes.resolve()))
+        eye_path = args.eyes_output
+        if eye_path is None and args.entity_output.resolve() == ENTITIES:
+            eye_path = EYES
+        if eye_path:
+            eyes = work / "eyes.h"
+            if not args.attributes:
+                cmd.append("-")
+            cmd.append(str(eyes))
         subprocess.run(cmd, cwd=work, check=True)
+        if eye_path:
+            if args.check:
+                if eye_path.read_text(encoding="utf8") != eyes.read_text(encoding="utf8"):
+                    raise SystemExit(f"{eye_path.name} differs from Paper")
+                print(f"PASS {eye_path.name}")
+            else:
+                eye_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(eyes, eye_path)
+                print(f"Saved {eye_path} ({eyes.stat().st_size} bytes)")
         collision_path = args.collision_output
         if collision_path is None and args.output.resolve() == INDEX:
             collision_path = collision_index.OUTPUT
         if collision_path:
             collision_index.generate(binary, collision_path, args.check)
+        if args.support_oracle:
+            args.support_oracle.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(support, args.support_oracle)
+        support_path = args.support_output
+        if support_path is None and args.output.resolve() == INDEX:
+            support_path = support_index.OUTPUT
+        if support_path:
+            support_index.generate(support, support_path, args.check)
         publish(binary, args.output, args.check)
         publish(entities, args.entity_output, args.check)
 

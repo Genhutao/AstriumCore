@@ -1,0 +1,11 @@
+name: KnockbackProbe
+main: probe.KnockbackProbe
+version: '1.0'
+api-version: '1.21'
+commands:
+  pushprobe:
+    description: Report ordered Bukkit and Paper combat callbacks for this test.
+    permission: pushprobe.admin
+permissions:
+  pushprobe.admin:
+    default: op

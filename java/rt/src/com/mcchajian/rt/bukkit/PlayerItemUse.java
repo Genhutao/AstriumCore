@@ -170,17 +170,33 @@ final class PlayerItemUse {
     }
 
     /** An air click has no block to use. Its item decision is independent. */
+    private boolean usingContainer;
+
     String beginNetwork(EquipmentSlot hand) {
+        return beginNetwork(hand, Float.NaN, Float.NaN);
+    }
+
+    String beginNetwork(EquipmentSlot hand, float yaw, float pitch) {
         requireHost();
-        if (active != null || PlayerTeleports.transferring(owner) || owner.getHealth() <= 0) {
+        if (usingContainer || active != null || PlayerTeleports.transferring(owner) || owner.getHealth() <= 0) {
             return "UNAVAILABLE";
+        }
+        var inventory = PlayerProtection.inventory(owner);
+        var container = inventory.liquidContainerInHand(hand);
+        if (container != null) {
+            if (cooldown(group(container.before())) > 0) return "COOLDOWN";
+            usingContainer = true;
+            try {
+                return PlayerBuckets.use(owner, inventory, container, hand, yaw, pitch);
+            } finally {
+                usingContainer = false;
+            }
         }
         var plugins = BukkitBridge.pluginManager();
         if (plugins != null && org.bukkit.event.player.PlayerInteractEvent.getHandlerList()
                 .getRegisteredListeners().length > 0) {
             var world = owner.getWorld();
             var mode = owner.getGameMode();
-            var inventory = PlayerProtection.inventory(owner);
             var source = inventory.handSlot(hand);
             if (source == null) return "UNAVAILABLE";
             var event = new org.bukkit.event.player.PlayerInteractEvent(owner,

@@ -21,6 +21,10 @@ class Slot(ct.Structure):
     _fields_ = [('item', ct.c_char_p), ('count', ct.c_int), ('source', ct.c_int)]
 
 
+class Payload(ct.Structure):
+    _fields_ = [('data', ct.c_char_p), ('length', ct.c_int)]
+
+
 def bind(dll):
     lib = configure_ctypes(dll)
     p, i, s, u64 = ct.c_void_p, ct.c_int, ct.c_char_p, ct.c_uint64
@@ -29,6 +33,9 @@ def bind(dll):
     lib.mc_be_data_snbt_versioned.restype = i
     lib.mc_container_commit_items.argtypes = [p, i, i, i, u64, ct.POINTER(Slot), i]
     lib.mc_container_commit_items.restype = i
+    lib.mc_container_commit_items_with_payloads.argtypes = [
+        p, i, i, i, u64, ct.POINTER(Slot), i, ct.POINTER(Payload)]
+    lib.mc_container_commit_items_with_payloads.restype = i
     slot = [i, i, i, u64, i]
     lib.mc_container_command_payload.argtypes = [p, *slot, p, i]
     lib.mc_container_command_payload.restype = i
@@ -117,6 +124,17 @@ def run(lib, region):
             slots[slot] = Slot(*entry)
         return lib.mc_container_commit_items(store, *pos, revision, slots, size)
 
+    def commit_payloads(pos, revision, size, edits, payloads):
+        slots = (Slot * size)(*(Slot(None, 0, -1) for _ in range(size)))
+        for slot, entry in edits.items():
+            slots[slot] = Slot(*entry)
+        parts = None
+        if payloads is not None:
+            parts = (Payload * size)()
+            for slot, value in payloads.items():
+                parts[slot] = Payload(*value) if isinstance(value, tuple) else Payload(value, len(value))
+        return lib.mc_container_commit_items_with_payloads(store, *pos, revision, slots, size, parts)
+
     def compare(src, dst, size=(1, 1, 1), mode=0):
         return lib.mc_store_compare_blocks(store, *src, *dst, *size, mode)
 
@@ -127,6 +145,32 @@ def run(lib, region):
     water = nbt_potion_payload('minecraft:water')
     store = load()
     try:
+        packaged = (11, 241, 7)
+        place(packaged, 'barrel')
+        put(packaged, 1, potion, 1, healing)
+        before = snapshot(packaged)
+        rows = {1: (potion, 1, 1), 3: (potion, 1, -1), 4: (stone, 6, -1), 26: (potion, 1, -1)}
+        body = {3: water, 26: healing}
+        for label, candidate in [
+            ('null_views', None), ('old_source', {1: water}), ('empty_slot', {5: healing}),
+            ('negative_length', {26: (b'', -1)}), ('null_payload', {26: (None, 3)}),
+            ('sum_exceeded', {3: (b'\0' * (2 * 1024 * 1024), 2 * 1024 * 1024), 26: healing}),
+            ('incomplete', {**body, 26: healing[:-1]}), ('trailing', {**body, 26: healing + b'\0'}),
+            ('overrides_count', {**body, 26: b'\x0a\0\0\x03\0\x05count\0\0\0\x03\0'}),
+            ('overrides_slot', {**body, 26: b'\x0a\0\0\x01\0\x04Slot\x05\0'}),
+        ]:
+            check('payload_batch_reject_' + label,
+                  commit_payloads(packaged, *before[:2], rows, candidate) == -1
+                  and snapshot(packaged) == before and get(packaged, 1) == (potion, 1, healing)
+                  and get(packaged, 3)[1] == 0 and get(packaged, 4)[1] == 0)
+        check('payload_batch_stack_limit', commit_payloads(packaged, *before[:2],
+              {**rows, 26: (potion, 2, -1)}, body) == -1 and snapshot(packaged) == before)
+        check('payload_batch_publish', commit_payloads(packaged, *before[:2], rows, body) == 0
+              and get(packaged, 1) == (potion, 1, healing) and get(packaged, 3) == (potion, 1, water)
+              and get(packaged, 4) == (stone, 6, b'') and get(packaged, 26) == (potion, 1, healing))
+        check('payload_batch_single_revision', commit_payloads(packaged, *before[:2], rows, body) == -2
+              and get(packaged, 3) == (potion, 1, water))
+
         check('compare_max_volume', compare((0, 256, 0), (0, 256, 0), (32, 32, 32)) == 32768)
         check('compare_cross_chunk', compare((0, 256, 0), (0, 288, 0), (32, 32, 32)) == 32768)
         check('compare_air_masked', compare(left, right, (13, 3, 4), 1) == 0)
@@ -413,6 +457,9 @@ def run(lib, region):
         lib.mc_store_destroy(store)
         store = None
         store = load()
+        check('payload_batch_reload', get(packaged, 1) == (potion, 1, healing)
+              and get(packaged, 3) == (potion, 1, water) and get(packaged, 4) == (stone, 6, b'')
+              and get(packaged, 26) == (potion, 1, healing))
         check('template_reload', get(t_left, 1)[:2] == (b'minecraft:apple', 4)
               and get(t_right, 1)[:2] == (b'minecraft:apple', 8)
               and get(t_right, 3) == (stone, 2, opaque_stack_payload()))

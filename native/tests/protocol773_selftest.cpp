@@ -1,7 +1,7 @@
 // Pass a freshly generated directory from tools/minecraft-versions/generate_native773.py.
-// Compile with protocol773*.cpp, buffer.cpp, varint.cpp, packet.cpp and the
+// Compile with protocol_compat*.cpp, buffer.cpp, varint.cpp, packet.cpp and the
 // existing sha256_bytes implementation in join_game.cpp (/Gy /link /OPT:REF).
-#include "protocol773.h"
+#include "protocol_compat.h"
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -13,7 +13,7 @@
 
 namespace {
 using namespace mc::net;
-using namespace mc::net::protocol773;
+using namespace mc::net::protocol_compat;
 using Bytes = std::vector<std::uint8_t>;
 
 void require(bool ok, const char* message) {
@@ -27,7 +27,7 @@ Bytes append(WriteBuffer prefix, std::initializer_list<int> values) {
 
 void tests(const char* directory, const char* recipes) {
     std::string error;
-    auto tables = Tables::open(directory, error);
+    auto tables = Tables::open(773, directory, error);
     if (!tables) throw std::runtime_error(error);
     constexpr std::array sizes{1488, 153, 1771, 96, 76, 39, 49, 42};
     int total = 0;
@@ -49,7 +49,7 @@ void tests(const char* directory, const char* recipes) {
     std::size_t full{};
     for (bool known : {false, true}) {
         WriteBuffer buffer;
-        append_known_packs(buffer);
+        tables->append_known_packs(buffer);
         tables->append_configuration(buffer, known);
         Reader reader(buffer.data(), buffer.size());
         for (int i = 0; i < 23; ++i) {

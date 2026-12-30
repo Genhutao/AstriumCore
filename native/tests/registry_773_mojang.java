@@ -10,8 +10,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
-// Names are from the official 1.21.9 and 1.21.10 servers' obfuscated classes. The Python
-// driver verifies the bundled JAR and uses the original classes and resources.
+// The Python driver selects the pinned server JAR and resolves the stock
+// 1.21.6–1.21.8 class names when those differ from 1.21.9–1.21.10.
 final class Registry773Mojang {
     // NBT compounds are unordered maps. Preserve every Mojang codec value and
     // NBT type, and sort only compound keys so independent JVM runs agree.
@@ -95,7 +95,7 @@ final class Registry773Mojang {
             // Use RegistryDataLoader's network entry point and an empty resource
             // provider. This requires every transmitted entry to carry real data.
             var loaded = ame.a(received, bas.b, builtIns.c().toList(), ame.c);
-            if (loaded.a().count() != 21 || received.size() != 21 || entries != 363) {
+            if (loaded.a().count() != 21 || received.size() != 21 || entries != (ac.c() == 771 ? 361 : 363)) {
                 throw new AssertionError("Unexpected network registry totals");
             }
             System.out.printf("Mojang network loader accepted %d registries, %d entries%n", received.size(), entries);
@@ -108,6 +108,8 @@ final class Registry773Mojang {
     public static void main(String[] args) throws Exception {
         Path output = Path.of(args[0]);
         ac.a(); // SharedConstants.tryDetectVersion
+        if (ac.c() < 771 || ac.c() > 773 || !ac.b().c().equals(args[1]))
+            throw new IllegalArgumentException("Unexpected server version");
         aml.a(); // Bootstrap.bootStrap
         var pack = new anh.d(bad.c(), dso.d, false, false); // WorldLoader.PackConfig, built-in vanilla packs
         try (var resources = pack.a().getSecond()) {

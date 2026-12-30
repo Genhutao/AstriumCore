@@ -27,14 +27,15 @@ PLUGIN = Path(__file__).resolve().with_name('player-death-probe')
 ADMIN, VICTIM = 'DeathAdmin', 'DeathVictim'
 
 
-def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False):
+def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False, all_checks=False):
     target = out / 'probe-classes'
     target.mkdir()
     deps = ROOT / 'tools/codegen/deps-cp.txt'
     cp = deps.read_text(encoding='utf-8-sig').strip().strip('"')
     subprocess.run(['javac', '-encoding', 'UTF-8', '--release', '21', '-proc:none',
                     '-cp', cp, '-d', str(target), str(PLUGIN / 'PlayerDeathProbe.java'),
-                    str(PLUGIN / 'VisibilityOwnerProbe.java')], check=True)
+                    str(PLUGIN / 'VisibilityOwnerProbe.java'), str(PLUGIN / 'SwimProbe.java'),
+                    str(PLUGIN / 'KnockbackProbe.java'), str(PLUGIN / 'MobApiProbe.java')], check=True)
     tests = out / 'self-test'
     tests.mkdir()
     runtime = os.pathsep.join(map(str, [tests, classes.resolve(), demo.resolve(), cp]))
@@ -45,6 +46,11 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False):
                     'com.mcchajian.rt.bukkit.ExperiencePointsSelfTest'], check=True)
     subprocess.run(['java', '-ea', '-Xmx128m', '-cp', runtime,
                     'com.mcchajian.rt.bukkit.SavedAbilitiesSelfTest'], check=True)
+    if all_checks:
+        subprocess.run(['javac', '-encoding', 'UTF-8', '--release', '21', '-proc:none',
+                        '-cp', runtime, '-d', str(tests), str(PLUGIN / 'WireEntityUuidSelfTest.java')], check=True)
+        subprocess.run(['java', '-ea', '-Xmx128m', '-cp', runtime,
+                        'com.mcchajian.rt.entity.WireEntityUuidSelfTest'], check=True)
     if glide:
         subprocess.run(['java', '-ea', '-Xmx128m', '-cp', runtime,
                         'com.mcchajian.rt.inventory.GliderComponentSelfTest'], check=True)
@@ -52,13 +58,22 @@ def compile_plugin(out: Path, classes: Path, demo: Path, *, glide=False):
     with zipfile.ZipFile(out / 'plugins/PlayerDeathProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'plugin.yml', 'plugin.yml')
         for path in target.rglob('*.class'):
-            if path.name != 'VisibilityOwnerProbe.class':
+            if path.name not in ('VisibilityOwnerProbe.class', 'SwimProbe.class', 'KnockbackProbe.class', 'MobApiProbe.class'):
                 jar.write(path, path.relative_to(target))
     (out / 'tools/codegen').mkdir(parents=True)
     # Load the second plugin only in the multi-owner visibility scenario.
     with zipfile.ZipFile(out / 'tools/VisibilityOwnerProbe.jar', 'w') as jar:
         jar.write(PLUGIN / 'visibility-owner.yml', 'plugin.yml')
         jar.write(target / 'probe/VisibilityOwnerProbe.class', 'probe/VisibilityOwnerProbe.class')
+    with zipfile.ZipFile(out / 'tools/SwimProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'swim.yml', 'plugin.yml')
+        jar.write(target / 'probe/SwimProbe.class', 'probe/SwimProbe.class')
+    with zipfile.ZipFile(out / 'tools/KnockbackProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'knockback.yml', 'plugin.yml')
+        jar.write(target / 'probe/KnockbackProbe.class', 'probe/KnockbackProbe.class')
+    with zipfile.ZipFile(out / 'tools/MobApiProbe.jar', 'w') as jar:
+        jar.write(PLUGIN / 'mob-api.yml', 'plugin.yml')
+        jar.write(target / 'probe/MobApiProbe.class', 'probe/MobApiProbe.class')
     shutil.copyfile(deps, out / 'tools/codegen/deps-cp.txt')
 
 
@@ -156,7 +171,7 @@ def server(out: Path, args, name):
     port = fp.free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith('MCCHAJIAN_')}
     env.update(ASTRIUM_LITE='0', MCCHAJIAN_OPS_JSON=str(out / 'ops.json'))
-    if args.mob_storage or args.mob_worlds or args.mob_views or args.hunt or args.mob_death or args.shield or args.consume or args.teleport or args.hands or args.item_views or args.pickup_events or args.item_lifecycle or args.player_views or args.movement or args.flight or args.ability_storage or args.glide or args.landing or args.sleep:
+    if args.mob_storage or args.mob_worlds or args.mob_api or args.orb_api or args.query_cost or args.mob_views or args.mob_combat or args.knockback or args.hunt or args.mob_death or args.shield or args.consume or args.teleport or args.hands or args.item_views or args.pickup_events or args.item_lifecycle or args.player_views or args.movement or args.flight or args.ability_storage or args.glide or args.landing or args.sleep or args.swim:
         # Avoid a natural spawn between the first join and the gamerule command.
         env['MCCHAJIAN_MOBS_DISABLE'] = '1'
     classes = os.pathsep.join(map(str, [args.classes.resolve(), args.demo.resolve()]))
@@ -436,7 +451,7 @@ def confirm_arrival(player, before, dimension):
                               start=before, timeout=20), (ack, texts_since(player, before))
 
 
-def check_dimensions(admin, victim):
+def check_dimensions(admin, victim, join):
     expect(admin, '/gamerule doMobSpawning false', 'doMobSpawning is now set to: false')
     expect(admin, '/gamemode creative', 'Creative')
     expect(admin, '/gamemode creative ' + victim.name, 'Creative')
@@ -457,18 +472,46 @@ def check_dimensions(admin, victim):
     state(admin, ADMIN, 'main=- off=-')
     counters(admin, 'pickups=0/0/0')
     # A newcomer must receive existing items and orbs from the destination dimension.
+    mode(admin, 'hold-orb')
+    watcher = join('OrbWatcher')
+    expect(admin, '/gamemode spectator OrbWatcher', 'Spectator')
+    w = change_dimension(admin, watcher, 'the_end', 68)
     a = change_dimension(admin, admin, 'the_end', 68)
     assert wait_until(lambda: item_spawns_since(admin, a) == 1 and len(orb_values(admin, a)) == 1, 6), (
         decode_add_entities(admin.packets, a), pids_since(admin, a)[:30])
-    # Entity motion continues while a slow client loads terrain. Follow the
-    # actual spawn coordinates instead of guessing a generated End floor.
     orb = orb_values(admin, a)[0][0]
+    assert wait_until(lambda: (orb, 7) in orb_values(watcher, w) and any(
+        eid == admin.entity_id for eid, *_ in decode_add_entities(watcher.packets, w))), (
+            orb, orb_values(watcher, w), decode_add_entities(watcher.packets, w))
+    # Entity motion continues while a slow client loads terrain. Follow the
+    # most recent absolute position, including post-spawn corrections.
     xyz = next((x, y, z) for eid, kind, x, y, z in decode_add_entities(admin.packets, a)
                if kind == 49 and eid == orb)
+    for pid, body, _ in admin.packets[a:]:
+        if pid == 0x7b and (entity := fp.read_vi(body))[0] == orb:
+            xyz = struct.unpack_from('>ddd', body, entity[1])
     expect(admin, f'/tp {ADMIN} {xyz[0]:.3f} {xyz[1]:.3f} {xyz[2]:.3f}', 'Teleported')
-    assert wait_until(lambda: any(c[0] == orb for c in collects(admin, a)), 10), (
-        xyz, orb_values(admin, a), collects(admin, a))
+    assert wait_until(lambda: 'pickups=0/' not in counters(admin), 8), (xyz, orb, counters(admin))
+    assert not any(row[0] == orb for row in collects(admin, a))
     print('PASS XP and drops isolated across dimensions, visible to later visitors')
+    # Change the observer's chunk scope *inside* PlayerExpChangeEvent. A
+    # rejected publication must retry the animation without giving XP again.
+    begin, peer = len(admin.packets), len(watcher.packets)
+    admin.command('/deathprobe mode orb-cross')
+    assert watcher.wait_packet(lambda p: p[0] == 0x77 and fp.body_has(p[1], 'DP-ORB-CROSS'),
+                               start=peer, timeout=8), texts_since(watcher, peer)
+    watcher.send(0x1d, struct.pack('>dddB', -.5, 68, .5, 1))
+    receive(watcher, 0x2c, peer)
+    from mob_probe import parse_remove
+    for player, offset in ((admin, begin), (watcher, peer)):
+        assert wait_until(lambda: any(pid == 0x4b and orb in parse_remove(body)
+                                      for pid, body, _ in player.packets[offset:]), 8), (
+            player.name, orb, pids_since(player, offset))
+        assert [row for row in collects(player, offset) if row[0] == orb] == [(orb, admin.entity_id, 1)], (
+            player.name, xyz, orb_values(player, offset), collects(player, offset))
+    assert experience(admin, begin) == [(1, 7, 0.0)], experience(admin, begin)
+    counters(admin, 'pickups=1/1/1')
+    print('PASS one 7 XP award and one Take per viewer survive an observer chunk shift in the pickup event')
     r = respawn(victim)
     assert b'minecraft:overworld' in receive(victim, 0x50, r)
     a, b = len(admin.packets), len(victim.packets)
@@ -518,6 +561,17 @@ def use_respawn_block(player, x, y, z, seq, hand=0):
     return start
 
 
+def creative_mainhand(player, item, seq, position):
+    # A packet sent by the administrator can race a creative edit arriving
+    # on another socket. Use a no-op abort and its acknowledgement as a
+    # barrier on the same connection before inspecting the exact slot.
+    start = len(player.packets)
+    player.creative_slot(36, 1 if item else 0, fp.item_id(item) if item else 0)
+    player.player_action(1, *position, 1, seq)
+    assert player.wait_packet(lambda p: p[0] == 4 and fp.read_vi(p[1])[0] == seq,
+                              start=start, timeout=10), (item, pids_since(player, start))
+
+
 def check_bed_placement(out, args):
     with server(out, args, 'bed-placement') as (admin, join):
         victim = join(VICTIM)
@@ -528,7 +582,7 @@ def check_bed_placement(out, args):
         before = len(victim.packets)
         expect(admin, '/tp ' + VICTIM + ' 0.5 -59 14.5', 'Teleported')
         receive(victim, 0x46, before)
-        victim.creative_slot(36, 1, fp.item_id('BLUE_BED'))
+        creative_mainhand(victim, 'BLUE_BED', 881, (0, -60, 14))
         state(admin, VICTIM, 'main=BLUE_BED/1/')
         expect(admin, '/gamemode survival ' + VICTIM, 'Survival')
         foot, head = (2, -59, 15), (2, -59, 16)
@@ -657,15 +711,15 @@ def check_beds(out, args):
                 decode_block_updates(victim.packets, start), texts_since(victim, start))
             return decode_block_updates(victim.packets, start)[anchor]
 
-        victim.creative_slot(36, 1, fp.item_id('RESPAWN_ANCHOR'))
+        creative_mainhand(victim, 'RESPAWN_ANCHOR', 882, (0, 127, 0))
         state(admin, VICTIM, 'main=RESPAWN_ANCHOR/1/')
         start = use_respawn_block(victim, 1, 127, 0, 5)
         empty = update(start)
-        victim.creative_slot(36, 0, 0)
+        creative_mainhand(victim, None, 883, (0, 127, 0))
         state(admin, VICTIM, 'main=-')
         use_respawn_block(victim, *anchor, 6)
         point_report(admin, VICTIM, 'DP-POINT=-')
-        victim.creative_slot(36, 1, fp.item_id('GLOWSTONE'))
+        creative_mainhand(victim, 'GLOWSTONE', 884, (0, 127, 0))
         state(admin, VICTIM, 'main=GLOWSTONE/1/')
         start = use_respawn_block(victim, *anchor, 7)
         once = update(start)
@@ -707,7 +761,18 @@ def check_beds(out, args):
         point_report(admin, VICTIM, 'flags=false/true/false')
         point_respawn(admin, victim, 'overworld', (.5, -59, .5))
         point_report(admin, VICTIM, 'DP-POINT=-', 'flags=false/false/true')
-    print('PASS Nether anchor and player point survive restart, last charge consumed before missing fallback')
+        print('PASS Nether anchor and player point survive restart, last charge consumed before missing fallback')
+
+        # One absent block and one absent exit must both be treated as unknown,
+        # without erasing a valid saved point or loading a neighbour on demand.
+        for setup in ('edge-half', 'edge-exit'):
+            point_report(admin, VICTIM, 'DP-POINT=159,300,136,0,0', action=setup)
+            point_respawn(admin, victim, 'overworld', (.5, -59, .5))
+            point_report(admin, VICTIM, 'DP-POINT=159,300,136,0,0', 'flags=false/false/true', action='edge-state')
+        point_report(admin, VICTIM, 'DP-POINT=159,300,136,0,0', action='edge-load')
+        point_respawn(admin, victim, 'overworld', (160.5, 300, 136.5), (90, 0))
+        point_report(admin, VICTIM, 'flags=true/false/false')
+        print('PASS unloaded bed half or exit retains the spawn until an explicit load enables safe respawn')
 
 
 def check_points(out, args):
@@ -985,6 +1050,130 @@ def saved_orbs(data):
     assert len(data) == 16 + count * row.size
     assert zlib.crc32(data[:-4]) == struct.unpack_from('>I', data, len(data) - 4)[0]
     return [row.unpack_from(data, 12 + row.size * i) for i in range(count)]
+
+
+def check_query_cost(out, args):
+    import re
+    import statistics
+    # Same world, same plugin, identical commands on both builds. Setup, network
+    # writes and the direct all-entity oracle are outside the measured section.
+    source = fp.offline_uuid(VICTIM)
+    path = out / 'world/experience-orbs.dat'
+    count = args.query_orbs
+    if count:
+        row = struct.pack('>iiii16s6d', 0, 7, 1, 0, source, 14.5, -59, 14.5, 0, 0, 0)
+        path.write_bytes(b'ASTXP\x00\x00\x01' + struct.pack('>I', count) + row * count)
+    with server(out, args, 'query-cost') as (admin, _):
+        expect(admin, '/gamemode spectator', 'Spectator')
+        expect(admin, '/summon cow -12.5 -59 0.5', 'Summoned new')
+        expect(admin, '/loot spawn 3 -59 2 minecraft:blocks/conduit', 'Dropped 1 item')
+        response = expect(admin, f'/mobview fixture {count}', 'DP-MOB')
+        assert f'DP-MOB ok orbs={count}' in response, response
+        print(f'PASS class, interface, mixed, player, item and living queries match full scan with {count} XP orbs')
+        samples = []
+        # Use longer batches in empty worlds so timer granularity and class
+        # initialization are a small part of the cost. Keep dense scans bounded.
+        rounds, warmup = (8 if count else 120), 5
+        for i in range(warmup + 11):
+            response = expect(admin, f'/mobview cost {rounds} {args.query_kind}', 'DP-MOB')
+            fields = re.search(r'DP-MOB ok queries=(\d+) nanos=(\d+) bytes=(-?\d+)', response)
+            assert fields, response
+            n, elapsed, allocated = map(int, fields.groups())
+            assert n == rounds * 6 and elapsed > 0
+            if i >= warmup:
+                samples.append((elapsed / n, allocated / n if allocated >= 0 else -1))
+        print('QUERY-COST', json.dumps({'orbs': count, 'kind': args.query_kind, 'warmup_batches': warmup, 'queries_per_batch': rounds * 6,
+              'median_ns': statistics.median(row[0] for row in samples),
+              'median_java_bytes': statistics.median(row[1] for row in samples),
+              'samples': samples}))
+    if count:
+        assert len(saved_orbs(path.read_bytes())) == count
+
+
+def check_orb_api(out, args):
+    from mob_probe import parse_add_entity, parse_remove
+    path = out / 'world/experience-orbs.dat'
+    origin = uuid.UUID('ec9a0412-7841-48f4-94c5-ba97cccddc2d')
+    trigger = uuid.UUID(bytes=fp.offline_uuid(ADMIN))
+    absent = uuid.UUID(int=0)
+    # Keep one loaded survivor beyond the first row, one unloaded row outside
+    # the store and one End orb. Querying Bukkit must not materialize the far row.
+    rows = [
+        (0, 5, 2, 10, origin.bytes, trigger.bytes, 14.5, -59, .5, 0, 0, 0, 1),
+        (0, 11, 3, 51, trigger.bytes, absent.bytes, -16.0, -59, .5, 0, 0, 0, 0),
+        (0, 17, 1, 33, trigger.bytes, trigger.bytes, 10000.5, 71, .5, 0, 0, 0, 2),
+        (2, 23, 1, 40, trigger.bytes, trigger.bytes, 14.5, 198, .5, 0, 0, 0, 2),
+    ]
+    data = bytearray(b'ASTXP\x00\x00\x03' + struct.pack('>I', len(rows)))
+    for row in rows:
+        data.extend(struct.pack('>iiii16s16s6dB', *row))
+    path.write_bytes(data + struct.pack('>I', zlib.crc32(data)))
+
+    def identify(player, start, amount):
+        assert wait_until(lambda: any(v == amount for _, v in orb_values(player, start)), 8), (
+            player.name, amount, orb_values(player, start))
+        wire = next(e for e, v in orb_values(player, start) if v == amount)
+        entity = next(parse_add_entity(body) for pid, body, _ in player.packets[start:]
+                      if pid == 1 and fp.read_vi(body)[0] == wire)
+        return wire, str(uuid.UUID(hex=entity['uuid']))
+
+    def view(command, expect_text):
+        response = expect(admin, '/mobview ' + command, 'DP-MOB')
+        assert 'DP-MOB ok ' in response and expect_text in response, (command, response)
+        return response
+
+    def inspect(entity, argv, viewers):
+        wire, uid = entity
+        expected = ','.join(sorted(p.name for p in viewers)) or '-'
+        return view(f'orb {uid} {wire} {argv}', f'orb={wire} trackers={expected} ')
+
+    with server(out, args, 'orb-api') as (admin, join):
+        expect(admin, '/gamemode spectator', 'Spectator')
+        victim = join(VICTIM)
+        expect(admin, f'/gamemode survival {VICTIM}', 'Survival')
+        expect(admin, f'/tp {VICTIM} 0.5 -59 0.5', 'Teleported')
+        first, second = identify(admin, 0, 5), identify(admin, 0, 11)
+        assert identify(victim, 0, 5) == first and identify(victim, 0, 11) == second
+        a = inspect(first, f'{origin} {trigger} ENTITY_DEATH 5 2 NORMAL 2 watch', (admin, victim))
+        b = inspect(second, f'{trigger} null PLAYER_DEATH 11 3 NORMAL 2 survivor', (admin, victim))
+        expect(admin, f'/data get entity {second[1]} Value', 'following entity data: 11')
+        expect(admin, f'/data get entity {second[1]} Count', 'following entity data: 3')
+        assert 'ground=true' in a and 'ground=true' in b, (a, b)
+        print('PASS live XP orb wire UUID, grouped values, origin, typed lists, bounds, ray and read-only worker guards')
+
+        wire = first[0]
+        begin, other = len(victim.packets), len(admin.packets)
+        expect(admin, f'/tp {VICTIM} 14.5 -59 0.5', 'Teleported')
+        for bot in (victim, admin):
+            assert wait_until(lambda: (wire, 9) in orb_values(bot, 0), 8), (bot.name, orb_values(bot, 0))
+        assert experience(victim, begin) == [] and not collects(victim, begin) and not collects(admin, other)
+        inspect(first, f'{origin} {trigger} ENTITY_DEATH 9 1 NORMAL 2 check', (admin, victim))
+        print('PASS cancelled pickup preserves edited value and count through reentrant Bukkit queries and metadata')
+        view('release', 'release=' + str(wire))
+        for bot, offset in ((victim, begin), (admin, other)):
+            assert wait_until(lambda: any(pid == 0x4b and wire in parse_remove(body)
+                                          for pid, body, _ in bot.packets[offset:]), 8), (
+                bot.name, wire, pids_since(bot, offset))
+            assert collects(bot, offset) == [(wire, victim.entity_id, 1)], collects(bot, offset)
+            assert orb_values(bot, 0).count((wire, 9)) == 1, orb_values(bot, 0)
+            effects = decode_sound_events(bot.packets, offset)
+            assert all(sound[0] != 588 for sound in effects), ('duplicate XP pickup sound', bot.name, effects)
+        assert wait_until(lambda: bool(experience(victim, begin)), 4)
+        awards = experience(victim, begin)
+        assert len(awards) == 1 and awards[0][:2] == (1, 11), awards
+        view('gone', 'gone=' + str(wire))
+        print('PASS one edited XP award, one Take per viewer, expired handle and retained survivor after compaction')
+        start = change_dimension(admin, admin, 'the_end', 68)
+        end = identify(admin, start, 23)
+        inspect(end, f'{trigger} {trigger} GRINDSTONE 23 1 THE_END 1 check', (admin,))
+        expect(admin, '/execute if entity @e[type=experience_orb,distance=..512]', 'Test passed, count: 1')
+        expect(admin, f'/execute unless entity {first[1]}', 'Test passed, count: 1')
+        inspect(second, f'{trigger} null PLAYER_DEATH 11 3 NORMAL 1 check', (victim,))
+        assert second[0] not in {eid for eid, _ in orb_values(admin, start)}
+        assert end[0] not in {eid for eid, _ in orb_values(victim, 0)}
+    saved = saved_orbs(path.read_bytes())
+    assert len(saved) == 3 and rows[2] in saved and not any(row[1] in (5, 9) for row in saved), saved
+    print('PASS End vs overworld XP visibility and tracker isolation, unloaded row preserved on disk')
 
 
 def check_orb_grid(out, args):
@@ -1330,6 +1519,90 @@ def check_mob_storage(out, args):
     assert all(path(i).read_bytes() == content for i, content in enumerate(broken))
     assert len(decode(2)) == 1
     print('PASS corrupt v1 and v2 files neither partially activate nor overwrite, healthy End still saves')
+
+
+def check_mob_api(admin, victim):
+    import re
+    from mob_probe import parse_add_entity, parse_remove
+
+    def view(command):
+        response = expect(admin, '/mobview ' + command, 'DP-MOB')
+        assert 'DP-MOB ok ' in response, response
+        return dict(re.findall(r'(\w+)=([A-Za-z0-9,.-]+)', response))
+
+    def summon(bot, kind, xyz, world='overworld'):
+        begin = len(bot.packets)
+        line = expect(admin, f'/execute in minecraft:{world} run summon {kind} {xyz}', 'Summoned new')
+        wire = int(re.search(r'network entity id (\d+)', line)[1])
+        spawn = bot.wait_packet(lambda p: p[0] == 1 and fp.read_vi(p[1])[0] == wire,
+                                start=begin, timeout=8)
+        assert spawn, (line, pids_since(bot, begin))
+        actor = parse_add_entity(spawn[1])
+        uid = str(uuid.UUID(hex=actor['uuid']))
+        dimension = {'overworld': 'NORMAL', 'the_end': 'THE_END', 'the_nether': 'NETHER'}[world]
+        return wire, uid, f'check {uid} {wire} {kind.upper()} {dimension}'
+
+    def inspect(actor, *tracking):
+        fields = view(actor[2])
+        expected = ','.join(sorted(p.name for p in tracking)) or '-'
+        assert int(fields['id']) == actor[0] and fields['trackers'] == expected, (actor, fields, expected)
+        return fields
+
+    def removed(bot, start, wire):
+        assert wait_until(lambda: any(pid == 0x4b and wire in parse_remove(body)
+                                      for pid, body, _ in bot.packets[start:]), 8), (wire, pids_since(bot, start))
+
+    expect(admin, '/gamerule doMobSpawning false', 'doMobSpawning is now set to: false')
+    for player in (admin, victim):
+        expect(admin, '/gamemode creative ' + player.name, 'Creative')
+    expect(admin, '/tp ' + ADMIN + ' -0.5 -59 -0.5', 'Teleported')
+    # Retain the first mob at a signed chunk edge. The other chamber keeps a
+    # live tail row to be moved by the first death without obscuring the hit.
+    expect(admin, '/fill -5 -59 1 0 -57 3 stone', 'Successfully filled')
+    for x in (-1, -4):
+        expect(admin, f'/fill {x} -59 2 {x} -58 2 air', 'Successfully filled')
+    zombie = summon(admin, 'zombie', '-0.5 -59 2.5')
+    cow = summon(admin, 'cow', '-3.5 -59 2.5')
+    before = inspect(zombie, admin, victim)
+    assert before['target'] == '-' and before['ground'] == 'true', before
+    inspect(cow, admin, victim)
+    print('PASS native mob IDs, Bukkit type and UUID, chunk membership, body overlap and entity ray contact')
+
+    change_dimension(admin, victim, 'the_end', 68)
+    pig = summon(victim, 'pig', '1.5 68 0.5', 'the_end')
+    inspect(pig, victim)
+    inspect(zombie, admin)
+    change_dimension(admin, victim, 'the_nether', 130)
+    bird = summon(victim, 'chicken', '1.5 130 0.5', 'the_nether')
+    inspect(bird, victim)
+    inspect(pig)
+    assert len({e[1] for e in (zombie, cow, pig, bird)}) == 4
+    print('PASS global UUID lookup selects one world, viewer changes never leak mobs across all three worlds')
+
+    start = len(admin.packets)
+    expect(admin, '/tp ' + ADMIN + ' 128.5 -59 0.5', 'Teleported')
+    removed(admin, start, zombie[0])
+    inspect(zombie)
+    start = len(admin.packets)
+    expect(admin, '/tp ' + ADMIN + ' -0.5 -59 -0.5', 'Teleported')
+    assert admin.wait_packet(lambda p: p[0] == 1 and fp.read_vi(p[1])[0] == zombie[0], start=start, timeout=8)
+    expect(admin, '/gamemode survival ' + ADMIN, 'Survival')
+    assert wait_until(lambda: inspect(zombie, admin)['target'] == ADMIN, 5)
+    expect(admin, '/gamemode creative ' + ADMIN, 'Creative')
+    assert wait_until(lambda: inspect(zombie, admin)['target'] == '-', 5)
+    assert int(inspect(zombie, admin)['age']) > int(before['age'])
+    assert view('arm ' + zombie[1])['armed'] == str(zombie[0])
+    print('PASS signed view changes, tracker replay, live target and age, nine async query rejections')
+
+    expect(admin, '/fill -1 -59 1 -1 -58 1 air', 'Successfully filled')
+    mark = len(admin.packets)
+    admin.send(0x19, fp.vi(zombie[0]) + fp.vi(1) + b'\x00')
+    removed(admin, mark, zombie[0])
+    inspect(cow, admin)
+    replacement = summon(admin, 'pig', '-0.5 -59 2.5')
+    inspect(replacement, admin)
+    assert replacement[1] != zombie[1] and view('stale')['stale'] == str(zombie[0])
+    print('PASS retained world handle matches damage and death, swapped tail stays live, slot reuse is isolated')
 
 
 def check_mob_worlds(admin, victim):
@@ -1858,6 +2131,199 @@ def player_poses(viewer, start, player_id):
             assert body[index+3:index+5] == b'\x06\x14' and body[index+6:] == b'\xff', body.hex()
             result.append((body[index+2], body[index+5]))
     return result
+
+
+def check_swim(admin, victim, join):
+    def read(action='state', **expected):
+        line = expect(admin, '/waterprobe ' + action, 'SWIM mode=')
+        info = dict(pair.split('=', 1) for pair in line.split('SWIM ', 1)[1].split() if '=' in pair)
+        assert info['thread'] == 'true', info
+        for key, value in expected.items():
+            assert info[key] == value, (action, key, value, info)
+        if info['active'] == 'true':
+            assert info['pose'] == 'SWIMMING', info
+            assert abs(float(info['eye']) - .4) < .0001 and abs(float(info['height']) - .6) < .0001, info
+        return info
+
+    def until(predicate=None, **expected):
+        seen = []
+        def ready():
+            data = read()
+            seen.append(data)
+            return all(data[key] == value for key, value in expected.items()) and (not predicate or predicate(data))
+        assert wait_until(ready, 6), (expected, seen[-2:])
+        return seen[-1]
+
+    def plugin(name):
+        return read('mode=' + name, mode=name)
+
+    def cell(y, material):
+        expect(admin, f'/setblock 0 {y} 0 {material}', 'Changed the block')
+
+    def pose(bot, start, flags, value):
+        def values():
+            return player_poses(bot, start, victim.entity_id)
+        assert wait_until(lambda: (flags, value) in values(), 6), (bot.name, values())
+        assert values().count((flags, value)) == 1, values()
+
+    def air(bot, start):
+        found = []
+        prefix = fp.vi(victim.entity_id) + b'\x01\x01'
+        for pid, body, _ in bot.packets[start:]:
+            if pid != 0x61 or not body.startswith(prefix):
+                continue
+            amount, off = fp.read_vi(body, len(prefix))
+            assert body[off:] == b'\xff', body.hex()
+            found.append(amount if amount < 2**31 else amount - 2**32)
+        return found
+
+    def pop(bot, start):
+        return [packet for pid, packet, _ in bot.packets[start:] if
+                pid == 0x22 and packet == struct.pack('>iB', victim.entity_id, 67)]
+
+    expect(admin, '/gamerule doMobSpawning false', 'is now set to: false')
+    expect(admin, '/gamerule naturalRegeneration false', 'is now set to: false')
+    expect(admin, '/gamemode survival ' + VICTIM, 'Survival')
+    expect(admin, '/tp ' + ADMIN + ' 3.5 -59 0.5', 'Teleported')
+    expect(admin, '/tp ' + VICTIM + ' 0.5 -59 0.5', 'Teleported')
+    read('reset', active='false', pose='STANDING', air='300', max='300', water='false/false/false')
+
+    plugin('hold-enter')
+    read('start', active='false', events='1/0', allowed='0/0', transition='false/true')
+    plugin('hold-exit')
+    read('start', active='true', allowed='1/0')
+    read('stop', active='true', allowed='1/0', transition='true/false')
+    plugin('allow')
+    until(active='false', allowed='1/1')
+    plugin('nested')
+    read('reset')
+    read('start', active='true', events='1/0', allowed='1/0')
+    until(active='false', allowed='1/1', events='1/1')
+    print('PASS public swimming setters, cancellation in both directions, re-entry guard and primary thread')
+
+    plugin('hold-enter')
+    read('reset')
+    # The upper source has a surface at 8/9. Keep the eyes just above that
+    # surface inside the same cell, then lower them without changing the block.
+    expect(admin, '/fill -1 -60 -1 1 -56 1 glass outline', 'Successfully filled')
+    cell(-59, 'water')
+    cell(-58, 'water')
+    expect(admin, '/tp ' + VICTIM + ' 0.5 -58.7 0.5', 'Teleported')
+    victim.send(0x29, fp.vi(victim.entity_id) + fp.vi(1) + fp.vi(0))
+    prior = until(active='false', sprint='true', water='true/false/false', air='300', events='0/0')
+    settled = until(lambda v: int(v['tick']) >= int(prior['tick']) + 12, active='false', air='300')
+    assert settled['cell'] == settled['upper'] == 'minecraft:water[level=0]', settled
+    expect(admin, '/tp ' + VICTIM + ' 0.5 -59 0.5', 'Teleported')
+    until(lambda v: int(v['air']) < 300, active='false', water='true/true/false',
+          transition='false/true', allowed='0/0')
+    a, b = len(admin.packets), len(victim.packets)
+    plugin('allow')
+    until(active='true', allowed='1/0')
+    pose(victim, b, 24, 3)
+    pose(admin, a, 24, 3)
+    viewer = join('SwimObserver')
+    pose(viewer, 0, 24, 3)
+    assert wait_until(lambda: any(0 < n < 300 for n in air(viewer, 0)), 6), air(viewer, 0)
+    a = len(admin.packets)
+    victim.send(0x2a, b'\x20')
+    pose(admin, a, 26, 3)
+    a = len(admin.packets)
+    victim.send(0x2a, b'\0')
+    pose(admin, a, 24, 3)
+    cell(-58, 'air')
+    prior = until(active='true', water='true/true/false')
+    until(lambda v: int(v['tick']) >= int(prior['tick']) + 12, active='true',
+          water='true/true/false', cell='minecraft:water[level=0]', upper='minecraft:air')
+    plugin('hold-exit')
+    victim.send(0x29, fp.vi(victim.entity_id) + fp.vi(2) + fp.vi(0))
+    until(sprint='false', active='true', allowed='1/0', transition='true/false')
+    a, b = len(admin.packets), len(victim.packets)
+    plugin('allow')
+    until(active='false', water='true/false/false', allowed='1/1')
+    pose(victim, b, 0, 0)
+    pose(admin, a, 0, 0)
+    until(air='300')
+    print('PASS shallow fluid height, submerged sprint, surface swimming, crouch flags and late viewer replay')
+
+    cell(-59, 'air')
+    read('max=37', max='37')
+    plugin('nested')
+    read('air=37', air='37')
+    plugin('hold-air')
+    read('air=8', air='37', last='37/8/8/true')
+    plugin('edit-air')
+    read('air=7', air='19', last='37/7/19/false')
+    plugin('hold-air')
+    read(air='19')
+    a = len(victim.packets)
+    plugin('allow')
+    until(air='37')
+    trace = air(victim, a)
+    assert [23, 27, 31, 35, 37] == trace[-5:], trace
+    cell(-59, 'water')
+    cell(-58, 'water')
+    until(lambda v: int(v['air']) < 37, water='true/true/false')
+    plugin('hold-air')
+    frozen = int(read()['air'])
+    until(lambda v: v['last'].endswith('/true'), air=str(frozen))
+    plugin('allow')
+    expect(admin, f'/effect give {VICTIM} water_breathing 120 0', 'Applied effect')
+    until(air='37', water='true/true/false')
+    cell(-59, 'bubble_column')
+    cell(-58, 'bubble_column')
+    expect(admin, f'/effect clear {VICTIM}', 'Removed every effect')
+    read('air=9')
+    until(air='37', water='true/true/true')
+    print('PASS editable and cancellable air, signed values, four-tick-unit recovery, breathing and bubbles')
+
+    cell(-59, 'water')
+    cell(-58, 'water')
+    read('reset')
+    a, b = len(admin.packets), len(victim.packets)
+    read('air=2')
+    until(drowned='1', exhausted='1', hp='18.0')
+    plugin('hold-air')
+    for bot, start in ((victim, b), (admin, a)):
+        assert wait_until(lambda: len(pop(bot, start)) == 1, 5), (bot.name, pop(bot, start))
+        trace = air(bot, start)
+        assert any(trace[i:i + 21] == list(range(0, -20, -1)) + [0] for i in range(len(trace))), trace
+    expect(admin, '/gamerule drowningDamage false', 'is now set to: false')
+    plugin('allow')
+    read('air=-19', air='-19')
+    until(lambda v: int(v['exhausted']) >= 2, drowned='1', hp='18.0')
+    expect(admin, '/gamerule drowningDamage true', 'is now set to: true')
+    plugin('hold-damage')
+    read('air=-19', air='-19')
+    until(lambda v: int(v['drowned']) >= 2, hp='18.0')
+    plugin('hold-air')
+    print('PASS 0x61 signed air supply, 0x22 status 67, first damage at -20, game rule and damage veto')
+
+    plugin('redirect')
+    read('sprint')
+    until(x='5.5', active='false', water='false/false/false')
+    read('walk')
+    plugin('allow')
+    read('max=300')
+    read('air=300')
+    expect(admin, '/tp ' + VICTIM + ' 0.5 -59 0.5', 'Teleported')
+    read('sprint')
+    until(active='true', world='NORMAL')
+    read('air=238')
+    expect(admin, '/gamemode spectator ' + VICTIM, 'Spectator')
+    until(active='false', air='300')
+    expect(admin, '/gamemode survival ' + VICTIM, 'Survival')
+    read('sprint')
+    until(active='true', world='NORMAL')
+    change_dimension(admin, victim, 'the_end', 68)
+    until(active='false', world='THE_END', air='300', water='false/false/false')
+    change_dimension(admin, victim, 'overworld', -59)
+    read('walk')
+    read('sprint')
+    until(active='true', world='NORMAL')
+    cell(-58, 'air')
+    point_respawn(admin, victim, 'overworld', (.5, -59, .5))
+    until(active='false', sprint='false', air='300', hp='20.0')
+    print('PASS teleport inside a swim callback, spectator mode, world transitions and respawn clear stale pose and air')
 
 
 def check_sleep(out, args):
@@ -3084,7 +3550,9 @@ def check_mob_views(admin, viewer):
     assert wait_until(lambda: 0x19 in references(admin, mark, eid), 7)
     assert not references(viewer, distant, eid), references(viewer, distant, eid)
     assert not decode_sound_events(viewer.packets, distant), decode_sound_events(viewer.packets, distant)
-    expect(admin, '/gamemode creative ' + ADMIN, 'Creative')
+    # Stay a real pursuit target. Cancel subsequent damage so the stationary
+    # observer can sample both signed borders without the target dying.
+    mode(admin, 'hunt-deny')
     print('PASS distant same-world observer receives no mob spawn, motion, damage attribution or sound')
 
     start = travel(viewer, 48.5)
@@ -3282,7 +3750,9 @@ def check_hunt(admin):
     mode(admin, 'hunt-deny')
 
     def wall(x, block):
-        expect(admin, f'/fill {x} -59 -3 {x} -55 3 {block}', 'Successfully filled')
+        # Keep this knockback corridor on X. The route planner can otherwise
+        # follow the end of a short wall and approach along Z after it opens.
+        expect(admin, f'/fill {x} -59 -20 {x} -55 20 {block}', 'Successfully filled')
 
     def report():
         body = expect(admin, '/deathprobe hunt', 'DP-HUNT')
@@ -3369,7 +3839,9 @@ def check_hunt(admin):
                 if pid in (0x23, 0x51) and fp.read_vi(body)[0] == zombie[0]]
     print('Stationary engagement', t1 - t0, 'ticks', len(movement), 'updates',
           sum(n for _, n in movement), 'payload bytes')
-    assert t1 - t0 >= 20 and not movement, (t1 - t0, movement)
+    assert t1 - t0 >= 20 and not movement, (t1 - t0, movement,
+        [parse_sync_position(body) for pid, body, _ in admin.packets[:end]
+         if pid == 0x23 and fp.read_vi(body)[0] == zombie[0]][-25:])
     prepare('edit', 'smite')
     hit = swing(zombie, 2, twice=True)
     numbers(hit['hit'], [14.5, 4, -.064, 3.936])
@@ -3411,7 +3883,7 @@ def check_hunt(admin):
 
 def check_defense(admin, victim):
     import re
-    from mob_probe import parse_add_entity, parse_damage_event, parse_remove
+    from mob_probe import parse_add_entity, parse_damage_event, parse_remove, parse_sync_position
 
     for rule, value in (('doMobSpawning', 'false'), ('naturalRegeneration', 'false'),
                         ('doImmediateRespawn', 'false'), ('fireDamage', 'true'), ('fallDamage', 'true')):
@@ -3532,11 +4004,21 @@ def check_defense(admin, victim):
 
     expect(admin, '/gamemode creative ' + ADMIN, 'Creative')
     expect(admin, '/tp ' + ADMIN + ' 0.5 -59 0.5', 'Teleported')
+    # Neither creative player is a chase target. Follow the actual zombie
+    # between sword strikes, including displacement caused by earlier hits.
+    removed = False
     for _ in range(6):
+        latest = next((parse_sync_position(body) for pid, body, _ in reversed(victim.packets[start:])
+                       if pid == 0x23 and fp.read_vi(body)[0] == actor), spawned)
+        x, z = latest['x'] - 1.0, latest['z']
+        expect(admin, f'/tp {ADMIN} {x:.5f} -59 {z:.5f}', 'Teleported')
+        assert wait_until(lambda: math.hypot(admin.pos[0] - x, admin.pos[2] - z) < .01, 4), admin.pos
         admin.send(0x19, fp.vi(actor) + fp.vi(1) + b'\x00')
         if wait_until(lambda: any(pid == 0x4B and actor in parse_remove(body)
                                   for pid, body, _ in victim.packets[start:]), .66):
+            removed = True
             break
+    assert removed, report()
     expect(admin, '/summon cow 5.5 -59 0.5', 'Summoned new')
     assert report()['retained'] == 'false/0.0', report()
     expect(admin, '/gamemode survival ' + VICTIM, 'Survival')
@@ -4072,6 +4554,321 @@ def check_consume(admin, victim, join):
     data = meal()
     assert data['main'] == 'APPLE/3/0' and data['events'] == '0/-' and data['active'] == 'false/false', data
     print('PASS cross-dimension and disconnect interruption preserve the held stack without delayed effects')
+
+
+
+
+def check_knockback(admin, victim):
+    import re
+    from mob_probe import parse_damage_event, parse_sync_position
+
+    def cmd(line, text):
+        return expect(admin, '/' + line, text)
+
+    def state(action=''):
+        line = cmd('pushprobe' + (' ' + action if action else ''), 'DP-PUSH')
+        result = dict(item.split('=', 1) for item in line.split('DP-PUSH ', 1)[1].split() if '=' in item)
+        assert result['valid'].startswith('true'), result
+        return result
+
+    def gear(action=''):
+        line = cmd(f'deathprobe guard {VICTIM}' + (' ' + action if action else ''), 'DP-GUARD')
+        return dict(item.split('=', 1) for item in line.split('DP-GUARD ', 1)[1].split() if '=' in item)
+
+    def vectors(bot, start, entity):
+        result = []
+        for pid, body, _ in bot.packets[start:]:
+            if pid != 0x63:
+                continue
+            eid, offset = fp.read_vi(body)
+            if eid != entity:
+                continue
+            raw = body[offset:]
+            if raw == b'\0':
+                result.append((0, 0, 0))
+                continue
+            assert len(raw) >= 6, raw
+            bits = int.from_bytes(raw[:2], 'little') | int.from_bytes(raw[2:6], 'big') << 16
+            scale = bits & 3
+            if bits & 4:
+                scale |= fp.read_vi(raw, 6)[0] << 2
+            result.append(tuple((((bits >> n) & 32767) / 16383 - 1) * scale for n in (3, 18, 33)))
+        return result
+
+    def matches(observed, wanted):
+        if isinstance(observed, str):
+            observed = tuple(map(float, observed.split('/')))
+        assert len(observed) == 3 and all(abs(x - y) < .0002 for x, y in zip(observed, wanted)), (
+            observed, wanted)
+
+    def event(target, source, shield, force, veto):
+        assert wait_until(lambda: state()['count'] == '1/1', 6), state()
+        result = state()
+        assert result['receiver'] == str(target) and result['from'] == str(source), result
+        assert result['cause'] == ('SHIELD_BLOCK' if shield else 'ENTITY_ATTACK'), result
+        assert abs(float(result['force']) - force) < .00001 and result['veto'] == veto, result
+        return result
+
+    for rule in ['doMobSpawning', 'naturalRegeneration']:
+        cmd('gamerule ' + rule + ' false', 'is now set to: false')
+    cmd('gamerule pvp true', 'is now set to: true')
+    for bot, z in ((admin, .5), (victim, 2.5)):
+        cmd('gamemode survival ' + bot.name, 'Survival')
+        cmd('clear ' + bot.name, 'Cleared')
+        cmd(f'tp {bot.name} 0.5 -59 {z} 180 0', 'Teleported')
+        bot.move(.5, -59, z)
+    clock = 0
+
+    def swing(action, velocity, veto='false/false', shield=False):
+        nonlocal clock
+        assert wait_until(lambda: int(state()['clock']) >= clock + 22, 6), state()
+        mode(admin, 'shield-plain')
+        if not shield:
+            cmd(f'deathprobe food {VICTIM} 20 20 5 0 10 80 80', 'DP-FOOD 20.0/20/5.0')
+        state(action)
+        a, b = len(admin.packets), len(victim.packets)
+        admin.send(0x19, fp.vi(victim.entity_id) + fp.vi(1) + b'\0')
+        moved, source = (admin, victim) if shield else (victim, admin)
+        result = event(moved.entity_id, source.entity_id, shield, .5 if shield else .4, veto)
+        clock = int(result['clock'])
+        if action in ('bukkit', 'paper'):
+            matches(result['paper'], (.125, .25, -.375))
+        for bot, start in ((admin, a), (victim, b)):
+            if velocity is not None:
+                assert wait_until(lambda: vectors(bot, start, moved.entity_id), 4), result
+                frames = vectors(bot, start, moved.entity_id)
+                assert len(frames) == 1, frames
+                matches(frames[0], velocity)
+                matches(result['current'], velocity)
+            else:
+                time.sleep(.08)
+                assert not vectors(bot, start, moved.entity_id), (result, vectors(bot, start, moved.entity_id))
+                matches(result['current'], (0, 0, 0))
+            assert not vectors(bot, start, source.entity_id)
+        if shield:
+            assert gear()['hp'] == '20.0/0.0'
+            assert not any(pid == 0x19 and parse_damage_event(body)['id'] == victim.entity_id
+                           for pid, body, _ in victim.packets[b:])
+        else:
+            assert wait_until(lambda: 19.0 in decode_set_health(victim.packets, b), 4), (result, gear())
+            assert any(pid == 0x29 and fp.read_vi(body)[0] == victim.entity_id
+                       for pid, body, _ in victim.packets[b:])
+
+    swing('bukkit', (.125, .25, -.375))
+    swing('paper', (-.375, .125, .25))
+    swing('deny-bukkit', None, 'true/true')
+    swing('deny-paper', None, 'false/true')
+    swing('resume', (.375, .125, -.25), 'true/false')
+    swing('invalid', None)
+    print('PASS Bukkit final velocity, Paper delta, veto inheritance, un-cancel, invalid vectors and two-client 0x63')
+
+    cmd(f'deathprobe food {VICTIM} 20 20 5 0 10 80 80', 'DP-FOOD 20.0/20/5.0')
+    cmd(f'tp {VICTIM} 0.5 -59 2.5 180 0', 'Teleported')
+    gear('off')
+    gear('api')
+    assert wait_until(lambda: gear()['active'].startswith('true/true/'), 4), gear()
+    swing('paper', (-.375, .125, .25), shield=True)
+    swing('deny-bukkit', None, 'true/true', shield=True)
+    print('PASS shield recoil targets the attacker, can be edited or vetoed, and never sends motion for the blocker')
+
+    cmd('gamemode creative ' + ADMIN, 'Creative')
+    state('mob')
+    start = len(victim.packets)
+    line = cmd('summon zombie 0.5 -59 0.5', 'Summoned new')
+    actor = int(re.search(r'network entity id (\d+)', line)[1])
+    result = event(actor, victim.entity_id, True, .5, 'false/false')
+    moving = lambda: [p for pid, body, _ in victim.packets[start:] if pid == 0x23
+                      and (p := parse_sync_position(body))['id'] == actor and p['x'] > 1.1]
+    assert wait_until(moving, 4), result
+    cmd('gamemode creative ' + VICTIM, 'Creative')
+    assert gear()['hp'] == '20.0/0.0'
+    print('PASS a Paper shield impulse changes the native mob trajectory without damaging its blocker')
+
+    gear('clear')
+    state('paper')
+    start = len(victim.packets)
+    cmd('gamemode survival ' + VICTIM, 'Survival')
+    result = event(victim.entity_id, actor, False, .4, 'false/false')
+    cmd('gamemode creative ' + VICTIM, 'Creative')
+    assert wait_until(lambda: vectors(victim, start, victim.entity_id), 4), result
+    matches(vectors(victim, start, victim.entity_id)[0], (-.375, .125, .25))
+    assert 17.0 in decode_set_health(victim.packets, start), result
+    print('PASS a hostile hit applies plugin motion to the victim while preserving its three damage points')
+
+    mode(admin, 'hunt-push')
+    state('mob')
+    start = len(admin.packets)
+    line = cmd('summon cow 0.5 -59 2.5', 'Summoned new')
+    actor = int(re.search(r'network entity id (\d+)', line)[1])
+    assert wait_until(lambda: any(pid == 1 and fp.read_vi(raw)[0] == actor
+                                  for pid, raw, _ in admin.packets[start:]), 4)
+    admin.send(0x19, fp.vi(actor) + fp.vi(1) + b'\0')
+    result = event(actor, admin.entity_id, False, .4, 'false/false')
+    assert wait_until(lambda: any(pid == 0x23 and (pos := parse_sync_position(body))['id'] == actor
+                                  and pos['x'] > 1.1 for pid, body, _ in admin.packets[start:]), 4), result
+    print('PASS player-to-mob feedback uses the plugin vector in the real collision simulation')
+
+
+def check_mob_combat(admin, victim):
+    """A low ceiling prevents pathfinding around a moving eye-height gate."""
+    import re
+    from mob_probe import parse_add_entity, parse_damage_event
+
+    def cmd(line, expected):
+        return expect(admin, '/' + line, expected)
+
+    for rule in ('doMobSpawning', 'naturalRegeneration', 'pvp'):
+        cmd('gamerule ' + rule + ' false', 'is now set to: false')
+    cmd('gamemode creative ' + ADMIN, 'Creative')
+    cmd('gamemode survival ' + VICTIM, 'Survival')
+    cmd('clear ' + VICTIM, 'Cleared')
+    cmd('fill -1 -59 -1 1 -57 3 stone', 'Successfully filled')
+    cmd('fill 0 -59 0 0 -58 2 air', 'Successfully filled')
+    cmd('setblock 0 -59 1 stone', 'Changed the block')
+    cmd('tp ' + ADMIN + ' 0.5 -59 0.5', 'Teleported')
+    cmd('tp ' + VICTIM + ' 0.5 -59 2.5 180 0', 'Teleported')
+    seq = 0
+
+    def guard(action=''):
+        body = cmd(f'deathprobe guard {VICTIM}' + (' ' + action if action else ''), 'DP-GUARD')
+        data = dict(x.split('=', 1) for x in body.split('DP-GUARD ', 1)[1].split() if '=' in x)
+        assert data['thread'].startswith('true'), data
+        return data
+
+    def ticks(count):
+        end = int(guard()['clock']) + count
+        assert wait_until(lambda: int(guard()['clock']) >= end, 10), guard()
+
+    def gate(opened):
+        slab = 'bottom' if opened else 'top'
+        cmd('setblock 0 -58 1 stone_slab[type=' + slab + ']', 'Changed the block')
+
+    def raise_item(kind='off', yaw=180):
+        nonlocal seq
+        guard(kind)
+        start = len(victim.packets)
+        seq += 1
+        victim.send(0x40, fp.vi(1) + fp.vi(seq) + struct.pack('>ff', yaw, 0))
+        assert victim.wait_packet(lambda p: p[0] == 4 and fp.read_vi(p[1])[0] == seq, start=start, timeout=6)
+        assert wait_until(lambda: guard()['active'].startswith('true/true/OFF_HAND/5'), 5), guard()
+
+    def damage(start):
+        return [event for pid, raw, _ in victim.packets[start:] if pid == 0x19
+                and (event := parse_damage_event(raw))['id'] == victim.entity_id]
+
+    def sounds(start):
+        return [event[0] for event in decode_sound_events(victim.packets, start)
+                if event[0] in (1252, 1395, 1396)]
+
+    def no_hurt(start):
+        assert not damage(start) and not any(pid in (0x29, 0x63) and fp.read_vi(raw)[0] == victim.entity_id
+                                             for pid, raw, _ in victim.packets[start:]), guard()
+        assert 1252 not in sounds(start)
+
+    def attack_count(minimum=1):
+        assert wait_until(lambda: int(guard()['hit'].split('/')[0]) >= minimum, 7), guard()
+        data = guard()
+        assert int(data['actor']) == actor, data
+        return data
+
+    gate(False)
+    mode(admin, 'shield-ai-deny')
+    raise_item()
+    start = len(victim.packets)
+    line = cmd('summon zombie 0.5 -59 0.5', 'Summoned new')
+    actor = int(re.search(r'network entity id (\d+)', line)[1])
+    assert wait_until(lambda: any(pid == 1 and fp.read_vi(raw)[0] == actor
+                                  and parse_add_entity(raw)['type'] == 150
+                                  for pid, raw, _ in victim.packets[start:]), 4)
+    ticks(24)
+    assert guard()['hit'] == '0', guard()
+    victim.send(0x2A, b'\x20')
+    assert wait_until(lambda: guard()['pose'] == 'SNEAKING', 5), guard()
+    gate(True)
+    ticks(24)
+    assert guard()['hit'] == '0', guard()
+    victim.send(0x2A, b'\0')
+    result = attack_count(2)
+    first, second = map(int, result['ticks'].split('/'))
+    assert second - first == 20, result
+    assert result['hit'] == '2/3.0/-3.0/0.0' and result['wear'] == '0/0', result
+    assert result['hp'] == '20.0/0.0' and result['off'] == 'SHIELD/1/0', result
+    no_hurt(start)
+    assert not sounds(start), sounds(start)
+    print('PASS attacks respect both eye heights, creative bystanders, cancellation and a 20-tick mob cooldown')
+
+    mode(admin, 'shield-ai-cover')
+    start = len(victim.packets)
+    result = attack_count()
+    ticks(24)
+    result = guard()
+    assert result['hit'] == '1/3.0/-3.0/0.0' and result['wear'] == '0/0', result
+    assert result['off'] == 'SHIELD/1/0' and result['hp'] == '20.0/0.0', result
+    no_hurt(start)
+    assert not sounds(start), sounds(start)
+    mode(admin, 'shield-ai-tp')
+    start = len(victim.packets)
+    gate(True)
+    attack_count()
+    receive(victim, 0x46, start)
+    assert wait_until(lambda: abs(victim.pos[2] - 7.5) < .01, 5), victim.pos
+    result = guard()
+    assert result['wear'] == '0/0' and result['hp'] == '20.0/0.0', result
+    assert result['off'] == 'SHIELD/1/0' and not sounds(start), (result, sounds(start))
+    no_hurt(start)
+    print('PASS synchronous cover placement and same-world listener teleport abort a pending hit without shield wear')
+
+    gate(False)
+    cmd('tp ' + VICTIM + ' 0.5 -59 2.5 180 0', 'Teleported')
+    mode(admin, 'shield-ai-block')
+    raise_item()
+    start = len(victim.packets)
+    gate(True)
+    result = attack_count()
+    gate(False)
+    assert wait_until(lambda: 1395 in sounds(start), 4), (result, sounds(start))
+    assert result['hit'] == '1/3.0/-3.0/0.0' and result['wear'] == '1/4', result
+    assert result['off'] == 'SHIELD/1/4' and result['hp'] == '20.0/0.0', result
+    assert result['active'].startswith('true/true/OFF_HAND/5'), result
+    no_hurt(start)
+
+    mode(admin, 'shield-ai-wear')
+    start = len(victim.packets)
+    gate(True)
+    result = attack_count()
+    gate(False)
+    assert result['off'] == 'SHIELD/1/4' and result['wear'] == '1/4', result
+    assert wait_until(lambda: 1395 in sounds(start), 4), (result, sounds(start))
+    no_hurt(start)
+    mode(admin, 'shield-ai-block')
+    raise_item('fragile')
+    start = len(victim.packets)
+    gate(True)
+    result = attack_count()
+    gate(False)
+    assert wait_until(lambda: 1396 in sounds(start), 4), (result, sounds(start))
+    assert result['broken'] == '1/SHIELD' and result['off'] == '-', result
+    assert result['active'].startswith('false/false/') and result['hp'] == '20.0/0.0', result
+    no_hurt(start)
+    print('PASS a frontal zombie hit applies shield wear once, respects a wear veto and breaks a fragile shield')
+
+    mode(admin, 'shield-ai-block')
+    cmd('tp ' + VICTIM + ' 0.5 -59 2.5 0 0', 'Teleported')
+    raise_item(yaw=0)
+    start = len(victim.packets)
+    gate(True)
+    result = attack_count()
+    cmd('gamemode creative ' + VICTIM, 'Creative')
+    assert result['hit'] == '1/3.0/0.0/3.0' and result['hp'] == '17.0/0.0', result
+    assert result['off'] == 'SHIELD/1/0' and result['wear'] == '0/0', result
+    assert wait_until(lambda: 17.0 in decode_set_health(victim.packets, start), 5), result
+    assert damage(start) == [dict(id=victim.entity_id, damage_type=28, cause=actor, direct=actor)], damage(start)
+    assert sounds(start) == [1252], sounds(start)
+    ticks(24)
+    cmd('gamemode spectator ' + VICTIM, 'Spectator')
+    ticks(24)
+    assert guard()['hit'] == '1/3.0/0.0/3.0' and len(damage(start)) == 1, guard()
+    print('PASS attacks from behind bypass the shield and changing to creative or spectator clears aggro')
 
 
 def check_shield(admin, victim, join):
@@ -4742,6 +5539,14 @@ def run(out, args):
     if args.storage:
         check_storage(out, args)
         return
+    if args.query_cost:
+        shutil.copyfile(out / 'tools/MobApiProbe.jar', out / 'plugins/MobApiProbe.jar')
+        check_query_cost(out, args)
+        return
+    if args.orb_api:
+        shutil.copyfile(out / 'tools/MobApiProbe.jar', out / 'plugins/MobApiProbe.jar')
+        check_orb_api(out, args)
+        return
     if args.orb_grid:
         check_orb_grid(out, args)
         return
@@ -4761,6 +5566,11 @@ def run(out, args):
         return
     if args.ability_storage:
         check_ability_storage(out, args)
+        return
+    if args.swim:
+        shutil.copyfile(out / 'tools/SwimProbe.jar', out / 'plugins/SwimProbe.jar')
+        with server(out, args, 'swim') as (admin, join):
+            check_swim(admin, join(VICTIM), join)
         return
     if args.sleep:
         check_sleep(out, args)
@@ -4797,6 +5607,20 @@ def run(out, args):
     if args.item_views:
         with server(out, args, 'item-views') as (admin, join):
             check_item_views(admin, join(VICTIM), join)
+        return
+    if args.knockback:
+        shutil.copyfile(out / 'tools/KnockbackProbe.jar', out / 'plugins/KnockbackProbe.jar')
+        with server(out, args, 'knockback') as (admin, join):
+            check_knockback(admin, join(VICTIM))
+        return
+    if args.mob_api:
+        shutil.copyfile(out / 'tools/MobApiProbe.jar', out / 'plugins/MobApiProbe.jar')
+        with server(out, args, 'mob-api') as (admin, join):
+            check_mob_api(admin, join(VICTIM))
+        return
+    if args.mob_combat:
+        with server(out, args, 'mob-combat') as (admin, join):
+            check_mob_combat(admin, join(VICTIM))
         return
     if args.mob_views:
         with server(out, args, 'mob-views') as (admin, join):
@@ -4843,7 +5667,7 @@ def run(out, args):
         return
     if args.dimensions:
         with server(out, args, 'dimensions') as (admin, join):
-            check_dimensions(admin, join(VICTIM))
+            check_dimensions(admin, join(VICTIM), join)
         return
     with server(out, args, 'first') as (admin, join):
         victim = join(VICTIM)
@@ -4890,11 +5714,19 @@ if __name__ == '__main__':
     group.add_argument('--beds', action='store_true', help='Exercise bed selection, anchor charging and spawn events')
     group.add_argument('--bed-placement', action='store_true', help='Exercise two-block bed transactions and cancellation')
     group.add_argument('--orb-storage', action='store_true', help='Exercise orb migration, attribution and corruption')
+    group.add_argument('--query-cost', action='store_true', help='Measure typed queries in a live loaded world')
+    parser.add_argument('--query-kind', choices=('typed', 'bounded'), default='typed')
+    parser.add_argument('--query-orbs', type=int, default=4096, help='Loaded XP orbs for --query-cost, 0..4096')
+    group.add_argument('--orb-api', action='store_true', help='Exercise live Bukkit XP orbs and pickup callbacks')
     group.add_argument('--orb-grid', action='store_true', help='Exercise XP visibility for moving clients')
     group.add_argument('--food', action='store_true', help='Exercise hunger, regeneration and starvation')
+    group.add_argument('--knockback', action='store_true', help='Exercise ordered Bukkit/Paper knockback and physical impulses')
+    group.add_argument('--mob-combat', action='store_true', help='Exercise hostile AI sight, cooldown and shield interactions')
+    group.add_argument('--mob-api', action='store_true', help='Exercise Bukkit native mob handles, queries and trackers')
     group.add_argument('--mob-storage', action='store_true', help='Exercise per-dimension mob saves and recovery')
     group.add_argument('--mob-worlds', action='store_true', help='Exercise mob visibility, aggro and melee across worlds')
     group.add_argument('--ability-storage', action='store_true', help='Check live reconnect, first flight packet and named abilities NBT')
+    group.add_argument('--swim', action='store_true', help='Check swimming, signed air, fluid contact, events and drowning')
     group.add_argument('--sleep', action='store_true', help='Check bed occupancy, events, night skip, player cleanup and persistence')
     group.add_argument('--landing', action='store_true', help='Check landing distances, attributes, glide speed, support and vetoes')
     group.add_argument('--glide', action='store_true', help='Check elytra equipment, glide events, pose and durability')
@@ -4916,14 +5748,16 @@ if __name__ == '__main__':
     group.add_argument('--combat', action='store_true', help='Exercise cancellable melee, worlds and attribution')
     group.add_argument('--damage-rules', action='store_true', help='Exercise typed damage rules, commands and API')
     args = parser.parse_args()
+    if not 0 <= args.query_orbs <= 4096:
+        parser.error('--query-orbs must be between 0 and 4096')
     args.out.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='player-death-', dir=args.out.resolve()))
     print('Disposable world and host logs:', out, flush=True)
-    compile_plugin(out, args.classes, args.demo, glide=args.glide or args.all)
+    compile_plugin(out, args.classes, args.demo, glide=args.glide or args.all, all_checks=args.all)
     if args.all:
         for scenario in ('storage', 'respawn_points', 'beds', 'bed_placement', 'default', 'combat', 'melee', 'shield', 'consume', 'teleport', 'hands', 'defense', 'hunt',
-                         'mob_worlds', 'mob_views', 'item_views', 'pickup_events', 'item_lifecycle', 'player_views', 'movement', 'flight', 'ability_storage', 'glide', 'landing', 'sleep', 'mob_storage', 'mob_death',
-                         'damage_rules', 'food', 'dimensions', 'orb_storage', 'orb_grid', 'owners'):
+                         'mob_worlds', 'mob_combat', 'knockback', 'mob_api', 'mob_views', 'item_views', 'pickup_events', 'item_lifecycle', 'player_views', 'movement', 'flight', 'ability_storage', 'glide', 'landing', 'sleep', 'swim', 'mob_storage', 'mob_death',
+                         'damage_rules', 'food', 'dimensions', 'orb_storage', 'orb_api', 'orb_grid', 'owners'):
             child = out / scenario.replace('_', '-')
             print('Scenario', child.name, flush=True)
             for part in ('plugins', 'tools'):

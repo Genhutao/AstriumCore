@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <vector>
 #include "collision_shapes.h"
@@ -85,20 +86,58 @@ public:
                 }
                 const int first_x = (std::max)(x0, ax), last_x = (std::min)(x1, ax + 15);
                 const int first_z = (std::max)(z0, az), last_z = (std::min)(z1, az + 15);
-                for (int z = first_z; z <= last_z; ++z) {
-                    for (int x = first_x; x <= last_x; ++x) {
-                        for (int y = y0; y <= y1; ++y) {
-                            const auto state = mc_store_get(store, x, y, z);
-                            if (!state) continue;
-                            collision::bounds(state, x, y, z).each([&](const Box& box) {
-                                if (intersects(area, box)) add(box);
-                                return false;
-                            });
+                for (int section = (y0 + 64) >> 4; section <= (y1 + 64) >> 4; ++section) {
+                    const auto* cells = mc_store_section_ptr(store, cx, cz, section);
+                    if (!cells) continue;
+                    const int bottom = section * 16 - 64;
+                    const int first = (std::max)(y0, bottom), last = (std::min)(y1, bottom + 15);
+                    for (int y = first; y <= last; ++y) {
+                        for (int z = first_z; z <= last_z; ++z) {
+                            const auto* row = cells + ((y - bottom) * 16 + z - az) * 16;
+                            for (int x = first_x; x <= last_x; ++x) {
+                                const auto state = std::atomic_ref<const std::uint16_t>(row[x - ax])
+                                                       .load(std::memory_order_relaxed);
+                                if (!state) continue;
+                                collision::bounds(state, x, y, z).each([&](const Box& box) {
+                                    if (intersects(area, box)) add(box);
+                                    return false;
+                                });
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    // Is there a reachable floor along this one-cell horizontal transition?
+    // Test the entire body at the higher elevation, then its vertical travel.
+    bool landing(const Box& start, double dx, double dz, double& result) const noexcept {
+        Box target = start;
+        shift<Axis::x>(target, dx);
+        shift<Axis::z>(target, dz);
+        double floor_y = -std::numeric_limits<double>::infinity();
+        const Box* boxes = data();
+        for (unsigned i = 0; i < size_; ++i) {
+            const auto& b = boxes[i];
+            if (b.y1 > start.y0 + 1 + tolerance || b.y1 <= floor_y) continue;
+            if (overlap(target.x0, target.x1, b.x0, b.x1) &&
+                overlap(target.z0, target.z1, b.z0, b.z1)) floor_y = b.y1;
+        }
+        if (floor_y < start.y0 - 3 - tolerance) return false;
+        const double rise = floor_y - start.y0;
+        const double high = (std::max)(rise, 0.);
+        const Box passage{(std::min)(start.x0, target.x0), start.y0 + high, (std::min)(start.z0, target.z0),
+                          (std::max)(start.x1, target.x1), start.y1 + high, (std::max)(start.z1, target.z1)};
+        Box shaft = rise < 0 ? target : start;
+        shaft.y0 = (std::min)(floor_y, start.y0);
+        shaft.y1 = passage.y1;
+        for (unsigned i = 0; i < size_; ++i) {
+            if (intersects(passage, boxes[i]) || (std::abs(rise) > tolerance &&
+                intersects(shaft, boxes[i]))) return false;
+        }
+        result = floor_y;
+        return true;
     }
 
     bool empty() const noexcept { return size_ == 0; }

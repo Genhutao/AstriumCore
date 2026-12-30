@@ -13,12 +13,23 @@ bool needs_tick(int dimension);
 int player_hit(mc_bridge* bridge, std::uint32_t wire, int attacker, double damage,
                double ax, double ay, double az, double impulse, int looting, int smelts,
                double* out_health, int* out_killed, int* out_slot,
-               bool handled_loot = false, double revive_health = 0.0);
+               bool handled_loot = false, double revive_health = 0.0, double eye_height = 1.62);
 // Raw (id, min, max) triples. Only used when the Java loot table is unavailable.
 std::vector<std::int32_t> fallback_drops(const char* name);
 bool lookup(std::uint32_t wire, int& dimension, mc_mob_view& out);
+// Tick-thread Bukkit query. Zero selects all loaded rows in the dimension.
+void plugin_snapshot(int dimension, std::uint32_t wanted, std::vector<std::int64_t>& rows);
+// A listener may have removed the actor or changed its velocity in the meantime.
+bool replace_motion(const mc_mob_view& expected, double x, double y, double z);
+// C++-only parallel data keeps mc_mob_player and the exported mc_mobs_tick ABI intact.
+struct TargetState {
+    double eye_height;
+    bool attackable;
+};
+inline constexpr double kAttackReachSq = 2.2 * 2.2;
 void tick(int dimension, std::uint64_t tick_index, mc_chunk_store* store,
-          const mc_mob_player* players, int player_count, std::int64_t day_time);
+          const mc_mob_player* players, int player_count, std::int64_t day_time,
+          const TargetState* targets = nullptr);
 int snapshot(int dimension, mc_mob_view* out, int max);
 int take_attacks(int dimension, mc_mob_attack_event* out, int max);
 

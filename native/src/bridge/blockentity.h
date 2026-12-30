@@ -102,6 +102,16 @@ int mc_container_commit_items(const struct mc_chunk_store* store, int x, int y, 
 // replace 仅接收服务器物品编解码器产生的磁盘 NBT。copy 在同一把锁内核对两端
 // 的版本并复制整栈，保留不经过 Java 物品模型的原始组件。-2 过期，-1 参数或数据无效。
 #define MC_CONTAINER_COMMAND_MAX_PAYLOAD (2 * 1024 * 1024)
+// An optional payload per slot, all taken from the same version. New non-empty
+// stacks only. The complete batch shares the command payload byte budget.
+typedef struct mc_container_component_view {
+    const unsigned char* bytes;
+    int length;
+} mc_container_component_view;
+int mc_container_commit_items_with_payloads(const struct mc_chunk_store* store,
+        int x, int y, int z, uint64_t revision, const mc_container_command_slot* slots,
+        int slot_count, const mc_container_component_view* payloads);
+
 int mc_container_command_payload(const struct mc_chunk_store* store, int x, int y, int z,
                                  uint64_t revision, int slot, unsigned char* out, int capacity);
 int mc_container_command_replace(const struct mc_chunk_store* store, int x, int y, int z,

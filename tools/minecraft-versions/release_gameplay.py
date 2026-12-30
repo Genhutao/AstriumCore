@@ -125,7 +125,7 @@ def read_stack(data, protocol, budget, *, stone_variants=False):
     return item, count
 
 
-def read_menu(data, protocol, expected_menu, expected_size, *, stone_variants=False):
+def read_menu(data, protocol, expected_menu, expected_size, *, stone_variants=False, expected_carried=None):
     menu = data.varint() if protocol >= 768 else data.unpack('>B')[0]
     require(menu == expected_menu, f'wrong menu {menu}, expected {expected_menu}')
     state = None
@@ -138,7 +138,7 @@ def read_menu(data, protocol, expected_menu, expected_size, *, stone_variants=Fa
     budget = [MAX_NBT_TAGS]
     slots = [read_stack(data, protocol, budget, stone_variants=stone_variants) for _ in range(size)]
     if protocol >= 756:
-        require(read_stack(data, protocol, budget) is None, 'unexpected carried item')
+        require(read_stack(data, protocol, budget) == expected_carried, 'unexpected carried item')
     data.finish()
     return state, slots
 
@@ -221,7 +221,7 @@ def field_name(data):
     return bytes(data.read(data.unpack('>H')[0]))
 
 
-def read_items(data, budget, *, chest=False):
+def read_items(data, budget, *, chest=False, components=None):
     """Decode the slot, item and count of the modern saved stack list."""
     entry, count = data.unpack('>Bi')
     require(entry == 10 and (0 if chest else 1) <= count <= (27 if chest else 46),
@@ -241,6 +241,9 @@ def read_items(data, budget, *, chest=False):
             elif key == b'count':
                 require(kind == 3, 'invalid saved item count type')
                 item[key] = data.unpack('>i')[0]
+            elif key == b'components' and components is not None:
+                require(kind == 10, 'invalid saved component map')
+                item[key] = components(data)
             else:
                 _skip_nbt_payload(data, kind, 5 if chest else 3, budget)
         slot = item.get(b'Slot')
@@ -249,8 +252,8 @@ def read_items(data, budget, *, chest=False):
     return slots
 
 
-def saved_hotbar(path, *, allow_empty=False, expected_item=b'minecraft:stone'):
-    """Bounded NBT read of the unique Inventory / Slot 0 in the saved player."""
+def saved_inventory(path, *, components=None):
+    """Bounded NBT read of all unique slots in the saved player's Inventory."""
     with gzip.open(path, 'rb') as stream:
         raw = stream.read(MAX_NBT_BYTES + 1)
     require(len(raw) <= MAX_NBT_BYTES, 'oversize player file')
@@ -264,9 +267,15 @@ def saved_hotbar(path, *, allow_empty=False, expected_item=b'minecraft:stone'):
             continue
         require(not seen and tag == 9, 'duplicate or invalid root inventory')
         seen = True
-        slots = read_items(data, budget)
+        slots = read_items(data, budget, components=components)
     data.finish()
-    if allow_empty and seen and 0 not in slots:
+    require(seen, 'missing saved inventory')
+    return slots
+
+
+def saved_hotbar(path, *, allow_empty=False, expected_item=b'minecraft:stone'):
+    slots = saved_inventory(path)
+    if allow_empty and 0 not in slots:
         return 0
     require(0 in slots and slots[0].get(b'id') == expected_item, f'missing saved hotbar {expected_item!r}')
     count = slots[0].get(b'count', 0)
@@ -274,7 +283,7 @@ def saved_hotbar(path, *, allow_empty=False, expected_item=b'minecraft:stone'):
     return count
 
 
-def registered_session(log, row):
+def connection_id(log, row):
     # The demo's Java logger can interleave this exact notification within
     # a native log line. Retain the complete raw file and check the entire
     # registration record after removing only this player's notification.
@@ -283,7 +292,12 @@ def registered_session(log, row):
     ids = re.findall(r'\[net\] play conn=(\d+) player registry: entity_id=\d+ name="' +
                      name + r'" onJoin=registered', log)
     require(len(ids) == 1, f'expected one session for {name}, got {ids}')
-    conn = ids[0]
+    return ids[0]
+
+
+def registered_session(log, row):
+    conn = connection_id(log, row)
+    name = row['username']
     summary = next((line for line in log.splitlines()
                     if line.startswith(f'[net] conn={conn} play stats:')), '')
     require('player_loaded=yes' in summary and 'commands=1 executed=1' in summary,

@@ -7,6 +7,7 @@ import java.util.UUID;
 
 import org.bukkit.Location;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 
 import com.mcchajian.rt.bukkit.McPlayer;
@@ -26,9 +27,9 @@ import com.mcchajian.rt.inventory.PlayerInventoryImpl;
  *   <li>{@code storage <namespace:path>}：完整命令存储（{@code get}/{{@code merge}}/{{@code remove}}/
  *       {@code modify} 的 append/insert/merge/prepend/set + value/from/string 源；SNBT + NBT 路径；
  *       落盘 {@code <world>/data/command_storage_<ns>.dat}，重启保持）；</li>
- *   <li>{@code entity <player>}：玩家实体 NBT 只读子集（真实数据源：{@code Health}（实体池真实血量）、
+ *   <li>{@code entity <target>}：玩家、生物、掉落物与经验球 NBT 只读子集（真实数据源：{@code Health}（实体池真实血量）、
  *       {@code Pos}、{@code Rotation}（真实位置/朝向）、{@code UUID}、{@code Dimension}
- *       （来自 native 玩家当前维度）、背包 id/count/Slot、选中物品、食物和经验字段；
+ *       （来自 native 玩家当前维度）、背包 id/count/Slot、末影箱 EnderItems、选中物品、食物和经验字段；
  *       支持 {@code get [path] [scale]} 全套文案/错误
  *       （{@code %s has the following entity data: %s}、{@code %s on %s after scale factor of %.2f is %d}、
  *       {@code Can't get %s; tag doesn't exist}、{@code Can't get %s; only numeric tags are allowed}、
@@ -62,14 +63,16 @@ import com.mcchajian.rt.inventory.PlayerInventoryImpl;
  */
 public final class DataCommand implements BuiltinCommand {
 
-    private static final String PLAYER_READONLY = "Unable to modify player data";
+    private static String readOnlyError(Target target) {
+        return target.entity instanceof Player ? "Unable to modify player data" : "Unable to modify entity data";
+    }
 
     public DataCommand() {
     }
 
     private static final class Target {
         String kind;
-        McPlayer player;
+        Entity entity;
         String storageId;
         int next;
         int blockDimension;
@@ -115,29 +118,10 @@ public final class DataCommand implements BuiltinCommand {
                     err[0] = "Usage: /data <get|merge|modify|remove> <block|entity|storage> ...";
                     return null;
                 }
-                final String token = args[idx];
-                final List<Player> found;
                 try {
-                    found = CommandSupport.playerTargets(sender, token);
+                    t.entity = EntityQueries.single(sender, args[idx], "/data entity");
                 } catch (final IllegalArgumentException ex) {
                     err[0] = ex.getMessage();
-                    return null;
-                }
-                if (found.isEmpty()) {
-                    err[0] = token.startsWith("@")
-                            ? "No entity was found: " + token + " (this runtime's selector layer"
-                                    + " resolves players only; mobs/other entities are not exposed)"
-                            : "No entity was found: " + token;
-                    return null;
-                }
-                if (found.size() > 1) {
-                    err[0] = "No entity was found: " + token + " (matched " + found.size()
-                            + " players; /data entity requires exactly one target)";
-                    return null;
-                }
-                t.player = entityPlayer(found.getFirst());
-                if (t.player == null) {
-                    err[0] = "No entity was found: " + token + " (unsupported player implementation)";
                     return null;
                 }
                 t.next = idx + 1;
@@ -229,8 +213,7 @@ public final class DataCommand implements BuiltinCommand {
             try {
                 final int dim = com.mcchajian.rt.NativeBridge.playerDimension(player.getEntityId());
                 if (dim >= 0 && dim <= 2) {
-                    root.put("Dimension", new Nbt.StringTag(dim == 1 ? "minecraft:the_nether"
-                            : dim == 2 ? "minecraft:the_end" : "minecraft:overworld"));
+                    root.putString("Dimension", ExecuteCommand.dimensionName(dim));
                 }
             } catch (final LinkageError | RuntimeException ignored) {
                 // 未绑定 native 时玩家维度不可查询。
@@ -250,6 +233,7 @@ public final class DataCommand implements BuiltinCommand {
                 || "SelectedItemSlot".equals(key)) {
             readInventory(player, root, key);
         }
+        if (key == null || "EnderItems".equals(key)) root.put("EnderItems", EnderSlots.entries(player));
         return root;
     }
 
@@ -305,7 +289,7 @@ public final class DataCommand implements BuiltinCommand {
             return root;
         }
         if ("entity".equals(target.kind)) {
-            return playerNbt(target.player, path == null ? null : path.getFirst().key);
+            return EntityQueries.nbt(target.entity, path == null ? null : path.getFirst().key);
         }
         try {
             return storageRoot(target.storageId, false);
@@ -368,7 +352,7 @@ public final class DataCommand implements BuiltinCommand {
         }
         final String label = switch (t.kind) {
             case "block" -> t.blockX + ", " + t.blockY + ", " + t.blockZ;
-            case "entity" -> t.player.getName();
+            case "entity" -> t.entity.getName();
             default -> t.storageId;
         };
         if (path == null) {
@@ -586,7 +570,7 @@ public final class DataCommand implements BuiltinCommand {
             return mergeBlock(sender, t, value);
         }
         if ("entity".equals(t.kind)) {
-            return CommandSupport.error(sender, PLAYER_READONLY);
+            return CommandSupport.error(sender, readOnlyError(t));
         }
         try {
             final Nbt.CompoundTag root = storageRoot(t.storageId, true);
@@ -629,7 +613,7 @@ public final class DataCommand implements BuiltinCommand {
             return removeBlock(sender, t, pathRaw, path);
         }
         if ("entity".equals(t.kind)) {
-            return CommandSupport.error(sender, PLAYER_READONLY);
+            return CommandSupport.error(sender, readOnlyError(t));
         }
         try {
             final Nbt.CompoundTag root = storageRoot(t.storageId, true);
@@ -734,24 +718,9 @@ public final class DataCommand implements BuiltinCommand {
                 }
             } else if ("entity".equals(fromKind)) {
                 final String token = args[idx++];
-                final List<Player> found;
                 try {
-                    found = CommandSupport.playerTargets(sender, token);
-                } catch (final IllegalArgumentException ex) {
-                    return CommandSupport.error(sender, ex.getMessage());
-                }
-                if (found.isEmpty()) {
-                    return CommandSupport.error(sender, "No entity was found: " + token);
-                }
-                if (found.size() > 1) {
-                    return CommandSupport.error(sender, "No entity was found: " + token
-                            + " (matched " + found.size() + " players; /data source requires"
-                            + " exactly one target)");
-                }
-                final McPlayer source = entityPlayer(found.getFirst());
-                if (source == null) return CommandSupport.error(sender, "No entity was found: " + token);
-                try {
-                    fromRoot = playerNbt(source, idx < args.length ? Snbt.parsePath(args[idx]).getFirst().key : null);
+                    final Entity source = EntityQueries.single(sender, token, "/data source");
+                    fromRoot = EntityQueries.nbt(source, idx < args.length ? Snbt.parsePath(args[idx]).getFirst().key : null);
                 } catch (final IllegalArgumentException ex) {
                     return CommandSupport.error(sender, ex.getMessage());
                 }
@@ -824,7 +793,7 @@ public final class DataCommand implements BuiltinCommand {
 
         // 目标可写性：block 仅容器 Items；玩家只读（原版）；storage 全可写。
         if ("entity".equals(t.kind)) {
-            return CommandSupport.error(sender, PLAYER_READONLY);
+            return CommandSupport.error(sender, readOnlyError(t));
         }
         try {
             final ContainerItems block = "block".equals(t.kind)

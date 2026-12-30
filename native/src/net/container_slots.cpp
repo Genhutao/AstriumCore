@@ -1,6 +1,7 @@
 #include "container_slots.h"
 #include "../world/brewing_rules.h"
 #include "../world/furnace_data.h"
+#include "../world/item_stack_limits.h"
 #include "../world/stonecutting.h"
 #include "../world/smithing.h"
 
@@ -123,11 +124,12 @@ private:
     void move_range(Value& from, int first, int last, bool reverse) noexcept;
     void pickup(SlotAddress address, int button) noexcept;
     void quick_move(int slot, SlotAddress address) noexcept;
+    void take_crafting_result(Click click) noexcept;
     void take_stonecutter_result(Click click) noexcept;
     void take_smithing_result(Click click) noexcept;
     void take_repair_result(Click click) noexcept;
     void swap(SlotAddress address, int hotbar) noexcept;
-    void return_to_inventory(Value& displaced) noexcept;
+    void return_to_inventory(Value& displaced, bool allow_drop = true) noexcept;
     bool crafting_result(SlotAddress address) const noexcept;
 
     const Snapshot& snapshot_;
@@ -136,6 +138,7 @@ private:
     std::array<Value, kMaxTopSlots> top_{};
     Value cursor_{};
     Value drop_{};
+    int crafted_batches_ = 0;
     Rejection rejection_ = Rejection::none;
 };
 
@@ -220,7 +223,9 @@ bool Planner::same_stack(const Stack& a, const Stack& b) noexcept {
 void Planner::pickup(SlotAddress address, int button) noexcept {
     Value& slot = at(address);
     const bool right = button == 1;
-    if (slot.stack.custom_pickup || cursor_.stack.custom_pickup) {
+    // Empty-side left transfers do not invoke bundle content operations.
+    if ((slot.stack.custom_pickup || cursor_.stack.custom_pickup) &&
+        (right || (!slot.stack.empty() && !cursor_.stack.empty()))) {
         rejection_ = Rejection::custom_pickup;
         return;
     }
@@ -415,7 +420,7 @@ void Planner::quick_move(int slot, SlotAddress address) noexcept {
     }
 }
 
-void Planner::return_to_inventory(Value& displaced) noexcept {
+void Planner::return_to_inventory(Value& displaced, bool allow_drop) noexcept {
     const auto merge = [&](int index) {
         Value& to = player_[index];
         if (displaced.stack.empty() || to.stack.empty() ||
@@ -443,7 +448,7 @@ void Planner::return_to_inventory(Value& displaced) noexcept {
                      std::min(displaced.stack.count, limit(player(i), displaced.stack)));
         }
     }
-    transfer(displaced, drop_, displaced.stack.count);
+    if (allow_drop) transfer(displaced, drop_, displaced.stack.count);
 }
 
 void Planner::swap(SlotAddress address, int hotbar) noexcept {
@@ -470,6 +475,74 @@ void Planner::swap(SlotAddress address, int hotbar) noexcept {
     slot = {};
     transfer(hand, slot, capacity);
     if (!displaced.stack.empty()) return_to_inventory(displaced);
+}
+
+// The displayed result is a server preview. A partial merge must not spend
+// a whole recipe or leave an unpaid stack that the adapter will regenerate.
+// Keep earlier successful batches if the next batch or its containers do not fit.
+void Planner::take_crafting_result(Click click) noexcept {
+    auto& output = top_[0];
+    if (output.stack.empty()) return;
+    const auto preview = output;
+    if (!known(preview.stack) || !may_take(top(0), preview.stack) ||
+        preview.stack.count > std::min(99, preview.stack.max_count)) {
+        rejection_ = Rejection::invalid_snapshot;
+        return;
+    }
+    int batches = 100;
+    std::array<Value, 10> remainder{};
+    for (int i = 1; i < snapshot_.top_count; ++i) {
+        const auto& input = top_[i].stack;
+        if (input.empty()) continue;
+        if (!known(input) || !may_take(top(i), input) ||
+            input.count > std::min(99, input.max_count)) {
+            rejection_ = Rejection::invalid_snapshot;
+            return;
+        }
+        batches = std::min(batches, input.count);
+        if (const int id = crafting_remainder_id(input.item_id); id > 0) {
+            Stack stack{id, 1, mc::item_limits::by_id(id)};
+            stack.empty_bucket = id == furnace_item_id_by_name("minecraft:bucket");
+            remainder[i] = {stack, top(i)};
+        }
+    }
+    if (batches == 100) {
+        rejection_ = Rejection::crafting_result;
+        return;
+    }
+    const int first = snapshot_.menu == MenuKind::inventory ? 9 : snapshot_.top_count;
+    if (click.type != ClickType::quick_move) batches = 1;
+    for (; batches > 0; --batches) {
+        const auto player_before = player_;
+        const auto cursor_before = cursor_;
+        std::array<Value, 10> grid_before;
+        std::copy_n(top_.begin(), snapshot_.top_count, grid_before.begin());
+        output = preview;
+        if (click.type == ClickType::quick_move) move_range(output, first, first + 36, true);
+        else if (click.type == ClickType::pickup) pickup(top(0), 0);
+        else swap(top(0), click.button);
+        if (rejection_ != Rejection::none) return;
+        bool complete = output.stack.empty();
+        for (int i = 1; complete && i < snapshot_.top_count; ++i) {
+            auto& input = top_[i];
+            if (input.stack.empty()) continue;
+            if (--input.stack.count == 0) {
+                input = remainder[i];
+            } else if (!remainder[i].stack.empty()) {
+                auto excess = remainder[i];
+                return_to_inventory(excess, false);
+                if (rejection_ != Rejection::none) return;
+                complete = excess.stack.empty();
+            }
+        }
+        if (!complete) {
+            player_ = player_before;
+            cursor_ = cursor_before;
+            std::copy_n(grid_before.begin(), snapshot_.top_count, top_.begin());
+            return;
+        }
+        ++crafted_batches_;
+    }
 }
 
 // 切石机槽 1 是配方预览，不是独立库存。扣料、给成品及装不下的尾数必须同批提交。
@@ -623,14 +696,7 @@ void Planner::click(Click click) noexcept {
         return;
     }
     if (crafting_result(address)) {
-        if (click.type == ClickType::quick_move && !at(address).stack.empty() &&
-            known(at(address).stack)) {
-            // Shift-clicking the crafting result is the one cursor-free take path.
-            // The menu caller owns recipe accounting (consume one of each grid stack).
-            quick_move(click.slot, address);
-            return;
-        }
-        if (!at(address).stack.empty()) rejection_ = Rejection::crafting_result;
+        take_crafting_result(click);
         return;
     }
     switch (click.type) {
@@ -669,6 +735,7 @@ Transaction Planner::result() const noexcept {
             return rejected(snapshot_, Rejection::unavailable_write);
         }
     }
+    result.crafted_batches = crafted_batches_;
     result.cursor = {kCursor, snapshot_.cursor, cursor_.stack, cursor_.source};
     result.drop = {kDrop, {}, drop_.stack, drop_.source};
     const bool cursor_changed = result.cursor.before != result.cursor.after;

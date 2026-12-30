@@ -484,6 +484,74 @@ def install_feature_fixtures(world: Path) -> None:
     (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
         'pack_format': 94, 'description': 'configured feature command tests'}}), encoding='utf8')
 
+    # Stairs make it possible to distinguish a source in another dimension
+    # from a table evaluated without its real state and tool context.
+    tables = pack / 'data' / 'minecraft' / 'loot_table' / 'blocks'
+    tables.mkdir(parents=True)
+    source = 'waxed_weathered_cut_copper_stairs'
+    (tables / (source + '.json')).write_text(json.dumps({'type': 'minecraft:block', 'pools': [{
+        'rolls': 1, 'entries': [{'type': 'minecraft:item', 'name': 'minecraft:amethyst_shard',
+            'conditions': [
+                {'condition': 'minecraft:block_state_property', 'block': 'minecraft:' + source,
+                 'properties': {'facing': 'west'}},
+                {'condition': 'minecraft:match_tool', 'predicate': {'items': 'minecraft:shears'}}],
+            'functions': [{'function': 'minecraft:set_count', 'count': 3}]}]}]}), encoding='utf8')
+
+    entity_tables = tables.parent / 'entities'
+    entity_tables.mkdir()
+    # Conditional pools eliminate RNG while distinguishing a player, looting and fire aspect.
+    conditions = {
+        'leather': {'condition': 'minecraft:killed_by_player'},
+        'diamond': {'condition': 'minecraft:random_chance_with_enchanted_bonus',
+                    'enchantment': 'minecraft:looting', 'unenchanted_chance': 0.0,
+                    'enchanted_chance': {'type': 'minecraft:linear', 'base': 1.0, 'per_level_above_first': 0.0}},
+        'cooked_beef': {'condition': 'minecraft:entity_properties', 'entity': 'direct_attacker',
+                        'predicate': {'equipment': {'mainhand': {'predicates': {
+                            'minecraft:enchantments': [
+                                {'enchantments': '#minecraft:smelts_loot', 'levels': {'min': 1}}]}}}}},
+    }
+    (entity_tables / 'cow.json').write_text(json.dumps({
+        'type': 'minecraft:entity',
+        'pools': [{'rolls': 1, 'conditions': [condition],
+                   'entries': [{'type': 'minecraft:item', 'name': 'minecraft:' + item}]}
+                  for item, condition in conditions.items()]}), encoding='utf8')
+
+    catches = pack / 'data' / 'featprobe' / 'loot_table'
+    catches.mkdir()
+    def entry(name, *functions):
+        return {'type': 'minecraft:item', 'name': 'minecraft:' + name, 'functions': functions}
+
+    def pool(item):
+        return {'rolls': 1, 'entries': [item]}
+
+    apples = entry('apple', {'function': 'minecraft:set_count', 'count': 4},
+                   {'function': 'minecraft:set_custom_data', 'tag': {'catch': 19}})
+    catch = [entry('fishing_rod', {'function': 'minecraft:set_damage', 'damage': 0.5}),
+             entry('potion', {'function': 'minecraft:set_potion', 'id': 'minecraft:water'}),
+             apples, entry('book', {'function': 'minecraft:set_enchantments', 'enchantments': {'mending': 2}})]
+    disabled = {**entry('bedrock'), 'weight': 2147483647,
+                'conditions': [{'condition': 'minecraft:random_chance', 'chance': 0.0}]}
+    eligible = {'condition': 'minecraft:location_check', 'predicate': {
+        'dimension': 'minecraft:overworld', 'position': {'x': {'min': 7.4, 'max': 7.6}},
+        'block': {'blocks': 'minecraft:gold_block'}}}
+    equipped = {'condition': 'minecraft:match_tool', 'predicate': {
+        'items': 'minecraft:fishing_rod', 'predicates': {'minecraft:enchantments': [
+            {'enchantments': 'minecraft:luck_of_the_sea', 'levels': {'min': 2}}]}}}
+    for name, pools in {
+        'catch': [{**pool(item), 'conditions': [eligible, equipped]} for item in catch],
+        'apple': [pool(apples)],
+        'different': [pool(entry('apple', {'function': 'minecraft:set_custom_data', 'tag': {'catch': 22}}))],
+        'weighted': [{'rolls': 3, 'entries': [disabled, entry('flint')]}],
+        'empty': [pool({'type': 'minecraft:alternatives',
+                        'children': [{'type': 'minecraft:empty'}, entry('bedrock')]})],
+        'invalid': [pool(apples), pool(entry('flint', {'function': 'minecraft:set_components',
+                                                       'components': {'unknown:missing': 3}}))],
+        'oversize': [pool(entry('diamond', {'function': 'minecraft:set_count', 'count': 2147483647}))],
+        'many_rolls': [{'rolls': 2147483647, 'entries': [{'type': 'minecraft:empty'}]}],
+    }.items():
+        (catches / (name + '.json')).write_text(json.dumps({'type': 'minecraft:fishing', 'pools': pools}),
+                                              encoding='utf8')
+
     functions = root.parent / 'function'
     functions.mkdir()
     for name, lines in {
@@ -1533,6 +1601,335 @@ def probe_stored_enchantments(p, a, barrel):
     expect('cleanup', f'/item replace block {barrel} container.20 with air', 'Replaced container.20')
 
 
+def probe_loot_sources(p, a, b):
+    """A read-only mining source must use the sender's dimension, tools and block state."""
+    def expect(label, cmd, text):
+        return p.expect('loot.mine.' + label, a, cmd, text, 5)
+
+    raw = '18 145 20'
+    target = '19 145 20'
+    stairs = 'waxed_weathered_cut_copper_stairs'
+    for pos, material in [(raw, 'stone'), (target, 'barrel')]:
+        expect('setup.' + material, f'/setblock {pos} {material}', 'Changed the block')
+    p.expect('loot.mine.nonop', b, f'/loot give ProbeB mine {raw}', 'do not have permission')
+    expect('plain', f'/loot insert {target} mine {raw}', 'Inserted 1 item stack(s) (1 item(s))')
+    expect('cobble', f'/execute if items block {target} container.0 cobblestone', 'Test passed, count: 1')
+    pick = 'diamond_pickaxe[enchantments={"minecraft:silk_touch":1}]'
+    expect('silk', f'/loot replace block {target} container.1 mine {raw} {pick}', 'Replaced 1 slot(s)')
+    expect('stone', f'/execute if items block {target} container.1 stone', 'Test passed, count: 1')
+    expect('hand.setup', f'/item replace entity ProbeA weapon.offhand with {pick}', 'Replaced')
+    expect('hand', f'/loot replace entity ProbeA weapon.mainhand mine {raw} offhand', 'Replaced 1 slot(s)')
+    expect('hand.drop', '/execute if items entity ProbeA weapon.mainhand stone', 'Test passed, count: 1')
+    expect('hand.intact', '/execute if items entity ProbeA weapon.offhand diamond_pickaxe[enchantments]',
+           'Test passed, count: 1')
+    expect('slab.setup', f'/setblock {raw} oak_slab[type=double]', 'Changed the block')
+    expect('slab', f'/execute positioned {raw} run loot replace block ~1 ~ ~ container.2 mine ~ ~ ~',
+           'Replaced 1 slot(s)')
+    expect('slab.double', f'/execute if items block {target} container.2 oak_slab', 'Test passed, count: 2')
+    expect('slab.intact', f'/execute if block {raw} oak_slab[type=double]', 'Test passed')
+    expect('source.setup', f'/setblock {raw} {stairs}[facing=west]', 'Changed the block')
+    expect('missing-tool', f'/loot give ProbeA mine {raw}', 'produced no items')
+    expect('my-hand', '/item replace entity ProbeA weapon.mainhand with shears', 'Replaced')
+    expect('my-hand.give', f'/loot give ProbeB mine {raw} mainhand', 'Gave 1 item stack(s) (3 item(s))')
+    expect('my-hand.intact', '/execute if items entity ProbeA weapon.mainhand shears', 'Test passed, count: 1')
+    expect('give.cleanup', '/clear ProbeB amethyst_shard 3', 'Cleared 3')
+    expect('nether.load', '/execute in the_nether run forceload add 1 1', 'Force-loaded chunk')
+    expect('nether.setup', f'/execute in the_nether run setblock {raw} {stairs}[facing=east]', 'Changed the block')
+    expect('nether.wrong-facing', f'/execute in the_nether run loot give ProbeA mine {raw} shears',
+           'produced no items')
+    expect('nether.stone', f'/execute in the_nether run setblock {raw} stone', 'Changed the block')
+    expect('nether.barrel', f'/execute in the_nether run setblock {target} barrel', 'Changed the block')
+    expect('nether.local', f'/execute in the_nether positioned {raw} rotated 0 0 run loot insert ~1 ~ ~ mine ^ ^ ^',
+           'Inserted 1 item stack(s)')
+    expect('nether.drop', f'/execute in the_nether if items block {target} container.0 cobblestone',
+           'Test passed, count: 1')
+    expect('nether.release', '/execute in the_nether run forceload remove 1 1', 'Removed force-load')
+    expect('root.source', f'/execute if block {raw} {stairs}[facing=west]', 'Test passed')
+    expect('root.spawn', f'/loot spawn 4 120 4 mine {raw} shears', 'Dropped 1 item stack(s)')
+    expect('cold', f'/loot replace block {target} container.0 mine 1000000 120 1000000 shears', 'not loaded')
+    expect('cold.remains', '/execute unless loaded 1000000 120 1000000', 'Test passed')
+    expect('unknown-tool', f'/loot replace block {target} container.0 mine {raw} no_such_tool', 'Unknown item')
+    expect('extra', f'/loot insert {target} mine {raw} shears 2', 'Expected one mining tool')
+    expect('invalid-hand', f'/loot insert {target} mine {raw} offhand junk', 'Only one mining tool')
+    expect('unchanged', f'/execute if items block {target} container.0 cobblestone', 'Test passed, count: 1')
+    expect('empty', '/loot give ProbeA mine 18 148 20', 'produced no items')
+    expect('clear.main', '/item clear ProbeA mainhand', 'Cleared mainhand')
+    expect('clear.off', '/item clear ProbeA offhand', 'Cleared offhand')
+    probe_loot_insertion(p, a)
+
+
+def probe_loot_insertion(p, a):
+    """Preserve custom data, split one source stack, and drop only the excess."""
+    def expect(label, cmd, text):
+        return p.expect('loot.stack.' + label, a, cmd, text, 5)
+
+    target = '20 145 20'
+    expect('setup', f'/setblock {target} dispenser', 'Changed the block')
+    def put(i, item):
+        expect('put.' + str(i), f'/item replace block {target} container.{i} with {item}',
+               'Replaced container.' + str(i))
+
+    def check(label, slot, item, amount):
+        expect(label, f'/execute if items block {target} container.{slot} {item}',
+               'Test passed, count: ' + str(amount))
+
+    put(0, 'pumpkin_seeds[custom_data={mark:7}] 11')
+    put(1, 'pumpkin_seeds 62')
+    insert = f'/loot insert {target} minecraft:carve/pumpkin'
+    expect('insert', insert, 'Inserted 1 item stack(s) (4 item(s))')
+    check('no-merge-tagged', 0, 'pumpkin_seeds[custom_data~{mark:7}]', 11)
+    check('full', 1, 'pumpkin_seeds', 64)
+    check('partial', 2, 'pumpkin_seeds', 2)
+    expect('again', insert, 'Inserted 1 item stack(s) (4 item(s))')
+    check('merged', 2, 'pumpkin_seeds', 6)
+    for i in range(3, 9):
+        put(i, 'stone 64')
+    expect('near-full', f'/item replace block {target} container.2 with pumpkin_seeds 63',
+           'Replaced container.2')
+    before = len(a.packets)
+    expect('overflow', insert, 'dropped 1 overflow stack(s) (3 item(s))')
+
+    def overflow_packets():
+        ids = {eid for eid, kind, x, y, z in decode_add_entities(a.packets, before)
+               if kind == 71 and abs(x - 20.5) < 1 and abs(z - 20.5) < 1 and 143 < y < 147}
+        drops = []
+        for packet, body, _ in a.packets[before:]:
+            if packet != 0x61:
+                continue
+            eid, off = fp.read_vi(body)
+            if eid not in ids or body[off] != 8:
+                continue
+            _, off = fp.read_vi(body, off + 1)
+            amount, off = fp.read_vi(body, off)
+            item, _ = fp.read_vi(body, off)
+            drops.append((item, amount))
+        return drops
+
+    spilled = wait_until(overflow_packets, 3.0)
+    p.check('loot.stack.overflow-wire', spilled == [(fp.item_id('PUMPKIN_SEEDS'), 3)], spilled)
+    check('overflow-full', 2, 'pumpkin_seeds', 64)
+    check('overflow-tagged', 0, 'pumpkin_seeds[custom_data~{mark:7}]', 11)
+    expect('overflow-all', insert, 'dropped 1 overflow stack(s) (4 item(s))')
+    check('overflow-total', '*', 'pumpkin_seeds', 139)
+
+
+def probe_ender_slots(p, a, b):
+    """Personal slots use player storage across dimensions, including component predicates and NBT."""
+    def expect(label, cmd, text):
+        return p.expect('ender.slots.' + label, a, cmd, text, 5)
+
+    def apples(label, who, count):
+        expect(label, '/execute if items entity ' + who + ' enderchest.* apple[custom_data~{v:7}]',
+               'Test passed, count: ' + str(count))
+
+    p.expect('ender.slots.nonop', b, '/item clear ProbeA enderchest.0', 'do not have permission')
+    expect('put', '/item replace entity ProbeA enderchest.0 with apple[custom_data={v:7}] 3',
+           'Replaced enderchest.0')
+    apples('owner', 'ProbeA', 3)
+    expect('private', '/execute unless items entity ProbeB enderchest.* apple', 'Test passed')
+    expect('separate', '/execute unless items entity ProbeA container.* apple[custom_data~{v:7}]', 'Test passed')
+    expect('copy', '/item replace entity ProbeB enderchest.26 from entity ProbeA enderchest.0',
+           'Replaced enderchest.26')
+    expect('modifier', '/item modify entity ProbeB enderchest.26 featprobe:add', 'Modified 1 item(s)')
+    apples('copy-after', 'ProbeB', 7)
+    apples('original-after', 'ProbeA', 3)
+    apples('sum', '@a', 10)
+    expect('remote', '/execute in the_end positioned 2 80 2 if items entity @s enderchest.0 apple',
+           'Test passed, count: 3')
+    expect('read', '/data get entity ProbeB EnderItems[{Slot:26b}].count', 'following entity data: 7')
+    expect('read-component', '/data get entity ProbeB EnderItems[0].components."minecraft:custom_data".v',
+           'following entity data: 7')
+    expect('match', '/execute if data entity ProbeB EnderItems[{Slot:26b,id:"minecraft:apple",count:7}]',
+           'Test passed, count: 1')
+    expect('extract', '/data modify storage featprobe:ender items set from entity ProbeA EnderItems',
+           'Modified storage featprobe:ender')
+    expect('read-only', '/data remove entity ProbeA EnderItems[0]', 'Unable to modify player data')
+    expect('raw-number', '/item clear ProbeA 200', 'Unknown item slot')
+    expect('invalid', '/item clear ProbeB enderchest.27', 'Unknown item slot')
+    expect('overflow', '/loot replace entity ProbeB enderchest.26 2 loot minecraft:carve/pumpkin',
+           'Slot range out of bounds')
+    apples('overflow-unchanged', 'ProbeB', 7)
+    expect('loot', '/loot replace entity ProbeB enderchest.25 2 loot minecraft:carve/pumpkin',
+           'Replaced 2 slot(s)')
+    expect('loot-count', '/execute if items entity ProbeB enderchest.25 pumpkin_seeds', 'Test passed, count: 4')
+    expect('loot-tail', '/execute unless items entity ProbeB enderchest.26 *', 'Test passed')
+    expect('block', '/item replace block 19 145 20 container.9 from entity ProbeA enderchest.0',
+           'Replaced container.9')
+    expect('from-block', '/item replace entity ProbeB enderchest.3 from block 19 145 20 container.9',
+           'Replaced enderchest.3')
+    apples('round-trip', 'ProbeB', 3)
+    expect('cleanup.a', '/item clear ProbeA enderchest.0', 'Cleared enderchest.0')
+    expect('cleanup.b', '/item clear ProbeB enderchest.3', 'Cleared enderchest.3')
+    expect('cleanup.loot', '/item clear ProbeB enderchest.25', 'Cleared enderchest.25')
+    expect('clean', '/execute unless items entity @a enderchest.* *', 'Test passed')
+    expect('independent', '/data get storage featprobe:ender items[0].count', 'following contents: 3')
+    expect('cleanup.storage', '/data remove storage featprobe:ender items', 'Modified storage featprobe:ender')
+
+
+def probe_live_entities(p, a, b):
+    """Read the same living entities and dropped items exposed by the loaded-world API."""
+    def expect(label, cmd, text):
+        return p.expect('query.entity.' + label, a, cmd, text, 4)
+
+    def wire_id(start, eid):
+        for pid, body, _ in a.packets[start:]:
+            if pid == 0x01:
+                entity, offset = fp.read_vi(body)
+                if entity == eid:
+                    return str(uuid.UUID(bytes=body[offset:offset + 16]))
+        return None
+
+    cow = '@e[type=cow,x=9.5,y=150,z=24.5,distance=..2]'
+    near = '@n[type=minecraft:cow,x=9.5,y=150,z=24.5]'
+    remote = '/execute in the_nether run '
+    p.expect('query.entity.acl', b, '/data get entity @n[type=cow] Health', 'do not have permission')
+    expect('load', remote + 'forceload add 0 1', 'Force-loaded chunk')
+    for scope, prefix in [('world', '/'), ('nether', remote)]:
+        expect(scope + '.cage', prefix + 'fill 8 149 23 10 152 25 glass hollow', 'Successfully filled')
+        line, start = expect(scope + '.summon', prefix + 'summon cow 9.5 150 24.5', 'Summoned new')
+        if scope == 'world':
+            marker = re.search(r'network entity id (\d+)', line)
+            visible = wait_until(lambda: wire_id(start, int(marker[1])), 4) if marker else None
+            p.check('query.entity.wire', bool(visible), (line, visible))
+            if visible:
+                expect('uuid', '/data get entity ' + visible + ' id', '"minecraft:cow"')
+    expect('world', f'/execute if entity {cow}', 'Test passed, count: 1')
+    expect('nether', f'/execute in the_nether if entity {cow}', 'Test passed, count: 1')
+    expect('end', f'/execute in the_end unless entity {cow}', 'Test passed')
+    expect('nether.dim', remote + f'data get entity {near} Dimension', '"minecraft:the_nether"')
+    expect('world.dim', f'/data get entity {near} Dimension', '"minecraft:overworld"')
+    expect('health', f'/data get entity {cow} Health 2', 'after scale factor of 2.00 is 20')
+    expect('motion', f'/execute if data entity {cow} Motion[]', 'Test passed, count: 3')
+    expect('rotation', f'/execute if data entity {cow} Rotation[]', 'Test passed, count: 2')
+    expect('closest', '/execute positioned 9.5 150 24.5 if data entity @n id', 'Test passed, count: 1')
+    expect('box', '/execute if entity @e[type=cow,x=9,y=150,z=24,dx=0,dy=0,dz=0]', 'Test passed, count: 1')
+    expect('negated', '/execute positioned 9.5 150 24.5 if entity @e[type=!player,type=!item,distance=..1]',
+           'Test passed, count: 1')
+    expect('copy', f'/data modify storage featprobe:live pos set from entity {cow} Pos',
+           'Modified storage featprobe:live')
+    expect('pos', '/execute if data storage featprobe:live pos[]', 'Test passed, count: 3')
+    expect('protected', f'/data remove entity {cow} Health', 'Unable to modify entity data')
+    expect('unchanged', f'/execute if data entity {cow} Health', 'Test passed, count: 1')
+    expect('invalid', '/execute if entity @e[type=non_existing_entity]', 'Unknown entity type')
+    expect('duplicate', '/execute if entity @e[type=cow,type=player]', 'duplicate type')
+    expect('player-only', f'/item clear {cow} offhand', 'Invalid player selector')
+    expect('fork-isolation', '/execute if entity @e[limit=1] run item clear @e[limit=1] mainhand',
+           'Invalid player selector')
+    expect('cleanup', '/data remove storage featprobe:live pos', 'Modified storage featprobe:live')
+    expect('loot.container', '/setblock 9 150 27 barrel', 'Changed the block')
+    expect('loot.no-tool', f'/loot replace block 9 150 27 container.0 kill {cow}', 'Replaced 1 slot(s)')
+    expect('loot.player', '/execute if items block 9 150 27 container.0 leather', 'Test passed, count: 1')
+    sword = 'diamond_sword[enchantments={"minecraft:looting":2,"minecraft:fire_aspect":1}]'
+    expect('loot.equip', '/item replace entity ProbeA weapon.mainhand with ' + sword, 'Replaced weapon.mainhand')
+    expect('loot.enchanted', f'/loot replace block 9 150 27 container.1 kill {cow}', 'Replaced 3 slot(s)')
+    expect('loot.looting', '/execute if items block 9 150 27 container.2 diamond', 'Test passed, count: 1')
+    expect('loot.smelts', '/execute if items block 9 150 27 container.3 cooked_beef', 'Test passed, count: 1')
+    expect('loot.remote', remote + f'loot give ProbeB kill {near}', 'Gave 3 item stack(s) (3 item(s))')
+    expect('loot.not-dead', f'/data get entity {cow} Health 2', 'after scale factor of 2.00 is 20')
+    expect('loot.intact', '/execute if items entity @s weapon.mainhand ' + sword, 'Test passed, count: 1')
+    expect('loot.duplicate', '/loot give ProbeA kill @e[type=cow]', 'requires exactly one target')
+    expect('loot.unsupported', '/loot give ProbeA kill ProbeB', 'Entity has no kill loot table')
+    expect('loot.unknown', '/loot give ProbeA kill Nobody', 'No entity was found')
+    expect('loot.cleanup', '/item clear ProbeA mainhand', 'Cleared mainhand')
+    for material in ('leather', 'diamond', 'cooked_beef'):
+        expect('loot.cleanup.' + material, '/clear ProbeB ' + material + ' 1', 'Cleared 1')
+    expect('release', remote + 'forceload remove 0 1', 'Removed force-load')
+    expect('drop.cage', '/fill 12 149 23 14 152 25 glass hollow', 'Successfully filled')
+    expect('drop', '/loot spawn 13 150 24 loot minecraft:carve/pumpkin', 'Dropped 1 item stack(s)')
+    item = '@e[type=item,x=13.5,y=150,z=24.5,distance=..2]'
+    expect('drop.find', '/execute if entity ' + item, 'Test passed, count: 1')
+    expect('drop.key', '/data get entity ' + item + ' Item.id', '"minecraft:pumpkin_seeds"')
+    expect('drop.count', '/data get entity ' + item + ' Item.count', 'following entity data: 4')
+    expect('drop.age', '/execute if data entity ' + item + ' Age', 'Test passed, count: 1')
+    expect('drop.other', '/execute in the_nether unless entity ' + item, 'Test passed')
+    expect('drop.kill', '/loot give ProbeB kill ' + item, 'Entity has no kill loot table')
+
+
+def probe_fishing_loot(p, a, b):
+    def expect(label, cmd, text):
+        return p.expect('loot.fish.' + label, a, cmd, text, 4)
+
+    source = '7 145 20'
+    target = '8 145 20'
+    fish = f'fish featprobe:catch {source}'
+    rod = 'fishing_rod[enchantments={"minecraft:luck_of_the_sea":2}]'
+    slot = f'/execute if items block {target} container.'
+    expect('setup', f'/setblock {source} gold_block', 'Changed the block')
+    expect('barrel', f'/setblock {target} barrel', 'Changed the block')
+    p.expect('loot.fish.nonop', b, f'/loot insert {target} {fish} {rod}', 'do not have permission')
+    expect('no-tool', f'/loot insert {target} {fish}', 'produced no items')
+    expect('unenchanted', f'/loot insert {target} {fish} fishing_rod', 'produced no items')
+    expect('wrong-block', f'/loot insert {target} fish featprobe:catch {target} {rod}', 'produced no items')
+    expect('put-rod', f'/item replace entity ProbeA offhand with {rod}', 'Replaced offhand')
+    expect('insert', f'/execute positioned {source} run loot insert ~1 ~ ~ fish featprobe:catch ~ ~ ~ offhand',
+           'Inserted 4 item stack(s) (7 item(s))')
+    expect('damage', slot + '0 fishing_rod[damage=32]', 'Test passed, count: 1')
+    expect('potion', slot + '1 potion[potion_contents={potion:"minecraft:water"}]', 'Test passed, count: 1')
+    expect('custom', slot + '2 apple[custom_data~{catch:19}]', 'Test passed, count: 4')
+    expect('stored', slot + '3 enchanted_book[stored_enchantments={mending:2}]', 'Test passed, count: 1')
+    expect('tool', '/execute if items entity ProbeA offhand ' + rod, 'Test passed, count: 1')
+    expect('merge', f'/loot insert {target} loot featprobe:apple', 'Inserted 1 item stack(s) (4 item(s))')
+    expect('merged', slot + '2 apple[custom_data~{catch:19}]', 'Test passed, count: 8')
+    expect('separate', f'/loot insert {target} loot featprobe:different', 'Inserted 1 item stack(s) (1 item(s))')
+    expect('different', slot + '4 apple[custom_data~{catch:22}]', 'Test passed, count: 1')
+    expect('replace', f'/loot replace block {target} container.5 {fish} {rod}', 'Replaced 4 slot(s)')
+    expect('copied', slot + '6 potion[potion_contents={potion:"minecraft:water"}]', 'Test passed, count: 1')
+    expect('give', f'/loot give ProbeB {fish} offhand', 'Gave 4 item stack(s) (7 item(s))')
+    expect('give.apple', '/execute if items entity ProbeB container.* apple[custom_data~{catch:19}]',
+           'Test passed, count: 4')
+    expect('give.book', '/execute if items entity ProbeB container.* enchanted_book[stored_enchantments={mending:2}]',
+           'Test passed, count: 1')
+    expect('give.clear', '/clear ProbeB', 'Cleared the inventory')
+    expect('bad', f'/loot replace block {target} container.1 loot featprobe:invalid',
+           'Invalid or unsupported item components')
+    expect('oversize', f'/loot replace block {target} container.1 loot featprobe:oversize', 'more than 512')
+    expect('roll-limit', f'/loot replace block {target} container.1 loot featprobe:many_rolls', 'work limit exceeded')
+    expect('intact', slot + '1 potion[potion_contents={potion:"minecraft:water"}]', 'Test passed, count: 1')
+    expect('empty', f'/loot insert {target} loot featprobe:empty', 'produced no items')
+    expect('filter', f'/loot insert {target} loot featprobe:weighted', 'Inserted 3 item stack(s) (3 item(s))')
+    expect('filter.result', slot + '9 flint', 'Test passed, count: 3')
+    expect('unloaded', f'/loot insert {target} fish featprobe:apple 1000000 80 1000000', 'not loaded')
+    expect('unloaded.still', '/execute unless loaded 1000000 80 1000000', 'Test passed')
+    for i, table in enumerate(('gameplay/fishing', 'gameplay/fishing/fish', 'gameplay/fishing/junk')):
+        expect('preset.' + str(i), f'/loot replace block {target} container.{10 + i} fish minecraft:{table} '
+               + source + ' offhand', 'Replaced 1 slot(s)')
+    expect('hand-error', f'/loot insert {target} {fish} offhand junk', 'Only one fishing tool is allowed')
+    expect('clear', '/item clear ProbeA offhand', 'Cleared offhand')
+    expect('spawn.cage', '/fill 2 145 20 6 149 24 glass hollow', 'Successfully filled')
+    area = '@e[type=item,x=4,y=146,z=22,distance=..3]'
+
+    def check_drop(label, command, expected):
+        starts = [len(bot.packets) for bot in (a, b)]
+        expect('spawn.' + label, command, 'Dropped 1 item stack(s)')
+        for name, bot, start in zip(('source', 'observer'), (a, b), starts):
+            def additions():
+                return [(x, y, z) for _, et, x, y, z in decode_add_entities(bot.packets, start)
+                        if et == 71 and 2 < x < 6 and 145 <= y < 149 and 20 < z < 24]
+            actual = wait_until(additions, 2.0) or []
+            # AddEntity can first reach a viewer immediately after the physics step.
+            # A fresh, stationary stack then has fallen exactly 0.04 * 0.98 blocks.
+            x, y, z = expected
+            p.check(f'loot.fish.spawn.{label}.{name}', len(actual) == 1 and
+                    abs(actual[0][0] - x) < 1e-5 and abs(actual[0][2] - z) < 1e-5 and
+                    any(abs(actual[0][1] - y + dy) < 1e-5 for dy in (0, 0.04 * 0.98)), (actual, expected))
+
+    check_drop('decimal', '/loot spawn 3.75 146.25 22.2 loot featprobe:apple', (3.75, 146.25, 22.2))
+    expect('spawn.components', f'/data get entity {area} Item.components."minecraft:custom_data".catch',
+           'following entity data: 19')
+    expect('spawn.count', f'/data get entity {area} Item.count', 'following entity data: 4')
+    check_drop('local', '/execute positioned 4.25 147.5 22.75 rotated 0 0 run loot spawn '
+               '^0.25 ^0.1 ^0.1 loot minecraft:blocks/conduit', (4.5, 147.6, 22.85))
+    check_drop('relative', '/execute positioned 4.125 147 22.375 run loot spawn '
+               '~1 ~0.25 ~-0.5 loot minecraft:carve/pumpkin', (5.125, 147.25, 21.875))
+    check_drop('integer', '/loot spawn 3 147 21 loot featprobe:different', (3.5, 147, 21.5))
+    for i, (pos, reason) in enumerate((('NaN 146 22', 'Invalid coordinates'),
+                                       ('3 146 -Infinity', 'Invalid coordinates'),
+                                       ('1e100 146 22', 'out of this world'),
+                                       ('^ ~ ~', 'Local coordinates'))):
+        expect('spawn.refuse.' + str(i), f'/loot spawn {pos} loot featprobe:apple', reason)
+    expect('spawn.no-extra', f'/execute if entity {area}', 'Test passed, count: 4')
+
+
 def probe_item_transfers(p, a, b):
     """Copy both plain and enchanted stacks across live inventories, including native vetoes."""
     def result(label, cmd, expected):
@@ -2258,8 +2655,8 @@ def main() -> int:
         eff = p.state('effect.regen cleared', a, '/cmdstate effect ProbeB regeneration',
                       'EFFECT ProbeB regeneration')
         p.check('effect.regen absent after clear all', eff.strip() == 'absent', eff)
-        p.expect('effect.instant rejected', a, '/effect give ProbeB instant_health',
-                 'Unable to apply instant effect instant_health')
+        p.expect('effect.instant default duration', a, '/effect give ProbeB instant_health',
+                 'Applied effect instant_health to ProbeB')
         p.expect('effect.unknown', a, '/effect give ProbeB notaneffect',
                  'Unknown effect: notaneffect')
 
@@ -2837,35 +3234,27 @@ def main() -> int:
                      '/loot insert 20 100 25 minecraft:blocks/conduit',
                      'Inserted 1 item stack(s) (1 item(s)) from loot table'
                      ' minecraft:blocks/conduit into 20, 100, 25')
-        # 5-item SNBT list spans more than one System Chat chunk: wait for the tail.
-        joined, _ = p.run(a, '/data get block 20 100 25 Items',
-                          'Slot:4b,id:"minecraft:conduit",count:1}]', 2.5)
-        hopper_text = joined.split(' | ')[0]
-        p.check('loot.insert.hopper.full_5_slots',
-                'Slot:4b' in hopper_text and 'Slot:5b' not in hopper_text
-                and hopper_text.count('id:"minecraft:conduit"') == 5
-                and hopper_text.count('count:1') == 5,
-                hopper_text[:400])
+        p.expect('loot.insert.hopper.merged', a, '/data get block 20 100 25 Items',
+                 '[{Slot:0b,id:"minecraft:conduit",count:5}]')
         # Overflow uses a dispenser (9 slots, no item-entity pickup; a full hopper would
         # really suck the dropped overflow entity back up and merge it, see audit).
         p.expect('loot.insert.place dispenser', a, '/setblock 20 100 29 dispenser',
                  'Changed the block at 20, 100, 29')
         for _i in range(9):
             p.expect('loot.insert.dispenser.fill_%d' % _i, a,
-                     '/loot insert 20 100 29 minecraft:blocks/conduit',
-                     'Inserted 1 item stack(s) (1 item(s)) from loot table'
-                     ' minecraft:blocks/conduit into 20, 100, 29')
+                     f'/item replace block 20 100 29 container.{_i} with conduit 64',
+                     f'Replaced container.{_i}')
         p.expect('loot.insert.dispenser.overflow', a,
                  '/loot insert 20 100 29 minecraft:blocks/conduit',
                  'Inserted 0 item stack(s) (0 item(s)) from loot table minecraft:blocks/conduit'
                  ' into 20, 100, 29; dropped 1 overflow stack(s) (1 item(s)) at container position')
         joined, _ = p.run(a, '/data get block 20 100 29 Items',
-                          'Slot:8b,id:"minecraft:conduit",count:1}]', 2.5)
+                          'Slot:8b,id:"minecraft:conduit",count:64}]', 2.5)
         dispenser_text = joined.split(' | ')[0]
         p.check('loot.insert.dispenser.full_9_slots',
                 'Slot:8b' in dispenser_text and 'Slot:9b' not in dispenser_text
                 and dispenser_text.count('id:"minecraft:conduit"') == 9
-                and dispenser_text.count('count:1') == 9,
+                and dispenser_text.count('count:64') == 9,
                 dispenser_text[:500])
         p.expect('loot.insert.place barrel', a, '/setblock 20 100 26 barrel',
                  'Changed the block at 20, 100, 26')
@@ -4069,6 +4458,10 @@ def main() -> int:
         p.expect('item.unknown item', a, '/item give ProbeA notaitem', 'Unknown item: notaitem')
         p.expect('item.missing player', a, '/item give Nobody stone', 'Player not found: Nobody')
         p.expect('nonop.item', b, '/item give ProbeA stone', 'do not have permission')
+        probe_loot_sources(p, a, b)
+        probe_ender_slots(p, a, b)
+        probe_live_entities(p, a, b)
+        probe_fishing_loot(p, a, b)
         probe_item_transfers(p, a, b)
         probe_filtered_players(p, a, b)
 

@@ -192,7 +192,7 @@ public final class PlayerRegistry {
                               final double x, final double y, final double z, final int gameMode,
                               final float yaw, final float pitch, final int[] points) {
         // Legacy callers do not send a separate ready notification.
-        beginJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, points, new byte[0], new byte[0], false);
+        beginJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, points, new byte[0], new byte[0], new byte[0], false);
     }
 
     public static byte[] savedAbilities(final int entityId) {
@@ -208,18 +208,29 @@ public final class PlayerRegistry {
     public static void onJoin(final int entityId, final String name, final byte[] uuid,
                               final double x, final double y, final double z, final int gameMode,
                               final float yaw, final float pitch, final int[] points, final byte[] values, final byte[] abilities) {
-        beginJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, points, values, abilities, true);
+        onJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, points, values, abilities, null);
+    }
+
+    public static void onJoin(int entityId, String name, byte[] uuid, double x, double y, double z,
+                              int gameMode, float yaw, float pitch, int[] points, byte[] values,
+                              byte[] abilities, byte[] ender) {
+        beginJoin(entityId, name, uuid, x, y, z, gameMode, yaw, pitch, points, values, abilities, ender, true);
+    }
+
+    public static byte[] savedEnderItems(int entityId) {
+        final McPlayer player = get(entityId);
+        return player == null ? null : player.personalStorage().save();
     }
 
     private static void beginJoin(int entityId, String name, byte[] uuid,
                                   double x, double y, double z, int gameMode,
                                   float yaw, float pitch, int[] points, byte[] values,
-                                  byte[] abilities, boolean waitForPlay) {
+                                  byte[] abilities, byte[] ender, boolean waitForPlay) {
         if (entityId <= 0 || name == null || name.isEmpty()) {
             return;
         }
         final PendingJoin pending =
-                new PendingJoin(entityId, name, uuidFrom(uuid), x, y, z, gameMode, yaw, pitch, points, values, abilities);
+                new PendingJoin(entityId, name, uuidFrom(uuid), x, y, z, gameMode, yaw, pitch, points, values, abilities, ender);
         synchronized (CREATE_LOCK) {
             if (stopping) return;
             if (waitForPlay) JOINING.add(entityId);
@@ -266,10 +277,12 @@ public final class PlayerRegistry {
     public static boolean applyCheckpoint(int id, int dimension, double x, double y, double z,
                                           float yaw, float pitch, int mode, int held,
                                           String entries, String stats, int[] points,
-                                          byte[] values, byte[] abilities, byte[] recipes) {
+                                          byte[] values, byte[] abilities, byte[] recipes, byte[] ender) {
         final McPlayer player = get(id);
         final var inventory = InventoryBridge.inventoryOf(id);
         if (player == null || inventory == null || held < 0 || held > 8) return false;
+        final var chest = new com.mcchajian.rt.inventory.EnderChestInventory(player);
+        if (!chest.restore(ender, false)) return false;
         final var staged = new PlayerInventoryImpl(player);
         staged.setHeldItemSlot(held);
         if (!entries.isEmpty()) {
@@ -282,7 +295,10 @@ public final class PlayerRegistry {
         if (!player.restoreCheckpoint(dimension, x, y, z, yaw, pitch, mode, points, values, abilities)) {
             return false;
         }
-        inventory.installLoadedInventory(staged);
+        synchronized (inventory) {
+            inventory.installLoadedInventory(staged);
+            player.personalStorage().installLoaded(chest);
+        }
         if (applySavedStats(id, stats) != 1) throw new IllegalStateException("Player left during load");
         PlayerProgression.reloadBook(id, book);
         player.syncLoadedState();
@@ -623,16 +639,22 @@ public final class PlayerRegistry {
      * @throws IllegalStateException 非空槽无法无损编码，整个背包快照失败
      */
     public static String savedInventory(final int entityId) {
+        return savedInventoryWithMenu(entityId, null);
+    }
+
+    public static String savedInventoryWithMenu(final int entityId, final byte[] pending) {
         final PlayerInventoryImpl inventory = InventoryBridge.inventoryOf(entityId);
         if (inventory == null) {
             return null;
         }
         final StringBuilder out = new StringBuilder(64);
         synchronized (inventory) {
+            final var projected = pending == null ? null : inventory.savedWithMenu(
+                    com.mcchajian.rt.inventory.MenuItems.decode(pending));
             for (int slot = 0; slot < InventoryLayout.SIZE; slot++) {
                 final PlayerInventoryImpl.SavedItem item;
                 try {
-                    item = inventory.getSavedItem(slot);
+                    item = projected == null ? inventory.getSavedItem(slot) : projected[slot];
                 } catch (final IllegalArgumentException invalidStack) {
                     throw new IllegalStateException("Cannot save player " + entityId
                             + " inventory slot " + slot, invalidStack);
@@ -810,10 +832,12 @@ public final class PlayerRegistry {
         final int[] points;
         final byte[] values;
         final byte[] abilities;
+        final byte[] ender;
 
         PendingJoin(final int entityId, final String name, final UUID uuid,
                     final double x, final double y, final double z, final int gameMode,
-                    final float yaw, final float pitch, final int[] points, final byte[] values, final byte[] abilities) {
+                    final float yaw, final float pitch, final int[] points, final byte[] values, final byte[] abilities, final byte[] ender) {
+            this.ender = ender == null ? null : ender.clone();
             this.values = values == null ? null : values.clone();
             this.abilities = abilities == null ? null : abilities.clone();
             this.points = points == null ? null : points.clone();
@@ -862,6 +886,7 @@ public final class PlayerRegistry {
             }
             return;
         }
+        player.personalStorage().restore(pending.ender, true);
         player.restorePersistentData(pending.values);
         player.restorePoints(pending.points);
         player.initializeNetworkGameMode(pending.gameMode);

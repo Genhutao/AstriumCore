@@ -62,6 +62,7 @@ public final class ItemComponentCodec {
     static final int GLIDER = 34;
     static final int STORED_ENCHANTMENTS = 41;
     static final int POTION_CONTENTS = 49;
+    static final int SUSPICIOUS_STEW_EFFECTS = 51;
     static final int TRIM = 54;
 
     /** 空补丁的真实字节（{@code DataComponentPatch.EMPTY} 的编码）。 */
@@ -222,6 +223,7 @@ public final class ItemComponentCodec {
         if (Boolean.TRUE.equals(meta.glider)) ++count;
         if (meta.storedEnchantments != null && !meta.storedEnchantments.isEmpty()) ++count;
         if (meta.potionContents != null) ++count;
+        if (meta.stewEffects != null) ++count;
         if (meta.trim != null) ++count;
         writeVarInt(out, count);
         // Both header counts precede the additions. Only the removed ids
@@ -281,6 +283,10 @@ public final class ItemComponentCodec {
             writeVarInt(out, POTION_CONTENTS);
             append(out, meta.potionContents.wire());
         }
+        if (meta.stewEffects != null) {
+            writeVarInt(out, SUSPICIOUS_STEW_EFFECTS);
+            append(out, meta.stewEffects.wire());
+        }
         if (meta.trim != null) {
             writeVarInt(out, TRIM);
             append(out, meta.trim.wire());
@@ -330,6 +336,9 @@ public final class ItemComponentCodec {
                     seen |= 1L << id;
                 }
                 switch (id) {
+                    case SUSPICIOUS_STEW_EFFECTS:
+                        meta.stewEffects = StewEffects.read(in);
+                        break;
                     case TRIM:
                         meta.runtimeSetDataComponent(TRIM, ArmorTrimValue.read(in));
                         break;
@@ -400,7 +409,7 @@ public final class ItemComponentCodec {
                                         + "custom_data/max_stack_size/damage/unbreakable/"
                                         + "custom_name/item_name/lore/enchantments/"
                                         + "custom_model_data/repair_cost/"
-                                        + "enchantment_glint_override/glider/stored_enchantments/potion_contents/trim）");
+                                        + "enchantment_glint_override/glider/stored_enchantments/potion_contents/suspicious_stew_effects/trim）");
                 }
             }
             if (removed != 0) {
@@ -466,7 +475,7 @@ public final class ItemComponentCodec {
     }
 
     /** DataComponentPatch 的 VarInt（组件计数 / 组件 id / 整数值）。 */
-    private static int readVarInt(final java.io.DataInputStream in) throws java.io.IOException {
+    static int readVarInt(final java.io.DataInputStream in) throws java.io.IOException {
         int value = 0;
         int shift = 0;
         while (true) {
@@ -545,6 +554,7 @@ public final class ItemComponentCodec {
                     new Nbt.ByteTag((byte) (meta.glintOverride.booleanValue() ? 1 : 0)));
         }
         if (meta.potionContents != null) root.put("minecraft:potion_contents", meta.potionContents.disk());
+        if (meta.stewEffects != null) root.put("minecraft:suspicious_stew_effects", meta.stewEffects.disk());
         if (meta.trim != null) root.put("minecraft:trim", meta.trim.disk());
         return toSnbt(root);
     }

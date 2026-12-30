@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 // The host owns this table. Load before the first network tick, save after the
 // last one. No connection thread or Java object retains a pointer to its rows.
@@ -53,6 +54,21 @@ public:
 bool can_award();
 void drain_rewards();
 std::span<Orb> active() noexcept;
+// Host thread only. Never returns pointers into the compacted live pool.
+// A zero-size body selects half-open chunk ownership by anchor. Otherwise
+// compare the complete physical body with Bukkit's strict overlap semantics.
+struct QueryBox {
+    double x0, y0, z0, x1, y1, z1, radius, height;
+    bool includes(const Orb& orb) const noexcept {
+        if (radius == 0 && height == 0) {
+            return orb.x >= x0 && orb.x < x1 && orb.z >= z0 && orb.z < z1;
+        }
+        return orb.x + radius > x0 && orb.x - radius < x1 && orb.y + height > y0 && orb.y < y1 &&
+               orb.z + radius > z0 && orb.z - radius < z1;
+    }
+};
+void plugin_snapshot(int dimension, int wanted, int hint, std::vector<std::int64_t>& out,
+                     const QueryBox* box = nullptr);
 bool award(int amount, int dimension, const std::uint8_t source[16], double x, double y, double z,
            const std::uint8_t* trigger = nullptr);
 // The attraction vector points at the closest eligible player, or is zero.

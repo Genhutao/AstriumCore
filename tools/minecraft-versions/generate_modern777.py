@@ -19,6 +19,12 @@ from viaproxy import loopback_java_hosts
 SOURCES = Path(__file__).resolve().parents[2] / 'native/tests'
 CLIENT = (41483720, 'e877b6a07acd633fb3bb475002175cec036e7b87')
 CLIENT_778 = (42626456, '4c2bf9e253762186ec9d85a4583ace96caa2a82e')
+CLIENTS = {
+    775: ('26.1.2', (38113927, '4e618f09a0c649dde3fdf829df443ce0b8831e65'), 28, 382),
+    776: ('26.2', (39193383, '2dc72797acbc1b63fc16a11c4ac393605f453754'), 29, 397),
+    777: ('26.3', CLIENT, 32, 432),
+    778: ('26.4', CLIENT_778, 34, 601),
+}
 TERRAIN = '613ff53e6e6e9478e30e3b9c3c26b7e67840acb1cd85179891b06fb9ae7b694f'
 ARTIFACTS = {
     'registry-777-full-nbt.bin': '95e04a7ed6cc3002f1f057e3ef53a52bff366694aaf7693b6c0b85e8c93369b0',
@@ -34,10 +40,10 @@ SCRIPTS = {'Modern778RegistryMojang': 'modern778_registry_mojang',
 
 
 def stock_paths(references, protocol=777):
-    version = {777: '26.3', 778: '26.4'}[protocol]
+    version, client_pin, _, _ = CLIENTS[protocol]
     release = references / version
     server, client = release / 'server.jar', release / 'client.jar'
-    for jar, key in ((server, BUILD_STOCK[version]), (client, CLIENT if protocol == 777 else CLIENT_778)):
+    for jar, key in ((server, BUILD_STOCK[version]), (client, client_pin)):
         with jar.open('rb') as stream:
             require((jar.stat().st_size, hashlib.file_digest(stream, 'sha1').hexdigest()) == key,
                     f'wrong {version} artifact {jar.name}')
@@ -46,7 +52,7 @@ def stock_paths(references, protocol=777):
 
 def stock_runner(java, refs, work, protocol=777):
     server, client = stock_paths(refs, protocol)
-    cp = stock_classpath(server, '26.3' if protocol == 777 else '26.4', protocol, work)
+    cp = stock_classpath(server, CLIENTS[protocol][0], protocol, work)
     client_cp = os.pathsep.join([str(client), *cp.split(os.pathsep)[1:]])
     log = work / 'console.xml'
     log.write_text('<Configuration><Appenders><Console name="Evidence" target="SYSTEM_ERR">'
@@ -92,6 +98,38 @@ def mapping(source, target):
     return data, blocks.count(65535), samples.count(65535)
 
 
+def stock_fixtures(java, refs, work, protocol):
+    """Produce the synchronized packets and validate both stock client reconstruction paths."""
+    require(protocol in CLIENTS, 'expected a supported 26.x protocol')
+    version, _, registries, entries = CLIENTS[protocol]
+    expected = {name.replace('777', str(protocol)) for name in EXPORTS}
+    launch = stock_runner(java, refs, work, protocol)
+    for name, file in SCRIPTS.items():
+        shutil.copyfile(SOURCES / (file + '.java'), work / (name + '.java'))
+    observed = set()
+    for line in launch('Modern777ProjectionMojang', '-', protocol):
+        if b'ASTRIUM_FILE ' in line:
+            filename, data = line.split(b'ASTRIUM_FILE ', 1)[1].split()
+            key = filename.decode('ascii')
+            require(key in expected and key not in observed, 'unknown or duplicate export')
+            (work / key).write_bytes(base64.b64decode(data, validate=True))
+            observed.add(key)
+        elif f'PASS stock {version} registry'.encode('ascii') in line:
+            print(line.decode('utf8'))
+    require(observed == expected, f'missing {version} exports {sorted(expected - observed)}')
+    lines = launch('Modern778RegistryClient', work, protocol, use_client=True)
+    passed = f'Stock client reconstructed {registries} registries and {entries} entries in both modes'
+    require(any(passed.encode('ascii') in line for line in lines), f'{version} stock client rebuild not verified')
+    for mode in ('full-nbt', 'matching-core'):
+        path = work / f'registry-{protocol}-{mode}.bin'
+        with path.open('xb') as out:
+            for entry in (work / (mode + '-sorted.hex')).read_text('ascii').splitlines():
+                direction, key, raw = entry.split(' ')
+                if direction == 'S>C' and (key.startswith('registry_data/') or key == 'update_tags'):
+                    out.write(bytes.fromhex(raw))
+    return passed
+
+
 def generate(args):
     java, refs = args.java.resolve(strict=True), args.references.resolve(strict=True)
     root = args.out.resolve()
@@ -101,31 +139,8 @@ def generate(args):
     root.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=root) as scratch:
         work = Path(scratch)
-        launch = stock_runner(java, refs, work)
-        for name, file in SCRIPTS.items():
-            shutil.copyfile(SOURCES / (file + '.java'), work / (name + '.java'))
-        observed = set()
-        for line in launch('Modern777ProjectionMojang', '-'):
-            if b'ASTRIUM_FILE ' in line:
-                filename, data = line.split(b'ASTRIUM_FILE ', 1)[1].split()
-                key = filename.decode('ascii')
-                require(key in EXPORTS and key not in observed, 'unknown or duplicate export')
-                (work / key).write_bytes(base64.b64decode(data, validate=True))
-                observed.add(key)
-            elif b'PASS stock 26.3 registry' in line:
-                print(line.decode('utf8'))
-        require(observed == EXPORTS, f'missing 26.3 exports {sorted(EXPORTS - observed)}')
+        passed = stock_fixtures(java, refs, work, 777)
         require(sha256_file(work / 'terrain-777.tsv') == ARTIFACTS['terrain-777.tsv'], 'changed 26.3 terrain table')
-        lines = launch('Modern778RegistryClient', work, 777, use_client=True)
-        passed = 'Stock client reconstructed 32 registries and 432 entries in both modes'
-        require(any(passed.encode('ascii') in line for line in lines), '26.3 stock client rebuild not verified')
-        for mode in ('full-nbt', 'matching-core'):
-            path = work / f'registry-777-{mode}.bin'
-            with path.open('xb') as out:
-                for entry in (work / (mode + '-sorted.hex')).read_text('ascii').splitlines():
-                    direction, key, raw = entry.split(' ')
-                    if direction == 'S>C' and (key.startswith('registry_data/') or key == 'update_tags'):
-                        out.write(bytes.fromhex(raw))
         result, unknown, unmatched = mapping(table(source, 778, 37840, 68), table(work / 'terrain-777.tsv', 777, 35723, 67))
         (work / 'projection-778-777.bin').write_bytes(result)
         digests = {name: sha256_file(work / name) for name in ARTIFACTS}

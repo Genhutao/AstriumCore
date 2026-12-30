@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <map>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -55,7 +56,7 @@
 #include "acceptor.h"
 #include "legacy340_session.h"
 #include "modern778_preview.h"
-#include "protocol773.h"
+#include "protocol_compat.h"
 #include "jvm_host.h"
 #include "tick_control.h"   // /tick：冻结/单步/冲刺/目标速率（hold tick 循环）
 #include "lite.h"
@@ -352,7 +353,7 @@ struct Options {
     bool modern_preview_presence = false;
     std::string modern_preview_build;
     std::string modern_preview_263;
-    std::string compatibility773_directory;
+    std::map<int, std::string> compatibility_directories;
     // 持续运行模式：tick 跑完后保持进程存活 N 秒（真实服务端行为；也用于自动化测试）
     unsigned hold_seconds = 0;
     // Tier 1：datapack 目录（纯 C++ 扫描/解析）
@@ -551,13 +552,14 @@ bool parse_args(int argc, char** argv, Options& opt, std::string& error) {
                 return false;
             }
             opt.modern_roam_given = true;
-        } else if (std::strcmp(arg, "--compat-773") == 0) {
-            if (!opt.compatibility773_directory.empty() || i + 1 >= argc || !*argv[i + 1] ||
+        } else if (const auto* format = mc::net::protocol_compat::find_option(arg)) {
+            auto& directory = opt.compatibility_directories[format->protocol];
+            if (!directory.empty() || i + 1 >= argc || !*argv[i + 1] ||
                 std::strncmp(argv[i + 1], "--", 2) == 0) {
-                error = "--compat-773 requires one directory with a pinned protocol-773.bin";
+                error = std::string(arg) + " requires one directory with its pinned protocol table";
                 return false;
             }
-            opt.compatibility773_directory = argv[++i];
+            directory = argv[++i];
         } else if (std::strcmp(arg, "--modern-preview-26-3") == 0) {
             if (!opt.modern_preview_263.empty() || i + 1 >= argc || !*argv[i + 1] ||
                 std::strncmp(argv[i + 1], "--", 2) == 0) {
@@ -1687,20 +1689,27 @@ int main(int argc, char** argv) {
     const bool modern_preview = !opt.modern_world.empty() || !opt.modern_registry.empty() || opt.modern_roam_given ||
         opt.modern_preview_sessions_given || opt.modern_preview_presence || !opt.modern_preview_build.empty() ||
         !opt.modern_preview_263.empty();
-    std::shared_ptr<const mc::net::protocol773::Tables> compatibility773;
-    if (!opt.compatibility773_directory.empty()) {
+    std::vector<std::shared_ptr<const mc::net::protocol_compat::Tables>> compatibility;
+    for (const auto& [protocol, directory] : opt.compatibility_directories) {
         if (modern_preview || !opt.legacy_world.empty() || opt.bind_ip != "127.0.0.1" ||
             opt.net_disabled || !opt.net_enabled || opt.net_port == 0 || opt.net_port > 65535) {
-            std::fprintf(stderr, "[773] --compat-773 requires the regular listener, --net-port and --bind-ip 127.0.0.1\n");
+            std::fprintf(stderr, "[%d] --compat-%d requires the regular listener, --net-port and --bind-ip 127.0.0.1\n",
+                         protocol, protocol);
+            return 1;
+        }
+        if (protocol != 773 && server_props.has_online_mode && server_props.online_mode) {
+            std::fprintf(stderr, "[%d] --compat-%d requires a local offline fixture\n", protocol, protocol);
             return 1;
         }
         std::string why;
-        compatibility773 = mc::net::protocol773::Tables::open(opt.compatibility773_directory, why);
-        if (!compatibility773) {
-            std::fprintf(stderr, "[773] %s\n", why.c_str());
+        auto tables = mc::net::protocol_compat::Tables::open(protocol, directory, why);
+        if (!tables) {
+            std::fprintf(stderr, "[%d] %s\n", protocol, why.c_str());
             return 1;
         }
-        std::printf("[773] enabled local 1.21.9/1.21.10 compatibility on the writable 774 world\n");
+        std::printf("[%d] enabled local %s compatibility on the writable 774 world\n",
+                    protocol, tables->format().display);
+        compatibility.emplace_back(std::move(tables));
     }
     if (modern_preview) {
         return run_modern_world(opt, server_props);
@@ -2771,7 +2780,7 @@ int main(int argc, char** argv) {
             }
             mc::net::play_set_join_game_config(join_cfg);
         }
-        g_net = new mc::net::Acceptor(port, status_cfg, opt.bind_ip, std::move(compatibility773));
+        g_net = new mc::net::Acceptor(port, status_cfg, opt.bind_ip, std::move(compatibility));
         g_net->set_login_ready(false);
         g_net->set_max_players(has_max_players ? opt.max_players : -1);
         // online-mode=true：正版加密/会话校验已启用（RSA-1024 + Encryption Response → sessionserver hasJoined）；net 层启动日志见 acceptor 的 online_mode=1 / rsa=RSA-1024。

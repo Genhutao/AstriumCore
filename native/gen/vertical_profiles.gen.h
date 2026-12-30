@@ -24,6 +24,7 @@ inline constexpr Profile profiles[] = {
     {25896, 25885, 8}, // exposed_copper_door
     {6607, 6596, 8}, // iron_door
     {13997, 13986, 8}, // jungle_door
+    {12724, 12723, 1}, // large_fern
     {12716, 12715, 1}, // lilac
     {14317, 14306, 8}, // mangrove_door
     {5465, 5454, 8}, // oak_door
@@ -34,6 +35,7 @@ inline constexpr Profile profiles[] = {
     {12718, 12717, 1}, // rose_bush
     {13869, 13858, 8}, // spruce_door
     {12714, 12713, 1}, // sunflower
+    {12722, 12721, 1}, // tall_grass
     {21387, 21376, 8}, // warped_door
     {26088, 26077, 8}, // waxed_copper_door
     {26152, 26141, 8}, // waxed_exposed_copper_door
@@ -44,7 +46,7 @@ inline constexpr Profile profiles[] = {
 
 inline constexpr auto index = [] {
     std::array<std::uint8_t, 29671> result{};
-    for (std::uint8_t i = 1; i <= 26; ++i) {
+    for (std::uint8_t i = 1; i <= 28; ++i) {
         const auto& item = profiles[i];
         for (int offset = 0; offset < (item.stride == 8 ? 64 : 2); ++offset) {
             result[item.first + offset] = i;

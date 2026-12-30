@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""Generate vanilla furnace fuel burn-times and smelting tag membership.
+"""Generate the 1.21.11 item lookup, fuel, tag and crafting remainder tables.
 
-Sources (read-only reference data on the dev machine; hashes recorded in output):
-  * decompiled 1.21.11 FuelValues.java (vanillaBurnTimes list)
-  * reference/mcdata/items.json (item names)
-  * reference/mcdata/item_tags.json (item tag membership)
-  * optional recipe table dump to discover tag ingredients used by cooking recipes
-
-Output: native/gen/furnace_data.gen.cpp
+--check-paper verifies every row using the local mapped server. The default
+input files and checked remainder constants allow a rebuild without a JVM.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -19,141 +15,223 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SMELTING_TIME = 200
-
-
-def lower_name(symbol: str) -> str:
-    return symbol.lower()
+# Item.getCraftingRemainder() in the 1.21.11 registry. The server comparison
+# checks that every nonempty remainder is a single, unmodified item.
+REMAINDERS = {'water_bucket': 'bucket', 'lava_bucket': 'bucket', 'milk_bucket': 'bucket',
+              'dragon_breath': 'glass_bottle', 'honey_bottle': 'glass_bottle'}
 
 
 def eval_expr(expr: str) -> int:
-    if not re.fullmatch(r'[0-9smeltingTime +*/()\-]+', expr):
+    """Positive integer arithmetic, including Java's intermediate truncation."""
+    def integer(node):
+        if isinstance(node, ast.Name) and node.id == 'smeltingTime':
+            return SMELTING_TIME
+        if isinstance(node, ast.Constant) and type(node.value) is int and node.value >= 0:
+            return node.value
+        if isinstance(node, ast.BinOp):
+            left, right = integer(node.left), integer(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return left // right
         raise ValueError(f'unsupported fuel expression: {expr!r}')
-    return int(eval(expr, {'__builtins__': {}}, {'smeltingTime': SMELTING_TIME}))
+    return integer(ast.parse(expr.strip(), mode='eval').body)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--fuel-values', type=Path,
-                    default=Path('J:/MC-chajian/build/tmp/decompiled/net/minecraft/world/level/block/entity/FuelValues.java'))
-    ap.add_argument('--items', type=Path, default=Path('J:/MC-chajian/reference/mcdata/items.json'))
-    ap.add_argument('--item-tags', type=Path, default=Path('J:/MC-chajian/reference/mcdata/item_tags.json'))
-    ap.add_argument('--out', type=Path, default=ROOT / 'native/gen/furnace_data.gen.cpp')
-    args = ap.parse_args()
+def durations(src, ids, tags):
+    fuel = {}
+    ops = re.compile(r'\.(add|remove)\((Items|Blocks|ItemTags)\.([A-Z0-9_]+)(?:,\s*([^)]+))?\)')
+    matches = list(ops.finditer(src))
+    if not matches or len(matches) != len(re.findall(r'\.(?:add|remove)\(', src)):
+        raise ValueError('Unrecognized FuelValues builder operation')
+    for row in matches:
+        op, kind, symbol, expr = row.groups()
+        key = symbol.lower()
+        members = tags[key] if kind == 'ItemTags' else [key]
+        ticks = eval_expr(expr) if op == 'add' else 0
+        for name in members:
+            if name not in ids:
+                raise ValueError(f'Unknown fuel {kind}.{symbol} member {name}')
+            if op == 'remove':
+                fuel.pop(name, None)
+            else:
+                fuel[name] = ticks
+    return fuel
 
-    src = args.fuel_values.read_text('utf8')
-    items_doc = json.loads(args.items.read_text('utf8'))
-    item_names = {row['name'] for row in items_doc}
+
+def hash_key(name):
+    value = 2166136261
+    for b in ('minecraft:' + name).encode('ascii'):
+        value = ((value ^ b) * 16777619) & 0xffffffff
+    return value
+
+
+def array(lines, name, values):
+    if min(values) < 0 or max(values) >= 65536:
+        raise ValueError('Index or duration overflow')
+    lines.append(f'constexpr std::uint16_t {name}[] = {{')
+    for start in range(0, len(values), 24):
+        lines.append('    ' + ', '.join(map(str, values[start:start + 24])) + ',')
+    lines.append('};')
+
+
+def generate(args):
+    items = sorted(json.loads(args.items.read_text('utf8')), key=lambda r: r['id'])
+    names = [row['name'] for row in items]
+    ids = {row['name']: row['id'] for row in items}
+    if len(items) != 1505 or list(ids.values()) != list(range(len(items))) or names[0] != 'air':
+        raise ValueError('Unexpected item registry')
     tags = json.loads(args.item_tags.read_text('utf8'))
-
-    fuel: dict[str, int] = {}
-    add_re = re.compile(r'\.add\((Items|Blocks)\.([A-Z0-9_]+),\s*([^)]+)\)')
-    rem_re = re.compile(r'\.remove\(ItemTags\.([A-Z0-9_]+)\)')
-    for m in add_re.finditer(src):
-        kind, symbol, expr = m.groups()
-        name = lower_name(symbol)
-        if name not in item_names:
-            raise SystemExit(f'item from FuelValues not found in items.json: {kind}.{symbol} -> {name}')
-        fuel['minecraft:' + name] = eval_expr(expr.strip())
-    for m in rem_re.finditer(src):
-        tag = lower_name(m.group(1))
-        if tag not in tags:
-            raise SystemExit(f'remove tag missing in item_tags.json: {tag}')
-        for name in tags[tag]:
-            fuel.pop('minecraft:' + name, None)
-
-    smelt_tags = ['logs_that_burn', 'smelts_to_glass', 'leaves']
-    tag_members = {}
-    for tag in smelt_tags:
-        if tag not in tags:
-            raise SystemExit(f'smelt tag missing: {tag}')
-        tag_members[tag] = ['minecraft:' + n for n in tags[tag]]
-
-    h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    fuel = durations(args.fuel_values.read_text('utf8'), ids, tags)
+    # Ascending item IDs within each tag, no duplicate rows. Numeric membership
+    # avoids comparing two strings for every item in the entire tag registry.
+    members = {name: sorted({ids[key] for key in group}) for name, group in sorted(tags.items())}
+    if args.check_paper:
+        from item_rules import inspect_items
+        reference = inspect_items(args.check_paper, tags)
+        if len(reference) != len(names):
+            raise ValueError('Paper item count does not match')
+        for i, name, ticks, left in reference:
+            expect = REMAINDERS.get(names[i])
+            if (name, ticks, left) != ('minecraft:' + names[i], fuel.get(names[i], 0),
+                                      'minecraft:' + expect if expect else ''):
+                raise ValueError(f'Paper mismatch {(i, name, ticks, left)} for {names[i]}: '
+                                 f'{fuel.get(names[i], 0)} ticks, {expect}')
+        print(f'PASS Paper item names, fuel and remainders ({len(names)} items)')
+    size = 1 << (len(names) * 2 - 1).bit_length()
+    index = [0] * size
+    probes = 0
+    for i, name in enumerate(names):
+        slot = hash_key(name) & (size - 1)
+        steps = 1
+        while index[slot]:
+            slot = (slot + 1) & (size - 1)
+            steps += 1
+        index[slot] = i + 1
+        probes = max(probes, steps)
+    def digest(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
     lines = [
         '// GENERATED by tools/regigen/gen_furnace_data.py — do not edit by hand.',
-        f'// sources: FuelValues.java sha256={h(args.fuel_values)}',
-        f'//          items.json sha256={h(args.items)}',
-        f'//          item_tags.json sha256={h(args.item_tags)}',
+        f'// sources: FuelValues.java sha256={digest(args.fuel_values)}',
+        f'//          items.json sha256={digest(args.items)}',
+        f'//          item_tags.json sha256={digest(args.item_tags)}',
         '// Fuel expressions evaluated with vanilla smeltingTime=200 (1.21.11 FuelValues).',
         '#include "../src/world/furnace_data.h"',
+        '#include <algorithm>',
+        '#include <cstdint>',
         '#include <cstring>',
+        '#include <iterator>',
         '',
         'namespace {',
-        'struct FuelRow { const char* item; int ticks; };',
-        'constexpr FuelRow kFuel[] = {',
-    ]
-    for item, ticks in sorted(fuel.items()):
-        lines.append(f'    {{"{item}", {ticks}}},')
-    lines += [
-        '};',
         'struct ItemRow { int id; const char* item; };',
         'constexpr ItemRow kItemNames[] = {',
     ]
-    for row in sorted(items_doc, key=lambda r: r['id']):
-        lines.append(f'    {{{row["id"]}, "minecraft:{row["name"]}"}},')
+    lines.extend(f'    {{{i}, "minecraft:{name}"}},' for i, name in enumerate(names))
+    lines.append('};')
+    array(lines, 'kByName', index)
+    array(lines, 'kBurnTicks', [fuel.get(name, 0) for name in names])
+    array(lines, 'kMembers', [idx for group in members.values() for idx in group])
     lines += [
-        '};',
-        'struct TagRow { const char* tag; const char* item; };',
-        'constexpr TagRow kSmeltTag[] = {',
+        'struct TagRow { const char* tag; unsigned first, size; };',
+        'constexpr TagRow kTags[] = {',
     ]
-    for tag in sorted(tags):
-        for name in sorted(tags[tag]):
-            lines.append(f'    {{"{tag}", "minecraft:{name}"}},')
+    offset = 0
+    for key, group in members.items():
+        lines.append(f'    {{"{key}", {offset}, {len(group)}}},')
+        offset += len(group)
     lines += [
         '};',
+        'static_assert(std::size(kItemNames) == std::size(kBurnTicks));',
         '}  // namespace',
         '',
         'extern "C" {',
         '',
-        'int furnace_fuel_ticks(const char* item, int* out_ticks) {',
-        '    if (item == nullptr || out_ticks == nullptr) return 0;',
-        '    for (const auto& row : kFuel) {',
-        '        if (std::strcmp(row.item, item) == 0) { *out_ticks = row.ticks; return 1; }',
+        'int furnace_item_id_by_name(const char* item) {',
+        '    if (!item) return -1;',
+        '    std::uint32_t hash = 2166136261u;',
+        '    for (const char* p = item; *p; ++p) hash = (hash ^ static_cast<unsigned char>(*p)) * 16777619u;',
+        '    constexpr auto mask = std::size(kByName) - 1;',
+        '    for (auto slot = hash & mask; kByName[slot]; slot = (slot + 1) & mask) {',
+        '        const int id = kByName[slot] - 1;',
+        '        if (std::strcmp(kItemNames[id].item, item) == 0) return id;',
         '    }',
-        '    return 0;',
+        '    return -1;',
+        '}',
+        '',
+        'const char* furnace_item_name_by_id(int id) {',
+        '    return static_cast<unsigned>(id) < std::size(kItemNames) ? kItemNames[id].item : nullptr;',
+        '}',
+        '',
+        'int furnace_item_burn_ticks(int id) {',
+        '    return static_cast<unsigned>(id) < std::size(kBurnTicks) ? kBurnTicks[id] : 0;',
+        '}',
+        '',
+        'int furnace_fuel_ticks(const char* item, int* out_ticks) {',
+        '    if (!out_ticks) return 0;',
+        '    const int ticks = furnace_item_burn_ticks(furnace_item_id_by_name(item));',
+        '    if (!ticks) return 0;',
+        '    *out_ticks = ticks;',
+        '    return 1;',
         '}',
         '',
         'int furnace_item_in_tag(const char* tag, const char* item) {',
-        '    if (tag == nullptr || item == nullptr) return 0;',
-        '    if (tag[0] == \'#\') ++tag;',
-        '    const char* colon = std::strchr(tag, \':\');',
-        '    if (colon != nullptr) tag = colon + 1;',
-        '    for (const auto& row : kSmeltTag) {',
-        '        if (std::strcmp(row.tag, tag) == 0 && std::strcmp(row.item, item) == 0) return 1;',
-        '    }',
-        '    return 0;',
+        '    if (!tag || !item) return 0;',
+        "    if (*tag == '#') ++tag;",
+        '    if (std::strncmp(tag, "minecraft:", 10) == 0) tag += 10;',
+        '    const auto* group = std::lower_bound(std::begin(kTags), std::end(kTags), tag,',
+        '        [](const TagRow& row, const char* key) { return std::strcmp(row.tag, key) < 0; });',
+        '    if (group == std::end(kTags) || std::strcmp(group->tag, tag) != 0) return 0;',
+        '    const int id = furnace_item_id_by_name(item);',
+        '    const auto* first = kMembers + group->first;',
+        '    return id >= 0 && std::binary_search(first, first + group->size, id);',
         '}',
         '',
         'int furnace_item_in_smelt_tag(const char* tag, const char* item) {',
         '    return furnace_item_in_tag(tag, item);',
         '}',
         '',
-        'const char* furnace_item_name_by_id(int item_id) {',
-        '    for (const auto& row : kItemNames) {',
-        '        if (row.id == item_id) return row.item;',
-        '        if (row.id > item_id) break;',
+        'int crafting_remainder_id(int item_id) {',
+        '    switch (item_id) {',
+    ]
+    for key, value in sorted(REMAINDERS.items(), key=lambda item: ids[item[0]]):
+        lines.append(f'        case {ids[key]}: return {ids[value]};  // {key} -> {value}')
+    lines += [
+        '        default: return 0;',
         '    }',
-        '    return nullptr;',
-        '}',
-        '',
-        'int furnace_item_id_by_name(const char* item) {',
-        '    if (item == nullptr) return -1;',
-        '    for (const auto& row : kItemNames) {',
-        '        if (std::strcmp(row.item, item) == 0) return row.id;',
-        '    }',
-        '    return -1;',
         '}',
         '',
         '}  // extern "C"',
         '',
-        f'// stats: fuel_items={len(fuel)} tag_rows={sum(len(v) for v in tags.values())} smelt_tag_items={sum(len(v) for v in tag_members.values())}',
+        f'// stats: fuel_items={len(fuel)} tags={len(tags)} tag_rows={offset} max_name_probes={probes}',
         '',
     ]
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text('\n'.join(lines), encoding='utf8', newline='\n')
-    print(f'wrote {args.out} fuel_items={len(fuel)} tag_rows={sum(len(v) for v in tags.values())}')
-    return 0
+    print(lines[-2])
+    return '\n'.join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--fuel-values', type=Path,
+                    default=Path('J:/MC-chajian/build/tmp/decompiled/net/minecraft/world/level/block/entity/FuelValues.java'))
+    ap.add_argument('--items', type=Path, default=Path('J:/MC-chajian/reference/mcdata/items.json'))
+    ap.add_argument('--item-tags', type=Path, default=Path('J:/MC-chajian/reference/mcdata/item_tags.json'))
+    ap.add_argument('--out', type=Path, default=ROOT / 'native/gen/furnace_data.gen.cpp')
+    ap.add_argument('--check-paper', type=Path, metavar='SERVER', help='Verify against a local mapped Paper 1.21.11 server')
+    ap.add_argument('--check', action='store_true')
+    args = ap.parse_args()
+    result = generate(args)
+    if args.check:
+        if args.out.read_text('utf8') != result:
+            raise SystemExit('Generated furnace table is stale')
+        print('PASS', args.out)
+    else:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(result, encoding='utf8', newline='\n')
+        print('Saved', args.out)
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    main()

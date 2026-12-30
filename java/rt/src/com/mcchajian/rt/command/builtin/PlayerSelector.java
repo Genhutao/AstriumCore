@@ -18,6 +18,7 @@ import org.bukkit.Location;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Score;
@@ -28,7 +29,8 @@ import org.bukkit.util.BoundingBox;
 import com.mcchajian.rt.command.CommandResults;
 
 /**
- * Filtered player selectors. A general entity selector requires an explicit positive player type.
+ * Shared selector parser. Player commands require a positive player type for @e / @n.
+ * Read-only entity queries allow live non-player candidates, with a separate parse cache key.
  * Parse every clause up front, even when nobody is online or an earlier filter excludes everyone.
  */
 final class PlayerSelector {
@@ -53,7 +55,7 @@ final class PlayerSelector {
         }
     }
 
-    private record Hit(Player player, double distance) {}
+    private record Hit<T extends Entity>(T entity, double distance) {}
 
     private final char type;
     private final Set<String> unique = new HashSet<>();
@@ -64,6 +66,7 @@ final class PlayerSelector {
     private final List<Text> modes = new ArrayList<>();
     private final Map<String, int[]> scores = new LinkedHashMap<>();
     private List<String> predicates;
+    private List<Text> entityTypes;
     private boolean playerType;
     private String sort;
     private int limit;
@@ -87,21 +90,45 @@ final class PlayerSelector {
     }
 
     static PlayerSelector parse(String target) {
+        return parse(target, false);
+    }
+
+    static List<? extends Entity> entities(CommandSender sender, String target) {
+        PlayerSelector selector = parse(target, true);
+        if (selector.playersOnly()) return selector.select(sender);
+        return selector.query(sender, EntityQueries.candidates(sender, selector.spatial(), selector.includesPlayers()));
+    }
+
+    private boolean includesPlayers() {
+        if (entityTypes == null) return true;
+        for (Text type : entityTypes) if (!type.matches("minecraft:player")) return false;
+        return true;
+    }
+
+    private boolean playersOnly() {
+        return playerType || level != null || !modes.isEmpty();
+    }
+
+    private static PlayerSelector parse(String target, boolean entityRead) {
         // Only the parsed options are stable across forks. Candidate players, permissions,
         // positions, scores and live predicate results must be resolved for each branch.
         Cache cache = CommandResults.forkLocal(Cache.class, Cache::new);
-        if (cache == null) return read(target);
-        PlayerSelector prior = cache.selectors.get(target);
+        if (cache == null) return read(target, entityRead);
+        String cacheKey = entityRead ? "entities:" + target : target;
+        PlayerSelector prior = cache.selectors.get(cacheKey);
         if (prior != null) return prior;
-        PlayerSelector parsed = read(target);
+        PlayerSelector parsed = read(target, entityRead);
         if (cache.selectors.size() < 32 && cache.characters + target.length() <= 32768) {
-            cache.selectors.put(target, parsed);
+            cache.selectors.put(cacheKey, parsed);
             cache.characters += target.length();
         }
         return parsed;
     }
 
-    private static PlayerSelector read(String target) {
+    private static PlayerSelector read(String target, boolean entityRead) {
+        if (entityRead && (target.equals("@e") || target.equals("@n"))) {
+            return new PlayerSelector(target.charAt(1));
+        }
         if (target.length() < 4 || target.charAt(0) != '@' || "aprsen".indexOf(target.charAt(1)) < 0
                 || target.charAt(2) != '[' || !target.endsWith("]")) {
             throw new IllegalArgumentException("Unsupported player selector " + target
@@ -134,13 +161,16 @@ final class PlayerSelector {
                     String option = options.substring(start, i);
                     int eq = option.indexOf('=');
                     if (eq <= 0) throw invalid("expected option=value");
-                    result.accept(option.substring(0, eq), option.substring(eq + 1));
+                    result.accept(option.substring(0, eq), option.substring(eq + 1), entityRead);
                     start = i + 1;
                 }
             }
             if (quote != 0 || brace) throw invalid("unterminated option");
         }
-        if ((result.type == 'e' || result.type == 'n') && !result.playerType) {
+        if (entityRead && !result.playersOnly() && (result.predicates != null || !result.tags.isEmpty())) {
+            throw invalid("tag and predicate filters require type=minecraft:player");
+        }
+        if (!entityRead && (result.type == 'e' || result.type == 'n') && !result.playerType) {
             throw invalid("entity selectors require type=minecraft:player");
         }
         return result;
@@ -168,7 +198,7 @@ final class PlayerSelector {
         return new Range(min, max);
     }
 
-    private void accept(String key, String value) {
+    private void accept(String key, String value, boolean entityRead) {
         if ("predicate".equals(key)) {
             if (predicates == null) predicates = new ArrayList<>();
             predicates.add(value);
@@ -177,6 +207,7 @@ final class PlayerSelector {
         boolean inverted = value.startsWith("!");
         boolean invertible = switch (key) {
             case "name", "gamemode", "team", "tag" -> true;
+            case "type" -> entityRead;
             default -> false;
         };
         if (!"tag".equals(key)) {
@@ -204,6 +235,12 @@ final class PlayerSelector {
                     names.add(text);
                 }
                 case "tag" -> tags.add(text);
+                case "type" -> {
+                    String id = EntityQueries.validateType(raw);
+                    if (entityTypes == null) entityTypes = new ArrayList<>();
+                    entityTypes.add(new Text(id, inverted));
+                    playerType = !inverted && id.equals("minecraft:player");
+                }
                 case "team" -> teams.add(text);
                 case "gamemode" -> {
                     if (!List.of("creative", "survival", "adventure", "spectator").contains(raw)) {
@@ -266,15 +303,23 @@ final class PlayerSelector {
     }
 
     List<Player> select(CommandSender sender) {
-        var filter = predicates == null ? null : CommandPredicates.selector(predicates);
         Player cursor = CommandSupport.senderPlayer(sender);
         Server server = CommandSupport.server(sender);
         Collection<? extends Player> candidates = type == 's'
                 ? (cursor == null ? List.of() : List.of(ExecuteCommand.actualPlayer(cursor)))
                 : server == null ? List.of() : server.getOnlinePlayers();
+        return query(sender, candidates);
+    }
+
+    private boolean spatial() {
+        return dx != null || dy != null || dz != null || x != null || y != null || z != null || distance != null;
+    }
+
+    private <T extends Entity> List<T> query(CommandSender sender, Collection<? extends T> candidates) {
+        var filter = predicates == null ? null : CommandPredicates.selector(predicates);
         if (candidates.isEmpty()) return List.of();
         boolean box = dx != null || dy != null || dz != null;
-        boolean spatial = box || x != null || y != null || z != null || distance != null;
+        boolean spatial = spatial();
         boolean byDistance = sort.equals("nearest") || sort.equals("furthest");
         Location origin = null;
         if ((box || distance != null || byDistance) && (x == null || y == null || z == null)) {
@@ -291,21 +336,24 @@ final class PlayerSelector {
         BoundingBox bounds = box ? bounds(ox, oy, oz) : null;
         Scoreboard board = null;
         if (!teams.isEmpty() || !scores.isEmpty()) {
+            Server server = CommandSupport.server(sender);
             if (server == null || server.getScoreboardManager() == null
                     || (board = server.getScoreboardManager().getMainScoreboard()) == null) {
                 throw invalid("scoreboard unavailable");
             }
         }
         int dimension = spatial ? ExecuteCommand.commandDimension(sender) : 0;
-        List<Hit> hits = new ArrayList<>();
-        for (Player player : candidates) {
-            if (spatial && ExecuteCommand.sourceDimension(player) != dimension) continue;
-            if ((type == 'e' || type == 'n') && player.isDead()) continue;
-            if (!matches(player, board)) continue;
-            if (bounds != null && !bounds.overlaps(player.getBoundingBox())) continue;
+        List<Hit<T>> hits = new ArrayList<>();
+        for (T candidate : candidates) {
+            // Non-player candidates were enumerated only in the requested worlds.
+            if (spatial && candidate instanceof Player player
+                    && ExecuteCommand.sourceDimension(player) != dimension) continue;
+            if ((type == 'e' || type == 'n') && candidate.isDead()) continue;
+            if (!matches(candidate, board)) continue;
+            if (bounds != null && !bounds.overlaps(candidate.getBoundingBox())) continue;
             double squared = 0;
             if (distance != null || byDistance || pitch != null || yaw != null) {
-                Location pos = player.getLocation();
+                Location pos = candidate.getLocation();
                 if (pitch != null && !pitch.angle(pos.getPitch())) continue;
                 if (yaw != null && !yaw.angle(pos.getYaw())) continue;
                 double a = pos.getX() - ox, b = pos.getY() - oy, c = pos.getZ() - oz;
@@ -314,17 +362,18 @@ final class PlayerSelector {
             }
             // Entity selectors evaluate a predicate at the candidate, even when
             // an outer execute has moved its command origin or switched dimensions.
-            if (filter != null && !CommandPredicates.evaluate(filter, player)) continue;
-            hits.add(new Hit(player, squared));
+            if (filter != null && (!(candidate instanceof Player player)
+                    || !CommandPredicates.evaluate(filter, player))) continue;
+            hits.add(new Hit<>(candidate, squared));
             if (hits.size() == limit && sort.equals("arbitrary")) break;
         }
         if (hits.size() > 1) {
             if (byDistance) {
-                Comparator<Hit> comparator = Comparator.comparingDouble(Hit::distance);
+                Comparator<Hit<T>> comparator = Comparator.comparingDouble(Hit::distance);
                 hits.sort(sort.equals("nearest") ? comparator : comparator.reversed());
             } else if (sort.equals("random")) Collections.shuffle(hits, ThreadLocalRandom.current());
         }
-        return hits.stream().limit(limit).map(Hit::player).toList();
+        return hits.stream().limit(limit).map(Hit::entity).toList();
     }
 
     private BoundingBox bounds(double x, double y, double z) {
@@ -333,8 +382,14 @@ final class PlayerSelector {
                 x + Math.max(a, 0) + 1, y + Math.max(b, 0) + 1, z + Math.max(c, 0) + 1);
     }
 
-    private boolean matches(Player player, Scoreboard board) {
-        for (Text name : names) if (!name.matches(player.getName())) return false;
+    private boolean matches(Entity candidate, Scoreboard board) {
+        if (entityTypes != null) {
+            String id = EntityQueries.type(candidate);
+            for (Text filter : entityTypes) if (!filter.matches(id)) return false;
+        }
+        for (Text name : names) if (!name.matches(candidate.getName())) return false;
+        Player player = candidate instanceof Player p ? p : null;
+        if (player == null && (playersOnly() || !tags.isEmpty())) return false;
         if (level != null && !inside(player.getLevel(), level)) return false;
         if (!modes.isEmpty()) {
             GameMode mode = player.getGameMode();
@@ -347,15 +402,17 @@ final class PlayerSelector {
                 if (found == tag.inverted) return false;
             }
         }
+        if (board == null) return true;
+        String scoreHolder = player == null ? candidate.getUniqueId().toString() : player.getName();
         if (!teams.isEmpty()) {
-            Team current = board.getEntryTeam(player.getName());
+            Team current = board.getEntryTeam(scoreHolder);
             String name = current == null ? "" : current.getName();
             for (Text team : teams) if (!team.matches(name)) return false;
         }
         for (var filter : scores.entrySet()) {
             Objective objective = board.getObjective(filter.getKey());
             if (objective == null) return false;
-            Score score = objective.getScore(player.getName());
+            Score score = objective.getScore(scoreHolder);
             if (!score.isScoreSet() || !inside(score.getScore(), filter.getValue())) return false;
         }
         return true;

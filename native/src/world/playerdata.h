@@ -221,7 +221,7 @@ int mc_playerdata_session_set_recipe_book(const uint8_t* data, size_t size);
 // Named documents include tag type and name. Returning zero signals a missing
 // field. Setting zero bytes removes a field, while not setting it preserves it.
 #define MC_PD_VALUES_CAP (2U * 1024U * 1024U)
-enum { MC_PD_BUKKIT_VALUES, MC_PD_ABILITIES, MC_PD_DOCUMENTS };
+enum { MC_PD_BUKKIT_VALUES, MC_PD_ABILITIES, MC_PD_ENDER_ITEMS, MC_PD_DOCUMENTS };
 int mc_playerdata_session_read_document(int field, const uint8_t** data, size_t* size);
 int mc_playerdata_session_set_document(int field, const uint8_t* data, size_t size);
 

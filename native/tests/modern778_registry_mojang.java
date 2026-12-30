@@ -19,6 +19,7 @@ import java.util.TreeMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.LayeredRegistryAccess;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -134,9 +135,57 @@ final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
 
     static void bootstrap(int protocol) {
         SharedConstants.tryDetectVersion();
-        require((protocol == 777 || protocol == 778) && SharedConstants.getProtocolVersion() == protocol,
+        require(protocol >= 775 && protocol <= 778 && SharedConstants.getProtocolVersion() == protocol,
                 "Unexpected stock registry protocol, expected " + protocol);
         Bootstrap.bootStrap();
+    }
+
+    // 26.3 renamed the world-generation lookup and introduced record accessors
+    // for tag packets. Use the same stock registry generator for all four JARs.
+    private static HolderLookup.Provider worldRegistries(WorldLoader.DataLoadContext context) {
+        String name = SharedConstants.getProtocolVersion() < 777 ? "datapackWorldgen" : "datapackWorldRegistries";
+        try {
+            return (HolderLookup.Provider) context.getClass().getMethod(name).invoke(context);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static <K,V> Map<K,V> tagMap(Object input) {
+        try {
+            var field = input.getClass().getDeclaredField("tags");
+            field.setAccessible(true);
+            return (Map<K,V>)field.get(input);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    static Map<ResourceKey<? extends Registry<?>>, NetworkPayload> tags(ClientboundUpdateTagsPacket packet) {
+        return tagMap(packet);
+    }
+
+    static Map<Identifier, IntList> members(NetworkPayload payload) {
+        return tagMap(payload);
+    }
+
+    private static NetworkPayload orderedPayload(Map<Identifier, IntList> contents) {
+        try {
+            var ctor = NetworkPayload.class.getDeclaredConstructor(Map.class);
+            ctor.setAccessible(true);
+            return ctor.newInstance(contents);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static boolean sameTags(ClientboundUpdateTagsPacket left, Packet<?> right) {
+        if (!(right instanceof ClientboundUpdateTagsPacket other)) return false;
+        var lhs = tags(left);
+        var rhs = tags(other);
+        return lhs.keySet().equals(rhs.keySet()) && lhs.entrySet().stream().allMatch(
+                entry -> members(entry.getValue()).equals(members(rhs.get(entry.getKey()))));
     }
 
     static Loaded loadVanilla() {
@@ -145,7 +194,7 @@ final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
         var packs = new WorldLoader.PackConfig(ServerPacksSource.createVanillaTrustedRepository(), config, false, true);
         var init = new WorldLoader.InitConfig(packs, Commands.CommandSelection.DEDICATED, defaults.functionPermissions);
         return WorldLoader.load(init, context -> {
-            var dimensions = defaults.createDimensions(context.datapackWorldRegistries())
+            var dimensions = defaults.createDimensions(worldRegistries(context))
                     .bake(context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM));
             return new WorldLoader.DataLoadOutput<>(context.dataConfiguration(), dimensions.dimensionsRegistryAccess());
         }, (resources, reloaded, layers, dataConfig) -> new Loaded(resources, layers, dataConfig),
@@ -270,8 +319,11 @@ final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
         syncTask.handleResponse(List.of(), full::add);
         syncTask.handleResponse(offered, core::add);
         syncTask.handleResponse(List.of(new KnownPack("minecraft", "core", "different-version")), mismatch::add);
-        require(full.equals(mismatch), "A mismatched offer must produce the full-NBT response");
         require(full.size() == core.size() && full.size() > 1, "Synchronization output differs in shape");
+        int tagIndex = full.size() - 1;
+        require(full.size() == mismatch.size() && full.subList(0, tagIndex).equals(mismatch.subList(0, tagIndex))
+                && sameTags((ClientboundUpdateTagsPacket) full.getLast(), mismatch.getLast()),
+                "A mismatched offer must produce the full-NBT response");
         var finish = new ArrayList<Packet<?>>();
         new JoinWorldTask().start(finish::add);
         require(finish.size() == 1, "Expected only Finish Configuration");
@@ -288,27 +340,27 @@ final class Modern778RegistryMojang extends Varint21LengthFieldPrepender {
             totalEntries += fullRegistry.entries().size();
         }
         var tagsPacket = (ClientboundUpdateTagsPacket) full.getLast();
-        require(tagsPacket.equals(core.getLast()), "Known packs changed tags");
+        require(sameTags(tagsPacket, core.getLast()), "Known packs changed tags");
         Map<String, Map<String, List<Integer>>> tags = new TreeMap<>();
         Map<ResourceKey<? extends Registry<?>>, NetworkPayload> ordered = new LinkedHashMap<>();
-        tagsPacket.tags().entrySet().stream()
+        tags(tagsPacket).entrySet().stream()
                 .sorted(Comparator.comparing(entry -> entry.getKey().identifier().toString()))
                 .forEach(entry -> {
                     Map<Identifier, IntList> members = new TreeMap<>(Comparator.comparing(Identifier::toString));
-                    members.putAll(entry.getValue().tags());
-                    ordered.put(entry.getKey(), new NetworkPayload(members));
+                    members.putAll(members(entry.getValue()));
+                    ordered.put(entry.getKey(), orderedPayload(members));
                     Map<String, List<Integer>> names = new TreeMap<>();
                     members.forEach((tag, ids) -> names.put(tag.toString(), List.copyOf(ids)));
                     tags.put(entry.getKey().identifier().toString(), names);
                 });
         var sortedTags = new ClientboundUpdateTagsPacket(ordered);
-        require(tagsPacket.equals(sortedTags), "Sorting tag map keys changed the packet contents");
+        require(sameTags(tagsPacket, sortedTags), "Sorting tag map keys changed the packet contents");
         transcript(output, "full-nbt", features, offer, List.of(), full.subList(0, full.size() - 1),
                 tagsPacket, sortedTags, finish.getFirst());
         transcript(output, "matching-core", features, offer, offered, core.subList(0, core.size() - 1),
                 tagsPacket, sortedTags, finish.getFirst());
         json(output.resolve("tags.json"), tags);
-        json(output.resolve("manifest.json"), new Manifest(SharedConstants.getProtocolVersion() == 777 ? "26.3" : "26.4",
+        json(output.resolve("manifest.json"), new Manifest(SharedConstants.getCurrentVersion().name(),
                 SharedConstants.getProtocolVersion(),
                 featureNames.stream().map(Identifier::toString).sorted().toList(),
                 offered.stream().map(pack -> new Pack(pack.namespace(), pack.id(), pack.version())).toList(),

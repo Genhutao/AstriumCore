@@ -210,7 +210,7 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
 
         CommandSender resolver(final CommandSender original, final String token) {
-            return "@p".equals(token) || (token.startsWith("@") && token.length() > 2)
+            return "@p".equals(token) || "@n".equals(token) || (token.startsWith("@") && token.length() > 2)
                     ? sender(original) : base != null ? actualPlayer(base) : original;
         }
 
@@ -828,11 +828,12 @@ public final class ExecuteCommand implements BuiltinCommand {
             case "hotbar.*" -> java.util.stream.IntStream.range(0, 9).toArray();
             case "inventory.*" -> java.util.stream.IntStream.range(9, 36).toArray();
             case "container.*" -> java.util.stream.IntStream.range(0, 36).toArray();
+            case "enderchest.*" -> java.util.stream.IntStream.range(EnderSlots.FIRST, EnderSlots.LIMIT).toArray();
             default -> {
                 final Integer slot = ItemCommand.parseSlot(token);
                 if (slot == null) throw new ConditionError("Unknown item slot: " + token
                         + " (expected mainhand/offhand/head/chest/legs/feet/hotbar.N/inventory.N/"
-                        + "0..40/weapon.mainhand/weapon.offhand/armor.*/container.0..35)");
+                        + "0..40/weapon.mainhand/weapon.offhand/armor.*/container.0..35/enderchest.0..26)");
                 yield new int[]{slot};
             }
         };
@@ -1051,7 +1052,7 @@ public final class ExecuteCommand implements BuiltinCommand {
                             throws ConditionError {
                         final CommandSender resolver = ctx.resolver(src, token);
                         try {
-                            return count(CommandSupport.playerTargets(resolver, token).size());
+                            return count(EntityQueries.find(resolver, token).size());
                         } catch (IllegalArgumentException ex) {
                             throw new ConditionError(ex.getMessage());
                         }
@@ -1226,6 +1227,10 @@ public final class ExecuteCommand implements BuiltinCommand {
                                 int matched = 0;
                                 for (final Player target : found) {
                                     try {
+                                        if (EnderSlots.contains(slots[0])) {
+                                            matched += EnderSlots.count(target, slots, predicate);
+                                            continue;
+                                        }
                                         for (final int slot : slots) {
                                             final var stack = ItemCommand.viewSlot(target, slot);
                                             if (stack != null && predicate.accepts(stack.id())
@@ -1313,24 +1318,10 @@ public final class ExecuteCommand implements BuiltinCommand {
                             public int result(final CommandSender src, final Ctx ctx)
                                     throws ConditionError {
                                 final CommandSender resolver = ctx.resolver(src, token);
-                                final List<Player> found;
-                                try {
-                                    found = CommandSupport.playerTargets(resolver, token);
-                                } catch (IllegalArgumentException ex) {
-                                    throw new ConditionError(ex.getMessage());
-                                }
-                                if (found.isEmpty()) {
-                                    throw new ConditionError("No entity was found: " + token);
-                                }
-                                if (found.size() > 1) {
-                                    throw new ConditionError("Only one entity is allowed, but the"
-                                            + " provided selector allows more than one");
-                                }
-                                final McPlayer selected = DataCommand.entityPlayer(found.getFirst());
-                                if (selected == null) throw new ConditionError("No entity was found: " + token);
                                 final Nbt.CompoundTag root;
                                 try {
-                                    root = DataCommand.playerNbt(selected, path.getFirst().key);
+                                    var selected = EntityQueries.single(resolver, token, null);
+                                    root = EntityQueries.nbt(selected, path.getFirst().key);
                                 } catch (final IllegalArgumentException ex) {
                                     throw new ConditionError(ex.getMessage());
                                 }
@@ -2084,14 +2075,29 @@ public final class ExecuteCommand implements BuiltinCommand {
         }
         final Location pos = resolvePosition(origin != null ? origin : new Location(null, 0, 0, 0),
                 ctx, eyeHeight(ctx), bx, by, bz);
-        if (!Double.isFinite(pos.getX()) || !Double.isFinite(pos.getY()) || !Double.isFinite(pos.getZ())
-                || pos.getX() < -30_000_000 || pos.getX() >= 30_000_000
-                || pos.getZ() < -30_000_000 || pos.getZ() >= 30_000_000
-                || pos.getY() < (ctx.dimensionId() == 0 ? -64 : 0)
-                || pos.getY() >= (ctx.dimensionId() == 0 ? 320 : 256)) {
+        if (!inBuildArea(pos, ctx.dimensionId())) {
             throw new ConditionError("That position is out of this world!");
         }
         return pos;
+    }
+
+    /** A Vec3 destination centers only absolute integer X/Z. Relative and local offsets stay exact. */
+    static Location dropPosition(final CommandSender sender, final String[] args, final int index) {
+        final Ctx ctx = initialContext(sender);
+        final int dimension = ctx.dimensionId();
+        if (dimension < 0 || dimension > 2) throw new IllegalArgumentException("Unknown command dimension");
+        final Location pos = commandPosition(CommandSupport.senderPlayer(sender), currentLocation(ctx), args, index);
+        pos.add(CommandSupport.parseInt(args[index]) == null ? 0 : 0.5d, 0,
+                CommandSupport.parseInt(args[index + 2]) == null ? 0 : 0.5d);
+        if (!inBuildArea(pos, dimension)) throw new IllegalArgumentException("That position is out of this world!");
+        return pos;
+    }
+
+    private static boolean inBuildArea(final Location pos, final int dimension) {
+        // Comparisons also reject NaN and infinities produced by adding a very large offset.
+        return pos.getX() >= -30_000_000 && pos.getX() < 30_000_000
+                && pos.getZ() >= -30_000_000 && pos.getZ() < 30_000_000
+                && pos.getY() >= (dimension == 0 ? -64 : 0) && pos.getY() < (dimension == 0 ? 320 : 256);
     }
 
     private static boolean applyStores(final CommandSender sender, final Ctx ctx,

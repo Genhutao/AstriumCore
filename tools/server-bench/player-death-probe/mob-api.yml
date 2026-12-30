@@ -1,0 +1,11 @@
+name: MobApiProbe
+main: probe.MobApiProbe
+version: '1.0'
+api-version: '1.21'
+commands:
+  mobview:
+    description: Check live Bukkit visibility of a wire entity.
+    permission: mobview.admin
+permissions:
+  mobview.admin:
+    default: op

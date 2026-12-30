@@ -9,7 +9,7 @@ import org.bukkit.event.player.PlayerToggleSprintEvent;
 
 /** Raw key snapshots and effective movement can differ after a plugin veto. */
 final class PlayerMovement {
-    static final int SNEAK = 1, SPRINT = 2, GLIDE = 4;
+    static final int SNEAK = 1, SPRINT = 2, GLIDE = 4, SWIM = 16; // bit 8 belongs to the bed session
     private static final int START_GLIDE = 130, WAKE = 131;
     private static final int STOP_SPRINT = 128;
     private static final int START_SPRINT = 129;
@@ -40,6 +40,7 @@ final class PlayerMovement {
     boolean sneaking() { return (pose & SNEAK) != 0; }
     boolean sprinting() { return (pose & SPRINT) != 0; }
     boolean gliding() { return (pose & GLIDE) != 0; }
+    boolean swimming() { return (pose & SWIM) != 0; }
 
     boolean needsEvent(int action) {
         if (action == START_GLIDE || action == WAKE) return true; // equipment and collision checks need the host thread
@@ -124,6 +125,6 @@ final class PlayerMovement {
 
     synchronized void reset() {
         input = KEYS[0];
-        change(SNEAK | SPRINT | GLIDE, false, false);
+        change(SNEAK | SPRINT | GLIDE | SWIM, false, false);
     }
 }

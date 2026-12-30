@@ -9,12 +9,11 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.VarInt;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.resources.Identifier;
-import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 
-/** Export the exact 26.3 block-state and biome ID spaces from the pinned local stock server. */
+/** Export exact 26.x block-state and biome IDs from a pinned local stock server. */
 final class Modern777ProjectionMojang {
     private static void require(boolean ok, String detail) {
         Modern778RegistryMojang.require(ok, detail);
@@ -22,23 +21,26 @@ final class Modern777ProjectionMojang {
 
     public static void main(String[] args) throws Exception {
         require(Runtime.version().feature() == 25, "Expected Java 25");
-        Modern778RegistryMojang.bootstrap(777);
+        int protocol = args.length == 2 ? Integer.parseInt(args[1]) : 777;
+        require(protocol >= 775 && protocol <= 778, "Expected a 26.x version");
+        Modern778RegistryMojang.bootstrap(protocol);
         try (var loaded = Modern778RegistryMojang.loadVanilla()) {
             var output = Path.of(args[0]);
             new Modern778RegistryMojang().generate(output, loaded);
             var access = loaded.layers().compositeAccess();
             var factory = PalettedContainerFactory.create(access);
-            require(factory.blockStatesStrategy().entryCount() == 4096 && factory.biomeStrategy().entryCount() == 64,
-                    "Unexpected 26.3 section layout");
+            require(factory.blockStatesStrategy().entryCount() == 4096 &&
+                    factory.biomeStrategy().entryCount() == (protocol == 778 ? 4096 : 64),
+                    "Unexpected section layout");
             var types = BuiltInRegistries.BLOCK_ENTITY_TYPE;
             require(types.getId(types.getValue(Identifier.parse("minecraft:chest"))) == 1 &&
                     types.getId(types.getValue(Identifier.parse("minecraft:mob_spawner"))) == 9,
                     "Unexpected chest or spawner type");
             var map = Block.BLOCK_STATE_REGISTRY;
-            var codec = ByteBufCodecs.idMapper(map);
+            var codec = ByteBufCodecs.<BlockState>idMapper(map::byId, map::getId);
             int blocks = map.size();
-            require(blocks > 32768 && blocks < 65535, "Non-16-bit block registry");
-            var table = new StringBuilder("ASTRIUM-777-TERRAIN-1\nblocks\t" + blocks + "\n");
+            require(blocks > 16384 && blocks < 65535 && (blocks > 32768) == (protocol >= 777), "Bad block registry");
+            var table = new StringBuilder("ASTRIUM-" + protocol + "-TERRAIN-1\nblocks\t" + blocks + "\n");
             var names = new HashSet<String>();
             var wire = new RegistryFriendlyByteBuf(Unpooled.buffer(), access);
             try {
@@ -67,9 +69,9 @@ final class Modern777ProjectionMojang {
                 require(biomes.asHolderIdMap().getId(entry) == id, "Wrong biome holder " + id);
                 table.append(entry.key().identifier()).append('\n');
             }
-            Modern778RegistryMojang.write(output.resolve("terrain-777.tsv"), table);
-            System.out.printf("PASS stock 26.3 registry blocks=%d biomes=%d biome_seed=%d%n",
-                    blocks, biomes.size(), BiomeManager.obfuscateSeed(123456789L));
+            Modern778RegistryMojang.write(output.resolve("terrain-" + protocol + ".tsv"), table);
+            System.out.printf("PASS stock %s registry blocks=%d biomes=%d%n",
+                    net.minecraft.SharedConstants.getCurrentVersion().name(), blocks, biomes.size());
         }
     }
 }

@@ -237,6 +237,70 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         return isEmpty(slots[slot]) ? null : slots[slot].clone();
     }
 
+    // Project cursor and unpaid inputs into storage without modifying any
+    // live stack. Both a forced close and saveData use exactly this packing
+    // order. A failed insert leaves the entire input for native fallback.
+    private ItemStack[] stageMenuReturns(List<ItemStack> inputs) {
+        final ItemStack[] next = slots.clone();
+        for (final ItemStack input : inputs) {
+            if (isEmpty(input)) return null;
+            int left = input.getAmount();
+            final int cap = Math.min(maxStackSize, input.getMaxStackSize());
+            for (int pass = 0; pass < 2 && left > 0; ++pass) {
+                for (int slot = 0; slot < InventoryLayout.STORAGE_SIZE && left > 0; ++slot) {
+                    if (opaqueOrigins[slot] != null || unverified[slot]) continue;
+                    final ItemStack old = next[slot];
+                    if (pass == 0 ? old == null || !sameKind(old, input) : old != null) continue;
+                    final int count = old == null ? 0 : old.getAmount();
+                    final int amount = Math.min(cap - count, left);
+                    if (amount <= 0) continue;
+                    final ItemStack replacement = (old == null ? input : old).clone();
+                    replacement.setAmount(count + amount);
+                    next[slot] = replacement;
+                    left -= amount;
+                }
+            }
+            if (left != 0) return null;
+        }
+        return next;
+    }
+
+    synchronized boolean returnMenuItem(ItemStack item) {
+        final ItemStack[] borrowed = snapshotContainerAliases();
+        long committed = 0;
+        try {
+            final var next = stageMenuReturns(List.of(item));
+            if (next == null) return false;
+            long changed = 0;
+            for (int i = 0; i < InventoryLayout.STORAGE_SIZE; i++) {
+                if (next[i] != slots[i]) changed |= 1L << i;
+            }
+            if (!unchangedContainerAliases(borrowed, changed)) return false;
+            committed = changed;
+            publishContainerItems(next, changed);
+            return true;
+        } finally {
+            restoreContainerAliases(borrowed, committed);
+        }
+    }
+
+    /** Returns a complete disk projection, with no changes to live menu or borrowed stacks. */
+    public synchronized SavedItem[] savedWithMenu(List<ItemStack> inputs) {
+        final ItemStack[] borrowed = snapshotContainerAliases();
+        try {
+            final var next = stageMenuReturns(inputs);
+            if (next == null) throw new IllegalStateException("Insufficient inventory space for open menu");
+            final var output = new SavedItem[slots.length];
+            for (int i = 0; i < next.length; i++) output[i] = savedItem(i, next[i]);
+            if (!unchangedContainerAliases(borrowed, -1L)) {
+                throw new IllegalStateException("Inventory changed during open-menu save");
+            }
+            return output;
+        } finally {
+            restoreContainerAliases(borrowed, 0);
+        }
+    }
+
     /** The preview used by pickup events mirrors giveToStorage without exposing slots. */
     public synchronized int storageCapacityFor(ItemStack input) {
         if (isEmpty(input)) return 0;
@@ -294,7 +358,10 @@ public final class PlayerInventoryImpl implements PlayerInventory {
     /** Encodes the slot without exposing its mutable stack or weakening container reliability. */
     public synchronized SavedItem getSavedItem(final int index) {
         final int slot = InventoryLayout.checkSlot(index);
-        final ItemStack item = slots[slot];
+        return savedItem(slot, slots[slot]);
+    }
+
+    private SavedItem savedItem(int slot, ItemStack item) {
         final OpaqueOrigin origin = opaqueOrigins[slot];
         if (origin != null) {
             if (!origin.matches(item)) {
@@ -367,6 +434,56 @@ public final class PlayerInventoryImpl implements PlayerInventory {
         return slot.before == null ? isEmpty(slots[slot.index]) : slot.before.equals(slots[slot.index]);
     }
 
+    /** Avoid copying arbitrary item components on every ordinary 0x40 packet. */
+    public synchronized HandSlot liquidContainerInHand(EquipmentSlot hand) {
+        int index = indexOf(hand);
+        var item = slots[index];
+        if (isEmpty(item) || item.isModItem() || opaqueOrigins[index] != null) return null;
+        return switch (item.getType()) {
+            case BUCKET, WATER_BUCKET, LAVA_BUCKET, POWDER_SNOW_BUCKET, GLASS_BOTTLE -> handSlot(index);
+            default -> null;
+        };
+    }
+
+    /**
+     * Stage both item writes before the block CAS. A full inventory returns -1
+     * so the caller can reserve a pending drop before retrying without extra.
+     * worldCommit cannot invoke plugin code. 0 denotes a rejected or stale use.
+     */
+    public synchronized int commitBucket(HandSlot hand, ItemStack replacement, ItemStack extra,
+                                         java.util.function.BooleanSupplier worldCommit) {
+        if (!currentHandSlot(hand) || hand.before == null ||
+                (hand.index != heldSlot && hand.index != InventoryLayout.SLOT_OFFHAND)) return 0;
+        var next = isEmpty(replacement) ? null : replacement.clone();
+        if (next != null && ((!next.isModItem() && !canProject(next.getType()))
+                || next.getAmount() > next.getMaxStackSize())) return 0;
+        int dest = -1;
+        ItemStack added = null;
+        if (!isEmpty(extra)) {
+            int limit = Math.min(extra.getMaxStackSize(), maxStackSize);
+            if ((!extra.isModItem() && !canProject(extra.getType())) || extra.getAmount() > limit) return 0;
+            for (int i = 0; i < InventoryLayout.STORAGE_SIZE; ++i) {
+                if (i == hand.index || opaqueOrigins[i] != null) continue;
+                ItemStack old = slots[i];
+                if (isEmpty(old)) {
+                    if (dest < 0) dest = i;
+                } else if (sameKind(old, extra) && old.getAmount() <= limit - extra.getAmount()) {
+                    dest = i;
+                    break;
+                }
+            }
+            if (dest < 0) return -1;
+            added = extra.clone();
+            if (!isEmpty(slots[dest])) added.setAmount(added.getAmount() + slots[dest].getAmount());
+        }
+        if (!worldCommit.getAsBoolean()) return 0;
+        replaceInternalItem(hand.index, next);
+        if (dest >= 0) replaceInternalItem(dest, added);
+        stackCommitted(next);
+        stackCommitted(added);
+        return 1;
+    }
+
     public synchronized boolean selectIfCurrent(int previous, int selected) {
         if (heldSlot != previous) return false;
         heldSlot = InventoryLayout.checkHeldSlot(selected);
@@ -419,6 +536,13 @@ public final class PlayerInventoryImpl implements PlayerInventory {
             if (++count == 1 || java.util.concurrent.ThreadLocalRandom.current().nextInt(count) == 0) found = i;
         }
         return found;
+    }
+
+    /** Read without exposing the backing slot or cloning a plugin-owned helmet on each breath. */
+    public synchronized int respirationLevel() {
+        var helmet = slots[InventoryLayout.SLOT_HELMET];
+        if (opaqueOrigins[InventoryLayout.SLOT_HELMET] != null || isEmpty(helmet) || helmet.isModItem()) return 0;
+        return Math.clamp(helmet.getEnchantmentLevel(org.bukkit.enchantments.Enchantment.RESPIRATION), 0, 255);
     }
 
     public synchronized CombatItem combatItem(int index) {

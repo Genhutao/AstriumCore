@@ -7,9 +7,10 @@
 //      真实 Paper 1.21.11 服务端 oracle（tools/server-bench/redstone-oracle/）；
 //    * state id 映射来自注册表（混合进制编解码），安装期做往返自检与元数据摘要校验，
 //      不自洽就**拒绝安装**（绝不安装假规则）；
-//    * 方块元数据（piston 推力反应 / block-entity / 六向 face-sturdy FULL+CENTER）
+//    * 方块元数据（piston 推力反应 / block-entity）
 //      来自 Paper 运行时探针 build/redstone-oracle/block_meta.txt（tools/server-bench/
 //      redstone-oracle/run_oracle.py meta），嵌入为表并用名字哈希校验顺序。
+//    * 六向 FULL / CENTER / RIGID 支撑与红石导电性按实际 state 取值（ShapeProbe）。
 //
 //  已实现（对照反编译逐条）：
 //    - 红石线：15 级衰减、连接形状（含上坡 UP、拐角补桩、trapdoor/hopper 支撑）、
@@ -43,8 +44,7 @@
 //       被 DESTROY 的方块直接消失（不产生掉落实体/掉落物）；
 //    3. 比较器输出信号无 BlockEntity 持久化：跨重启/重载后按输入即时重算（缓存表仅在进程内）；
 //       双箱合并读数、唱片机、物品展示框等依赖方块实体或实体的特殊 analog 源未接；
-//    4. 方向性/状态级 face-sturdy：元数据表按**默认 state** 采样；slab/stairs/trapdoor 等
-//       状态改变时支撑面差异未逐 state 建模（完整方块/hopper/trapdoor 已按默认态精确）；
+//    4. 模组动态注册状态超出原版状态表时仍使用 SOLID 近似支撑和导电性。
 //    5. Bukkit 事件：PlayerInteractEvent（右键红石元件）与 BlockRedstoneEvent 未派发
 //       —— 事件管道在 Java 侧（Bootstrap.java）从 EV_BLOCK/EV_BLOCK_PLACE 派生，新增事件
 //       类型需改 Java（不在本任务写域，已记录交接 lead）；不伪造任何 Bukkit 事件；

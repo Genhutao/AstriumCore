@@ -1638,6 +1638,34 @@ def prior_item_pickups(bot, start):
     return result
 
 
+def observed_mob_hits(bot, start, target_wires, stop=None):
+    """Correlate a 774 Damage Event with the same victim's Hurt and health loss."""
+    hp = next((struct.unpack_from('>f', body)[0] for pid, body, _ in reversed(bot.packets[:start])
+               if pid == 0x66), 20.0)
+    hits = []
+    actor = None
+    hurt = False
+    for pid, body, _ in bot.packets[start:stop]:
+        if pid == 0x19:
+            target, offset = fp.read_vi(body)
+            if target != bot.entity_id:
+                continue
+            damage_type, offset = fp.read_vi(body, offset)
+            cause, offset = fp.read_vi(body, offset)
+            direct, _ = fp.read_vi(body, offset)
+            actor = (direct - 1 if damage_type == 28 and cause == direct and direct - 1 in target_wires
+                     else None)
+            hurt = False
+        elif pid == 0x29 and fp.read_vi(body)[0] == bot.entity_id:
+            hurt = True
+        elif pid == 0x66:
+            after = struct.unpack_from('>f', body)[0]
+            if actor is not None and hurt and 0 < after < hp:
+                hits.append({'entity': actor, 'before': hp, 'after': after, 'loss': hp - after})
+            hp, actor, hurt = after, None, False
+    return hits
+
+
 def strike_visible_mob(bot, start: int, entity: int | None, position: list) -> dict:
     """Track the actual moving target. Count accepted hurts, not swing attempts."""
     result = {'net_id': entity, 'removed': False, 'hits': 0, 'attempts': 0, 'moves': []}
@@ -1665,7 +1693,7 @@ def strike_visible_mob(bot, start: int, entity: int | None, position: list) -> d
         if result['removed'] or target is None:
             break
         x, y, z = target
-        if not all(math.isfinite(value) for value in target) or abs(y + 59) > 8:
+        if not all(math.isfinite(value) for value in target) or abs(y - position[1]) > 8:
             break
         distance = math.dist(position, target)
         if distance > 1.65:
@@ -1775,6 +1803,9 @@ def run_slug(slug: str, args) -> dict:
                             'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
                             'MCCHAJIAN_MOBS_DIAG', 'MCCHAJIAN_BLOCK_STATES_DIAG',
                             'MCCHAJIAN_CMD_DEBUG', 'MCCHAJIAN_SHADOW_TRACE')}
+    if slug in ('the-graveyard-fabric', 'artifacts', 'fish-of-thieves'):
+        # Capture actual AI attack attempts, including those rejected by i-frames.
+        env['MCCHAJIAN_MOBS_DIAG'] = '1'
     env.update(ASTRIUM_LITE='1',
                MCCHAJIAN_SHADOW_CLASSES=str(shadow),
                MCCHAJIAN_SHADOW_DIR_INTERMEDIARY=str(inter),
@@ -4503,7 +4534,7 @@ def run_slug(slug: str, args) -> dict:
         # block's own item (the old native path dropped state -> same-name item).
         hb = {'applicable': slug == 'big-globe'}
         if hb['applicable']:
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             time.sleep(0.3)
             st_rq = len(bot.packets)
@@ -4515,7 +4546,7 @@ def run_slug(slug: str, args) -> dict:
             rq_id = rq_wire[0]['item_id'] if rq_wire else None
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             time.sleep(0.35)
-            r_gm2 = run_cmd(bot, '/gamemode survival', 'Set HeavyProbe')
+            r_gm2 = run_cmd(bot, '/gamemode survival', 'game mode to Survival mode')
             time.sleep(0.35)
             st_g = len(bot.packets)
             r_give_bq = run_cmd(bot, '/give HeavyProbe bigglobe:budding_quartz 2', 'Gave 2',
@@ -4604,7 +4635,7 @@ def run_slug(slug: str, args) -> dict:
         #    alternative): breaking it while holding shears drops bigglobe:charred_grass.
         ms = {'applicable': slug == 'big-globe'}
         if ms['applicable']:
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             time.sleep(0.3)
 
@@ -4674,7 +4705,7 @@ def run_slug(slug: str, args) -> dict:
             except Exception:
                 mirror = None
             # --- survival hand-break: block_state_property rocks=3 -> 3x rock ---
-            run_cmd(bot, '/gamemode survival', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode survival', 'game mode to Survival mode')
             time.sleep(0.35)
             st_rb = len(bot.packets)
             bot.player_action(0, 3, -57, 0, 1, 301)
@@ -4702,7 +4733,7 @@ def run_slug(slug: str, args) -> dict:
             r_rb_air = run_cmd(bot, '/execute if block 3 -57 0 minecraft:air run say r42-rb-air',
                                'r42-rb-air', timeout=5.0)
             # --- match_tool shears: charred_grass -> charred_grass ---
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             time.sleep(0.3)
             r_cg = run_cmd(bot, '/setblock 4 -57 0 bigglobe:charred_grass',
                            'Changed the block at 4, -57, 0', timeout=5.0)
@@ -4718,7 +4749,7 @@ def run_slug(slug: str, args) -> dict:
             if sh_slot is not None and 0 <= sh_slot <= 8:
                 bot.send(0x34, struct.pack('>h', sh_slot))
                 time.sleep(0.2)
-            run_cmd(bot, '/gamemode survival', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode survival', 'game mode to Survival mode')
             time.sleep(0.35)
             st_gb = len(bot.packets)
             bot.player_action(0, 4, -57, 0, 1, 303)
@@ -4744,7 +4775,7 @@ def run_slug(slug: str, args) -> dict:
                         gb_meta.append(md)
             r_gb_air = run_cmd(bot, '/execute if block 4 -57 0 minecraft:air run say r42-gb-air',
                                'r42-gb-air', timeout=5.0)
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             ms.update({
                 'rock_id': rock_id, 'grass_id': grass_id,
                 'rock_give_reply': rock_give, 'grass_give_reply': grass_give,
@@ -4804,7 +4835,7 @@ def run_slug(slug: str, args) -> dict:
         # connections when a fence/solid/door is placed or broken.
         pl = {'applicable': slug == 'big-globe'}
         if pl['applicable']:
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             time.sleep(0.35)
             pl_seq = 500
@@ -4974,7 +5005,7 @@ def run_slug(slug: str, args) -> dict:
                                                  'half=bottom,shape=outer_right,waterlogged=false]', 'so4')
             break_creative(4, -59, 2)
             time.sleep(0.4)
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             pl['checks'] = {
                 'stairs_a_facing_north_bottom': pl['stairs_a'],
@@ -5018,7 +5049,7 @@ def run_slug(slug: str, args) -> dict:
         mr = {'applicable': slug in ('fish-of-thieves', 'the-graveyard-fabric',
                                        'friends-and-foes')}
         if mr['applicable']:
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             time.sleep(0.35)
             mr_seq = [700]
@@ -5266,7 +5297,7 @@ def run_slug(slug: str, args) -> dict:
                     'copper_button_crafted_2_mod_result': r4.get('result') == (button_id, 2),
                     'copper_button_taken': inv_count(r4.get('after_take'), button_id) >= 2,
                 }
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
         else:
             mr['checks'] = {'na': True}
@@ -5278,8 +5309,8 @@ def run_slug(slug: str, args) -> dict:
         # dropped item entities' Set Entity Data(0x61) item entries prove which items the
         # entity loot table produced, and 0x23 Sync Entity Position + host "mob attack" logs
         # prove the real MobCategory drives mod entity AI (monster = chase/attack; passive
-        # water_creature = no chase). Creative players are immune to mob melee (vanilla), so
-        # hostile ghouls can approach while the kill loop stays safe:
+        # water_creature = no chase). Observe AI as a survival target. Switch back
+        # to creative only for the kill loop so the loot checks stay independent:
         #  * the-graveyard-fabric: 3x graveyard:ghoul (MobCategory monster) -> ghoul.json
         #    pool 1: minecraft:rotten_flesh (1-2) or graveyard:corruption (0-1); pool 2
         #    (killed_by_player + 2.5% chance) bone.
@@ -5292,7 +5323,7 @@ def run_slug(slug: str, args) -> dict:
         #    runtime item ids reported by /mod-content.
         kk = {'applicable': slug in ('the-graveyard-fabric', 'artifacts', 'fish-of-thieves')}
         if kk['applicable']:
-            run_cmd(bot, '/gamemode creative', 'Set HeavyProbe')
+            run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
             run_cmd(bot, '/clear HeavyProbe', 'Cleared')
             time.sleep(0.3)
             rotten_id = fp.item_id('ROTTEN_FLESH')
@@ -5364,11 +5395,29 @@ def run_slug(slug: str, args) -> dict:
             bot.creative_slot(36, 1, 936)  # diamond sword in hotbar 0
             time.sleep(0.55)
             mobs = []
+            floor_y = -59
+            restore_regeneration = False
+            if slug == 'the-graveyard-fabric':
+                # /horde trigger left many unrelated attackers around spawn. Keep
+                # their entities alive and build a separate arena one level up.
+                # This keeps the preceding command checks independent of combat.
+                floor_y = -30
+                floor = run_cmd(bot, '/fill -24 -31 -24 24 -31 24 stone', 'Successfully filled')
+                moved_to_floor = run_cmd(bot, '/tp HeavyProbe 0.5 -30 0.5', 'Teleported')
+                rule = run_cmd(bot, '/gamerule naturalRegeneration')['reply']
+                restore_regeneration = 'true' in rule.lower()
+                if restore_regeneration:
+                    run_cmd(bot, '/gamerule naturalRegeneration false', 'set to: false')
+                kk['arena'] = {'floor': floor['reply'][:160], 'tp': moved_to_floor['reply'][:160],
+                               'regeneration': rule[:160]}
             st_ai = len(bot.packets)
-            ai_log_before = read_log(host_log).count('play mob melee IGNORED')
+            ai_pattern = re.compile(r'\[mobs\] mob attack wire=(\d+) -> player=(\d+) dmg=([\d.]+)')
+            ai_log_before = len(ai_pattern.findall(read_log(host_log)))
+            survival = run_cmd(bot, '/gamemode survival', 'game mode to Survival mode')
+            kk['survival_reply'] = survival['reply'][:160]
             for gx, gz in spawns:
                 st_s = len(bot.packets)
-                r_s = run_cmd(bot, '/summon %s %.1f -59 %.1f' % (mob_type, gx, gz),
+                r_s = run_cmd(bot, '/summon %s %.1f %d %.1f' % (mob_type, gx, floor_y, gz),
                               'Summoned new', timeout=6.0)
                 mm = re.search(r'network entity id (\d+)', r_s['reply'])
                 nid = int(mm.group(1)) if mm else None
@@ -5378,10 +5427,20 @@ def run_slug(slug: str, args) -> dict:
                              'start_dist': round(((gx - 0.5) ** 2
                                                   + (gz - 0.5) ** 2) ** 0.5, 2)})
                 time.sleep(0.2)
-            time.sleep(1.7)
-            # 0x23 Sync Entity Position for each mob -> distance toward the bot (0.5,-59,0.5).
+            target_wires = {g['net_id'] for g in mobs if g['net_id'] is not None}
+            # Stay in survival until a real ghoul hit reaches the client. Other
+            # roots retain their complete observation interval, including fish.
+            deadline = time.monotonic() + (5.0 if slug == 'the-graveyard-fabric' else 1.7)
+            while time.monotonic() < deadline:
+                if slug == 'the-graveyard-fabric' and observed_mob_hits(bot, st_ai, target_wires):
+                    break
+                time.sleep(.05)
+            st_return = len(bot.packets)
+            creative = run_cmd(bot, '/gamemode creative', 'game mode to Creative mode')
+            kk['creative_reply'] = creative['reply'][:160]
+            # 0x23 Sync Entity Position for each mob -> horizontal distance to the bot.
             mob_pos = {}
-            for pkt in bot.packets[st_ai:]:
+            for pkt in bot.packets[st_ai:st_return]:
                 if pkt[0] == 0x23:
                     try:
                         eid, off = fp.read_vi(pkt[1], 0)
@@ -5400,28 +5459,19 @@ def run_slug(slug: str, args) -> dict:
                               'z': round(p2[1], 2), 'dist': round(dist, 2),
                               'start_dist': g['start_dist'],
                               'closer_by': round(g['start_dist'] - dist, 2)})
-            ai_log_after = read_log(host_log).count('play mob melee IGNORED')
-            attack_dmgs = []
-            attack_dmgs_summoned = []
-            target_wires = {g['net_id'] for g in mobs if g['net_id'] is not None}
-            melee_lines = [ln for ln in read_log(host_log).splitlines()
-                           if 'play mob melee IGNORED' in ln]
-            for ln in melee_lines[ai_log_before:ai_log_after]:
-                mmd = re.search(r'dmg=([0-9.]+)', ln)
-                if mmd:
-                    dmg = float(mmd.group(1))
-                    attack_dmgs.append(dmg)
-                    mw = re.search(r'attacker wire=(\d+)', ln)
-                    # 只把本次 /summon 的目标生物造成的伤害计入该生物攻击力检查，
-                    # 避免其它模组命令（如 /horde trigger 真实生成的原生生物）的攻击日志混入。
-                    if mw and int(mw.group(1)) in target_wires:
-                        attack_dmgs_summoned.append(dmg)
+            # Scope attacks to this bot and these summoned IDs. Other roots may
+            # have already spawned an independent horde at the same coordinates.
+            swings = [(int(wire), float(damage)) for wire, player, damage in
+                      ai_pattern.findall(read_log(host_log))[ai_log_before:] if int(player) == bot.entity_id]
+            targeted = [dmg for wire, dmg in swings if wire in target_wires]
+            observed = observed_mob_hits(bot, st_ai, target_wires, st_return)
             ai = {'mob_type': mob_type, 'moved': moved,
-                  'attack_logs_after': ai_log_after - ai_log_before,
-                  'attack_damages': sorted(set(attack_dmgs)),
-                  'attack_damages_summoned': sorted(set(attack_dmgs_summoned))}
+                  'attack_logs_after': len(targeted),
+                  'attack_damages': sorted({dmg for _, dmg in swings}),
+                  'attack_damages_summoned': sorted(set(targeted)),
+                  'observed_hits': observed}
             st_kill = len(bot.packets)
-            attack_position = [.5, -59., .5]
+            attack_position = [.5, float(floor_y), .5]
             kills = [strike_visible_mob(bot, st_ai, g['net_id'], attack_position) for g in mobs]
             time.sleep(1.8)
             k_drops = []
@@ -5452,7 +5502,7 @@ def run_slug(slug: str, args) -> dict:
                     rs = []
                     for gx, gz in spawns:
                         st_s = len(bot.packets)
-                        r_s = run_cmd(bot, '/summon %s %.1f -59 %.1f' % (mob_type, gx, gz),
+                        r_s = run_cmd(bot, '/summon %s %.1f %d %.1f' % (mob_type, gx, floor_y, gz),
                                       'Summoned new', timeout=6.0)
                         mm = re.search(r'network entity id (\d+)', r_s['reply'])
                         nid = int(mm.group(1)) if mm else None
@@ -5507,7 +5557,7 @@ def run_slug(slug: str, args) -> dict:
             attr_hp = None
             if slug == 'the-graveyard-fabric':
                 st_attr = len(bot.packets)
-                r_ga = run_cmd(bot, '/summon graveyard:ghouling 2.5 -59 0.5',
+                r_ga = run_cmd(bot, f'/summon graveyard:ghouling 2.5 {floor_y} 0.5',
                                'Summoned new', timeout=6.0)
                 mma = re.search(r'network entity id (\d+)', r_ga['reply'])
                 nid_a = int(mma.group(1)) if mma else None
@@ -5518,6 +5568,8 @@ def run_slug(slug: str, args) -> dict:
                            'add_entity': ae_a is not None, **result_a, 'expected_hp': 50}
                 kk['attr_hp_probe'] = attr_hp
             kk['checks'] = {
+                'survival_ai_target': 'Survival' in kk['survival_reply'],
+                'creative_loot_phase': 'Creative' in kk['creative_reply'],
                 'summoned_all': all(g['add'] for g in mobs),
                 'killed_all': all(k['removed'] and k['hits'] > 0 for k in kills),
                 # Round 51: real DefaultAttributes HP/melee. Ghoul: 20 HP -> 3 sword hits
@@ -5545,6 +5597,7 @@ def run_slug(slug: str, args) -> dict:
                               'attack_attempts': ai['attack_logs_after'], **ai}
                 kk['checks']['hostile_ai_chase'] = chase_ok
                 kk['checks']['hostile_ai_attack_attempted'] = ai['attack_logs_after'] >= 1
+                kk['checks']['ghoul_hit_player'] = any(abs(event['loss'] - 4.0) < .01 for event in observed)
             if slug == 'fish-of-thieves':
                 # water_creature (MobCategory) -> passive: no chase / no melee; only random
                 # swim. 0.06/tick over the ~2.3 s window can drift up to ~3 blocks toward the
@@ -5555,12 +5608,18 @@ def run_slug(slug: str, args) -> dict:
                 stayed = (len(moved) >= 1
                           and all(m.get('closer_by') is not None and m.get('closer_by') <= 3.5
                                   for m in moved)
-                          and ai['attack_logs_after'] == 0)
+                          and ai['attack_logs_after'] == 0 and not observed)
                 passive_ai = {'mob_type': mob_type, 'stayed_away': stayed, **ai}
                 kk['checks']['passive_ai_no_chase'] = stayed
                 kk['checks']['pondie_dropped'] = (pondie_id is not None
                                                   and pondie_id in dropped_ids)
-            if attack_position != [.5, -59., .5]:
+            if floor_y != -59:
+                home = run_cmd(bot, '/tp HeavyProbe 0.5 -59 0.5', 'Teleported')
+                kk['checks']['isolated_arena'] = ('Successfully filled' in kk['arena']['floor']
+                    and 'Teleported' in kk['arena']['tp'] and 'Teleported' in home['reply'])
+                if restore_regeneration:
+                    run_cmd(bot, '/gamerule naturalRegeneration true', 'set to: true')
+            elif attack_position != [.5, -59., .5]:
                 # Restore the pre-combat viewpoint for subsequent tracking checks.
                 home = [.5, -59., .5]
                 steps = max(1, math.ceil(math.dist(attack_position, home) / 2.0))

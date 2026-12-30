@@ -542,6 +542,9 @@ public final class NativeBridge {
     public static native String worldContainerReadInDimension(int dimension, int x, int y, int z, long[] version);
     public static native int worldContainerCommitInDimension(int dimension, int x, int y, int z,
             long revision, String[] ids, int[] counts, int[] sources);
+    /** Full-revision edit. Per-slot NBT is only accepted for new, non-empty stacks. */
+    public static native int worldContainerCommitWithPayloads(int dimension, int x, int y, int z,
+            long revision, String[] ids, int[] counts, int[] sources, byte[][] payloads);
     public static native byte[] worldContainerPayloadInDimension(int dimension, int x, int y, int z,
             long revision, int slot);
     public static native int worldContainerReplaceInDimension(int dimension, int x, int y, int z,
@@ -756,6 +759,21 @@ public final class NativeBridge {
 
     /** Native item identities in loaded chunks, optionally restricted to one wire ID. */
     public static native long[] itemDropSnapshot(int dimension, int entityId);
+
+    /** Thirteen words per loaded experience orb. entityId=0 lists a world. rowHint=-1 omits the lookup hint. */
+    public static native long[] orbSnapshot(int dimension, int entityId, int rowHint);
+    /** Filter before serialization. radius=height=0 selects only anchors in the half-open X/Z range. */
+    public static native long[] orbsInBox(int dimension, double x0, double y0, double z0,
+                                          double x1, double y1, double z1, double radius, double height);
+    /** Active players already sent this orb's spawn in the requested dimension. */
+    public static native int[] orbTrackers(int dimension, int entityId);
+
+    /** Seven words per loaded mob. A zero entityId selects the dimension's entire active set. */
+    public static native long[] mobSnapshot(int dimension, int entityId);
+    /** Type name, with native width, height and maximum health written to the destination. */
+    public static native String mobType(int networkType, float[] dimensions);
+    /** IDs of players already tracking this exact wire entity in the requested dimension. */
+    public static native int[] mobTrackers(int dimension, int entityId);
 
     /** Players actually sent this item's current generation, identified by network ID. */
     public static native int[] itemDropTrackers(int dimension, int entityId);

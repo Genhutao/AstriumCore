@@ -37,7 +37,8 @@ def free_ports():
         return a.getsockname()[1], b.getsockname()[1]
 
 
-def stage(args, out, control, backend, motd):
+def stage(args, out, control, backend, motd, *, max_players=1):
+    require(1 <= max_players <= 64, 'invalid loopback fixture capacity')
     server = out / 'server'
     server.mkdir()
     native = server / 'native'
@@ -52,7 +53,7 @@ def stage(args, out, control, backend, motd):
              'enforce-secure-profile=false', 'network-compression-threshold=256',
              'gamemode=creative', 'difficulty=peaceful', 'spawn-protection=0',
              'view-distance=4', 'simulation-distance=4', 'level-name=world',
-             'max-players=1', 'pause-when-empty-seconds=-1', f'motd={motd}']
+             f'max-players={max_players}', 'pause-when-empty-seconds=-1', f'motd={motd}']
     (server / 'server.properties').write_text('\n'.join(props) + '\n', encoding='utf-8')
     write_json(server / 'ops.json', [{'name': control, 'uuid': str(offline_id(control)),
                                       'level': 4, 'bypassesPlayerLimit': False}])
@@ -152,7 +153,7 @@ def stop_host(process, port, motd, controller, profile):
     require(process.returncode == 0, f'host exited with {process.returncode}')
 
 
-def start_backend(args, server, backend, log_path, sessions, *, compat_773=None):
+def start_backend(args, server, backend, log_path, sessions, *, compatibility=None):
     env = os.environ.copy()
     env['MCCHAJIAN_OPS_JSON'] = str(server / 'ops.json')
     hold = args.startup_timeout + 120 + sessions * (args.timeout + 18)
@@ -161,8 +162,9 @@ def start_backend(args, server, backend, log_path, sessions, *, compat_773=None)
                '--store-attach', str(server / 'world' / 'region'), '--store-area', '6',
                '--hold-seconds', str(hold), '--net-port', str(backend), '--bind-ip', LOOPBACK,
                '--server-properties', str(server / 'server.properties')]
-    if compat_773 is not None:
-        command.extend(['--compat-773', str(compat_773.resolve(strict=True))])
+    for protocol, tables in (compatibility or {}).items():
+        require(protocol in (770, 771, 772, 773, 775, 776, 777, 778), 'unrecognized direct adapter')
+        command.extend([f'--compat-{protocol}', str(tables.resolve(strict=True))])
     return start_process(command, server, env, log_path, 'Astrium')
 
 

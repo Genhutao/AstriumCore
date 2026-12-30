@@ -83,7 +83,22 @@ final class PlayerFood {
     }
 
     /** The low two result bits carry the live game mode. Bit 2 requests native starvation damage. */
-    int tick(McPlayer p, int difficulty, int hunger, int flags, float distance, double health) {
+    // Unlike eating an item, the saturation effect computes saturation from
+    // the nutrition actually granted by FoodLevelChangeEvent.
+    void saturate(McPlayer p, int amount) {
+        int before = p.getFoodLevel();
+        var plugins = BukkitBridge.pluginManager();
+        if (plugins != null) {
+            var event = new FoodLevelChangeEvent(p, before + amount);
+            plugins.call(event);
+            if (event.isCancelled()) return;
+            amount = event.getFoodLevel() - before;
+        }
+        p.setFoodLevel((int) Math.clamp((long) p.getFoodLevel() + amount, 0L, 20L));
+        p.setSaturation(Math.min(p.getFoodLevel(), p.getSaturation() + 2f * amount));
+    }
+
+    int tick(McPlayer p, int difficulty, int flags, float distance, double health) {
         final boolean sprint = (flags & 1) != 0;
         if (sprint != lastSprint) {
             p.movement.observeSprint(sprint);
@@ -102,7 +117,7 @@ final class PlayerFood {
         final boolean natural = McWorld.naturalRegeneration();
         // The host already supplied current health. An idle player with no
         // pending metabolism needs no extra pool reads or event dispatch.
-        if (difficulty != 0 && foodBefore > 0 && hunger < 0 && (flags & 12) == 0
+        if (difficulty != 0 && foodBefore > 0 && (flags & 4) == 0
                 && (distance <= 0 || ((flags & 2) == 0 && !p.isSprinting()))
                 && p.getExhaustion() <= 4f
                 && (!natural || foodBefore < 18 || health >= p.getMaxHealth())) {
@@ -111,10 +126,6 @@ final class PlayerFood {
         }
         final float saturationBefore = p.getSaturation();
         boolean starve = false;
-        if ((flags & 8) != 0 && health < p.getMaxHealth()) {
-            heal(p, 1, RegainReason.MAGIC_REGEN, false);
-        }
-        if (hunger >= 0) exhaust(p, 0.005f * (hunger + 1), ExhaustionReason.HUNGER_EFFECT);
         if ((flags & 4) != 0) {
             if (p.isSprinting()) exhaust(p, 0.2f, ExhaustionReason.JUMP_SPRINT);
             else exhaust(p, 0.05f, ExhaustionReason.JUMP);

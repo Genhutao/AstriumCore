@@ -31,6 +31,8 @@ int mc_play_player_identity(int entity_id, unsigned char* uuid);
 namespace mc::net {
 // Connection identities with a published item generation in the current client level.
 void item_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
+void orb_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
+void mob_tracking_players(int dimension, std::int32_t id, std::vector<std::int32_t>& out);
 void player_tracking_players(std::int32_t id, std::vector<std::int32_t>& out);
 bool publish_player_hand(std::int32_t id, int flags);
 bool publish_player_swing(std::int32_t id, bool off_hand);

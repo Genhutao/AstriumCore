@@ -181,38 +181,58 @@ def latest_state(bot, start=0):
     return None
 
 
-def click_wait(bot, window, slot, button=0, mode=0, timeout=2.0):
-    state = latest_state(bot, 0)
-    if state is None:
-        return None, {}
+def setup_command(bot, command, timeout=20):
+    """Wait for the command's own reply before timing a dependent window action."""
+    prefix = {'setblock': 'Changed the block at', 'gamemode': 'Set own game mode',
+              'clear': 'Cleared the inventory', 'xp': 'Gave ', 'give': 'Gave ',
+              'enchant': 'Applied enchantment'}[command.split()[0]]
     start = len(bot.packets)
-    click_raw(bot, window, state, slot, button, mode)
-    end = time.time() + timeout
-    while time.time() < end:
-        wi = latest_window(bot, start)
-        if wi is not None:
-            return wi, parse_data_all(bot.packets[start:])
-        time.sleep(0.03)
-    return latest_window(bot, start), parse_data_all(bot.packets[start:])
+    bot.command(command)
+    if not bot.wait_text(prefix, start=start, timeout=timeout):
+        replies = [p[1][:120] for p in bot.packets[start:] if p[0] == 0x77]
+        raise RuntimeError(f'No {prefix!r} response to {command!r}: {replies[:3]}, bot={bot.error}')
 
 
-def open_window(bot, x, y, z, seq, timeout=3.0):
+def menu_snapshot(bot, start, window, timeout=5):
+    """Collect both content and menu properties, even across separate reads."""
+    end = time.monotonic() + timeout
+    content = None
+    data = {}
+    while time.monotonic() < end:
+        batch = bot.packets[start:]
+        start += len(batch)
+        for p in batch:
+            if p[0] in (0x12, 0x13) and read_vi(p[1])[0] == window:
+                if p[0] == 0x12:
+                    content = parse_window_head(p[1])
+                else:
+                    data.update(parse_data_all([p]))
+        if content is not None and (9 if content['count'] == 38 else 0) in data:
+            break
+        time.sleep(.02)
+    return content, data
+
+
+def click_wait(bot, window, slot, button=0, mode=0, timeout=5.0):
+    previous = latest_window(bot, 0)
+    if previous is None or previous['window'] != window:
+        raise RuntimeError(f'Missing initial content for menu {window}')
+    start = len(bot.packets)
+    click_raw(bot, window, previous['state'], slot, button, mode)
+    return menu_snapshot(bot, start, window, timeout)
+
+
+def open_window(bot, x, y, z, seq, timeout=8.0):
     st = len(bot.packets)
     bot.use_item_on(x, y, z, 1, seq)
-    end = time.time() + timeout
-    openp = None
-    while time.time() < end and openp is None:
-        openp = next((p for p in bot.packets[st:] if p[0] == 0x39), None)
-        if openp is None:
-            time.sleep(0.05)
-    time.sleep(0.45)
+    openp = bot.wait_packet(lambda packet: packet[0] == 0x39, start=st, timeout=timeout)
     info = {'opened': openp is not None, 'start': st}
     if openp is not None:
         body = openp[1]
         wid, off = read_vi(body)
         wtype, off = read_vi(body, off)
         title = body[off:].decode('latin1', errors='ignore')
-        wi = latest_window(bot, st)
+        wi, _ = menu_snapshot(bot, st, wid, timeout)
         info.update(window_id=wid, type=wtype, title=title,
                     count=wi['count'] if wi else None, head=wi)
     return info
@@ -248,18 +268,14 @@ def run(host, region, out, args, ck):
     try:
         bot = connect(port, result)
         time.sleep(0.8)
-        bot.command(f'setblock {TX} {TY} {TZ} enchanting_table')
-        time.sleep(0.6)
-        bot.command('gamemode survival')
-        time.sleep(0.3)
-        bot.command('clear ProbeA')
-        time.sleep(0.4)
+        setup_command(bot, f'setblock {TX} {TY} {TZ} enchanting_table')
+        setup_command(bot, 'gamemode survival')
+        setup_command(bot, 'clear ProbeA')
         for cmd in ('give ProbeA minecraft:diamond_sword 1',
                     'give ProbeA minecraft:lapis_lazuli 6',
                     'give ProbeA minecraft:book 1',
                     'xp add ProbeA 40 levels'):
-            bot.command(cmd)
-            time.sleep(0.35)
+            setup_command(bot, cmd)
 
         w1 = open_window(bot, TX, TY, TZ, 1)
         ck.check('enchant.open_window_type13',
@@ -412,9 +428,7 @@ def run(host, region, out, args, ck):
         for x in range(-1, 2):
             shelves += [(TX + x, TY, TZ - 2), (TX + x, TY, TZ + 2)]
         for (bx, by, bz) in shelves:
-            bot.command(f'setblock {bx} {by} {bz} bookshelf')
-            time.sleep(0.08)
-        time.sleep(1.2)
+            setup_command(bot, f'setblock {bx} {by} {bz} bookshelf')
         w3 = open_window(bot, TX, TY, TZ, 3)
         if w3.get('window_id'):
             win = w3['window_id']
@@ -429,6 +443,8 @@ def run(host, region, out, args, ck):
                      f'slot0={wi["slots"].get(0) if wi else None} offers={power_offers}')
             bot.container_close(win)
             time.sleep(0.4)
+        bot.command('stop')
+        proc.wait(timeout=45)
         bot.close()
         bot = None
     finally:
@@ -438,6 +454,7 @@ def run(host, region, out, args, ck):
             proc.wait(timeout=args.seconds + 20)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=10)
     ck.check('host.exit_zero', proc.returncode == 0, f'rc={proc.returncode}')
     # host log assertions (enchanting applied log)
     log = proc._log_path.read_text(encoding='utf-8', errors='replace') if proc._log_path.exists() else ''

@@ -92,6 +92,17 @@ def trial(p, expect, a):
         case('empty', 'AIR', events='0/0/0')
         case('food', 'APPLE', events='0/0/0')
         case('ordinary', 'GOLD_BLOCK', 'minecraft:gold_block')
+        case('replace.grass', 'GOLD_BLOCK', 'minecraft:gold_block', hit='same', prior='short_grass', support='dirt')
+        case('replace.chest', 'CHEST', 'minecraft:chest', hit='same', prior='short_grass', support='dirt')
+        case('replace.door', 'BAMBOO_DOOR', 'half=lower', hit='same', prior='short_grass', support='dirt',
+             pair=True, events='1/1/1')
+        case('replace.cancel', 'OAK_LOG', hit='same_wall', prior='short_grass', support='dirt', option='cancel')
+        case('replace.both', 'BAMBOO_DOOR', 'half=lower', hit='same', prior='large_fern[half=lower]',
+             support='dirt', pair=True, events='1/1/1')
+        case('replace.both-cancel', 'BAMBOO_DOOR', hit='same', prior='tall_grass[half=lower]', option='deny_pair',
+             support='dirt', pair=True, events='1/1/1')
+
+
         case('last', 'OAK_LOG', 'oak_log[axis=x]', option='single', hit='wall')
         case('wall', 'TORCH', 'wall_torch[facing=east]', hit='wall')
         case('slab', 'TUFF_SLAB', 'type=top', hit='wall', y=0.75)
@@ -118,6 +129,8 @@ def trial(p, expect, a):
         move(a, 'ProbeA', 'the_nether', 'nether.a')
         together, world = False, 'world_nether'
         case('nether.wall', 'TORCH', 'wall_torch[facing=east]', hit='wall')
+        case('nether.replace', 'OAK_LOG', 'oak_log[axis=x]', hit='same_wall', prior='short_grass', support='dirt')
+
         expect('root', '/execute in overworld if block 19 222 20 gold_block', 'Test passed')
         move(b, 'ProbeB', 'the_nether', 'nether.b')
         together = True

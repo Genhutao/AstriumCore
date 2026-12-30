@@ -35,6 +35,9 @@ final class ContainerItems {
     private final String[] ids;
     private final int[] counts;
     private final int[] sources;
+    private static final byte[] EMPTY_PAYLOAD = new byte[0];
+    private byte[][] sourcePayloads;
+    private byte[][] replacements;
 
     static ContainerItems open(final int dimension, final int x, final int y, final int z) {
         final long[] version = new long[2];
@@ -260,8 +263,58 @@ final class ContainerItems {
         return matched;
     }
 
-    boolean occupied(final int slot) {
-        return ids[slot] != null;
+    /**
+     * Distribute one roll in container order. Merge only byte-identical component data.
+     * Existing payloads are queried once per source, only after id and capacity match.
+     * Unrecognized components stay untouched, with no lossy conversion through ItemMeta.
+     * Returns the count not placed, leaving the caller's stack unchanged.
+     */
+    int insert(final ItemStack stack) {
+        final String id = ItemArgument.id(stack);
+        final byte[] data = encodeLoot(stack);
+        int left = stack.getAmount();
+        checkNewStack(id, left);
+        final int limit = Math.min(64, stack.getMaxStackSize());
+        if (limit <= 0 || left > limit) throw reject("Invalid loot amount for " + id + ": " + left);
+        for (int i = 0; i < size && left > 0; ++i) {
+            if (ids[i] == null) {
+                ids[i] = id;
+                counts[i] = left;
+                freshStack(i, data);
+                return 0;
+            }
+            if (counts[i] >= limit || !id.equals(ids[i])) continue;
+            if (!Arrays.equals(components(i), data)) continue;
+            final int moved = Math.min(left, limit - counts[i]);
+            counts[i] += moved;
+            left -= moved;
+        }
+        return left;
+    }
+
+    private static byte[] encodeLoot(ItemStack stack) {
+        if (stack == null || !stack.hasItemMeta()) return EMPTY_PAYLOAD;
+        if (stack.isModItem()) throw reject("Unsupported mod item components: " + ItemArgument.id(stack));
+        return ContainerStackCodec.encodeDiskStack(stack);
+    }
+
+    private byte[] components(int slot) {
+        int origin = sources[slot];
+        if (origin < 0) return replacements == null || replacements[slot] == null
+                ? EMPTY_PAYLOAD : replacements[slot];
+        if (sourcePayloads == null) sourcePayloads = new byte[size][];
+        if (sourcePayloads[origin] == null) sourcePayloads[origin] = payload(origin);
+        return sourcePayloads[origin];
+    }
+
+    private void freshStack(int slot, byte[] data) {
+        sources[slot] = -1;
+        if (data.length != 0) {
+            if (replacements == null) replacements = new byte[size][];
+            replacements[slot] = data;
+        } else if (replacements != null) {
+            replacements[slot] = null;
+        }
     }
 
     void checkSlot(final int slot) {
@@ -270,9 +323,7 @@ final class ContainerItems {
         }
     }
 
-    /** Decode only for transfer into a Java inventory. Never substitute the id/count projection. */
-    ItemStack copyForPlayer(final int slot) {
-        checkSlot(slot);
+    private byte[] payload(final int slot) {
         final byte[] payload;
         try {
             payload = NativeBridge.worldContainerPayloadInDimension(dimension, x, y, z, revision, slot);
@@ -280,6 +331,13 @@ final class ContainerItems {
             throw reject("Container component bridge unavailable (requires a running host)");
         }
         if (payload == null) throw reject("Container changed or component data unavailable");
+        return payload;
+    }
+
+    /** Decode only for transfer into a Java inventory. Never substitute the id/count projection. */
+    ItemStack copyForPlayer(final int slot) {
+        checkSlot(slot);
+        final byte[] payload = payload(slot);
         if (ids[slot] == null) return null;
         try {
             return ContainerStackCodec.decodeDiskStack(ids[slot], counts[slot], payload);
@@ -345,13 +403,16 @@ final class ContainerItems {
             ids[slot] = id;
             counts[slot] = stack.getAmount();
         }
-        sources[slot] = -1;
+        freshStack(slot, encodeLoot(stack));
     }
 
     void commitSlots() {
         final int rc;
         try {
-            rc = NativeBridge.worldContainerCommitInDimension(dimension, x, y, z, revision, ids, counts, sources);
+            rc = replacements == null
+                    ? NativeBridge.worldContainerCommitInDimension(dimension, x, y, z, revision, ids, counts, sources)
+                    : NativeBridge.worldContainerCommitWithPayloads(dimension, x, y, z, revision,
+                            ids, counts, sources, replacements);
         } catch (final LinkageError unbound) {
             throw reject("Container write bridge unavailable (requires a running host)");
         }

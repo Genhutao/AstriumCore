@@ -97,9 +97,7 @@ bool read_player(std::span<const std::int32_t> descriptors, Snapshot& snapshot,
         stack.grindable = (flags & kGrindable) != 0;
         // 只放行能够在锁内往返的显式组件。Java 与 native 的非零身份区间互斥，
         // 跨端不能靠合并绕过编码；规范化后看似原型的原始补丁仍由 crosses_raw_patch 拦截。
-        if ((snapshot.menu == MenuKind::smithing || snapshot.menu == MenuKind::enchanting ||
-             snapshot.menu == MenuKind::anvil || snapshot.menu == MenuKind::grindstone) &&
-            policy.options.smithing_payloads && stack.components == Components::known) {
+        if (policy.options.full_payloads && stack.components == Components::known) {
             policy.player_flags[local] &= ~kHasRawPatch;
         }
         if (snapshot.menu == MenuKind::furnace && stack.components != Components::unknown) {
@@ -143,7 +141,7 @@ bool can_write(const void* context, SlotAddress address, const Stack& before, co
         case Owner::top: if (!options.allow_top) return false; break;
         case Owner::cursor:
             if (!options.allow_cursor || (before.components != Components::prototype &&
-                                          !options.allow_potion_payloads && !options.smithing_payloads)) return false;
+                                          !options.allow_potion_payloads && !options.full_payloads)) return false;
             break;
         case Owner::drop:
             return options.allow_drop && after.components == Components::prototype;
@@ -153,7 +151,7 @@ bool can_write(const void* context, SlotAddress address, const Stack& before, co
         return false;
     }
     if (after.components == Components::prototype || options.allow_potion_payloads ||
-        options.smithing_payloads) return true;
+        options.full_payloads) return true;
     if (options.allow_top_to_player_patch && source.owner == Owner::top &&
         address.owner == Owner::player) return true;
     return source.owner == address.owner &&
@@ -219,9 +217,10 @@ bool prepare_click(const container_slots::Snapshot& native_snapshot, container_s
     snapshot.selected_hotbar = selected_hotbar;
     snapshot.repair_consume_right = native_snapshot.repair_consume_right;
     snapshot.cursor = native_snapshot.cursor;
-    if ((options.smithing_payloads && snapshot.menu != MenuKind::smithing &&
+    if ((options.full_payloads && snapshot.menu != MenuKind::smithing &&
          snapshot.menu != MenuKind::enchanting && snapshot.menu != MenuKind::anvil &&
-         snapshot.menu != MenuKind::grindstone) ||
+         snapshot.menu != MenuKind::grindstone && snapshot.menu != MenuKind::chest &&
+         snapshot.menu != MenuKind::inventory && snapshot.menu != MenuKind::crafting) ||
         (snapshot.menu == MenuKind::brewing && !options.brewing_slot) ||
         descriptors.size() != kDescriptorInts || snapshot.top_count < 0 ||
         snapshot.top_count > kMaxTopSlots || selected_hotbar < 0 || selected_hotbar >= 9 ||

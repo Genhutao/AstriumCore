@@ -112,12 +112,52 @@ def trial(p, expect, a):
                 updates = decode_block_updates(b.packets, witness)
                 p.check(step + 'unpublished', TARGET not in updates, updates.get(TARGET))
             p.check(step + 'bag.private', not hand_updates(b, witness), hand_updates(b, witness))
+            if previous.startswith(('tall_grass[', 'large_fern[')):
+                other = (TARGET[0], TARGET[1] + (1 if 'lower' in previous else -1), TARGET[2])
+                other_before = previous.replace('lower', 'upper') if 'lower' in previous else previous.replace('upper', 'lower')
+                other_final = 'air' if success else 'stone' if mode == 'race_old' else other_before
+                expect(step + 'other-state', '/execute if block ' + ' '.join(map(str, other)) + ' ' + other_final,
+                       'Test passed')
+                if success:
+                    p.check(step + 'cleared', decode_block_updates(a.packets, start).get(other) == 0)
+                    if together:
+                        p.check(step + 'peer-cleared',
+                                wait_until(lambda: decode_block_updates(b.packets, witness).get(other) == 0, 3))
+                elif together and mode != 'race_old':
+                    p.check(step + 'unchanged-neighbor', other not in decode_block_updates(b.packets, witness))
+
 
         travel(a, 'ProbeA', 'overworld', 'a', False)
         travel(b, 'ProbeB', 'overworld', 'b', False)
         expect('mode', '/gamemode survival ProbeA', 'Survival')
         expect('cold.root', '/supportprobe unloaded', 'SP unloaded world true', 6.0)
         case('torch', 'stone', 'TORCH', 'TORCH')
+        # A foreign block can replace the clicked vegetation or one snow layer. The hit
+        # remains the clicked support during callbacks, including when the player turns.
+        case('replace.grass', 'dirt', 'GOLD_BLOCK', 'GOLD_BLOCK', hit='same', previous='short_grass')
+        case('replace.fern', 'dirt', 'OAK_LOG', 'OAK_LOG', hit='same_wall', previous='fern', suffix='axis=x')
+        case('replace.snow', 'stone', 'TORCH', 'TORCH', hit='same', previous='snow[layers=1]')
+        case('replace.vine', 'stone', 'TUFF_SLAB', 'TUFF_SLAB', hit='same_ceiling',
+             previous='vine[up=true]', suffix='type=top')
+        case('replace.cancel', 'dirt', 'GOLD_BLOCK', hit='same', previous='short_grass', mode='cancel', places=1)
+        case('replace.early', 'dirt', 'OAK_LOG', hit='same', previous='short_grass', mode='interact')
+        case('replace.swap', 'dirt', 'GOLD_BLOCK', hit='same', previous='fern', mode='swap', places=1)
+        case('replace.source', 'stone', 'TUFF_SLAB', 'TUFF_SLAB', hit='same', previous='water',
+             suffix='type=bottom,waterlogged=true')
+        case('replace.above', 'snow[layers=2]', 'TUFF_SLAB', 'TUFF_SLAB', suffix='type=bottom')
+        case('replace.lower', 'dirt', 'GOLD_BLOCK', 'GOLD_BLOCK', hit='same', previous='tall_grass[half=lower]')
+        case('replace.upper', 'large_fern[half=lower]', 'OAK_LOG', 'OAK_LOG', hit='same_wall',
+             previous='large_fern[half=upper]', suffix='axis=x')
+        case('replace.adjacent', 'dirt', 'GOLD_BLOCK', 'GOLD_BLOCK', previous='large_fern[half=lower]')
+        case('replace.cancel-pair', 'dirt', 'GOLD_BLOCK', hit='same', previous='tall_grass[half=lower]',
+             mode='cancel', places=1)
+        case('replace.changed-pair', 'dirt', 'TUFF_SLAB', hit='same', previous='large_fern[half=lower]',
+             mode='race_old', places=1)
+        case('replace.chest-pair', 'dirt', 'CHEST', 'CHEST', hit='same', previous='tall_grass[half=lower]')
+        expect('replace.chest-write', '/item replace block 19 222 20 container.0 with apple 3', 'Replaced container.0')
+        expect('replace.chest-read', '/execute if items block 19 222 20 container.0 apple', 'Test passed, count: 3')
+
+
         case('slab.lower', 'stone_slab[type=bottom]', 'TORCH')
         case('slab.upper', 'stone_slab[type=top]', 'TORCH', 'TORCH')
         case('wall', 'stone', 'TORCH', 'WALL_TORCH', side=True, suffix='wall_torch[facing=east]')
@@ -211,7 +251,8 @@ def trial(p, expect, a):
         b.close()
 
 
-def main(action=trial, description=__doc__, phase="placement"):
+def main(action=trial, description=__doc__, phase="placement",
+         plugin=("placement-support", "PlacementSupportProbe"), restart=None):
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--host', type=Path, required=True)
@@ -224,11 +265,13 @@ def main(action=trial, description=__doc__, phase="placement"):
     if out.exists() and any(out.iterdir()):
         parser.error('Provide an empty --out directory')
     out.mkdir(exist_ok=True, parents=True)
-    args.plugins = compile_plugin(out, args.classes, root, 'placement-support', 'PlacementSupportProbe')
+    args.plugins = compile_plugin(out, args.classes, root, *plugin)
     p = Probe(out, 0)
     try:
         world = prepare_world(out, args.world_dir.resolve())
         boot(p, args, world, phase, lambda expect, bot: action(p, expect, bot), with_bot=True)
+        if restart is not None:
+            boot(p, args, world, phase + '.restart', restart)
     except Exception as exc:
         import traceback
         traceback.print_exc()

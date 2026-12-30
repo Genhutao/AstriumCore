@@ -1,18 +1,24 @@
 package com.mcchajian.rt.entity;
 
+import com.mcchajian.rt.NativeBridge;
+import com.mcchajian.rt.bukkit.McWorld;
+import com.mcchajian.rt.player.PlayerRegistry;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
-import java.util.Locale;
+import java.util.ArrayList;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.util.BoundingBox;
+import org.bukkit.util.Vector;
 
 /**
- * A read-only Bukkit event handle. Recheck the pool ID before reading a mob.
+ * Read-only world and event handle. Recheck the pool ID before reading a mob.
  * A retained damage event must never start referring to a later slot occupant.
  */
 public final class CombatMob implements InvocationHandler {
@@ -24,6 +30,13 @@ public final class CombatMob implements InvocationHandler {
     private final World world;
     private final double maxHealth;
     private final double[] state = new double[4];
+    private final LivingEntity api;
+    private long motionTick = Long.MIN_VALUE;
+    private int age, targetId;
+    private float yaw, pitch;
+    private boolean onGround;
+    private double width, height, eyeHeight, vx, vy, vz;
+    private Vector pendingVelocity;
     private org.bukkit.event.entity.EntityDamageByEntityEvent lastHit;
     private boolean dying;
 
@@ -46,38 +59,99 @@ public final class CombatMob implements InvocationHandler {
         this.maxHealth = health;
         EntityType known = EntityType.fromName(name);
         this.type = known == null ? EntityType.UNKNOWN : known;
-        this.uuid = new UUID(0x4d434d4f42534000L | ((id >>> 16) & 0xfff),
-                0x80006d6f62730001L | ((long) (id & 0x3fff) << 48) |
-                ((long) (((id >>> 24) & 0xf0) | ((id >>> 14) & 3)) << 8));
+        this.uuid = WireEntityUuid.MOB.encode(id);
+        var defaults = EntityDefaults.forType(type);
+        this.width = defaults.width();
+        this.height = defaults.height();
+        this.eyeHeight = defaults.eyeHeight();
+        this.api = proxy();
     }
 
     private static Class<?> apiClass(EntityType type) {
         if (type == EntityType.UNKNOWN || type == EntityType.PLAYER) return LivingEntity.class;
-        StringBuilder name = new StringBuilder("org.bukkit.entity.");
-        for (String part : type.name().toLowerCase(Locale.ROOT).split("_")) {
-            name.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
-        }
+        var api = type.getEntityClass();
+        return api != null && api.isInterface() && LivingEntity.class.isAssignableFrom(api)
+                ? api : LivingEntity.class;
+    }
+
+    private LivingEntity proxy() {
+        var contract = TYPES.computeIfAbsent(type, CombatMob::apiClass);
         try {
-            Class<?> api = Class.forName(name.toString(), false, LivingEntity.class.getClassLoader());
-            if (api.isInterface() && LivingEntity.class.isAssignableFrom(api)) return api;
-        } catch (ClassNotFoundException | LinkageError unavailable) {
-            // Some versions have no separate interface for an entity type.
+            return (LivingEntity) Proxy.newProxyInstance(contract.getClassLoader(), new Class<?>[]{contract}, this);
+        } catch (IllegalArgumentException | LinkageError unsupported) {
+            if (contract == LivingEntity.class) throw unsupported;
+            TYPES.put(type, LivingEntity.class);
+            return (LivingEntity) Proxy.newProxyInstance(LivingEntity.class.getClassLoader(),
+                    new Class<?>[]{LivingEntity.class}, this);
         }
-        return LivingEntity.class;
+    }
+
+    boolean matches(World level, int wire) { return level == world && wire == id; }
+
+    static CombatMob resolve(World world, int id, int slot, String name, double maxHealth) {
+        CombatMob view = MobViews.cached(slot, id, world);
+        if (view == null) {
+            view = new CombatMob(world, id, slot, name, maxHealth);
+            if (!McEntity.sampleMob(slot, id, view.state)) return null;
+            MobViews.remember(slot, view);
+        } else if (!view.sample()) return null;
+        return view;
     }
 
     public static LivingEntity view(World world, int id, int slot, String name, double maxHealth) {
-        CombatMob view = new CombatMob(world, id, slot, name, maxHealth);
-        if (!McEntity.sampleMob(slot, id, view.state)) return null;
-        var api = TYPES.computeIfAbsent(view.type, CombatMob::apiClass);
-        try {
-            return (LivingEntity) Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, view);
-        } catch (IllegalArgumentException | LinkageError unsupported) {
-            if (api == LivingEntity.class) throw unsupported;
-            TYPES.put(view.type, LivingEntity.class);
-            return (LivingEntity) Proxy.newProxyInstance(LivingEntity.class.getClassLoader(),
-                    new Class<?>[]{LivingEntity.class}, view);
+        CombatMob view = resolve(world, id, slot, name, maxHealth);
+        if (view == null) return null;
+        synchronized (view) {
+            view.motionTick = Long.MIN_VALUE;  // AI and damage can run in the same tick.
+            return view.api;
         }
+    }
+
+    synchronized LivingEntity update(long[] row, int i, long tick, MobViews.Type spec) {
+        width = spec.width();
+        height = spec.height();
+        if (type == EntityType.UNKNOWN) eyeHeight = height * .85;
+        onGround = (row[i + 1] & 1) != 0;
+        age = (int) (row[i + 2] >>> 32);
+        targetId = (int) row[i + 2];
+        yaw = Float.intBitsToFloat((int) (row[i + 3] >>> 32));
+        pitch = Float.intBitsToFloat((int) row[i + 3]);
+        vx = Double.longBitsToDouble(row[i + 4]);
+        vy = Double.longBitsToDouble(row[i + 5]);
+        vz = Double.longBitsToDouble(row[i + 6]);
+        motionTick = tick;
+        return api;
+    }
+
+    private synchronized boolean sample() {
+        MobViews.requirePrimary();
+        return McEntity.sampleMob(slot, id, state);
+    }
+
+    private boolean refresh() {
+        if (!sample()) return false;
+        if (!(world instanceof McWorld level)) return true;
+        long tick = NativeBridge.unsafeTicks();
+        return tick == motionTick || MobViews.refresh(this, level, id, slot, tick);
+    }
+
+    /** Preserve the pre-hit velocity while both knockback callbacks inspect the same mob. */
+    public static Vector duringKnockback(LivingEntity entity, Vector velocity) {
+        if (!Proxy.isProxyClass(entity.getClass()) ||
+                !(Proxy.getInvocationHandler(entity) instanceof CombatMob mob)) return null;
+        synchronized (mob) {
+            Vector old = mob.pendingVelocity;
+            mob.pendingVelocity = velocity;
+            mob.motionTick = Long.MIN_VALUE;
+            return old;
+        }
+    }
+
+    private BoundingBox bounds() {
+        refresh();
+        double r = width * .5;
+        return new BoundingBox(state[0] - r, state[1], state[2] - r,
+                state[0] + r, state[1] + height, state[2] + r);
     }
 
     @Override public synchronized Object invoke(Object proxy, Method method, Object[] args) {
@@ -89,35 +163,66 @@ public final class CombatMob implements InvocationHandler {
             case "getName" -> name;
             case "getWorld" -> world;
             case "getServer" -> org.bukkit.Bukkit.getServer();
-            case "isValid", "isInWorld" -> McEntity.sampleMob(slot, id, state);
+            case "isValid", "isInWorld" -> refresh();
+            case "getWidth" -> { refresh(); yield width; }
+            case "getHeight" -> { refresh(); yield height; }
+            case "getBoundingBox" -> bounds();
+            case "getEyeHeight" -> { refresh(); yield eyeHeight; }
+            case "getEyeLocation" -> {
+                refresh();
+                yield new Location(world, state[0], state[1] + eyeHeight, state[2], yaw, pitch);
+            }
+            case "getYaw" -> { refresh(); yield yaw; }
+            case "getPitch" -> { refresh(); yield pitch; }
+            case "getVelocity" -> {
+                refresh();
+                yield pendingVelocity == null ? new Vector(vx, vy, vz) : pendingVelocity.clone();
+            }
+            case "getTarget" -> {
+                var target = refresh() && targetId > 0 ? PlayerRegistry.get(targetId) : null;
+                yield target != null && target.getWorld() == world && target.isOnline() ? target : null;
+            }
+            case "getTicksLived" -> { refresh(); yield age; }
+            case "isOnGround" -> refresh() && onGround;
+            case "getTrackedBy", "getTrackedPlayers" ->
+                refresh() && world instanceof McWorld level ? MobViews.trackers(level, id) : Set.of();
+            case "getChunk" -> {
+                if (!refresh()) throw new IllegalStateException("Mob is no longer in a loaded chunk");
+                yield world.getChunkAt((int) Math.floor(state[0]) >> 4, (int) Math.floor(state[2]) >> 4);
+            }
+            case "getNearbyEntities" -> {
+                if (!refresh()) yield new ArrayList<>();
+                var area = bounds().expand((double) args[0], (double) args[1], (double) args[2]);
+                yield new ArrayList<>(world.getNearbyEntities(area, other -> !api.equals(other)));
+            }
             case "getLastDamageCause" -> lastHit;
             case "getKiller" -> lastHit == null ? null : lastHit.getDamager();
-            case "isDead" -> dying || !McEntity.sampleMob(slot, id, state);
-            case "getHealth" -> !dying && McEntity.sampleMob(slot, id, state) ? state[3] : 0d;
+            case "isDead" -> dying || !sample();
+            case "getHealth" -> !dying && sample() ? state[3] : 0d;
             case "getMaxHealth" -> maxHealth;
             case "getX", "getY", "getZ" -> {
-                McEntity.sampleMob(slot, id, state);
+                sample();
                 yield state[operation.charAt(3) - 'X'];
             }
             case "getLocation" -> {
-                McEntity.sampleMob(slot, id, state);
-                if (args == null || args.length == 0) yield new Location(world, state[0], state[1], state[2]);
+                refresh();
+                if (args == null || args.length == 0) yield new Location(world, state[0], state[1], state[2], yaw, pitch);
                 Location output = (Location) args[0];
                 if (output != null) {
                     output.setWorld(world);
                     output.setX(state[0]);
                     output.setY(state[1]);
                     output.setZ(state[2]);
-                    output.setPitch(0);
-                    output.setYaw(0);
+                    output.setPitch(pitch);
+                    output.setYaw(yaw);
                 }
                 yield output;
             }
             case "equals" -> proxy == args[0] || (args[0] != null && Proxy.isProxyClass(args[0].getClass()) &&
-                    Proxy.getInvocationHandler(args[0]) instanceof CombatMob other && other.id == id);
+                    Proxy.getInvocationHandler(args[0]) instanceof CombatMob other && other.matches(world, id));
             case "hashCode" -> uuid.hashCode();
             case "toString" -> "Mob[" + name + ",id=" + id + "]";
-            default -> throw new UnsupportedOperationException("Read-only mob damage handle: " + operation);
+            default -> throw new UnsupportedOperationException("Read-only mob handle: " + operation);
         };
     }
 }

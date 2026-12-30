@@ -143,10 +143,7 @@ extern "C" uint32_t furnace_lit_state(uint32_t state, int lit) {
 }
 
 extern "C" int furnace_item_is_fuel_id(int item_id) {
-    const char* name = furnace_item_name_by_id(item_id);
-    if (name == nullptr) return 0;
-    int ticks = 0;
-    return furnace_fuel_ticks(name, &ticks) != 0 && ticks > 0 ? 1 : 0;
+    return furnace_item_burn_ticks(item_id) > 0 ? 1 : 0;
 }
 
 extern "C" int furnace_item_is_smeltable_id(int item_id, int kind) {

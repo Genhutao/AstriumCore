@@ -43,6 +43,7 @@ public final class PlayerDeathProbe extends JavaPlugin implements Listener {
     private EntityDamageEvent incoming;
     private org.bukkit.entity.LivingEntity retained;
     private String mobInfo = "-";
+    private int mobStrikeTick, mobFirstTick, mobActor;
     private String damager = "-", killer = "-", trigger = "-";
     private int fast, slow, exhaustions, meals, hungerEvents, mealStart;
     private String mealItem = "-", exhaustionReason = "-";
@@ -144,6 +145,23 @@ public final class PlayerDeathProbe extends JavaPlugin implements Listener {
         }
         if (mode.startsWith("shield-")) {
             correctThread &= event.isApplicable(EntityDamageEvent.DamageModifier.BLOCKING);
+            if (mode.startsWith("shield-ai-")) {
+                Player target = (Player) event.getEntity();
+                var actor = event.getDamager();
+                correctThread &= actor.getType() == org.bukkit.entity.EntityType.ZOMBIE &&
+                        event.getDamageSource().getDirectEntity() == actor &&
+                        event.getDamageSource().getCausingEntity() == actor &&
+                        actor.getWorld() == target.getWorld() && actor.isValid() && !actor.isDead();
+                mobActor = actor.getEntityId();
+                mobStrikeTick = getServer().getCurrentTick();
+                if (byEntity == 1) mobFirstTick = mobStrikeTick;
+                switch (mode) {
+                    case "shield-ai-deny" -> event.setCancelled(true);
+                    case "shield-ai-cover" -> target.getWorld().getBlockAt(0, -58, 1).setType(Material.STONE);
+                    case "shield-ai-tp" -> correctThread &= target.teleport(
+                            new Location(target.getWorld(), .5, -59, 7.5, 180, 0));
+                }
+            }
             switch (mode) {
                 case "shield-deny" -> event.setCancelled(true);
                 case "shield-edit" -> event.setDamage(5);
@@ -204,7 +222,7 @@ public final class PlayerDeathProbe extends JavaPlugin implements Listener {
             case "melee-keep-gear" -> event.setCancelled(true);
             case "melee-wear" -> event.setDamage(4);
             case "shield-edit" -> event.setDamage(2);
-            case "shield-wear" -> event.setCancelled(true);
+            case "shield-wear", "shield-ai-wear" -> event.setCancelled(true);
             case "shield-swap" -> event.getPlayer().getInventory().setItemInOffHand(new ItemStack(Material.APPLE, 7));
             case "hunt-edit" -> event.setDamage(3);
             case "melee-swap" -> event.getPlayer().getInventory().setItemInMainHand(new ItemStack(Material.APPLE));
@@ -1442,6 +1460,18 @@ public final class PlayerDeathProbe extends JavaPlugin implements Listener {
             return;
         }
         xpChanges++;
+        if (mode.equals("orb-cross")) {
+            // Pause this one real pickup while a separate connection crosses
+            // x=0. The tick captured its old view before invoking the listener.
+            Player watcher = getServer().getPlayer("OrbWatcher");
+            var previous = watcher.getSentChunkKeys();
+            watcher.sendMessage("DP-ORB-CROSS");
+            long end = System.nanoTime() + 2_000_000_000L;
+            while (previous.equals(watcher.getSentChunkKeys()) && System.nanoTime() < end) {
+                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+            }
+            correctThread &= !previous.isEmpty() && !previous.equals(watcher.getSentChunkKeys());
+        }
         if (mode.equals("loot")) event.setAmount(event.getAmount() + 2);
     }
 
@@ -1567,6 +1597,7 @@ public final class PlayerDeathProbe extends JavaPlugin implements Listener {
             lastDrop = null;
             retainedSwap = null;
             byEntity = bedPlaced = bedBroken = 0;
+            mobActor = mobStrikeTick = mobFirstTick = 0;
             resetEvents = wearEvents = broken = requestedWear = 0;
             stops = heldTicks = disabled = itemCooldowns = groupCooldowns = 0;
             stopped = cooldownGroup = disableSource = "-";
@@ -1617,6 +1648,31 @@ public final class PlayerDeathProbe extends JavaPlugin implements Listener {
                     at.setX(12345);
                     p.getRespawnLocation().setX(54321);
                     p.getBedSpawnLocation().setX(10000);
+                }
+                case "edge-half", "edge-exit", "edge-load", "edge-state" -> {
+                    final var overworld = world(org.bukkit.World.Environment.NORMAL);
+                    if (args[2].equals("edge-half")) {
+                        overworld.loadChunk(9, 8);
+                        overworld.getBlockAt(159, 300, 136).setBlockData(
+                                getServer().createBlockData("minecraft:red_bed[part=head,facing=west]"), false);
+                        p.setRespawnLocation(new Location(overworld, 159, 300, 136), false);
+                    } else if (args[2].equals("edge-exit")) {
+                        // The bed fits inside chunk 9. Only the unloaded east side can offer a floor.
+                        overworld.getBlockAt(159, 300, 136).setBlockData(
+                                getServer().createBlockData("minecraft:red_bed[part=head,facing=east]"), false);
+                        overworld.getBlockAt(158, 300, 136).setBlockData(
+                                getServer().createBlockData("minecraft:red_bed[part=foot,facing=east]"), false);
+                        for (int x = 158; x <= 159; ++x) {
+                            overworld.getBlockAt(x, 299, 136).setType(Material.STONE, false);
+                            overworld.getBlockAt(x, 301, 136).setType(Material.STONE, false);
+                        }
+                    } else if (args[2].equals("edge-load")) {
+                        overworld.loadChunk(10, 8);
+                        overworld.getBlockAt(160, 299, 136).setType(Material.STONE, false);
+                    }
+                    if (overworld.isChunkLoaded(10, 8) != args[2].equals("edge-load")) {
+                        throw new AssertionError("Respawn must not implicitly load the adjacent chunk");
+                    }
                 }
                 case "remote" -> p.setRespawnLocation(new org.bukkit.Location(
                         world(org.bukkit.World.Environment.NORMAL), 4, 128, -3, 60, 14), true);
@@ -1847,6 +1903,8 @@ public final class PlayerDeathProbe extends JavaPlugin implements Listener {
                     p.getActiveItemRemainingTime() == p.getItemUseRemainingTime() &&
                     item(p.getActiveItem()).equals(item(p.getItemInUse()));
             sender.sendMessage("DP-GUARD hp=" + p.getHealth() + "/" + p.getAbsorptionAmount() +
+                    " clock=" + getServer().getCurrentTick() + " actor=" + mobActor +
+                    " ticks=" + mobFirstTick + "/" + mobStrikeTick + " pose=" + p.getPose() +
                     " main=" + item(inv.getItemInMainHand()) + " off=" + item(inv.getItemInOffHand()) +
                     " facing=" + p.getYaw() + " active=" + p.hasActiveItem() + "/" + p.isBlocking() + "/" +
                     p.getActiveItemHand() + "/" + p.getShieldBlockingDelay() +

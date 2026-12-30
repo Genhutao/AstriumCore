@@ -104,7 +104,7 @@ def trial(p, expect, a):
             p.check(tag + '.inventory.private', not hand_updates(b, witness), hand_updates(b, witness))
             return current
 
-        def remove(tag, mode, top, *, drops=None, cancelled=None, times=1):
+        def remove(tag, mode, top, *, drops=None, cancelled=None, times=1, count=1):
             nonlocal seq
             seq += 2
             tuning, watching = len(a.packets), len(b.packets)
@@ -129,7 +129,7 @@ def trial(p, expect, a):
             else:
                 p.check(tag + '.private', states(b, peer) == (None, None), states(b, peer))
             if drops:
-                wanted = [(1, fp.item_id(drops))]
+                wanted = [(count, fp.item_id(drops))]
                 p.check(tag + '.drop', wait_until(lambda: dropped(a, mark) == wanted, 5), dropped(a, mark))
                 if together:
                     p.check(tag + '.peer.drop', wait_until(lambda: dropped(b, peer) == wanted, 4), dropped(b, peer))
@@ -223,6 +223,12 @@ def trial(p, expect, a):
         place('orphan', 'SPRUCE_DOOR')
         remove('orphan.break', 'orphan', False, drops='SPRUCE_DOOR')
         place('sunflower.invalid', 'SUNFLOWER', ok=False, place_event=0)
+        for plant, small in [('TALL_GRASS', 'SHORT_GRASS'), ('LARGE_FERN', 'FERN')]:
+            place(plant.lower() + '.invalid', plant, ok=False, place_event=0)
+            place(plant.lower(), plant, 'dirt')
+            remove(plant.lower() + '.sheared', 'shear', plant == 'TALL_GRASS', drops=small, count=2)
+            place(plant.lower() + '.fresh', plant, 'dirt')
+            remove(plant.lower() + '.suppress', 'suppress', False)
         for flower in ('PEONY', 'LILAC', 'PITCHER_PLANT', 'ROSE_BUSH', 'SUNFLOWER'):
             place(flower.lower(), flower, 'dirt')
         remove('flower.top', 'normal', True, drops='SUNFLOWER')

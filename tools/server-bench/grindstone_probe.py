@@ -47,6 +47,8 @@ def content(body):
             require(kind not in patch, 'duplicate component', kind)
             if kind in (3, 19):
                 patch[kind] = varint()
+            elif kind == 51:
+                patch[kind] = [(varint(), varint()) for _ in range(varint())]
             elif kind in (13, 41):
                 size = varint()
                 patch[kind] = {varint(): varint() for _ in range(size)}

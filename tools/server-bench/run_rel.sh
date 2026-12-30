@@ -244,11 +244,10 @@ if [ "$REL_ONLY" -eq 0 ]; then
 
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-anvil 240 python -B -X utf8 tools/server-bench/anvil_probe.py \
-      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/anvil" --seconds 22
-    # round 128: host hold 14s -> 32s（慢机下最后一段书架/高功率附魔点击会超过 14s，
-    # host 到点自动停服导致连接被中止；探针完成即退出，加长 hold 仅留裕量）。
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/anvil" --seconds 90
+    # Both menu probes send stop after the last verified window.
     run_logged rel-enchanting 240 python -B -X utf8 tools/server-bench/enchanting_probe.py \
-      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/enchanting" --seconds 32
+      --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/enchanting" --seconds 90
     run_logged rel-brewing 240 python -B -X utf8 tools/server-bench/brewing_menu_probe.py \
       --host "$HOST_ABS" --region "$WORLD/region" --out "$OUT/brewing"
   else
@@ -300,8 +299,16 @@ else
     skip rel-store "bridge or fixture world missing"
   fi
 
+  if [ -f "$BRIDGE_ABS" ] && [ -f "$MCDATA/item_tags.json" ] &&
+     [ -f "$MCDATA/items.json" ] && [ -d "$MCDATA/recipes" ]; then
+    run_logged rel-recipe-table 360 python -B -X utf8 tools/server-bench/recipe_table_probe.py \
+      --dll "$BRIDGE_ABS" --mcdata "$MCDATA" --transmute --out "$OUT/recipe-table.json"
+  else
+    skip rel-recipe-table "bridge or recipe data missing"
+  fi
   PAPER_CHECKS=(grindstone managed_dimension dimension_light chunk_api inhabited_time world_query persistent_api checkpoint recipe_api
-                ray world_handle blockdata dig_progress placement_support vertical_placement offhand_placement)
+                ray world_handle blockdata dig_progress placement_support vertical_placement offhand_placement
+                bucket cauldron ender_chest craft_batch)
   if [ -f "$HOST_ABS" ] && [ -d "$WORLD/region" ]; then
     run_logged rel-play-load 480 python -B -X utf8 tools/server-bench/bench_play_load.py \
       --host "$HOST_ABS" --world-dir "$WORLD" --out "$OUT/play-load" \

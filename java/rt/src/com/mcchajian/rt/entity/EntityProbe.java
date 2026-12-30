@@ -68,8 +68,23 @@ public final class EntityProbe {
         // P9-2：E1/E2 由 C++ 实体池 spawn（1 次 JNI）拿到 slot，血量状态全在池里。
         final McEntity e1 = new McEntity(E1_NAME, EntityType.PLAYER, 10.0, 64.0, 10.0,
                 spawnSlot(EntityType.PLAYER, 10.0, 64.0, 10.0, FULL_HEALTH), world);
-        final McEntity e2 = new McEntity(E2_NAME, EntityType.ZOMBIE, 12.0, 64.0, 12.0,
-                spawnSlot(EntityType.ZOMBIE, 12.0, 64.0, 12.0, FULL_HEALTH), world);
+        try {
+            final McEntity e2 = new McEntity(E2_NAME, EntityType.ZOMBIE, 12.0, 64.0, 12.0,
+                    spawnSlot(EntityType.ZOMBIE, 12.0, 64.0, 12.0, FULL_HEALTH), world);
+            try {
+                exercise(pm, world, e1, e2);
+            } finally {
+                e2.remove();
+            }
+        } finally {
+            // Event probes are complete. Release both the LIVE entry and the
+            // native slot, including after an exception or cancelled death.
+            e1.remove();
+        }
+    }
+
+    private static void exercise(McPluginManager pm, com.mcchajian.rt.bukkit.McWorld world,
+                                 McEntity e1, McEntity e2) {
         final McEntity[] spawned = {e1, e2};
         System.out.println("[entity] spawned=" + spawned.length
                 + " e1=" + num(e1.getHealth()) + " e2=" + num(e2.getHealth()));

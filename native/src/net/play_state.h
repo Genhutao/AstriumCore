@@ -447,6 +447,8 @@ inline constexpr std::int32_t kPlaySoundSourceUi = 10;
 // 1838 条全表见 reference/mcdata/sound_events.json（本轮新建）。
 // 注意：线缆上写的是 **id + 1**（见上方 Holder 说明）。
 inline constexpr std::int32_t kPlaySoundRegistryBlockGrassBreak = 722;   // block.grass.break
+inline constexpr std::int32_t kPlaySoundRegistryBlockEnderChestOpen = 553;
+inline constexpr std::int32_t kPlaySoundRegistryBlockEnderChestClose = 552;
 inline constexpr std::int32_t kPlaySoundRegistryBlockChestOpen = 329;    // block.chest.open
 inline constexpr std::int32_t kPlaySoundRegistryBlockChestClose = 327;   // block.chest.close
 // B1a：木桶/潜影盒开合音（SoundRegistryIds.java 注册表 id：140/141、1403/1404）。
@@ -580,6 +582,7 @@ inline constexpr std::int32_t kPlayChestContainerSlots = 27;
 inline constexpr std::int32_t kPlayChestWindowSlots = 63;
 // 箱子方块 raw registry id（protocol 0x07 的 blockId 字段口径；双证据：
 // reference/mcdata-remote/1.21.11/blocks.json chest.id=200 + Paper 抓包 blockId=200）。
+inline constexpr std::int32_t kPlayEnderChestBlockRegistryId = 399;
 inline constexpr std::int32_t kPlayChestBlockRegistryId = 200;
 
 // ---------------------------------------------------------------------------
@@ -1132,16 +1135,14 @@ inline constexpr double kPlayMaxAbsHorizontal = 30000000.0;
 inline constexpr double kPlayMaxAbsVertical = 4096.0;
 
 // 连接局部权威位置（服务端视角；客户端预测值不参与任何判定）。
-// 玩家眼睛高度（站立）。vanilla Player.getEyePosition() = 脚 + getEyeHeight()；
-// 站立 1.62；潜行 1.27（低危 #2：由 Serverbound Player Input(0x2A) 的 shift 位到达时
-// 切换到 kPlayEyeHeightSneaking；爬行 0.27 仍未建模 —— 本运行时没有玩家 Pose 状态机，
-// 在文件头明确标注"爬行未建模"，不伪造）。
+// Standing, crouching, gliding, swimming and sleeping use the same precedence
+// as the serialized pose and the server's authoritative eye position.
 inline constexpr double kPlayEyeHeightStanding = 1.62;
 /** 潜行眼睛高度（vanilla Player.getEyeHeight(Pose.SNEAKING) = 1.27）。 */
 inline constexpr double kPlayEyeHeightSneaking = 1.27;
 inline constexpr double kPlayEyeHeightGliding = 0.4;
 inline constexpr double player_eye_height(unsigned pose_bits) noexcept {
-    return (pose_bits & 8u) ? 0.2 : (pose_bits & 4u) ? kPlayEyeHeightGliding
+    return (pose_bits & 8u) ? 0.2 : (pose_bits & (4u | 16u)) ? kPlayEyeHeightGliding
             : (pose_bits & 1u) ? kPlayEyeHeightSneaking : kPlayEyeHeightStanding;
 }
 
@@ -1401,7 +1402,7 @@ void append_play_set_entity_data_player(WriteBuffer& out, std::int32_t entity_id
 //                    setShiftKeyDown/setSprinting 就是 setSharedFlag(1/3)）
 //    entry index 6 = DATA_POSE，serializer 20 = POSE（EntityDataSerializers 注册序
 //                    第 20 个），值 = Pose.id（0=standing / 1=fall_flying /
-//                    5=crouching；Player.updatePlayerPose 判定）
+//                    2=sleeping / 3=swimming / 5=crouching）
 //    0xFF 终止符
 //  索引依据（decompile 实测）：Entity 的 8 个 accessor 依次 0..7（shared flags=0）、
 //  LivingEntity 从 8 起（flags=8、health=9 —— 与既有 0x61 玩家血量 key=9 抓包一致）、
@@ -1410,17 +1411,21 @@ void append_play_set_entity_data_player(WriteBuffer& out, std::int32_t entity_id
 void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t entity_id,
                                              bool sneaking, bool sprinting,
                                              bool fall_flying, int sleep_update = -1,
-                                             std::int64_t bed_position = 0);
+                                             std::int64_t bed_position = 0, bool swimming = false);
+
+void append_play_player_air(WriteBuffer& out, std::int32_t entity_id, std::int32_t air);
 
 /** Entity.sharedFlags 的位（setSharedFlag 的 flag 序号）。 */
 inline constexpr std::uint8_t kPlayEntityFlagOnFire = 1U << 0;     // flag 0
 inline constexpr std::uint8_t kPlayEntityFlagSneaking = 1U << 1;   // flag 1
 inline constexpr std::uint8_t kPlayEntityFlagSprinting = 1U << 3;  // flag 3
+inline constexpr std::uint8_t kPlayEntityFlagSwimming = 1U << 4;
 inline constexpr std::uint8_t kPlayEntityFlagGliding = 1U << 7;     // flag 7
 /** Pose.id（BY_ID / STREAM_CODEC 的 VarInt 值）。 */
 inline constexpr std::int32_t kPlayPoseStanding = 0;
 inline constexpr std::int32_t kPlayPoseFallFlying = 1;
 inline constexpr std::int32_t kPlayPoseSleeping = 2;
+inline constexpr std::int32_t kPlayPoseSwimming = 3;
 inline constexpr std::int32_t kPlayPoseCrouching = 5;
 
 // 追加一帧 Entity Update Attributes(0x81)：**本地玩家自己**的 3 条基础属性。
@@ -1925,6 +1930,11 @@ std::uint32_t play_store_read_block(mc_chunk_store* store, int x, int y, int z);
 bool play_place_target_replaceable(std::uint32_t target_state,
                                    std::uint32_t held_block_state,
                                    std::uint32_t face, std::string& why);
+
+// Resolve a foreign block at the clicked cell using BlockPlaceContext. Air
+// hits retain their neighboring-cell fallback, and same-type merges use their
+// more specific face, cursor and secondary-use rules from placement profiles.
+bool play_place_replaces_hit(std::uint32_t hit_state, std::uint32_t held_state, std::uint32_t face) noexcept;
 
 // ---------------------------------------------------------------------------
 //  P0：BlockBreakEvent#setDropItems(false) 下行抑制（Java tick 线程 -> C++）

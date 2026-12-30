@@ -1,0 +1,7 @@
+name: EnderProbe
+version: '1.0'
+main: probe.EnderProbe
+api-version: '1.21.11'
+commands:
+  enderprobe:
+    description: Verify personal inventory ownership and state

@@ -24,7 +24,8 @@ import net.minecraft.world.phys.Vec3;
 /** Observe upper/lower pairs, neighboring obstructions and the actual door hinge decision. */
 public final class VerticalPlacementProbe {
     private static final BlockPos TARGET = new BlockPos(8, 80, 9);
-    private static final Set<String> FLOWERS = Set.of("sunflower", "lilac", "rose_bush", "peony", "pitcher_plant");
+    private static final Set<String> PLANTS = Set.of("sunflower", "lilac", "rose_bush", "peony", "pitcher_plant",
+            "tall_grass", "large_fern");
     private static final Direction[] FACING = {Direction.SOUTH, Direction.WEST, Direction.NORTH, Direction.EAST};
     private static final double[] HIT = {0.25, 0.5, 0.75};
     private final PlacementProbe.FakeLevel level;
@@ -77,12 +78,12 @@ public final class VerticalPlacementProbe {
                 if (!BuiltInRegistries.BLOCK.getKey(block).equals(BuiltInRegistries.ITEM.getKey(item))) continue;
                 String name = BuiltInRegistries.BLOCK.getKey(block).getPath();
                 boolean door = block instanceof DoorBlock;
-                if (!door && !FLOWERS.contains(name)) continue;
+                if (!door && !PLANTS.contains(name)) continue;
                 BlockState base = block.defaultBlockState();
                 var stack = new ItemStack(item);
                 var floor = door ? Blocks.STONE : Blocks.DIRT;
                 level.sample(TARGET.below(), floor.defaultBlockState(), TARGET, Blocks.AIR.defaultBlockState());
-                var pairs = new StringBuilder(door ? "door" : "flower").append('\t').append(name)
+                var pairs = new StringBuilder(door ? "door" : "plant").append('\t').append(name)
                         .append('\t').append(Block.getId(base));
                 for (var state : block.getStateDefinition().getPossibleStates()) {
                     if (state.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.LOWER) {

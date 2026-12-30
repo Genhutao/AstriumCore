@@ -143,6 +143,10 @@ def movement_course(bot, result):
     run('tp ProbeA 0.5 80 0.5')
     if not wait_for(lambda: abs(bot.pos[1] - 80) < 1e-5, 4.0):
         raise AssertionError(f'Course teleport was not confirmed: {bot.pos}')
+    # Creative and spectator players do not draw aggro. Keep ProbeA a
+    # living target for the entire detour without damage displacing the bot.
+    run('effect give ProbeA resistance 60 4', 'Applied effect')
+    run('gamemode survival', 'Survival')
     cursor = len(bot.packets)
     ids = {}
     for label, args in (('pig', 'pig -7.5 84 0.5'), ('step', 'zombie 7.5 80 0.5'),
@@ -178,6 +182,34 @@ def movement_course(bot, result):
         'mob_passes_obstacle': any(y == 80 and z < 3 for x, y, z in jump),
         'mob_body_stops_at_wall': (any(abs(z + 4.3) < .001 for x, y, z in wall)
                                    and all(z <= -4.299 for x, y, z in wall)),
+    })
+
+
+    # The long wall is impassable on this platform. Open only its ends after
+    # contact. Observe the same mob go around the remaining five-block wall.
+    run('fill -12 80 -4 -3 82 -4 minecraft:air')
+    run('fill 3 80 -4 12 82 -4 minecraft:air')
+    detour = []
+    result['details']['detour'] = detour
+    end = time.monotonic() + 12.0
+    while time.monotonic() < end and not (detour and abs(detour[-1][0] - .5) < 1.5
+                                          and detour[-1][2] > -1.5):
+        batch = bot.packets[cursor:]
+        cursor += len(batch)
+        for packet in batch:
+            if packet[0] != 0x23:
+                continue
+            point = parse_sync_position(packet[1])
+            if ids.get(point['id']) == 'wall':
+                detour.append([round(point[d], 6) for d in 'xyz'])
+        time.sleep(.1)
+    run('gamemode creative', 'Creative')
+    run('effect clear ProbeA')
+    through = [(x, z) for x, y, z in detour if -4.299 < z < -2.701]
+    result['checks'].update({
+        'mob_detour_keeps_body_outside_wall': (bool(through) and
+            all(x <= -2.299 or x >= 3.299 for x, z in through)),
+        'mob_detour_resumes_pursuit': any(abs(x - .5) < 1.5 and z > -1.5 for x, y, z in detour),
     })
 
 
@@ -290,6 +322,10 @@ def main() -> int:
         off_ack = wait_for(lambda: chat_text(a.packets, st_off_cmd, 'now set to: false'), 4.0)
         result['details']['mobspawn_off_reply'] = (off_ack or '')[:160]
 
+        start_mode = len(a.packets)
+        a.command('gamemode survival')
+        if not wait_for(lambda: chat_text(a.packets, start_mode, 'Survival'), 4.0):
+            raise AssertionError('ProbeA did not enter Survival for the chase')
         # ---- 1) /summon zombie 3 blocks east of the player ----
         sx, sy, sz = px + 3.0, py, pz
         st0 = len(a.packets)
@@ -316,7 +352,8 @@ def main() -> int:
             (parse_sync_position(p[1]) for p in a.packets[st1:]
              if p[0] == 0x23 and parse_sync_position(p[1])['id'] == summoned_id), None), 4.0)
         result['details']['chase_sync'] = sync
-        moved = sync is not None and (abs(sync['x'] - mob['x']) > 0.01 or abs(sync['z'] - mob['z']) > 0.01)
+        moved = sync is not None and ((sync['x'] - px) ** 2 + (sync['z'] - pz) ** 2 <
+                                      (mob['x'] - px) ** 2 + (mob['z'] - pz) ** 2)
         result['checks']['ai_chase_move'] = moved
 
         # ---- 3) Player melee with a diamond sword (7 dmg -> 3 hits kill 20 hp) ----
@@ -324,6 +361,7 @@ def main() -> int:
         time.sleep(0.4)
         a.creative_slot(36, 1, DIAMOND_SWORD_ID)
         time.sleep(0.5)
+        a.command('gamemode survival')
         st_hurt = len(a.packets)
         hurt_seen = False
         removed = False
@@ -430,18 +468,23 @@ def main() -> int:
         result['details']['summoned_id_2'] = zombie2
         result['checks']['summon_second'] = zombie2 is not None
 
+        before = next((parse_set_health(p[1])['health'] for p in reversed(a.packets[:st2])
+                       if p[0] == 0x66), 20.0)
+
         def mob_hit_player():
-            for p in a.packets[st2:]:
-                if p[0] == 0x19:
-                    d = parse_damage_event(p[1])
-                    if d['id'] == a.entity_id and d['damage_type'] == 28:
-                        return ('damage_event', d)
-                if p[0] == 0x29:
-                    return ('hurt_animation', p[1].hex())
-                if p[0] == 0x66:
-                    return ('set_health', parse_set_health(p[1]))
-                if p[0] == 0x61:
-                    return ('set_entity_data', p[1].hex())
+            damage, hurt = None, False
+            for pid, body, _ in a.packets[st2:]:
+                if pid == 0x19:
+                    info = parse_damage_event(body)
+                    if (info['id'] == a.entity_id and info['damage_type'] == 28
+                            and info['cause'] == info['direct'] == zombie2):
+                        damage = info
+                elif pid == 0x29 and read_vi(body)[0] == a.entity_id:
+                    hurt = True
+                elif pid == 0x66 and damage and hurt:
+                    after = parse_set_health(body)['health']
+                    if 0 < after < before:
+                        return {'damage_event': damage, 'hurt': hurt, 'health': [before, after]}
             return None
 
         hit = wait_for(mob_hit_player, 8.0)
@@ -449,6 +492,8 @@ def main() -> int:
         pids_mob = sorted({p[0] for p in a.packets[st2:]})
         result['details']['mob_attack_pids'] = pids_mob
         result['checks']['mob_attack_player'] = hit is not None
+        # Isolate spawn timing from repeated melee damage.
+        a.command('gamemode creative')
 
         # ---- 5) Natural hostile spawn at night (world time was set to midnight) ----
         # round 129: doMobSpawning real gate — false suppresses natural spawns for a window,

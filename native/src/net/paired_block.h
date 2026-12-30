@@ -36,6 +36,11 @@ struct PairedBlock {
     // can touch a later placement in either of the two cells.
     bool commit(mc_chunk_store* store) const {
         std::lock_guard<std::mutex> guard(play_store_write_mutex());
+        return commit_locked(store);
+    }
+
+    // Used when other halves of displaced plants belong to this same write.
+    bool commit_locked(mc_chunk_store* store) const {
         if (!matches(store)) return false;
         if (before == after && other_before == other_after) return true;
         if (before != after &&

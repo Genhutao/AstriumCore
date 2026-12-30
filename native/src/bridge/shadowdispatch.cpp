@@ -26,6 +26,7 @@
 #include "../world/block_tags.h"
 #include "mcchajian/bridge/impl/bridge_impl.h"
 #include "mcchajian/registry/api.h"
+#include "../../gen/state_support.gen.h"
 #include "entitypool.h"
 #include "shadowmem.h"
 #include "store.h"
@@ -3917,9 +3918,7 @@ int mc_shadow_h_falling_block_is_free(mc_shadow_call* call) {
 }
 
 // ---- 第 133 轮：BlockStateBase.isRedstoneConductor(BlockGetter,BlockPos) ---------------
-// 真实默认谓词 = state.isCollisionShapeFullBlock(level,pos)。运行时无 voxel 碰撞形状表，
-// 以 registry 实心标志建模：SOLID（boundingBox 非空）且非 TRANSPARENT。边界：非完整立方
-// 的实心形状（楼梯/台阶/栅栏等）当前按 true，透明完整立方（玻璃）按 false。
+// Redstone and bridge queries share the state-specific Paper predicate.
 int mc_shadow_h_blockstate_is_redstone_conductor(mc_shadow_call* call) {
     static const char* const kMethod = "BlockState.isRedstoneConductor(BlockGetter,BlockPos)";
     if (require_live_receiver(call, kMethod) == 0) {
@@ -3947,8 +3946,8 @@ int mc_shadow_h_blockstate_is_redstone_conductor(mc_shadow_call* call) {
     }
     const std::uint32_t block = mc_reg_block_of_state(state_id);
     const std::uint32_t flags = mc_reg_flags(block);
-    const bool full = (flags & MC_REG_FLAG_SOLID) != 0U
-            && (flags & MC_REG_FLAG_TRANSPARENT) == 0U;
+    const bool full = state_id < mc::support::states ? mc::support::conductor(state_id)
+            : (flags & MC_REG_FLAG_SOLID) != 0U && (flags & MC_REG_FLAG_TRANSPARENT) == 0U;
     call->r.z = full ? static_cast<std::uint8_t>(1U) : static_cast<std::uint8_t>(0U);
     return 1;
 }

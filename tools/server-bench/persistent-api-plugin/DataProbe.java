@@ -36,6 +36,7 @@ public final class DataProbe extends JavaPlugin implements Listener {
     private static final NamespacedKey EXIT = new NamespacedKey("probe", "exit");
     private final Map<String, UUID> ids = new HashMap<>();
     private final Map<String, String> seen = new HashMap<>();
+    private final Map<String, Player> sessions = new HashMap<>();
     private final Set<UUID> onExit = new HashSet<>();
     private int checks;
     private UUID cancel;
@@ -52,6 +53,7 @@ public final class DataProbe extends JavaPlugin implements Listener {
     @EventHandler public void join(PlayerJoinEvent event) {
         Player p = event.getPlayer();
         ids.put(p.getName(), p.getUniqueId());
+        sessions.put(p.getName(), p);
         try {
             var data = p.getPersistentDataContainer();
             seen.put(p.getName(), data.getOrDefault(KEY, PersistentDataType.STRING, ""));
@@ -62,6 +64,7 @@ public final class DataProbe extends JavaPlugin implements Listener {
 
     @EventHandler public void quit(PlayerQuitEvent event) {
         Player p = event.getPlayer();
+        sessions.remove(p.getName(), p);
         if (!onExit.remove(p.getUniqueId())) return;
         check(Bukkit.isPrimaryThread() && Bukkit.getPlayer(p.getUniqueId()) == p && p.isOnline(),
                 "quit must precede unregister");
@@ -310,6 +313,7 @@ public final class DataProbe extends JavaPlugin implements Listener {
                 onExit.add(p.getUniqueId());
             }
             case "read" -> {
+                check(sessions.get(name) == p, "first command preceded this connection's join event");
                 check(name.equals(seen.get(name)), "join label on reload");
                 verify(data, name);
                 check(data.get(EXIT, PersistentDataType.INTEGER) == 1, "exit count");

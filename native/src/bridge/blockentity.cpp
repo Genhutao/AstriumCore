@@ -1039,7 +1039,18 @@ Status command_write_slot_locked(const mc_chunk_store* store, Position pos, Revi
 }
 
 Status command_commit(const mc_chunk_store* store, Position pos, Revision revision,
-                      std::span<const mc_container_command_slot> slots) {
+                      std::span<const mc_container_command_slot> slots,
+                      std::span<const mc_container_component_view> payloads = {}) {
+    if (!payloads.empty()) {
+        if (payloads.size() != slots.size()) return Status::invalid;
+        int budget = MC_CONTAINER_COMMAND_MAX_PAYLOAD;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto& data = payloads[i];
+            if (data.length < 0 || data.length > budget || (data.length > 0 &&
+                    (!data.bytes || slots[i].count <= 0 || slots[i].source != -1))) return Status::invalid;
+            budget -= data.length;
+        }
+    }
     std::lock_guard guard(repository_mutex);
     const Entry* entry = nullptr;
     Kind kind{};
@@ -1063,6 +1074,9 @@ Status command_commit(const mc_chunk_store* store, Position pos, Revision revisi
                 return Status::invalid;
             }
             stack.count = in.count;
+            if (!payloads.empty() && in.source == -1 && stack.count > mc::item_limits::by_name(stack.id)) {
+                return Status::invalid;
+            }
             if (in.source != -1) {
                 if (in.source < 0 || in.source >= size || used[in.source]) return Status::invalid;
                 const auto& source = entry->snapshot.slots[in.source];
@@ -1072,6 +1086,9 @@ Status command_commit(const mc_chunk_store* store, Position pos, Revision revisi
                 used[in.source] = true;
                 stack.id = source.id;
                 stack.payload = source.payload;
+            } else if (!payloads.empty() && payloads[i].length > 0) {
+                const auto& data = payloads[i];
+                stack.payload.assign(data.bytes, data.bytes + data.length);
             }
         }
         if (stack != entry->snapshot.slots[i]) edits.push_back({i, std::move(stack)});
@@ -1213,9 +1230,11 @@ int commit_command_blocks(mc_chunk_store* store, std::span<const mc::command::Ed
     std::vector<std::pair<int, int>> dirty;
     for (const auto& row : edits) {
         const auto pos = row.position;
-        // Replacing an unmanaged entity must also clear its old on-disk record.
+        // A state-only edit (e.g. waterlogging a sign) retains its opaque
+        // block entity. Clear old data when replacing the underlying block.
         const bool replace = !row.template_payload.empty() || row.old_kind != row.new_kind ||
-                (row.unmanaged_before && row.before != row.after) ||
+                (row.unmanaged_before && row.before != row.after &&
+                 mc_reg_block_of_state_exact(row.before) != mc_reg_block_of_state_exact(row.after)) ||
                 (row.old_kind != Kind::none && (destroy || (row.copy && row.source != pos)));
         if (!replace && row.before == row.after) continue;
         const auto chunk = chunk_of(pos);
@@ -2667,6 +2686,15 @@ int mc_container_commit_items(const mc_chunk_store* store, int x, int y, int z,
     const auto status = mc::containers::command_commit(store, {x, y, z}, revision,
             std::span(slots, static_cast<std::size_t>(slot_count)));
     return command_slot_result(status);
+}
+
+int mc_container_commit_items_with_payloads(const mc_chunk_store* store, int x, int y, int z,
+        std::uint64_t revision, const mc_container_command_slot* slots, int slot_count,
+        const mc_container_component_view* payloads) {
+    if (!slots || !payloads || slot_count <= 0 || slot_count > mc::containers::kMaxSlots) return -1;
+    const auto n = static_cast<std::size_t>(slot_count);
+    return command_slot_result(mc::containers::command_commit(store, {x, y, z}, revision,
+            std::span(slots, n), std::span(payloads, n)));
 }
 
 int mc_be_data_snbt_versioned(const mc_chunk_store* store, int x, int y, int z,

@@ -11,6 +11,8 @@ import java.util.TreeSet;
 import java.util.zip.GZIPOutputStream;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.SupportType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.BlockGetter;
@@ -108,6 +110,21 @@ public final class ShapeProbe {
             out.writeDouble(b.minX); out.writeDouble(b.minY); out.writeDouble(b.minZ);
             out.writeDouble(b.maxX); out.writeDouble(b.maxY); out.writeDouble(b.maxZ);
         }
+    }
+
+    private static int support(Cell cell) {
+        // The face sequence is shared with Bukkit BlockDataFaces. Never infer
+        // redstone conduction from full faces (glass and TNT are exceptions).
+        var state = cell.state;
+        int flags = state.isRedstoneConductor(cell, BlockPos.ZERO) ? 1 << 18 : 0;
+        int shift = 0;
+        for (var direction : Direction.values()) {
+            for (var type : new SupportType[] {SupportType.FULL, SupportType.CENTER, SupportType.RIGID}) {
+                if (state.isFaceSturdy(cell, BlockPos.ZERO, direction, type)) flags |= 1 << shift;
+                ++shift;
+            }
+        }
+        return flags;
     }
 
     private static int traits(Cell cell) {
@@ -218,6 +235,7 @@ public final class ShapeProbe {
         Map<Shape, Integer> shapes = new LinkedHashMap<>();
         int[] ids = new int[STATES * TYPES];
         byte[] flags = new byte[STATES];
+        int[] support = new int[STATES];
         int count = 0;
         for (Block block : BuiltInRegistries.BLOCK) {
             for (BlockState state : block.getStateDefinition().getPossibleStates()) {
@@ -227,10 +245,17 @@ public final class ShapeProbe {
                     Shape shape = Shape.capture(cell, type);
                     ids[count * TYPES + type] = shapes.computeIfAbsent(shape, k -> shapes.size());
                 }
+                support[count] = support(cell);
                 flags[count++] = (byte) traits(cell);
             }
         }
         if (count != STATES || shapes.size() > 65535) throw new IllegalStateException("registry drift");
+        var supportFile = System.getProperty("astrium.support");
+        if (supportFile != null) {
+            try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(Path.of(supportFile))))) {
+                for (int bits : support) out.writeInt(bits);
+            }
+        }
         try (var out = open(args[0])) {
             out.writeInt(0x53485031);
             out.writeInt(STATES);

@@ -25,7 +25,7 @@ import com.mcchajian.rt.inventory.Nbt;
  * Compile a bounded graph of data pack item modifiers. Each invocation edits a detached,
  * round-trip-checked stack. A failure in a later operation cannot publish an earlier result.
  */
-final class ItemModifiers {
+public final class ItemModifiers {
     private static final String KIND = "item_modifier";
     private final CommandJson resources = new CommandJson("Item modifier");
     private final Map<String, JsonElement> definitions = new HashMap<>();
@@ -175,6 +175,25 @@ final class ItemModifiers {
                 yield (item, sender) -> item.count = Math.clamp((add ? item.count : 0) + count.integer(), 0, item.max());
             }
             case "minecraft:limit_count" -> limit(fn.get("limit"));
+            default -> patch(key, fn);
+        };
+        if (!fn.has("conditions")) return edit;
+        Predicate<CommandSender> guard = predicates.conditions(array(fn, "conditions"), true, depth + 1);
+        return (item, sender) -> {
+            if (CommandPredicates.evaluate(guard, sender)) edit.edit(item, sender);
+        };
+    }
+
+    /** LootTables already evaluated the function's conditions in its own context. */
+    public static ItemStack applyLootPatch(ItemStack stack, String key, JsonObject fn) {
+        ItemArgument item = ItemArgument.copy(stack);
+        patch(key, fn).edit(item, null);
+        return item.finish();
+    }
+
+    /** Only component transforms with no sender or external reference may run in a loot table. */
+    private static Transform patch(String key, JsonObject fn) {
+        return switch (key) {
             case "minecraft:set_item" -> {
                 ItemStack replacement = ItemArgument.prototype(string(fn, "item"));
                 yield (item, sender) -> item.type(replacement);
@@ -185,12 +204,12 @@ final class ItemModifiers {
             case "minecraft:set_custom_data" -> customData(fn);
             case "minecraft:set_name" -> name(fn);
             case "minecraft:set_lore" -> lore(fn);
+            case "minecraft:set_potion" -> {
+                String potion = CommandJson.id(string(fn, "id"), "potion");
+                yield (item, sender) -> item.components.put("minecraft:potion_contents",
+                        new Nbt.CompoundTag().putString("potion", potion));
+            }
             default -> throw new IllegalArgumentException("Unsupported item modifier function: " + key);
-        };
-        if (!fn.has("conditions")) return edit;
-        Predicate<CommandSender> guard = predicates.conditions(array(fn, "conditions"), true, depth + 1);
-        return (item, sender) -> {
-            if (CommandPredicates.evaluate(guard, sender)) edit.edit(item, sender);
         };
     }
 

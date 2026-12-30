@@ -6,6 +6,7 @@
 //  任何格式不符的配方静默跳过，不影响其它配方。
 // ============================================================================
 #include "recipe.h"
+#include "recipe_details.h"
 
 #include <charconv>
 #include <cstdint>
@@ -382,6 +383,9 @@ private:
         return true;
     }
 
+public:
+    const unsigned char* current() const noexcept { return data_ + pos_; }
+private:
     const unsigned char* data_;
     size_t size_;
     size_t pos_ = 0;
@@ -392,6 +396,8 @@ private:
 
 // 顶层 JSON 中与配方构建相关的最小字段集（键顺序无关；其余字段扫描后丢弃）。
 struct RecipeFields {
+    mc::recipes::Details* details = nullptr;
+    std::array<mc::recipes::Choices, 32> symbols;
     char type[kTypeCap] = {};
     char pattern[3][8] = {};
     int pattern_rows = 0;
@@ -411,6 +417,7 @@ struct RecipeFields {
     bool has_base = false;
     char addition_item[kItemCap] = {};
     bool has_addition = false;
+    mc::recipes::Choices input_choices, material_choices;
     char input_item[kItemCap] = {};
     bool has_input = false;
     char material_item[kItemCap] = {};
@@ -420,10 +427,12 @@ struct RecipeFields {
     bool has_result = false;
 };
 
-bool parse_ingredient(Scanner& scanner, char* out, size_t cap, int depth);
+bool parse_ingredient(Scanner& scanner, char* out, size_t cap, int depth,
+                      mc::recipes::Choices* choices = nullptr);
 
 // 解析数组/对象/字符串形式的原料，统一成 "ns:path" 或 "#ns:tag"（多候选取第一个）。
-bool parse_ingredient(Scanner& scanner, char* out, size_t cap, int depth) {
+bool parse_ingredient(Scanner& scanner, char* out, size_t cap, int depth,
+                      mc::recipes::Choices* choices) {
     if (depth > 8) return false;
     if (out && cap != 0) out[0] = '\0';
     if (scanner.peek_is('"')) {
@@ -484,9 +493,17 @@ bool parse_ingredient(Scanner& scanner, char* out, size_t cap, int depth) {
         } else {
             while (true) {
                 char candidate[kItemCap] = {};
+                const auto before = choices ? choices->size() : 0;
                 const bool resolved = parse_ingredient(scanner, candidate, sizeof(candidate),
-                                                       depth + 1);
+                                                       depth + 1, choices);
                 if (!scanner.ok()) return false;
+                if (resolved && choices && before == choices->size()) {
+                    if (before >= 4096) {
+                        scanner.fail();
+                        return false;
+                    }
+                    choices->emplace_back(candidate);
+                }
                 if (!has_first && resolved) {
                     copy_truncated(first, sizeof(first), candidate);
                     has_first = true;
@@ -512,7 +529,8 @@ bool parse_ingredient(Scanner& scanner, char* out, size_t cap, int depth) {
 }
 
 // result：{"id"/"item": "...", "count": N} 或直接字符串（默认 count=1）。
-bool parse_result(Scanner& scanner, char* out, size_t cap, uint32_t& count, bool& has_result) {
+bool parse_result(Scanner& scanner, char* out, size_t cap, uint32_t& count, bool& has_result,
+                  mc::recipes::Details* details) {
     if (out && cap != 0) out[0] = '\0';
     count = 1;
     has_result = false;
@@ -544,6 +562,13 @@ bool parse_result(Scanner& scanner, char* out, size_t cap, uint32_t& count, bool
             uint32_t value = 1;
             if (!scanner.read_count(value)) return false;
             count = value;
+        } else if (details && std::strcmp(key, "components") == 0) {
+            scanner.skip_ws();
+            const auto* first = scanner.current();
+            if (!scanner.peek_is('{') || !scanner.skip_value(1)) return false;
+            const auto bytes = scanner.current() - first;
+            if (bytes > 65536) return false;
+            details->components.assign(reinterpret_cast<const char*>(first), static_cast<size_t>(bytes));
         } else if (!scanner.skip_value(1)) {
             return false;
         }
@@ -602,7 +627,8 @@ bool parse_key_map(Scanner& scanner, RecipeFields& fields) {
         if (!scanner.read_string(symbol, sizeof(symbol))) return false;
         if (!scanner.consume(':')) return false;
         char value[kItemCap] = {};
-        const bool resolved = parse_ingredient(scanner, value, sizeof(value), 1);
+        const bool resolved = parse_ingredient(scanner, value, sizeof(value), 1,
+            fields.details ? &fields.symbols[fields.key_count] : nullptr);
         if (!scanner.ok()) return false;
         fields.key_symbol[fields.key_count] = (symbol[0] != '\0') ? symbol[0] : '?';
         copy_truncated(fields.key_value[fields.key_count], kItemCap, resolved ? value : "");
@@ -629,7 +655,8 @@ bool parse_ingredients_array(Scanner& scanner, RecipeFields& fields) {
             return false;
         }
         char value[kItemCap] = {};
-        const bool resolved = parse_ingredient(scanner, value, sizeof(value), 1);
+        const bool resolved = parse_ingredient(scanner, value, sizeof(value), 1,
+            fields.details ? &fields.details->choices[fields.ingredients_len] : nullptr);
         if (!scanner.ok()) return false;
         copy_truncated(fields.ingredients[fields.ingredients_len], kItemCap,
                        resolved ? value : "");
@@ -676,7 +703,7 @@ bool parse_fields(Scanner& scanner, RecipeFields& fields) {
             fields.has_single = true;
         } else if (std::strcmp(key, "result") == 0) {
             if (!parse_result(scanner, fields.result_item, kItemCap, fields.result_count,
-                              fields.has_result)) {
+                              fields.has_result, fields.details)) {
                 return false;
             }
         } else if (std::strcmp(key, "template") == 0) {
@@ -689,10 +716,12 @@ bool parse_fields(Scanner& scanner, RecipeFields& fields) {
             if (!parse_ingredient(scanner, fields.addition_item, kItemCap, 1)) return false;
             fields.has_addition = true;
         } else if (std::strcmp(key, "input") == 0) {
-            if (!parse_ingredient(scanner, fields.input_item, kItemCap, 1)) return false;
+            if (!parse_ingredient(scanner, fields.input_item, kItemCap, 1,
+                    fields.details ? &fields.input_choices : nullptr)) return false;
             fields.has_input = true;
         } else if (std::strcmp(key, "material") == 0) {
-            if (!parse_ingredient(scanner, fields.material_item, kItemCap, 1)) return false;
+            if (!parse_ingredient(scanner, fields.material_item, kItemCap, 1,
+                    fields.details ? &fields.material_choices : nullptr)) return false;
             fields.has_material = true;
         } else if (!scanner.skip_value(1)) {
             return false;
@@ -732,6 +761,8 @@ bool fill_shaped(const RecipeFields& fields, mc_recipe* recipe) {
                     if (value[0] != '\0') {
                         copy_truncated(recipe->ingredients[slot],
                                        sizeof(recipe->ingredients[slot]), value);
+                        if (fields.details && !fields.symbols[k].empty())
+                            fields.details->choices[slot] = fields.symbols[k];
                         ++recipe->ingredient_count;
                     }
                     break;
@@ -778,6 +809,10 @@ bool fill_smithing(const RecipeFields& fields, mc_recipe* recipe) {
 
 bool fill_transmute(const RecipeFields& fields, mc_recipe* recipe) {
     if (!fields.has_input || !fields.has_material) return false;
+    if (fields.details) {
+        fields.details->choices[0] = fields.input_choices;
+        fields.details->choices[1] = fields.material_choices;
+    }
     if (fields.input_item[0] == '\0' || fields.material_item[0] == '\0') return false;
     copy_truncated(recipe->ingredients[0], sizeof(recipe->ingredients[0]),
                    fields.input_item);
@@ -838,7 +873,8 @@ int build_recipe(const RecipeFields& fields, mc_recipe* recipe, char* unsupporte
 }
 
 int parse_recipe_json(const unsigned char* data, size_t size, mc_recipe* recipe,
-                      char* unsupported_type, size_t unsupported_cap) {
+                      char* unsupported_type, size_t unsupported_cap,
+                      mc::recipes::Details* details = nullptr) {
     if (unsupported_type && unsupported_cap != 0) unsupported_type[0] = '\0';
     if (!data || size == 0) return MC_RECIPE_PARSE_FAILED;
     // 容忍 UTF-8 BOM（部分工具写出的 datapack 带 BOM）。
@@ -848,6 +884,7 @@ int parse_recipe_json(const unsigned char* data, size_t size, mc_recipe* recipe,
     }
     Scanner scanner(data + offset, size - offset);
     RecipeFields fields;
+    fields.details = details;
     if (!parse_fields(scanner, fields)) return MC_RECIPE_PARSE_FAILED;
     scanner.skip_ws();
     if (!scanner.at_end()) return MC_RECIPE_PARSE_FAILED; // 尾随垃圾 = 非法 JSON
@@ -855,6 +892,11 @@ int parse_recipe_json(const unsigned char* data, size_t size, mc_recipe* recipe,
 }
 
 } // namespace
+
+int mc::recipes::parse(const unsigned char* data, std::size_t size, mc_recipe* recipe,
+                       char* unsupported_type, std::size_t unsupported_cap, Details& details) {
+    return parse_recipe_json(data, size, recipe, unsupported_type, unsupported_cap, &details);
+}
 
 int mc_datapack_recipe_path_to_id(const char* relative_path, char* out, size_t cap) {
     if (!relative_path || !out || cap == 0) return 0;

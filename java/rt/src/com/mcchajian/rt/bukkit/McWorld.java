@@ -1185,65 +1185,29 @@ public final class McWorld implements org.bukkit.World {
     }
 
     @Override public java.util.List<org.bukkit.entity.Entity> getEntities() {
-        requireEntityThread();
-        var base = com.mcchajian.rt.entity.McEntity.snapshotInWorld(this);
-        var drops = com.mcchajian.rt.entity.McItem.snapshotInWorld(this);
-        var result = new java.util.ArrayList<org.bukkit.entity.Entity>(base.size() + drops.size());
-        result.addAll(base);
-        result.addAll(drops);
-        return result;
+        return WorldEntityQuery.snapshot(this, WorldEntityQuery.ALL);
     }
 
-    @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(java.lang.Class<T>[] p0) {
-        // Task-121 真实实现：多类型过滤（null / 空数组 ⇒ 空集合，符合 Bukkit 契约）
-        final java.util.List<T> out = new java.util.ArrayList<>();
-        if (p0 == null || p0.length == 0) {
-            return out;
-        }
-        for (final org.bukkit.entity.Entity e : getEntities()) {
-            for (final java.lang.Class<T> c : p0) {
-                if (c != null && c.isInstance(e)) {
-                    out.add(c.cast(e));
-                    break;
-                }
-            }
-        }
-        return out;
+    @Override @SuppressWarnings("unchecked")
+    public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(Class<T>[] types) {
+        // ofClasses already checked each element against at least one Class<T>.
+        return (java.util.Collection<T>) (java.util.Collection<?>) WorldEntityQuery.ofClasses(this, types);
     }
-    @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(java.lang.Class<T> p0) {
-        // Task-121 真实实现：按类型过滤活实体快照（不再无条件空集合）
-        final java.util.List<T> out = new java.util.ArrayList<>();
-        if (p0 == null) {
-            return out;
-        }
-        for (final org.bukkit.entity.Entity e : getEntities()) {
-            if (p0.isInstance(e)) {
-                out.add(p0.cast(e));
-            }
-        }
-        return out;
+    @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(Class<T> type) {
+        return WorldEntityQuery.ofClass(this, type);
     }
-    @Override public java.util.Collection<org.bukkit.entity.Entity> getEntitiesByClasses(java.lang.Class<?>[] p0) {
-        // Task-121 真实实现：多类型过滤（null / 空数组 ⇒ 空集合，符合 Bukkit 契约）
-        final java.util.List<org.bukkit.entity.Entity> out = new java.util.ArrayList<>();
-        if (p0 == null || p0.length == 0) {
-            return out;
-        }
-        for (final org.bukkit.entity.Entity e : getEntities()) {
-            for (final java.lang.Class<?> c : p0) {
-                if (c != null && c.isInstance(e)) {
-                    out.add(e);
-                    break;
-                }
-            }
-        }
-        return out;
+    @Override public java.util.Collection<org.bukkit.entity.Entity> getEntitiesByClasses(Class<?>[] types) {
+        return WorldEntityQuery.ofClasses(this, types);
     }
     @Override public org.bukkit.entity.Entity getEntity(java.util.UUID id) {
         if (id == null) return null;
         requireEntityThread();
         var drop = com.mcchajian.rt.entity.McItem.byUuid(this, id);
         if (drop != null) return drop;
+        var mob = com.mcchajian.rt.entity.MobViews.byUuid(this, id);
+        if (mob != null) return mob;
+        var orb = com.mcchajian.rt.player.ExperienceOrbView.byUuid(this, id);
+        if (orb != null) return orb;
         for (var entity : com.mcchajian.rt.entity.McEntity.snapshotInWorld(this)) {
             if (id.equals(entity.getUniqueId())) return entity;
         }
@@ -1583,14 +1547,7 @@ public final class McWorld implements org.bukkit.World {
         return java.util.Collections.emptySet();
     }
     @Override public java.util.List<org.bukkit.entity.LivingEntity> getLivingEntities() {
-        // Task-121 真实实现：活实体快照中筛 LivingEntity（McEntity 句柄，不新造对象）
-        final java.util.List<org.bukkit.entity.LivingEntity> out = new java.util.ArrayList<>();
-        for (final org.bukkit.entity.Entity e : getEntities()) {
-            if (e instanceof org.bukkit.entity.LivingEntity) {
-                out.add((org.bukkit.entity.LivingEntity) e);
-            }
-        }
-        return out;
+        return WorldEntityQuery.ofClass(this, org.bukkit.entity.LivingEntity.class);
     }
     @Override public Chunk[] getLoadedChunks() {
         if (dimension == 0 && !com.mcchajian.rt.store.StoreView.isAttached()) return new Chunk[0];
@@ -1634,103 +1591,91 @@ public final class McWorld implements org.bukkit.World {
     @Override public java.lang.String getName() { return WORLD_NAMES[dimension]; }
     @Override public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.util.BoundingBox p0) {
         // Query against entity bounds, including partially overlapping bodies.
-        return nearbyBounds(p0, null);
+        return WorldEntityQuery.nearby(this, null, p0, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.util.BoundingBox p0, java.util.function.Predicate<? super org.bukkit.entity.Entity> p1) {
         // Task-121 真实实现：BoundingBox 范围过滤 + 谓词（真实 C++ 池坐标）
-        return nearbyBounds(p0, p1);
+        return WorldEntityQuery.nearby(this, null, p0, p1);
     }
     @Override public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.Location p0, double p1, double p2, double p3) {
         // Task-121 真实实现：以 loc 为中心 ±x/±y/±z 的包围盒过滤（真实 C++ 池坐标）
-        return nearbyBox(p0, p1, p2, p3, null);
+        return nearbyBox(null, p0, p1, p2, p3, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.Location p0, double p1, double p2, double p3, java.util.function.Predicate<? super org.bukkit.entity.Entity> p4) {
         // Task-121 真实实现：以 loc 为中心 ±x/±y/±z 的包围盒过滤 + 谓词（真实 C++ 池坐标）
-        return nearbyBox(p0, p1, p2, p3, p4);
+        return nearbyBox(null, p0, p1, p2, p3, p4);
     }
     @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getNearbyEntitiesByType(java.lang.Class<? extends T> p0, org.bukkit.Location p1, double p2) {
         // Task-121 真实实现：radius 三轴相同的包围盒 + 类型过滤（真实 C++ 池坐标）
-        return typedFrom(p0, nearbyBox(p1, p2, p2, p2, null), null);
+        return typedNearby(p0, p1, p2, p2, p2, null);
     }
     @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getNearbyEntitiesByType(java.lang.Class<? extends T> p0, org.bukkit.Location p1, double p2, double p3) {
         // Task-121 真实实现：xzRadius / yRadius 包围盒 + 类型过滤（真实 C++ 池坐标）
-        return typedFrom(p0, nearbyBox(p1, p2, p3, p2, null), null);
+        return typedNearby(p0, p1, p2, p3, p2, null);
     }
     @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getNearbyEntitiesByType(java.lang.Class<? extends T> p0, org.bukkit.Location p1, double p2, java.util.function.Predicate<? super T> p3) {
         // Task-121 真实实现：radius 包围盒 + 类型过滤 + 谓词（真实 C++ 池坐标）
-        return typedFrom(p0, nearbyBox(p1, p2, p2, p2, null), p3);
+        return typedNearby(p0, p1, p2, p2, p2, p3);
     }
     @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getNearbyEntitiesByType(java.lang.Class<? extends T> p0, org.bukkit.Location p1, double p2, double p3, double p4) {
         // Task-121 真实实现：xRadius / yRadius / zRadius 包围盒 + 类型过滤
-        return typedFrom(p0, nearbyBox(p1, p2, p3, p4, null), null);
+        return typedNearby(p0, p1, p2, p3, p4, null);
     }
     @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getNearbyEntitiesByType(java.lang.Class<? extends T> p0, org.bukkit.Location p1, double p2, double p3, java.util.function.Predicate<? super T> p4) {
         // Task-121 真实实现：xzRadius / yRadius 包围盒 + 类型过滤 + 谓词
-        return typedFrom(p0, nearbyBox(p1, p2, p3, p2, null), p4);
+        return typedNearby(p0, p1, p2, p3, p2, p4);
     }
     @Override public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getNearbyEntitiesByType(java.lang.Class<? extends T> p0, org.bukkit.Location p1, double p2, double p3, double p4, java.util.function.Predicate<? super T> p5) {
         // Task-121 真实实现：xRadius / yRadius / zRadius 包围盒 + 类型过滤 + 谓词
-        return typedFrom(p0, nearbyBox(p1, p2, p3, p4, null), p5);
+        return typedNearby(p0, p1, p2, p3, p4, p5);
     }
     @Override public java.util.Collection<org.bukkit.entity.LivingEntity> getNearbyLivingEntities(org.bukkit.Location p0, double p1) {
         // Task-121 真实实现：radius 包围盒 + LivingEntity 过滤（真实 C++ 池坐标）
-        return typedFrom(org.bukkit.entity.LivingEntity.class,
-                nearbyBox(p0, p1, p1, p1, null), null);
+        return typedNearby(org.bukkit.entity.LivingEntity.class, p0, p1, p1, p1, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.LivingEntity> getNearbyLivingEntities(org.bukkit.Location p0, double p1, double p2) {
         // Task-121 真实实现：xzRadius / yRadius 包围盒 + LivingEntity 过滤
-        return typedFrom(org.bukkit.entity.LivingEntity.class,
-                nearbyBox(p0, p1, p2, p1, null), null);
+        return typedNearby(org.bukkit.entity.LivingEntity.class, p0, p1, p2, p1, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.LivingEntity> getNearbyLivingEntities(org.bukkit.Location p0, double p1, java.util.function.Predicate<? super org.bukkit.entity.LivingEntity> p2) {
         // Task-121 真实实现：radius 包围盒 + LivingEntity 过滤 + 谓词
-        return typedFrom(org.bukkit.entity.LivingEntity.class,
-                nearbyBox(p0, p1, p1, p1, null), p2);
+        return typedNearby(org.bukkit.entity.LivingEntity.class, p0, p1, p1, p1, p2);
     }
     @Override public java.util.Collection<org.bukkit.entity.LivingEntity> getNearbyLivingEntities(org.bukkit.Location p0, double p1, double p2, double p3) {
         // Task-121 真实实现：xRadius / yRadius / zRadius 包围盒 + LivingEntity 过滤
-        return typedFrom(org.bukkit.entity.LivingEntity.class,
-                nearbyBox(p0, p1, p2, p3, null), null);
+        return typedNearby(org.bukkit.entity.LivingEntity.class, p0, p1, p2, p3, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.LivingEntity> getNearbyLivingEntities(org.bukkit.Location p0, double p1, double p2, java.util.function.Predicate<? super org.bukkit.entity.LivingEntity> p3) {
         // Task-121 真实实现：xzRadius / yRadius 包围盒 + LivingEntity 过滤 + 谓词
-        return typedFrom(org.bukkit.entity.LivingEntity.class,
-                nearbyBox(p0, p1, p2, p1, null), p3);
+        return typedNearby(org.bukkit.entity.LivingEntity.class, p0, p1, p2, p1, p3);
     }
     @Override public java.util.Collection<org.bukkit.entity.LivingEntity> getNearbyLivingEntities(org.bukkit.Location p0, double p1, double p2, double p3, java.util.function.Predicate<? super org.bukkit.entity.LivingEntity> p4) {
         // Task-121 真实实现：xRadius / yRadius / zRadius 包围盒 + LivingEntity 过滤 + 谓词
-        return typedFrom(org.bukkit.entity.LivingEntity.class,
-                nearbyBox(p0, p1, p2, p3, null), p4);
+        return typedNearby(org.bukkit.entity.LivingEntity.class, p0, p1, p2, p3, p4);
     }
     @Override public java.util.Collection<org.bukkit.entity.Player> getNearbyPlayers(org.bukkit.Location p0, double p1) {
         // Task-121 真实实现：radius 包围盒 + Player 过滤（真实 C++ 池坐标）
-        return typedFrom(org.bukkit.entity.Player.class,
-                nearbyBox(p0, p1, p1, p1, null), null);
+        return typedNearby(org.bukkit.entity.Player.class, p0, p1, p1, p1, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.Player> getNearbyPlayers(org.bukkit.Location p0, double p1, double p2) {
         // Task-121 真实实现：xzRadius / yRadius 包围盒 + Player 过滤
-        return typedFrom(org.bukkit.entity.Player.class,
-                nearbyBox(p0, p1, p2, p1, null), null);
+        return typedNearby(org.bukkit.entity.Player.class, p0, p1, p2, p1, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.Player> getNearbyPlayers(org.bukkit.Location p0, double p1, java.util.function.Predicate<? super org.bukkit.entity.Player> p2) {
         // Task-121 真实实现：radius 包围盒 + Player 过滤 + 谓词
-        return typedFrom(org.bukkit.entity.Player.class,
-                nearbyBox(p0, p1, p1, p1, null), p2);
+        return typedNearby(org.bukkit.entity.Player.class, p0, p1, p1, p1, p2);
     }
     @Override public java.util.Collection<org.bukkit.entity.Player> getNearbyPlayers(org.bukkit.Location p0, double p1, double p2, double p3) {
         // Task-121 真实实现：xRadius / yRadius / zRadius 包围盒 + Player 过滤
-        return typedFrom(org.bukkit.entity.Player.class,
-                nearbyBox(p0, p1, p2, p3, null), null);
+        return typedNearby(org.bukkit.entity.Player.class, p0, p1, p2, p3, null);
     }
     @Override public java.util.Collection<org.bukkit.entity.Player> getNearbyPlayers(org.bukkit.Location p0, double p1, double p2, java.util.function.Predicate<? super org.bukkit.entity.Player> p3) {
         // Task-121 真实实现：xzRadius / yRadius 包围盒 + Player 过滤 + 谓词
-        return typedFrom(org.bukkit.entity.Player.class,
-                nearbyBox(p0, p1, p2, p1, null), p3);
+        return typedNearby(org.bukkit.entity.Player.class, p0, p1, p2, p1, p3);
     }
     @Override public java.util.Collection<org.bukkit.entity.Player> getNearbyPlayers(org.bukkit.Location p0, double p1, double p2, double p3, java.util.function.Predicate<? super org.bukkit.entity.Player> p4) {
         // Task-121 真实实现：xRadius / yRadius / zRadius 包围盒 + Player 过滤 + 谓词
-        return typedFrom(org.bukkit.entity.Player.class,
-                nearbyBox(p0, p1, p2, p3, null), p4);
+        return typedNearby(org.bukkit.entity.Player.class, p0, p1, p2, p3, p4);
     }
     @Override public int getNoTickViewDistance() {
         return org.bukkit.Bukkit.getServer().getViewDistance();
@@ -3022,51 +2967,25 @@ public final class McWorld implements org.bukkit.World {
     }
 
     /** Use the same entity bounds for nearby and ray queries. */
-    private java.util.List<org.bukkit.entity.Entity> nearbyBox(final org.bukkit.Location loc,
+    private java.util.List<org.bukkit.entity.Entity> nearbyBox(Class<?> type, final org.bukkit.Location loc,
             final double dx, final double dy, final double dz,
             final java.util.function.Predicate<? super org.bukkit.entity.Entity> filter) {
         if (loc == null || (loc.getWorld() != null && loc.getWorld() != this)) {
             return new java.util.ArrayList<>();
         }
-        return nearbyBounds(new org.bukkit.util.BoundingBox(
+        return WorldEntityQuery.nearby(this, type, new org.bukkit.util.BoundingBox(
                 loc.getX() - dx, loc.getY() - dy, loc.getZ() - dz,
                 loc.getX() + dx, loc.getY() + dy, loc.getZ() + dz), filter);
     }
 
-    private java.util.List<org.bukkit.entity.Entity> nearbyBounds(final org.bukkit.util.BoundingBox box,
-            final java.util.function.Predicate<? super org.bukkit.entity.Entity> filter) {
-        final java.util.List<org.bukkit.entity.Entity> out = new java.util.ArrayList<>();
-        if (box == null) {
-            return out;
-        }
-        for (final org.bukkit.entity.Entity e : getEntities()) {
-            if (!e.isValid() || !box.overlaps(e.getBoundingBox())) continue;
-            if (filter != null && !filter.test(e)) {
-                continue;
-            }
-            out.add(e);
-        }
-        return out;
-    }
-
-    /** 从已筛出的实体列表按类型 / 谓词收敛（{@code type == null} = 不过滤类型）。 */
+    /** Apply caller predicates after collecting in-bounds members of this type. */
     @SuppressWarnings("unchecked")
-    private static <T extends org.bukkit.entity.Entity> java.util.Collection<T> typedFrom(
-            final java.lang.Class<? extends T> type,
-            final java.util.List<org.bukkit.entity.Entity> found,
-            final java.util.function.Predicate<? super T> filter) {
-        final java.util.List<T> out = new java.util.ArrayList<>();
-        for (final org.bukkit.entity.Entity e : found) {
-            if (type != null && !type.isInstance(e)) {
-                continue;
-            }
-            final T t = (T) e;
-            if (filter != null && !filter.test(t)) {
-                continue;
-            }
-            out.add(t);
-        }
-        return out;
+    private <T extends org.bukkit.entity.Entity> java.util.Collection<T> typedNearby(
+            Class<? extends T> type, org.bukkit.Location loc, double dx, double dy, double dz,
+            java.util.function.Predicate<? super T> filter) {
+        var found = (java.util.List<T>) (java.util.List<?>) nearbyBox(type, loc, dx, dy, dz, null);
+        if (filter != null) found.removeIf(entity -> !filter.test(entity));
+        return found;
     }
 
     // ================================================================

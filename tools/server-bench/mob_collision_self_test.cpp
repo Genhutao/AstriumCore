@@ -1,7 +1,8 @@
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include "../../native/src/world/mob_collision.h"
+#include "../../native/src/world/mob_navigation.h"
 
 struct mc_chunk_store {
     int minimum = -32, maximum = 32;
@@ -12,19 +13,66 @@ struct mc_chunk_store {
     int ledge = 32;
     int hole = 32;
     bool gap = false;
+    int end_z = 4096;
     bool corridor = false;
-    std::uint64_t reads = 0;
+    bool operator==(const mc_chunk_store&) const = default;
 };
-extern "C" int mc_store_chunk_is_loaded(const mc_chunk_store* s, int cx, int) {
-    return cx >= s->minimum && cx < s->maximum;
-}
-extern "C" std::uint32_t mc_store_get(const mc_chunk_store* s, int x, int y, int z) {
-    const_cast<mc_chunk_store*>(s)->reads++;
+static unsigned fixture(const mc_chunk_store& world, int x, int y, int z) {
+    const auto* s = &world;
     if (y == -1 && s->floor && x < s->ledge && x != s->hole) return 1;
     if (y == s->roof) return 1;
     if (s->corridor && z != 0 && y >= 0 && y < 4) return 1;
-    if (x == s->wall_x && y >= s->wall_lo && y <= s->wall_hi && !(s->gap && z == 0)) return s->wall;
+    if (x == s->wall_x && y >= s->wall_lo && y <= s->wall_hi && std::abs(z) <= s->end_z && !(s->gap && z == 0)) return s->wall;
     return 0;
+}
+// Materialize a real section layout once per change to the synthetic world.
+// The comparison executable uses the same backing arrays via mc_store_get.
+struct Section {
+    std::uint16_t states[4096];
+    bool allocated;
+};
+struct Chunk { Section sections[3]; };
+static Chunk chunks[6][6];
+static mc_chunk_store previous;
+static bool valid;
+
+static void prepare(const mc_chunk_store& world) {
+    if (valid && previous == world) return;
+    previous = world;
+    valid = true;
+    for (int cz = -3; cz < 3; ++cz) {
+        for (int cx = -3; cx < 3; ++cx) {
+            for (int section = 3; section < 6; ++section) {
+                auto& entry = chunks[cz + 3][cx + 3].sections[section - 3];
+                entry.allocated = false;
+                for (int i = 0; i < 4096; ++i) {
+                    const auto state = fixture(world, cx * 16 + (i & 15), section * 16 - 64 + (i >> 8),
+                                               cz * 16 + ((i >> 4) & 15));
+                    entry.states[i] = static_cast<std::uint16_t>(state);
+                    if (state) entry.allocated = true;
+                }
+            }
+        }
+    }
+}
+
+static std::uint64_t lookups;
+extern "C" int mc_store_chunk_is_loaded(const mc_chunk_store* s, int cx, int) {
+    prepare(*s);
+    return cx >= s->minimum && cx < s->maximum;
+}
+extern "C" const std::uint16_t* mc_store_section_ptr(const mc_chunk_store*, int cx,
+                                                      int cz, int section) {
+    ++lookups;
+    if (cx < -3 || cx >= 3 || cz < -3 || cz >= 3 || section < 3 || section >= 6) return nullptr;
+    const auto& e = chunks[cz + 3][cx + 3].sections[section - 3];
+    return e.allocated ? e.states : nullptr;
+}
+extern "C" std::uint32_t mc_store_get(const mc_chunk_store* store, int x, int y, int z) {
+    const auto* cells = mc_store_section_ptr(store, x >> 4, z >> 4, (y + 64) >> 4);
+    if (!cells) return 0;
+    const int i = (x & 15) + ((z & 15) << 4) + ((y & 15) << 8);
+    return std::atomic_ref<const std::uint16_t>(cells[i]).load(std::memory_order_relaxed);
 }
 extern "C" std::uint32_t mc_reg_block_of_state(std::uint32_t state) { return state; }
 extern "C" std::uint32_t mc_reg_flags(std::uint32_t state) { return state ? MC_REG_FLAG_SOLID : 0u; }
@@ -154,9 +202,92 @@ void motion_cases() {
     check(near(m.x + zombie.radius, 1), "dynamic solid fallback", m);
 }
 
+void navigation_cases() {
+    mc_chunk_store grid;
+    grid.wall = 1;
+    grid.wall_x = 3;
+    grid.wall_hi = 2;
+    grid.end_z = 1;
+    State m = start();
+    navigation::Route path{};
+    navigation::Search search;
+    check(search.plan(&grid, zombie, m, 6.5, 0, .5, path), "route around wall", m);
+    bool walked_around = false;
+    for (int i = 0; i < 105; ++i) {
+        navigation::Budget budget;
+        const double x = m.x, z = m.z;
+        const auto h = navigation::steer(&grid, zombie, m, 6.5, 0, .5, path, budget, 19, 0);
+        move(&grid, zombie, m, h.x * h.speed, h.z * h.speed);
+        path.feedback(m, x, z, h.x, h.z, h.speed);
+        if (m.x > 3 - zombie.radius && m.x < 4 + zombie.radius) {
+            check(std::abs(m.z - .5) >= 1.5 + zombie.radius - tolerance, "detour clears corner", m);
+            walked_around = true;
+        }
+    }
+    check(walked_around && length_sq(6.5 - m.x, .5 - m.z) < 1.0001, "chase after detour", m);
+    m = start();
+    grid.wall_hi = 0;
+    check(search.plan(&grid, zombie, m, 6.5, 0, .5, path) && path.count == 7, "jumpable ledge", m);
+    path.track(m, 8.5, 0, .5);
+    check(!path.active(), "moving target invalidates route", m);
+    grid.wall_hi = 2;
+    grid.end_z = 40;
+    check(!search.plan(&grid, zombie, m, 6.5, 0, .5, path) &&
+          search.expanded == navigation::Search::expansion_limit && !path.active(), "bounded search", m);
+    grid.gap = true;
+    check(search.plan(&grid, zombie, m, 6.5, 0, .5, path), "one-block gap", m);
+    check(!search.plan(&grid, spider, m, 6.5, 0, .5, path), "spider needs wider opening", m);
+    grid = {};
+    grid.hole = 3;
+    check(!search.plan(&grid, zombie, m, 6.5, 0, .5, path), "no bridge over void", m);
+    grid.hole = 32;
+    grid.maximum = 1;
+    check(!search.plan(&grid, zombie, m, 16.5, 0, .5, path), "no routing via unloaded column", m);
+    grid.maximum = 2;
+    m = start(-8.5, 0, -.5);
+    grid.wall = 1;
+    grid.wall_x = -4;
+    grid.wall_hi = 3;
+    grid.end_z = 1;
+    check(search.plan(&grid, zombie, m, -.5, 0, -.5, path), "negative-coordinate detour", m);
+
+    navigation::Budget budget;
+    int routed = 0;
+    for (std::uint32_t id = 1; id <= 512; ++id) {
+        navigation::Route order{};
+        order.stall = 4;
+        (void)navigation::steer(&grid, zombie, m, -.5, 0, -.5, order, budget, id, static_cast<int>(id));
+        if (order.active()) ++routed;
+    }
+    check(routed == 2 && budget.searches == 0 && budget.expanded <= 256, "per-tick search budget", m);
+    std::array<bool, 512> visited{};
+    int next = 511;
+    for (int tick = 0; tick < 256; ++tick) {
+        navigation::Budget round;
+        round.first = next;
+        for (int slot = 511; slot >= 0; --slot) {
+            if (round.start(slot)) visited[slot] = true;
+        }
+        next = round.next;
+    }
+    check(std::all_of(visited.begin(), visited.end(), [](bool ok) { return ok; }),
+          "bounded searches cannot starve low slots", m);
+    grid.end_z = 50;
+    constexpr int iterations = 300;
+    const auto begin = std::chrono::steady_clock::now();
+    for (int i = 0; i < iterations; ++i) {
+        check(!search.plan(&grid, zombie, m, -.5, 0, -.5, path), "sealed wall", m);
+    }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+    std::printf("sample %d sealed-wall searches %.2f us/search, max expanded=%d\n",
+                iterations, us / iterations, search.expanded);
+}
+
 void sample_cost() {
     mc_chunk_store grid;
     State m = start();
+    prepare(grid);
+    lookups = 0;
     constexpr int iterations = 500000;
     const auto begin = std::chrono::steady_clock::now();
     for (int i = 0; i < iterations; ++i) {
@@ -165,13 +296,14 @@ void sample_cost() {
     }
     const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin).count();
     check(near(m.y, 0) && m.on_ground, "walking trace", m);
-    std::printf("sample %d flat-world ticks %.2f ns/tick %.2f block reads/tick x=%.2f\n",
-                iterations, ns / iterations, double(grid.reads) / iterations, m.x);
+    std::printf("sample %d flat-world ticks %.2f ns/tick %.2f section lookups/tick x=%.2f\n",
+                iterations, ns / iterations, double(lookups) / iterations, m.x);
 }
 }
 
 int main() {
     motion_cases();
     sample_cost();
+    navigation_cases();
     std::printf("PASS native swept mob movement %u checks\n", checks);
 }

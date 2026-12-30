@@ -7,7 +7,7 @@ $compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Sour
 $headers = Join-Path $PSScriptRoot '../../native/include'
 $bridge = Join-Path $PSScriptRoot '../../native/src/bridge'
 $directory = (New-Item -Path $OutDir -ItemType Directory -Force).FullName
-foreach ($check in 'melee_self_test', 'mob_collision_self_test', 'mob_views_self_test', 'item_views_self_test', 'item_stack_self_test', 'player_views_self_test') {
+foreach ($check in 'melee_self_test', 'mob_collision_self_test', 'mob_index_self_test', 'mob_views_self_test', 'item_views_self_test', 'item_stack_self_test', 'player_views_self_test') {
     $source = Join-Path $PSScriptRoot "$check.cpp"
     $sources = @($source)
     if ($check -eq 'player_views_self_test') {

@@ -34,7 +34,7 @@
 - `/spreadplayers` 支持相对中心、`under` 高度上限和同队同点。查询当前维度已加载区块，每次至多取样 1,024 列，先排除危险或空间不足的位置，再搜索满足间距条件的分组落点。找不到完整方案时不移动任何人。逐玩家传送时若有人断开或插件否决，不回滚已成功的独立传送。
 
 - 网络命令通过回执代理发送。解析维度时使用玩家真实实体 ID，显式执行位置和维度由执行上下文提供。需要发包或访问玩家背包时只剥离运行时自身创建的代理，保留原命令发送者的权限检查。修复后在下界对 `@s` 读取维度、查询群系、传送、切换模式、私聊和观察目标均可识别网络玩家。
-- 玩家选择器支持 name、tag、team、gamemode、scores、level、distance、x/y/z、dx/dy/dz、x_rotation、y_rotation、limit 和 sort 等参数，逐项解析后再筛选。非玩家实体选择器暂需正向指定 `type=player`。每个选择器最多 64 项参数。
+- 玩家选择器支持 name、tag、team、gamemode、scores、level、distance、x/y/z、dx/dy/dz、x_rotation、y_rotation、limit 和 sort 等参数，逐项解析后再筛选。玩家写入命令使用 @e、@n 时仍要求显式指定 type=player。每个选择器最多 64 项参数。
 - `/tp` 与 `/teleport` 支持绝对、相对和局部坐标，以及朝向坐标或目标实体。非零仰角下的局部上方向已校正。切维度请求把目标维度、位置和可选朝向一起传给连接线程，协议 0x46 与服务器保存的玩家朝向一致。
 - `/tp`、`/teleport` 和 `/spreadplayers` 的真实玩家目标通过 `PlayerTeleportEvent` 提交，原因是 `COMMAND`。事件可修改位置与朝向。取消时保留玩家原位置与朝向，不发送传送包。
 - `/ride`、Bukkit 乘客 API 及 `execute on vehicle|passengers` 使用同一组双向乘坐关系。命令目标限在线同维度玩家。重复、自乘、循环和超容量会失败。插件转移乘客时先校验新载具，失败保留原关系。死亡确立、退出和切换维度均会解绑。
@@ -84,6 +84,33 @@
 - 玩家背包的命令读取仅返回值视图或独立副本。读取不暴露活跃 ItemStack，也不会把可交易的槽位标成不可信。普通 Bukkit getter 仍按原有契约公开可变引用。无法完整解码的物品可查询身份和数量，复制其组件时明确拒绝。
 - /data modify ... from 复制源树，避免自引用与跨字段共享可变对象。列表支持负下标、通配符和有类型的复合过滤，键可带引号。字符串来源支持字符串和数值。命令存储写入失败时丢弃未提交缓存，自测存储根使用自动清理的临时目录。
 
+### 末影箱命令与玩家数据
+
+- `/item replace|modify|clear` 和 `/loot replace entity` 识别 `enderchest.0` 至 `enderchest.26`。末影箱独立于普通背包和世界坐标。玩家名、选择器与执行代理使用同一私人存储。范围替换只重编码目标槽和插件已改动的活引用，并且只提交一次菜单修订。
+- `/execute if items entity @a enderchest.* apple` 统计实际物品件数，支持物品组件过滤。`/data get entity <玩家> EnderItems` 与 `/data modify storage ... set from entity ... EnderItems` 读取有大小和深度限制的独立 NBT 副本。损坏或无法往返编码的存档拒绝读取和命令写入，原始数据继续保留。
+- snapshot138 + java-q92 通过 1291 项命令自测和完整协议探针 1813/1813。双人同时开箱后，命令复制带耐久的剑、替换连续槽位和清空物品，只有目标窗口出现预期内容。旧修订点击被拒绝，切换三维后写入两枚苹果，冷启动能再次读取。第三个账号的受保护末影箱在四条读写命令被拒后仍保持原字节。`ender_chest_probe.py` 共 169 项检查和 144 项插件断言。结果见 `build/tmp/continuation/commands/command-ender01/result.json` 及 `endermenu-01.log`。
+
+### 已加载实体的只读查询
+
+- /execute if 或 unless entity、if 或 unless data entity、/data get entity 和 /data modify storage 的 from entity 来源支持按 UUID、@e 和 @n 查找可见于世界 API 的生物、掉落物和经验球。玩家从在线注册表枚举，避免世界句柄重复计数。按距离、范围或坐标筛选时只读执行维度，无位置限制时枚举已挂载维度。查询不会为了匹配选择器而生成区块。
+- 实体位置、朝向、速度、落地状态、UUID 和维度来自实时句柄。生物可再读 Health，掉落物提供 Item、Age、PickupDelay 及有值的 Owner 和 Thrower，经验球提供 Value、Count 和 Age。生物网络 UUID 仅在当前实例的存活期内稳定。tag 和 predicate 条件目前要求玩家上下文。
+- /loot ... kill <目标> 只计算现有生物战利品表，复用执行者主手的抢夺与火焰附加等级，不伤害目标、不消耗耐久。原生只读句柄暂无生物燃烧状态，该条件按未燃烧处理。未暴露的实体类型、没有表的目标、玩家和非生物目标明确失败。
+- snapshot141 + java-q95 的独立叠加测试覆盖实际网络 UUID、主世界和下界同位置的两头牛、执行位置、掉落物、数据读取与查询权限，共 59/59。配 java-q96 的 player_death_probe.py --orb-api 通过，包含经验球网络 UUID 查询、合并数量、末地隔离和拾取消失。见 build/tmp/continuation/commands 下的 entity-02/result.json 和 queryorb-01.log。
+
+### 方块战利品与容器分配
+
+- `/loot give`、`spawn`、`insert`、`replace` 支持 `mine <x> <y> <z> [mainhand|offhand|<物品>]`。例如 `/loot insert 19 145 20 mine 18 145 20 offhand` 取执行维度的方块 ID 和属性，按玩家副手计算战利品，不拆方块、不消耗工具。支持相对和局部坐标，未加载的位置明确失败并保持未加载。
+- `/loot insert` 按槽位顺序填入空槽或物品类型、组件字节均相同的堆叠剩余容量。只对物品类型与容量匹配的现有堆叠查验完整组件负载，保留未改动的既有组件原始字节。每次分配用同一容器版本提交。空间不足时只掉落剩余数量，防止部分放入后重复投放整栈。
+- 工具快照与实际挖掘共享，支持现有战利品求值器中的物品身份、剪刀、精准采集、时运和方块状态条件。方块实体组件及状态复制、未实现的动态掉落和其它未支持的战利品函数仍受求值器限制。`mine` 不执行破坏事件、掉落经验或容器内容转移。
+- snapshot135 + java-q91 的 `command_probe.py --all-feature-presets --give-overflow` 通过 1781/1781，宿主正常退出。新增 62 项覆盖数据包条件、主副手、显式精准采集、双层台阶、同坐标跨维隔离、权限、加载边界与拒绝后不改变目标。发射器仅剩一个空位时投放四粒南瓜种子，实际增加一粒，客户端 0x61 收到另外三粒。结果见 `build/tmp/continuation/commands/command-loot01/result.json`。
+
+### 钓鱼战利品和批量组件
+
+- /loot ... fish <表> <方块坐标> [mainhand|offhand|物品] 支持相对与局部坐标、真实工具附魔和位置条件。按指定位置的方块中心、维度及实际群系匹配。命令未创建鱼钩，开放水域鱼钩条件不会凭空成立。命令上下文的运气取零。已验证 gameplay/fishing、gameplay/fishing/fish、gameplay/fishing/junk。尚未实现 enchant_with_levels 等函数，不保证直接调用所有宝藏表。
+- 每次求值按表名复用本次已解析的 JSON。权重抽取先筛掉不符合条件的条目，再从剩余权重中选择，外层条件每轮只抽一次。空条目可以成功终止 alternatives。嵌套引用共享 65,536 的工作预算、128 个唯一表和 1,048,576 个字符，最大输出 512 栈。超限在生成或写入目标前失败。
+- 命令战利品的耐久、基础药水、名称、描述、附魔书、自定义数据等复用物品修饰器校验。带组件的槽位通过可选 worldContainerCommitWithPayloads 一次提交，整批新载荷上限 2 MiB。旧版纯物品 ID 和数量路径继续使用原签名。新宿主支持旧运行时，缺少组件批量接口的宿主拒绝带组件的批量写入。
+- snapshot144 的 container_command_probe.py 原生测试 155/155，检查两种药水、负长度、总量上限、末条无效载荷、冲突来源、过期版本、磁盘重载。双人钓鱼专项通过 41/41。snapshot147 + java-q100 的 command_probe.py --all-feature-presets --give-overflow 通过 1903/1903，宿主正常退出。见 build/tmp/continuation/commands 下的 container-wire-01.log、fish-01/result.json 和 command-fish01/result.json。
+
 ### 物品复制和物品修饰器
 
 - `/give ProbeB enchanted_book[stored_enchantments={"minecraft:mending":2}]` 可用 `/clear ProbeB enchanted_book[stored_enchantments={mending:2}] 0` 查询，也可用 `/execute if items` 作等级区间测试。`set_enchantments` 修改附魔书时优先采用储存附魔。读取仅含普通附魔的旧式附魔书时兼容原字段，修改后迁移。两个字段同时存在时保留普通附魔。单本普通书可转为附魔书，整叠转换会因无法容纳剩余书而拒绝。
@@ -91,7 +118,7 @@
 - `/item replace` 支持玩家槽或执行维度中已加载的容器槽，来源为 `with <item> [count]` 或 `from ... [modifier]`。空源可清除目标。单槽数量上限取实际物品最大堆叠数与 64 的较小值。
 - 跨容器的无修饰复制在同一原生锁内复核源、目标两个版本，再复制完整组件字节。玩家与容器互转经 `ContainerStackCodec` 验证可无损往返。不能解码的组件在这些转换及修改中会被拒绝。单槽操作与整批容器提交使用同一个版本源。
 - `/give`、`/item give`、`/item replace ... with` 解析内联组件。组件在独立对象上验证，最多 64 个，重复名称、未知组件、类型冲突和超限数量不会覆盖目标。
-- `/item modify` 与带修饰器的 `/item replace ... from` 读取启用数据包或模组的 `data/<namespace>/item_modifier/<path>.json`。支持数组、sequence、reference、set_count、limit_count、set_item、set_damage、set_enchantments、set_components、set_custom_data、set_name、set_lore。已覆盖 constant 和 uniform 数值提供器及 random_chance、inverted、all_of、any_of 条件。引用循环、过深或过大输入和未支持的战利品上下文会显式失败。
+- `/item modify` 与带修饰器的 `/item replace ... from` 读取启用数据包或模组的 `data/<namespace>/item_modifier/<path>.json`。支持数组、sequence、reference、set_count、limit_count、set_item、set_damage、set_enchantments、set_components、set_custom_data、set_name、set_lore、set_potion。已覆盖 constant 和 uniform 数值提供器及 random_chance、inverted、all_of、any_of 条件。引用循环、过深或过大输入和未支持的战利品上下文会显式失败。
 - 多目标先准备独立物品后逐玩家写入。命令结果分别以替换目标数和实际修改数计。跨玩家操作没有全局事务。
 
 ### 函数、标签与调度
@@ -131,8 +158,8 @@
 
 ## 边界
 
-- 选择器仍限现有玩家选择器和玩家名/UUID。玩家 NBT 可读子集包括 Health、Pos、Rotation、UUID、Dimension、食物、经验、选中物品和背包投影。玩家写入按只读规则拒绝。当前没有通用的生物 NBT 写接口。
-- 物品 NBT 投影仅有 id、count 和适用时的 Slot。不能通过投影复制任意隐藏组件。普通数据命令以单个容器为事务边界。区域复制和模板放置支持单次跨区块提交。多个 store 目标、多个玩家及后续掉落物生成各自处理。
+- 玩家名、玩家选择器和 UUID 仍用于玩家写入命令。只读查询另可查找已暴露的生物、掉落物和经验球。玩家 NBT 可读子集包括 Health、Pos、Rotation、UUID、Dimension、食物、经验、选中物品、背包投影和 EnderItems。玩家与生物 NBT 的直接写入都拒绝。
+- 普通玩家背包和方块容器的 Items 投影仅有 id、count 和适用时的 Slot。不能通过投影复制任意隐藏组件。普通数据命令以单个容器为事务边界。区域复制和模板放置支持单次跨区块提交。多个 store 目标、多个玩家及后续掉落物生成各自处理。
 - 跨维度 run 支持 tp、teleport、locate、fillbiome、spawnpoint、setblock、fill、clone、data、item、loot、place、summon、spreadplayers、execute、function、return、scoreboard、tag、team、random、say、ride、forceload、particle、playsound 和 stopsound。if biome 使用当前维度的真实 wire id，也支持已有的群系标签。
 - 输入路径的类型数组支持按下标或通配符读取。类型数组元素写入、任意位置的复合谓词和含空白的命令路径仍未完整支持。条件函数沿用本项目的显式 return 成功语义，未显式返回的函数保留现有默认结果。未覆盖全部原版战利品上下文、实体与组件谓词。
 
@@ -251,11 +278,17 @@ cl.exe /nologo /std:c++20 /W4 /EHsc /utf-8 /O2 "/Fo:$referenceDir/placement_chec
 
 取样环境周围为空气且没有红石信号。方向、上下半部和含水属性的对照不能推出楼梯拐角、树叶距离、红石通电或任意邻居更新已经完整实现。实服探针另行构造有供给的水平流水与下落水柱，对每次点击比对插件所见状态和两名客户端收到的方块更新编号，取消时检查相邻玩家未收到原操作产生的方块更新。
 
+### 点击可替换方块
+
+点击短草、蕨、藤蔓和单层雪时，原生通道先根据被点击格、实际手中方块和点击面查询 `mc_reg_gen_state_ctx_foreign`。同类台阶及层数合并仍使用专门规则。普通主手方块在直接覆盖时也经过主线程预检，监听器拿到被点击的实际格、替换前的快照和原物品副本。取消、监听器换物和不合法的支撑都不会扣除方块。移除箱子后其所在格可能仍有尚未存盘的版本号，后续门、高花和床均记录该版本后再核验，避免误判为过期。
+
+放置前同时记录被替换高草或大型蕨的另一半。如果新方块自身已覆盖第二格，无须重复处理。否则把仍匹配的旧半格与新方块放在同一写锁内提交。遇到插件改写的另一半、容器状态变化或主格写入失败，保留外部写入，尝试恢复本次已清理的格子。实际改动才向旁观者广播。适用范围为这里记录的普通双格植物，不包括高海草等水生双格方块。
+
 ### 双格方块、门类交互与副手
 
-门和高花共用床的双格比较写入。每个动作记录维度、两格坐标和旧状态。主线程在写入前再次核对当前玩家、背包和两个位置。第二格写入失败时，仅在第一格仍是本次写入的值时回滚。成功提交后逐格登记存档脏标志、更新光照并向所在维度的观察者广播。这个辅助类型只处理无方块实体的方块。它与不经过同一把写锁的外部写入方之间没有跨格原子性保证。
+门和双格植物共用床的双格比较写入。每个动作记录维度、两格坐标和旧状态。主线程在写入前再次核对当前玩家、背包和两个位置。第二格写入失败时，仅在第一格仍是本次写入的值时回滚。成功提交后逐格登记存档脏标志、更新光照并向所在维度的观察者广播。这个辅助类型只处理无方块实体的方块。它与不经过同一把写锁的外部写入方之间没有跨格原子性保证。
 
-独立参照包括全部 21 种门及向日葵、丁香、玫瑰丛、牡丹、瓶子草，共 1,354 个状态。对门分别测试 4 个朝向、2 种供电输入、左右各 6 种障碍组合、横向和纵向各 3 个点击区间。高花使用同样的朝向、电源和点击区间，周围留空。生成器和 C++ 独立检查器均遍历 54,792 条结果。是否为满碰撞方块还在 29,671 个状态上取样。门放置时才在主线程读取实际维度的邻居和电源，确保同刻较早提交的相邻门能够影响门轴。
+独立参照包括全部 21 种门及向日葵、丁香、玫瑰丛、牡丹、瓶子草、高草和大型蕨，共 1,358 个状态。对门分别测试 4 个朝向、2 种供电输入、左右各 6 种障碍组合、横向和纵向各 3 个点击区间。双格植物使用同样的朝向、电源和点击区间，周围留空。生成器和 C++ 独立检查器均遍历 54,936 条结果。是否为满碰撞方块还在 29,671 个状态上取样。门放置时才在主线程读取实际维度的邻居和电源，确保同刻较早提交的相邻门能够影响门轴。
 
 ```powershell
 $vertical = Join-Path $referenceDir "vertical.tsv"
@@ -273,11 +306,33 @@ cl.exe /nologo /std:c++20 /W4 /EHsc /utf-8 /O2 "/Fo:$referenceDir/vertical_check
 
 `BlockMultiPlaceEvent` 与 `BlockPlaceEvent` 共享监听列表。事件携带触发手、放置预览和两个旧状态的只读列表。取消、回调期间撤掉下方支撑或改写上半格均会中止放置。挖掘任意半格时仅删除配对的另一半，原位置上的无关方块会保留。正常一对最多掉一件物品，上半格孤立时不会额外出物品。铁门和铜门的 1.21.11 本地参照中 `requiresCorrectToolForDrops` 均为假。实服验证了未持镐破铁门、持镐破铜门和插件禁止掉落。测试未覆盖耐久附加行为、所有双高植物、门安装后的完整红石网络或任意模组方块。
 
+完整高草或大型蕨使用剪刀采集时产出两株短草或蕨，普通采集按本地 1.21.11 对应方块战利品表的 1/8 概率产出小麦种子。匹配另一半、插件允许掉落和世界掉落规则仍是前提。实服检查使用剪刀采集和插件禁止掉落，不将单次随机结果当作概率分布证明。
+
 木门、铜门、可手动开合的活板门和栅栏门在启用新交互桥时通过主线程触发 `PlayerInteractEvent`。点击面、手、物品副本、局部命中点和绝对命中点来自实际操作。只禁止物品使用仍允许开门，禁止方块交互会阻止开门。若监听器先改写另一半，主机不会覆盖这次修改。对面外邻格的预测纠正只发给本人。潜行手持方块时可以贴着箱子、活板门和拉杆放置。此处未覆盖所有功能方块的右键事件。
 
 副手方块使用 40 号内部槽位，与主手同样核对候选状态、物品类型、数量与组件。事件和提交阶段都识别实际使用的手。副手请求只进入需要预览和确认的路径，缺少新方法的宿主不会尝试改扣主手。冒险模式暂时保守拒绝普通放置，未解释 `can_place_on` 组件。副手专项只验证普通方块、容器、门和高花等放置行为，未覆盖模组副手方块、末影之眼或打火石的副手特殊动作。
 
 `vertical_placement_probe.py`、`offhand_placement_probe.py` 和 `placement_support_probe.py` 共用同一份测试插件和命令行参数。三项分别需要独立的空输出目录。
+
+### 水桶、岩浆桶与细雪桶
+
+协议 774 的 `0x40` 自带玩家使用物品时的视角。新主机将视角交给 Java 主线程做射线检测，旧入口仍能使用上一次移动视角。空桶采集水源、岩浆源、含水方块、气泡柱及细雪，流动液体不能作为桶源。已含水的半砖会原地接收重复注水，潜行时跳过被点击的含水容器。下界的普通水桶倒出只产生蒸发反馈。
+
+插件先收到 `PlayerInteractEvent`，然后收到 `PlayerBucketFillEvent` 或 `PlayerBucketEmptyEvent`。事件分别暴露手、点击方块、命中面、实际影响位置及可改写的结果物品。提交前复查玩家、维度、手中完整物品、方块状态和容器版本，邻格放置还在同一把写锁下复核支撑。多个空桶叠放且背包已满时，先预留带归属的掉落物，再提交世界变更和扣桶。取消、过期和无效结果都不会重复扣除物品。
+
+本地 1.21.11 Paper 参考检查 `tools/codegen/lootgen/probe/BucketProfileProbe.java` 与 `PlacementProbe.java` 共用假世界和 `BlockDataApiFixture` 引导。29,671 种状态中，20,852 种接受水，其中 10,426 种已经含水，10,493 种可提供桶源。参考检查覆盖容器许可、可取水属性和双层台阶，未模拟任意邻居及物理更新。
+
+`tools/server-bench/bucket_probe.py` 使用与放置探针相同的命令行参数，独立启动两次。snapshot120 + java-q80 通过 436/436，含两手与两个客户端、连续 `0x3F` 和 `0x40` 序号回执、插件取消与自定义结果、支撑变动、满包掉落和重启。重启后同坐标三维状态分别核对，含水箱内 3 个带自定义数据的苹果保留。证据位于 `build/tmp/continuation/commands/bucket-03/result.json`。
+
+当前不会在桶操作中破坏原本不可替换的非实心方块，也未处理水与岩浆接触反应、鱼桶、生物捕获或冒险模式的 `can_place_on` 许可。该专项未验证任意未管理方块实体的磁盘字段。
+
+### 炼药锅、玻璃瓶和采蜜
+
+`0x3F` 的方块交互将真实玩家、维度、手、点击面、局部坐标及命中时的方块状态交给主线程。炼药锅先派发 `PlayerInteractEvent`，使用桶时继续派发桶事件，再将尚未提交的快照交给 `CauldronLevelChangeEvent`。插件可取消、改写输出物品或调整候选液位，改写为非炼药锅时本次操作拒绝。提交时检查背包和世界版本，上方被水覆盖的炼药锅拒绝倒入岩浆或细雪。
+
+玻璃瓶从水炼药锅装水，每次减少一级。水药水倒回空锅或未满水锅，每次增加一级。普通水源和含水方块通过 `0x40` 装水，不移除水源。装满蜂蜜的蜂巢与蜂箱通过 `0x3F` 采集蜂蜜瓶，保留原朝向。没有接入洗涤、降水积累、龙息收集、剪刀采蜜、蜜蜂出巢或蜂群行为。
+
+`tools/server-bench/cauldron_probe.py` 与放置探针参数一致，使用一次性测试插件 `cauldron-probe`。snapshot123 + java-q83 的两个客户端通过 508/508。覆盖三维度、实际主副手、玻璃瓶叠放、药水回填、蜂巢、事件顺序、取消和中途换物。测试直接解析玩家背包 `0x12` 及水药水组件 49 的注册表编号 0，另核对旁观者的方块和背包隔离。证据位于 `build/tmp/continuation/commands/cauldron-02/result.json`。
 
 ### 工具与玩家状态
 
@@ -305,6 +360,11 @@ cl.exe /nologo /std:c++20 /W4 /EHsc /utf-8 /O2 "/Fo:$referenceDir/vertical_check
 `Material` 缓存不可变的命名空间键。`BlockHarvest` 按材料缓存原生工具规则引用，仍按每个物品栈读取附魔，模组物品继续按自身 ID 分析。原始记录见 `build/tmp/continuation/commands/block-material-bench-01.log`。
 
 ## 验证记录
+
+- snapshot130、java-q88 的主手放置 671/671、副手放置 410/410、双格交互 604/604。验证高草下半格、蕨的上半格、邻接点击、取消和插件改写另一格、普通箱子覆盖后存取物品，以及整株替换成竹门。独立结果位于 `build/tmp/continuation/commands/place-09`、`offhand_placement-04` 和 `vertical_placement-10`。
+
+- snapshot129、java-q87 的 `vertical_placement_probe.py` 通过 604/604，包含高草和大型蕨的地面要求、上下格采收、剪刀掉落及禁止掉落。记录在 `build/tmp/continuation/commands/vertical_placement-09/result.json`。
+- snapshot125、java-q84 主手放置通过 600/600。副手新案例发现移除过箱子的位置无法放门，修复后 snapshot126、java-q85 的 `offhand_placement_probe.py` 通过 386/386，原有 `vertical_placement_probe.py` 通过 510/510。证据在 `build/tmp/continuation/commands/place-08`、`offhand_placement-03` 与 `vertical_placement-08`。
 
 - snapshot115、java-q76 的 `offhand_placement_probe.py` 一次通过 327/327。26 场实际点击覆盖空手、食物、末件扣除、附魔替换、上半格、叠合、容器、三维度及模式限制，见 `build/tmp/continuation/commands/offhand_placement-01/result.json`。
 - snapshot112、java-q75 的 `vertical_placement_probe.py` 通过 510/510，覆盖 35 次布置、6 次开关及从不同半格开挖，见 `build/tmp/continuation/commands/vertical_placement-07/result.json`。先前的测试插件错误地假设空副手总会返回非空物品对象，已在测试报告中兼容空槽。

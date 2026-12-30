@@ -1,0 +1,11 @@
+name: BucketProbe
+version: "1.0"
+main: org.astrium.probe.BucketProbe
+api-version: "1.21"
+commands:
+  bucketprobe:
+    description: Inspect use of buckets in a disposable world
+    permission: bucketprobe.admin
+permissions:
+  bucketprobe.admin:
+    default: op

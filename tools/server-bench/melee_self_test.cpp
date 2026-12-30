@@ -88,6 +88,28 @@ int main() {
     store.block = 13197; // lower stone slab
     assert(!melee_in_reach(&store, -1, 0, .5, 2, 0, .5, 36));
     assert(melee_in_reach(&store, -1, .5, .5, 2, .5, .5, 36));
+    using mc::combat::mob_eye_height;
+    using mc::combat::player_melee_in_reach;
+    constexpr mc_mob_type_def zombie{150, "zombie", .6f, 1.95f, 20, 1};
+    constexpr mc_mob_type_def spider{124, "spider", 1.4f, .9f, 16, 1};
+    constexpr mc_mob_type_def custom{2000, "custom", .5f, .5f, 10, 1};
+    assert(mob_eye_height(zombie) == 1.74f && mob_eye_height(spider) == .65f);
+    assert(mob_eye_height(custom) == .425);
+    assert(melee_in_reach(&store, -1, 0, .5, 2, 0, .5, 36, mob_eye_height(zombie), 1.62));
+    assert(!melee_in_reach(&store, -1, 0, .5, 2, 0, .5, 36, mob_eye_height(zombie), 1.27));
+    assert(!melee_in_reach(&store, -1, 0, .5, 2, 0, .5, 36, NAN, 1.62));
+    assert(player_melee_in_reach(&store, -1, 0, .5, 1.62, 2, 0, .5, .6, 1.8, 36));
+    assert(!player_melee_in_reach(&store, -1, 0, .5, 1.27, 2, 0, .5, .6, 1.8, 36));
+    assert(!player_melee_in_reach(&store, -1, 0, .5, 1.62, 2, 0, .5, .6, .6, 36));
+    assert(player_melee_in_reach(&store, -1, 0, .5, .4, 2, 0, .5, .6, .6, 36));
+    assert(player_melee_in_reach(&store, 2, 0, .5, 1.62, 8.3, 0, .5, .6, 1.8, 36));
+    assert(!player_melee_in_reach(&store, 2, 0, .5, 1.62, 8.301, 0, .5, .6, 1.8, 36));
+    assert(!player_melee_in_reach(&store, 2, 0, .5, 1.62, NAN, 0, .5, .6, 1.8, 36));
+    assert(!player_melee_in_reach(&store, 2, 0, .5, 1.62, 3, 0, .5, NAN, 1.8, 36));
+    store.missing = true;
+    assert(!player_melee_in_reach(&store, 15, 0, 0, 1.62, 16.1, 0, 0, 1.4, .9, 36));
+    store.missing = false;
+    std::puts("PASS eye-to-eye mob attacks, player eye-to-box reach, pose, unloaded owners and dynamic fallback");
     store.block = 13195; // upper stone slab
     assert(melee_in_reach(&store, -1, 0, .5, 2, 0, .5, 36));
     assert(!melee_in_reach(&store, -1, .5, .5, 2, .5, .5, 36));

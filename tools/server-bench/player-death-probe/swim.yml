@@ -1,0 +1,11 @@
+name: SwimProbe
+main: probe.SwimProbe
+version: '1.0'
+api-version: '1.21'
+commands:
+  waterprobe:
+    description: Inspect swimming events and the air supply of the local test player.
+    permission: waterprobe.admin
+permissions:
+  waterprobe.admin:
+    default: op

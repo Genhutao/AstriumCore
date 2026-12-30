@@ -1682,10 +1682,21 @@ void append_play_set_entity_data_player(WriteBuffer& out, std::int32_t entity_id
 // index 6/serializer 20 POSE；0xFF 终止符）。sanitize：
 //   · entity_id <= 0 → 不发（不编造实体）；
 //   · flags 只写本运行时建模的 3 位（on_fire 恒 0，绝不伪造着火/隐身等未建模状态）。
+void append_play_player_air(WriteBuffer& out, std::int32_t entity_id, std::int32_t air) {
+    if (entity_id <= 0) return;
+    WriteBuffer payload;
+    payload.append_varint(entity_id);
+    payload.append_u8(1);       // Entity.DATA_AIR_SUPPLY_ID
+    payload.append_varint(1);   // INT, signed VarInt down to -20
+    payload.append_varint(air);
+    payload.append_u8(0xFF);
+    packet_append(out, kPlayClientboundSetEntityData, payload.data(), payload.size());
+}
+
 void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t entity_id,
                                              bool sneaking, bool sprinting,
                                              bool fall_flying, int sleep_update,
-                                             std::int64_t bed_position) {
+                                             std::int64_t bed_position, bool swimming) {
     if (entity_id <= 0) {
         return;  // 无有效实体：不发半包
     }
@@ -1699,10 +1710,11 @@ void append_play_set_entity_data_player_state(WriteBuffer& out, std::int32_t ent
     if (fall_flying) {
         flags |= kPlayEntityFlagGliding;
     }
+    if (swimming) flags |= kPlayEntityFlagSwimming;
     // A crouch key can remain held while gliding. Keep its bit and the
     // active flying pose, which controls the lower eye and hitbox.
     const std::int32_t pose = sleep_update > 0 ? kPlayPoseSleeping : fall_flying ? kPlayPoseFallFlying
-        : sneaking ? kPlayPoseCrouching : kPlayPoseStanding;
+        : swimming ? kPlayPoseSwimming : sneaking ? kPlayPoseCrouching : kPlayPoseStanding;
     WriteBuffer payload;
     payload.append_varint(entity_id);
     // entry0: index 0 DATA_SHARED_FLAGS_ID，serializer 0 (BYTE)
@@ -3061,6 +3073,17 @@ int mc_reg_gen_state_ctx_self(std::uint32_t state, std::uint32_t face);
 int mc_reg_gen_state_ctx_foreign(std::uint32_t state, std::uint32_t face);
 }
 
+bool play_place_replaces_hit(std::uint32_t hit_state, std::uint32_t held_state, std::uint32_t face) noexcept {
+    if (hit_state == 0 || held_state == 0 || mc_reg_gen_state_ctx_foreign(hit_state, face) == 0) return false;
+    const auto hit = mc_reg_block_of_state_exact(hit_state);
+    const auto held = mc_reg_block_of_state_exact(held_state);
+    if (hit == held || hit >= mc_reg_block_count() || held >= mc_reg_block_count()) return false;
+    const auto* key = mc_reg_block_name(hit);
+    if (!key) return false;
+    const std::string_view name(key);
+    return name != "air" && name != "void_air" && name != "cave_air";
+}
+
 bool play_place_target_replaceable(std::uint32_t target_state,
                                    std::uint32_t held_block_state,
                                    std::uint32_t face, std::string& why) {
@@ -3481,6 +3504,7 @@ PlayBlockInteractionKind play_classify_block_interaction(std::uint32_t state) {
     // 箱子族（27 槽容器 GUI）：chest / trapped_chest / barrel / shulker_box
     // （MenuType.GENERIC_9X3 / SHULKER_BOX；B1a 把木桶与潜影盒从 container_other 提升为真实容器）。
     if (interaction_name_is(name, "chest") ||
+        interaction_name_is(name, "ender_chest") ||
         interaction_name_is(name, "trapped_chest") ||
         interaction_name_is(name, "barrel") ||
         interaction_name_is(name, "shulker_box") ||
@@ -3510,7 +3534,7 @@ PlayBlockInteractionKind play_classify_block_interaction(std::uint32_t state) {
     }
     // 其它容器/交互方块：交互消费（GUI 未实现，明确只消费、不放置物品）。
     static const char* const kContainerNames[] = {
-        "ender_chest",      "dispenser",
+        "dispenser",
         "dropper",          "hopper",            "brewing_stand",
         "enchanting_table", "anvil",
         "chipped_anvil",    "damaged_anvil",     "smithing_table",

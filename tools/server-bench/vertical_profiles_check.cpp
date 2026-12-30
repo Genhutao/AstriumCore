@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
         std::string kind, name;
         if (!(row >> kind >> name)) return 1;
         if (kind == "solid") continue;
-        if (kind == "door" || kind == "flower") {
+        if (kind == "door" || kind == "plant") {
             std::uint32_t base = 0, bottom = 0, top = 0;
             if (!(row >> base) || !defaults.emplace(name, base).second) return 1;
             char comma = 0;
@@ -70,5 +70,5 @@ int main(int argc, char** argv) {
         lower(oak, 1, true, -1, 0) || lower(oak, 1, false, 0, 6) ||
         obstruction(oak, defaults.at("birch_door"), 0) || obstruction(oak, opposite(oak), 0)) return 1;
     std::cout << "materials=" << defaults.size() << " states=" << states << " samples=" << cases << '\n';
-    return defaults.size() == 26 && states == 1354 && cases == 54792 ? 0 : 1;
+    return defaults.size() == 28 && states == 1358 && cases == 54936 ? 0 : 1;
 }

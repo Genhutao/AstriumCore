@@ -60,11 +60,7 @@ final class McChunk implements Chunk {
     @Override public Entity[] getEntities() {
         McWorld.requireEntityThread();
         if (!isEntitiesLoaded()) return new Entity[0];
-        return world.getEntities().stream().filter(entity -> {
-            final var location = entity.getLocation();
-            return location.getWorld() == world && (location.getBlockX() >> 4) == x
-                    && (location.getBlockZ() >> 4) == z;
-        }).toArray(Entity[]::new);
+        return WorldEntityQuery.chunk(world, x, z);
     }
     @Override public BlockState[] getTileEntities(boolean useSnapshot) {
         return getTileEntities(block -> true, useSnapshot).toArray(BlockState[]::new);

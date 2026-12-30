@@ -44,7 +44,7 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
  * legacy CustomItemTagContainer、本地化名、附魔冲突判定（exclusive_set 数据未接入）、
  * custom_model_data 的 flags/strings/colors 列表（只支持 legacy int）。
  */
-public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments {
+public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable permits BookEnchantments, StewMeta {
 
     /** {@code custom_name}（显示名）。 */
     Component customName;
@@ -70,6 +70,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
     /** {@code enchantment_glint_override}。 */
     Boolean glintOverride;
     BasePotionContents potionContents;
+    StewEffects stewEffects;
     /** {@code trim}（盔甲纹饰；null = 无）。 */
     ArmorTrimValue trim;
     private static final String PUBLIC_VALUES = "PublicBukkitValues";
@@ -86,10 +87,12 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
 
     /** 深拷贝（{@code getItemMeta()}/{@code clone()} 都用它，保证副本语义）。 */
     public ItemMetaImpl copy() {
+        if (this instanceof StewMeta) return copyInto(new StewMeta());
         return copyInto(this instanceof BookEnchantments ? new BookEnchantments() : new ItemMetaImpl());
     }
 
     public static ItemMetaImpl forType(final org.bukkit.Material type) {
+        if (type == org.bukkit.Material.SUSPICIOUS_STEW) return new StewMeta();
         return type == org.bukkit.Material.ENCHANTED_BOOK ? new BookEnchantments() : new ItemMetaImpl();
     }
 
@@ -112,6 +115,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         copy.repairCost = repairCost;
         copy.glintOverride = glintOverride;
         copy.potionContents = potionContents;
+        copy.stewEffects = stewEffects;
         copy.trim = trim;
         copy.customData = (customData == null) ? null : Nbt.copyCompound(customData);
         copy.version = version;
@@ -125,7 +129,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && damage == null && !unbreakable && glider == null
                 && customModelData == null && maxStackSize == null
                 && repairCost == null && glintOverride == null && potionContents == null
-                && trim == null
+                && stewEffects == null && trim == null
                 && (customData == null || customData.isEmpty());
     }
 
@@ -1006,6 +1010,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 && java.util.Objects.equals(repairCost, other.repairCost)
                 && java.util.Objects.equals(glintOverride, other.glintOverride)
                 && java.util.Objects.equals(potionContents, other.potionContents)
+                && java.util.Objects.equals(stewEffects, other.stewEffects)
                 && java.util.Objects.equals(trim, other.trim)
                 && compoundEqual(customData, other.customData);
     }
@@ -1077,6 +1082,7 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
         hash = 31 * hash + (enchantments == null ? 0 : enchantments.hashCode());
         hash = 31 * hash + java.util.Objects.hashCode(storedEnchantments);
         hash = 31 * hash + java.util.Objects.hashCode(potionContents);
+        hash = 31 * hash + java.util.Objects.hashCode(stewEffects);
         hash = 31 * hash + java.util.Objects.hashCode(trim);
         hash = 31 * hash + (damage == null ? 0 : damage);
         hash = 31 * hash + (unbreakable ? 1 : 0);
@@ -1163,6 +1169,8 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                 return glintOverride;
             case ItemComponentCodec.POTION_CONTENTS:
                 return potionContents;
+            case ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS:
+                return stewEffects;
             default:
                 return null;
         }
@@ -1235,6 +1243,15 @@ public sealed class ItemMetaImpl implements ItemMeta, Damageable, Repairable per
                     throw new IllegalArgumentException("enchantment_glint_override 需要 Boolean: " + value.getClass());
                 }
                 glintOverride = (Boolean) value;
+                break;
+            case ItemComponentCodec.SUSPICIOUS_STEW_EFFECTS:
+                if (value == null || value instanceof StewEffects) {
+                    stewEffects = (StewEffects) value;
+                } else if (value instanceof io.papermc.paper.datacomponent.item.SuspiciousStewEffects effects) {
+                    stewEffects = new StewEffects(effects.effects());
+                } else {
+                    throw new IllegalArgumentException("unsupported stew effects");
+                }
                 break;
             case ItemComponentCodec.TRIM:
                 if (value == null) {

@@ -1,0 +1,7 @@
+name: CraftProbe
+version: '1.0'
+main: probe.CraftProbe
+api-version: '1.21.11'
+commands:
+  craftprobe:
+    description: Seed isolated workbench scenarios

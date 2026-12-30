@@ -87,7 +87,7 @@ final class Modern778RegistryClient {
                     } else if (packet instanceof ClientboundUpdateTagsPacket update) {
                         require(phase == 3 && !registries.isEmpty(), "Unexpected Update Tags");
                         tags = update;
-                        collector.appendTags(update.tags());
+                        collector.appendTags(Modern778RegistryMojang.tags(update));
                         phase = 4;
                     } else if (packet instanceof ClientboundFinishConfigurationPacket) {
                         require(phase == 4, "Unexpected Finish Configuration");
@@ -112,9 +112,15 @@ final class Modern778RegistryClient {
                             "Wrong rebuilt registry ID in " + key + " at index " + id);
                 }
             });
-            tags.tags().forEach((key, payload) -> checkTags(access.lookupOrThrow(key), payload.tags()));
+            Modern778RegistryMojang.tags(tags).forEach((key, payload) ->
+                    checkTags(access.lookupOrThrow(key), Modern778RegistryMojang.members(payload)));
             var biomes = access.lookupOrThrow(Registries.BIOME);
-            int plains = net.minecraft.SharedConstants.getProtocolVersion() == 777 ? 41 : 42;
+            int plains = switch (net.minecraft.SharedConstants.getProtocolVersion()) {
+                case 775, 776 -> 40;
+                case 777 -> 41;
+                case 778 -> 42;
+                default -> throw new AssertionError("Unknown protocol");
+            };
             require(biomes.get(plains).orElseThrow().key().equals(Biomes.PLAINS), "Wrong plains palette ID");
         }
         return new Result(registries, entries);
